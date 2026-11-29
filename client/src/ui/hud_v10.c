@@ -6,9 +6,8 @@
 // offline v10 sandbox captures (doc/ref/krunker-v10/ingame/, tools/uidiff/capture-v10.js):
 //   - #chatUIHolder (new in v10, markup display:none) wraps the chat: toggleMenuHider(on) runs
 //     hideChatIfGuestUser(on) (deob-10.0.7.js:163415, 215587-215589): on the menu a guest has no
-//     chat (no "Enter Message" input), an account has it; in a game everyone has it. Login shows it
-//     and logout hides it on the menu (:216833, :216910). The live references agree:
-//     doc/ref/krunker-v10.0.2/main-menu.png (a guest) has none, rewards/menu-account.png has it.
+//     chat (no "Enter Message" input), an account has it; in a game everyone has it. KrunkNative differs:
+//     a guest has the chat on the menu too (2026-11-29). Login shows it and logout hides it (:216833, :216910).
 //     KrunkNative also hides it while the game loads (hud_ui.c hud_chat_wanted: the boot curtain,
 //     a join's spinner, a map download);
 //   - the Old Scoreboard holder #leaderboardHolder is always shown (switchLeaderboard writes
@@ -59,13 +58,10 @@ static void double_xp_hud(void) {
 void hud_v10_tick(const int chat_wanted) {
     if (!hud_v10_page()) return;
     double_xp_hud();
-    // UI.toggleMenuHider(on) -> hideChatIfGuestUser(on): on ? (account ? block : none) : block. The menu hider is
-    // on while the menu shows (toggleMenu, deob-10.0.7.js:163354; the end screen's results: :163482), which is
-    // MenuUi.menu_open (#uiBase.onMenu). KrunkNative: and none while the game loads (chat_wanted).
-    const MenuUi *menu = menu_ui();
-    const int on_menu = menu && menu->menu_open;
+    // v10.0.7 hides the chat for a guest on the menu (hideChatIfGuestUser, deob-10.0.7.js:215587). KrunkNative shows it
+    // to guests too (2026-11-29): the chat follows only chat_wanted, which is none while the game loads.
     g_chat_wanted = chat_wanted;
-    const char *want = chat_wanted && (!on_menu || active_account()) ? "block" : "none";
+    const char *want = chat_wanted ? "block" : "none"; // KrunkNative: guests chat on the menu too (v10 hides it, 2026-11-29)
     if (!strcmp(want, g_chat_shown)) return;
     const HtmlElem el = html_dom_by_id("chatUIHolder");
     if (!el) return;

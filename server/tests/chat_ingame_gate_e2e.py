@@ -253,14 +253,12 @@ def scenarios(account):
           f"{len(m)} frames")
     check_idle_menu("1", t, m)
 
-    # 2: a guest: the same lobby and menu, and no chat on it (hideChatIfGuestUser, deob-10.0.7.js:215587-215589:
-    # the menu shows #chatUIHolder to an account only)
+    # 2: a guest: the same lobby and menu, and the chat on it too. KrunkNative lets guests chat on the menu, where v10.0.7
+    # hides it for a guest (hideChatIfGuestUser, deob-10.0.7.js:215587-215589)
     t = client("guest-menu", menu, account=None, args=())
     m = fields(t, "m")
     check("2: the guest joined the lobby (no sign-in)", joined in t and "[account] logged in" not in t, "")
-    check("2: a guest has no chat on the lobby's idle menu (every frame)",
-          m and all(hidden(f) for _, f in m) and not in_game(t, "m"),
-          f"{len(m)} frames, {sum(shown(f) for _, f in m)} shown, in game {in_game(t, 'm')[:1]}")
+    check_idle_menu("2", t, m)  # the same rule as the account: hidden while the join loads, up on the idle menu after it
 
     # 3: F5 from the lobby's menu: the relaunch rejoins the lobby; until Play, its frames have no chat
     # the join takes 2 to 8 s of game time: F5 comes after it, Play after the rejoin's join

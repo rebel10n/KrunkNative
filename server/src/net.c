@@ -948,17 +948,15 @@ static ClientConnection *net_client_of_player(const Player *player) {
 //   itself, a dev viewer (forceReal) or a subject without an account -> the real name;
 //   a ranked match before IN_PROGRESS (isUsingRankedNames) -> "Player_<lobby id>" (getRankedPlayerName :195806);
 //   a viewer with an account -> the anonMode alias (fakeName; game_anon_alias, v10.0.7) or the real name;
-//   a viewer without an account -> "Player_<n>" for every account player (game_guest_view_name).
+//   a viewer without an account -> the same as a viewer with one (the anonMode alias, else the real name). v10.0.7
+//     shows a guest "Player_<sid>" (getName, deob-10.0.7.js:171688); KrunkNative shows names to guests (2026-11-29).
 // No accounts (offline, no brain): every account_id is 0, so every name is real.
 static void net_shown_name(const ClientConnection *to, const ClientConnection *subject, const char *real, char *out, const size_t size) {
     const int real_name = !subject || to == subject || (to && (to->acct.flags & NET_PLAYER_INFO_DEV)) || subject->acct.account_id <= 0;
     const int id = subject ? accounts_ranked_lobby_id(subject) : 0;
     if (real_name) snprintf(out, size, "%s", real ? real : "");
     else if (id > 0 && game_names_masked(&g_server->game)) snprintf(out, size, "Player_%d", id);
-    else if (!to || to->acct.account_id <= 0) {
-        if (subject->player) game_guest_view_name(subject->player, out, size);
-        else snprintf(out, size, "%s", real ? real : "");
-    } else if (subject->player && subject->player->anon_mode) game_anon_alias(subject->player, out, size);
+    else if (subject->player && subject->player->anon_mode) game_anon_alias(subject->player, out, size);
     else snprintf(out, size, "%s", real ? real : "");
 }
 
