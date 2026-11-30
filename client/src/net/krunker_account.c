@@ -185,11 +185,24 @@ static void data_client_base(char *base, const size_t n) {
     endpoint("KRUNKNATIVE_KRUNKER_DATA_API", "krunkerDataApi", api, base, n);
 }
 
+static void mirrored_base(const char *env, const char *param, const char *fallback, char *base, size_t n);
+
 void krunker_service_url(const KrunkerService svc, const char *path, char *out, const size_t n) {
     char base[256];
     switch (svc) {
-        case KRUNKER_SVC_SOCIAL: endpoint("KRUNKNATIVE_KRUNKER_SOCIAL", "krunkerSocial", KRUNKER_ACCOUNT_DEFAULT_SOCIAL, base, sizeof(base)); break;
-        case KRUNKER_SVC_EVENT_BUS: endpoint("KRUNKNATIVE_KRUNKER_EVENT_BUS", "krunkerEventBus", KRUNKER_ACCOUNT_DEFAULT_EVENT_BUS, base, sizeof(base)); break;
+        // both sockets carry the account's token, so they follow the API mirror as gapi does: before 2026-11-30 a
+        // run against a stub (KRUNKNATIVE_KRUNKER_API only) opened social.krunker.io and event-bus.svc.krunker.io
+        // with the stub's token
+        case KRUNKER_SVC_SOCIAL: mirrored_base("KRUNKNATIVE_KRUNKER_SOCIAL", "krunkerSocial", KRUNKER_ACCOUNT_DEFAULT_SOCIAL, base, sizeof(base)); break;
+        case KRUNKER_SVC_EVENT_BUS: {
+            char mirror[256];
+            mirrored_base("KRUNKNATIVE_KRUNKER_EVENT_BUS", "krunkerEventBus", KRUNKER_ACCOUNT_DEFAULT_EVENT_BUS, mirror, sizeof(mirror));
+            // an http(s) mirror's socket is ws(s): krunker_ws.c opens ws:// and wss:// only
+            if (!strncmp(mirror, "https://", 8)) snprintf(base, sizeof(base), "wss://%s", mirror + 8);
+            else if (!strncmp(mirror, "http://", 7)) snprintf(base, sizeof(base), "ws://%s", mirror + 7);
+            else snprintf(base, sizeof(base), "%s", mirror);
+            break;
+        }
         case KRUNKER_SVC_DATA: data_client_base(base, sizeof(base)); break;
         case KRUNKER_SVC_EDITOR: endpoint("KRUNKNATIVE_KRUNKER_EDITOR", "krunkerEditor", KRUNKER_ACCOUNT_DEFAULT_EDITOR, base, sizeof(base)); break;
         case KRUNKER_SVC_CRUCIBLE:

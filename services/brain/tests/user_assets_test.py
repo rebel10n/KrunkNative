@@ -17,7 +17,7 @@ user_assets.enabled=false answers 503. Proxy: with user_assets.upstream on a hos
 forward proxy knows, KN_USER_ASSETS_PROXY (what the deploy writes from the krunkbox .env) and, without
 it, KN_FETCH_PROXY (the local-run convention) send the fetch through the proxy (absolute-URI GET);
 with neither the fetch fails (502); a comma-separated list is tried in order (a dead first proxy passes the
-fetch to the next). Video frames: <id>/video.mp4.knv is the host's video.mp4 (a 2 s clip
+fetch to the next), and with every entry dead the host is asked directly. Video frames: <id>/video.mp4.knv is the host's video.mp4 (a 2 s clip
 made here with ffmpeg) as a frame sidecar (shared/include/knv.h: KNVF header, 15 fps, JPEG frames),
 cached (a second ask and the mp4 make no upstream request); an id without a video answers 404; with
 user_assets.ffmpeg missing it answers 404 (the clients then show texture.png). Skipped without ffmpeg.
@@ -351,6 +351,18 @@ def main():
         st, body, _ = get(bound_port(log_path, proc), "/api/user-assets/7282/model.obj", timeout=60)
         check(st == 200 and body == OBJ, "a list: fetched through its second proxy (%d)" % st)
         check(proxy.seen[before:] == ["http://upstream.invalid/7282/model.obj"], "a list: the live proxy saw the request (%s)" % proxy.seen[before:])
+        proc.terminate()
+        proc.wait(10)
+        # kru on 2026-11-30: both entries of its list dead while the host answered kru directly; every
+        # map's sounds and textures answered 502 until the mirror learned to ask the host directly last
+        print("a proxy list with every entry dead, the host reachable directly:")
+        dead = "http://proxy-down.invalid:9,http://127.0.0.1:1"
+        proc, log_path = run_brain(dict(env, KN_USER_ASSETS_PROXY=dead), work, host, "proxydead", cache="cache-proxydead")
+        procs.append(proc)
+        before = host.count("/7282/model.obj")
+        st, body, _ = get(bound_port(log_path, proc), "/api/user-assets/7282/model.obj", timeout=60)
+        check(st == 200 and body == OBJ and host.count("/7282/model.obj") == before + 1,
+              "every proxy dead: fetched from the host directly (%d)" % st)
         proc.terminate()
         proc.wait(10)
         print("no proxy, the same unreachable upstream:")

@@ -24,7 +24,7 @@
  *   3. user_assets.upstream (default Krunker's host) through a proxy when one is set (curl syntax:
  *      KN_USER_ASSETS_PROXY, which the deploy writes from the krunkbox .env's PROXY on kru, else
  *      user_assets.proxy, else KN_FETCH_PROXY; none = direct; a comma-separated list is tried in
- *      order, the next one when a proxy fails or the host blocks it), written into
+ *      order, the next one when a proxy fails or the host blocks it, then direct), written into
  *      the cache and answered. An upstream 404 is remembered for user_assets.fail_cache_s (404),
  *      other failures answer 502 and are remembered for a few seconds.
  * At most UA_FETCHES transfers run at once; requests for a path being fetched wait for that fetch.
@@ -320,7 +320,7 @@ static int fetch_upstream_via(const char *rel, const char *proxy, unsigned char 
 /* upstream <rel> into *data / *len: 200, 404 (the host has no such file) or 502. C.proxy may list
    several proxies ("http://a:1,http://b:2", as the krunkbox .env's PROXY does): each is tried in turn
    until one gets an answer from the host (200 / 404); a proxy that fails or is blocked (403 / 5xx)
-   passes the request to the next one. */
+   passes the request to the next one, and after the last one the host is asked directly. */
 static int fetch_upstream(const char *rel, unsigned char **data, size_t *len) {
     *data = NULL;
     *len = 0;
@@ -338,7 +338,11 @@ static int fetch_upstream(const char *rel, unsigned char **data, size_t *len) {
         const int r = fetch_upstream_via(rel, p, data, len);
         if (r == 200 || r == 404) return r;
     }
-    return 502;
+    /* every proxy down (kru on 2026-11-30: nothing on 127.0.0.1:8888 and the gateway refusing) left every map's
+       sounds and textures at 502 while the host answered kru directly; the proxies are for networks the host
+       blocks, and there a direct try answers 403 and this still ends in 502 */
+    const int r = fetch_upstream_via(rel, NULL, data, len);
+    return r == 200 || r == 404 ? r : 502;
 #else
     (void) rel;
     return 502;

@@ -246,6 +246,29 @@ int main(void) {
     CHECK(!strcmp(url, "http://127.0.0.1:9101/api/webhooks/general/maps/search?val=x&cat=-1"), "a data override moves the search: %s", url);
     env_clear();
 
+    // 8. the two sockets that carry the account's token follow the API mirror (as gapi does), so a run against a stub
+    // never opens krunker.io's with the stub's token; their own variable still wins, and without a mirror they are v10's
+    krunker_service_url(KRUNKER_SVC_EVENT_BUS, "ws?at=t", url, sizeof(url));
+    CHECK(!strcmp(url, "wss://event-bus.svc.krunker.io/ws?at=t"), "no mirror: the event bus is v10's EVENT_BUS_URI: %s", url);
+    social_base(base, sizeof(base));
+    CHECK(!strcmp(base, "https://social.krunker.io/"), "no mirror: the social socket is v10's SOCIAL_URI: %s", base);
+    setenv("KRUNKNATIVE_KRUNKER_API", "http://127.0.0.1:9102", 1);
+    krunker_service_url(KRUNKER_SVC_EVENT_BUS, "ws?at=t", url, sizeof(url));
+    CHECK(!strcmp(url, "ws://127.0.0.1:9102/ws?at=t"), "an http API mirror moves the event bus to ws://: %s", url);
+    social_base(base, sizeof(base));
+    CHECK(!strcmp(base, "http://127.0.0.1:9102/"), "an API mirror moves the social socket: %s", base);
+    setenv("KRUNKNATIVE_KRUNKER_API", "https://kio.example.test", 1);
+    krunker_service_url(KRUNKER_SVC_EVENT_BUS, "ws", url, sizeof(url));
+    CHECK(!strcmp(url, "wss://kio.example.test/ws"), "an https API mirror moves the event bus to wss://: %s", url);
+    setenv("KRUNKNATIVE_KRUNKER_EVENT_BUS", "ws://127.0.0.1:9103", 1);
+    setenv("KRUNKNATIVE_KRUNKER_SOCIAL", "http://127.0.0.1:9104/social", 1);
+    krunker_service_url(KRUNKER_SVC_EVENT_BUS, "ws", url, sizeof(url));
+    CHECK(!strcmp(url, "ws://127.0.0.1:9103/ws"), "KRUNKNATIVE_KRUNKER_EVENT_BUS wins over the mirror: %s", url);
+    social_base(base, sizeof(base));
+    CHECK(!strcmp(base, "http://127.0.0.1:9104/social/"), "KRUNKNATIVE_KRUNKER_SOCIAL wins over the mirror: %s", base);
+    unsetenv("KRUNKNATIVE_KRUNKER_EVENT_BUS");
+    env_clear();
+
     printf("krunker_kio_routes_test: %d/%d\n", g_pass, g_pass + g_fail);
     return g_fail ? 1 : 0;
 }
