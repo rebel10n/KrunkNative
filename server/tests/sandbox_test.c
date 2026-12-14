@@ -414,9 +414,21 @@ static void test_wpc_peer_mix(void) {
 static int states_about(const TestClient *c, const int from, const int uid) {
     int n = 0;
     for (int i = from; i < c->count; i++) {
-        NetStatePacket state;
-        if (c->packets[i].type != NET_PACKET_STATE || !net_packet_read_state(&state, c->packets[i].payload, c->packets[i].length)) continue;
-        n += uid < 0 || state.uid == uid;
+        if (c->packets[i].type == NET_PACKET_STATE) {
+            NetStatePacket state;
+            if (!net_packet_read_state(&state, c->packets[i].payload, c->packets[i].length)) continue;
+            n += uid < 0 || state.uid == uid;
+        } else if (c->packets[i].type == NET_PACKET_STATE_DELTA && c->packets[i].length >= 2) {
+            const uint8_t count = c->packets[i].payload[1];
+            size_t off = 2;
+            for (uint8_t k = 0; k < count; k++) {
+                int32_t id = 0;
+                uint16_t mask = 0;
+                if (!net_state_delta_decode_header(c->packets[i].payload, c->packets[i].length, &off, &id, &mask)) break;
+                if (!net_state_delta_decode_fields(c->packets[i].payload, c->packets[i].length, &off, mask, NULL)) break;
+                n += uid < 0 || id == uid;
+            }
+        }
     }
     return n;
 }
@@ -730,7 +742,7 @@ static void test_tp_bring(void) {
 // The packets Krunker v7.1.4 sends only to `player.active || player.spectating` (server/src/net.c
 // net_live_only_packet): player sync, tracers, projectile launches, explosions, broadcast
 // sounds, object / AI clips.
-static const int k_live_only[] = {NET_PACKET_STATE, NET_PACKET_SHOT, NET_PACKET_PROJECTILE, NET_PACKET_AI_SHOT,
+static const int k_live_only[] = {NET_PACKET_STATE, NET_PACKET_STATE_DELTA, NET_PACKET_SHOT, NET_PACKET_PROJECTILE, NET_PACKET_AI_SHOT,
                                   NET_PACKET_EXPLOSION, NET_PACKET_SOUND, NET_PACKET_OBJECT_ANIM, NET_PACKET_AI_ANIM};
 
 static int live_only_after(const TestClient *c, const int from, char *first, const size_t size) {
@@ -1119,7 +1131,53 @@ static void test_noclip_off_edge(void) {
     sandbox_stop();
 }
 
+static void test_state_delta(void) {
+    // Codec roundtrip + bandwidth savings check (patch 8 NET_PACKET_STATE_DELTA vs 79-byte V2).
+    NetStateBaseline base;
+    memset(&base, 0, sizeof(base));
+    NetStatePacket src = {
+        .uid = 7, .active = 1, .loadout_index = 1,
+        .position = {123.5f, -40.25f, 88.0f},
+        .velocity = {4.5f, 0.0f, -2.25f},
+        .direction = {0.25f, -1.5f},
+        .health = 85.0f, .aim_val = 0.5f, .crouch_val = 0.25f,
+        .step_val = 1.5f, .on_ground = 1, .grapple_active = 0, .ping = 42.0f,
+    };
+    uint8_t buf[NET_STATE_DELTA_ENTRY_MAX];
+    const size_t full_len = net_state_delta_encode_entry(buf, sizeof(buf), &src, &base, 0);
+    CHECK(full_len > 0 && full_len < NET_STATE_PACKET_V2_SIZE / 2, "initial delta entry %zu B (< half of 79 B V2)", full_len);
+
+    NetStatePacket dst;
+    memset(&dst, 0, sizeof(dst));
+    size_t off = 0;
+    int32_t uid = 0;
+    uint16_t mask = 0;
+    CHECK(net_state_delta_decode_header(buf, full_len, &off, &uid, &mask) && uid == 7, "decode header uid=%d", uid);
+    CHECK(net_state_delta_decode_fields(buf, full_len, &off, mask, &dst) && off == full_len, "decode initial fields");
+    CHECK(fabsf(dst.position[0] - src.position[0]) < 0.07f && fabsf(dst.position[1] - src.position[1]) < 0.07f &&
+          fabsf(dst.position[2] - src.position[2]) < 0.07f && fabsf(dst.direction[0] - src.direction[0]) < 0.001f &&
+          fabsf(dst.direction[1] - src.direction[1]) < 0.001f && fabsf(dst.health - src.health) < 0.3f &&
+          dst.loadout_index == 1 && dst.on_ground == 1 && dst.grapple_active == 0 && fabsf(dst.ping - 42.0f) < 1.0f,
+          "initial delta values preserved");
+
+    // Stationary tick: zero fields changed -> 4 bytes total (95% smaller than 82 B framed V2).
+    const size_t idle_len = net_state_delta_encode_entry(buf, sizeof(buf), &src, &base, 0);
+    CHECK(idle_len == 4, "stationary delta entry is 4 B (got %zu)", idle_len);
+
+    // Moving + turning tick: only pos + dir changed -> 14 bytes total (83% smaller than 82 B framed V2).
+    src.position[0] += 3.0f;
+    src.direction[1] += 0.2f;
+    const size_t move_len = net_state_delta_encode_entry(buf, sizeof(buf), &src, &base, 0);
+    CHECK(move_len == 14, "pos+dir delta entry is 14 B (got %zu)", move_len);
+    off = 0;
+    CHECK(net_state_delta_decode_header(buf, move_len, &off, &uid, &mask) &&
+          net_state_delta_decode_fields(buf, move_len, &off, mask, &dst) && off == move_len, "decode move delta");
+    CHECK(fabsf(dst.position[0] - src.position[0]) < 0.07f && fabsf(dst.direction[1] - src.direction[1]) < 0.001f &&
+          fabsf(dst.health - 85.0f) < 0.3f && dst.loadout_index == 1, "unchanged fields preserved across delta");
+}
+
 int main(void) {
+    test_state_delta();
     test_join_move_leave();
     test_wpc_peer_mix();
     test_dead_player_sync();

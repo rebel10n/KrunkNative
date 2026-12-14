@@ -95,12 +95,11 @@ void game_clear_players(Game *game) {
     }
 }
 
-void game_configure(
+static void game_configure_base(
     Game *game, const GameConfig *config,
-    const cJSON **maps, const size_t map_count,
     int *modes, const size_t mode_count,
     Weapon **weapons, const size_t weapon_count,
-    ClassConfig *classes, size_t class_count
+    ClassConfig *classes, const size_t class_count
 ) {
     // the ruleset (ruleset.h, Krunker v10.0.3) supplies the default tables; the game keeps its pointer
     const Ruleset *rules = ruleset_current();
@@ -115,41 +114,7 @@ void game_configure(
         free(game->maps);
         game->map_count = 0;
     }
-
-    if (map_count) {
-        game->maps = maps;
-        game->map_count = map_count;
-    } else if (flavor_current()->rules) {
-        // Krunker Strike: FRVR's map pool, each map listed StrikeMap.weight times (mapPool's
-        // mapWeight; game_init then picks uniformly), never the v7 rotation (map_catalog.c)
-        load_default_maps();
-        const size_t total = map_catalog_rotation(NULL, 0);
-        int *pool = total ? malloc(total * sizeof(int)) : NULL;
-        const size_t n = pool ? map_catalog_rotation(pool, total) : 0;
-        game->maps = n ? calloc(n, sizeof(cJSON *)) : NULL;
-        game->map_count = 0;
-        for (size_t i = 0; game->maps && i < n; i++) {
-            if (pool[i] >= 0 && pool[i] < MAP_CATALOG_OFFICIAL_COUNT && g_maps[pool[i]]) game->maps[game->map_count++] = g_maps[pool[i]];
-        }
-        free(pool);
-        if (!game->map_count) {
-            free(game->maps);
-            game->maps = NULL;
-        }
-    } else {
-        load_default_maps();
-
-        game->map_count = sizeof(g_rotation_maps) / sizeof(g_rotation_maps[0]);
-        game->maps = calloc(game->map_count, sizeof(cJSON*));
-
-        if (game->maps) {
-            for (size_t i = 0; i < game->map_count; i++) {
-                game->maps[i] = g_maps[g_rotation_maps[i]];
-            }
-        } else {
-            game->map_count = 0;
-        }
-    }
+    game->maps = NULL;
 
     if (game->mode_count) {
         free(game->modes);
@@ -199,6 +164,56 @@ void game_configure(
 
         if (game->classes) memcpy(game->classes, rules->classes, game->class_count * sizeof(ClassConfig));
         else game->class_count = 0;
+    }
+}
+
+void game_configure_lazy(Game *game) {
+    // Online startup defers loading the 47 official map JSONs until MAP_INFO names the active map.
+    game_configure_base(game, NULL, NULL, 0, NULL, 0, NULL, 0);
+}
+
+void game_configure(
+    Game *game, const GameConfig *config,
+    const cJSON **maps, const size_t map_count,
+    int *modes, const size_t mode_count,
+    Weapon **weapons, const size_t weapon_count,
+    ClassConfig *classes, size_t class_count
+) {
+    game_configure_base(game, config, modes, mode_count, weapons, weapon_count, classes, class_count);
+
+    if (map_count) {
+        game->maps = maps;
+        game->map_count = map_count;
+    } else if (flavor_current()->rules) {
+        // Krunker Strike: FRVR's map pool, each map listed StrikeMap.weight times (mapPool's
+        // mapWeight; game_init then picks uniformly), never the v7 rotation (map_catalog.c)
+        load_default_maps();
+        const size_t total = map_catalog_rotation(NULL, 0);
+        int *pool = total ? malloc(total * sizeof(int)) : NULL;
+        const size_t n = pool ? map_catalog_rotation(pool, total) : 0;
+        game->maps = n ? calloc(n, sizeof(cJSON *)) : NULL;
+        game->map_count = 0;
+        for (size_t i = 0; game->maps && i < n; i++) {
+            if (pool[i] >= 0 && pool[i] < MAP_CATALOG_OFFICIAL_COUNT && g_maps[pool[i]]) game->maps[game->map_count++] = g_maps[pool[i]];
+        }
+        free(pool);
+        if (!game->map_count) {
+            free(game->maps);
+            game->maps = NULL;
+        }
+    } else {
+        load_default_maps();
+
+        game->map_count = sizeof(g_rotation_maps) / sizeof(g_rotation_maps[0]);
+        game->maps = calloc(game->map_count, sizeof(cJSON*));
+
+        if (game->maps) {
+            for (size_t i = 0; i < game->map_count; i++) {
+                game->maps[i] = g_maps[g_rotation_maps[i]];
+            }
+        } else {
+            game->map_count = 0;
+        }
     }
 }
 

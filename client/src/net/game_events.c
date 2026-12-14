@@ -65,6 +65,7 @@
 #include <stalker_client.h> // Stalker: "stlkpd"
 #include "../ui/account_flags.h" // account_flag_code: the killer's Country Flag for the Strike kill card
 #include <i18n.h>     // NET_EXT_KN_OFFICIAL_CHAT_I18N: an official server's "chi" key, translated here
+#include <map_catalog.h> // lazy on-demand map lookup from MAP_INFO before network download
 #include <map_post.h> // NET_EXT_KN_OFFICIAL_LEADER_BOARD: a map LEADERBOARD's rows
 #include <math.h>
 #include <stdio.h>
@@ -861,7 +862,11 @@ static void map_download_finish(Client *client, const int map_index) {
 }
 
 int client_map_prepare_init(Client *client, NetInitPacket *init) {
-    if (!client->net_map_info_valid || client->net_map_info.map_index != init->map_index) return 1; // no MAP_INFO: index as-is
+    if (!client->net_map_info_valid || client->net_map_info.map_index != init->map_index) {
+        // Legacy servers omit MAP_INFO and expect the default rotation table to be populated.
+        if (!client->game.map_count) game_configure(&client->game, NULL, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        return 1; // no MAP_INFO: index as-is
+    }
     client->net_map_info_valid = 0;
 
     const NetMapInfoPacket *info = &client->net_map_info;
@@ -880,6 +885,26 @@ int client_map_prepare_init(Client *client, NetInitPacket *init) {
         const int added = client_map_list_add(client, client->net_map_cache[i]);
         if (added >= 0) init->map_index = added;
         return 1;
+    }
+
+    // Lazy startup leaves game.maps empty until MAP_INFO names the active map: load only that one map.
+    const cJSON *cand = map_catalog_load_by_name(info->name);
+    if (cand && net_map_hash(cand, NULL, NULL) == info->hash) {
+        const int added = client_map_list_add(client, cand);
+        if (added >= 0) {
+            init->map_index = added;
+            return 1;
+        }
+    }
+    if (info->map_index >= 0 && info->map_index < MAP_CATALOG_OFFICIAL_COUNT) {
+        const cJSON *by_index = map_catalog_official_json(info->map_index);
+        if (by_index && by_index != cand && net_map_hash(by_index, NULL, NULL) == info->hash) {
+            const int added = client_map_list_add(client, by_index);
+            if (added >= 0) {
+                init->map_index = added;
+                return 1;
+            }
+        }
     }
 
     if (!info->size || info->size > NET_MAP_MAX_SIZE || !(client->net_map_data = malloc(info->size))) {
@@ -920,7 +945,7 @@ int client_map_hold(Client *client, const NetPacket *packet) {
             break;
     }
 
-    if (client->net_map_held_count >= MAP_HELD_MAX && packet->type == NET_PACKET_STATE) return 1;
+    if (client->net_map_held_count >= MAP_HELD_MAX && (packet->type == NET_PACKET_STATE || packet->type == NET_PACKET_STATE_DELTA)) return 1;
 
     NetPacket *held = realloc(client->net_map_held, (client->net_map_held_count + 1) * sizeof(NetPacket));
     if (!held) return 1;

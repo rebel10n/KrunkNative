@@ -1150,7 +1150,8 @@ int main(int argc, char **argv) {
         return -1;
     }
 
-    game_configure(&INSTANCE.game, NULL, startup_maps, startup_map_count, NULL, 0, NULL, 0, NULL, 0);
+    if (!startup_map_count && !offline && !g_demo_file[0]) game_configure_lazy(&INSTANCE.game);
+    else game_configure(&INSTANCE.game, NULL, startup_maps, startup_map_count, NULL, 0, NULL, 0, NULL, 0);
 
     NetMainArgs net_args = {
         .client = &INSTANCE,
@@ -1362,6 +1363,7 @@ void client_load_map(Client *client) {
 
     client_apply_map_lighting(client->game.map, client->game.mode);
 
+    scene_reserve(client->scene, client->scene->mesh_count + client->game.map->object_count + 128);
     for (size_t i = 0; i < client->game.map->object_count; i++) {
         const Object *object = client->game.map->objects[i];
         if (object->mesh) scene_add_mesh(client->scene, object->mesh);
@@ -1377,6 +1379,21 @@ void client_load_map(Client *client) {
     scene_warm_begin(client->scene, glfwGetTime() * 1000.0); // v10.0.4 warmScene: every mesh draws once behind the card
 }
 
+// Same-map round switch: game_init() kept the Map and its meshes in client->scene, so skip
+// tearing down and rebuilding scene meshes, RT caches, map_post (AO/noise/lights/terrain/user
+// assets), and warm frames. Only refresh state that can change across rounds or modes.
+static void client_reload_same_map(Client *client) {
+    if (!client->game.map) return;
+    frame_trace_arm();
+
+    client_apply_map_lighting(client->game.map, client->game.mode);
+    shadow_load_map(client->game.map); // mode may change sun intensity; map_reset may restore caster visibility
+    zombies_render_load(client->scene, client->game.map); // drops prior round's box weapons, airdrops, fire-sale audio
+    prize_wheel_render_load(client->scene, client->game.map); // resets prior round's spinner canvases and won items
+    wars_banners_load(client->scene, client->game.map); // clears prior round's clan banners
+    client_event_objects_load(client); // event_index reset to 0
+}
+
 void client_unload_map(Client *client) {
     if (!client->game.map) return;
     object_manager_restore_map(&client->game); // the Object Manager's map edits: the map's own objects (and meshes) back first
@@ -1390,10 +1407,7 @@ void client_unload_map(Client *client) {
     map_environment_unload(); // ocean, v7 output state (map_environment.c)
     hud_gui_clear();          // map "gui" elements (ui/hud_gui.c)
 
-    for (size_t i = 0; i < client->game.map->object_count; i++) {
-        const Object *object = client->game.map->objects[i];
-        if (object->mesh) scene_remove_mesh(client->scene, object->mesh);
-    }
+    scene_remove_map_meshes(client->scene, client->game.map);
 }
 
 void client_clear_players(Client *client) {
@@ -1544,6 +1558,18 @@ void client_apply_spawn(Client *client, const NetSpawnPacket *packet) {
     // Our own model wears our account's own painted copies (v10.0.3: the local match reads $account.skins,
     // deob-10.0.3.js:252090-252095), whatever the server's SKINS said (offline the sandbox has no account).
     if (packet->is_you) ui_loadout_skin_paints(&skins, ui_loadout_ent_copies(), &paints); // the copies our last ENT named
+    const int render_you = packet->is_you ? 1 : 0;
+    const int look_same = player && player->loadout_size > 0 &&
+                          player->class_index == packet->class_index &&
+                          player->secondary_index == packet->secondary_index &&
+                          memcmp(&player->cosmetics, &packet->cosmetics, sizeof(packet->cosmetics)) == 0 &&
+                          memcmp(&player->cosmetics_v7, &packet->cosmetics_v7, sizeof(packet->cosmetics_v7)) == 0 &&
+                          memcmp(&player->skins, &skins, sizeof(skins)) == 0 &&
+                          memcmp(&player->skin_paints, &paints, sizeof(paints)) == 0 &&
+                          player->attach_index == packet->attach_index &&
+                          player->head_mlt == packet->head_mlt;
+    int reused_mesh = 0;
+
     if (!player) {
         player = player_init(&client->game);
         if (!player) return;
@@ -1557,20 +1583,7 @@ void client_apply_spawn(Client *client, const NetSpawnPacket *packet) {
         player->skin_paints = paints;
         game_players_add(&client->game, player);
         player_spawn(player);
-    } else if (!player->active || !player->loadout_size || player->class_index != packet->class_index || player->secondary_index != packet->secondary_index ||
-               memcmp(&player->cosmetics, &packet->cosmetics, sizeof(packet->cosmetics)) != 0 ||
-               memcmp(&player->cosmetics_v7, &packet->cosmetics_v7, sizeof(packet->cosmetics_v7)) != 0 ||
-               memcmp(&player->skins, &skins, sizeof(skins)) != 0 || memcmp(&player->skin_paints, &paints, sizeof(paints)) != 0 || player->attach_index != packet->attach_index ||
-               player->head_mlt != packet->head_mlt) {
-        client_drop_player_mesh(client, player); // respawn: fresh loadout, timers and meshes
-        player->class_index = packet->class_index;
-        player->secondary_index = packet->secondary_index;
-        player->cosmetics = packet->cosmetics;
-        player->cosmetics_v7 = packet->cosmetics_v7; // WP-F: SPAWN V4 (shorter: none)
-        player->skins = skins;
-        player->skin_paints = paints;
-        player_spawn(player);
-    } else {
+    } else if (player->active && look_same && (!player->mesh || player->render_you == render_you)) {
         // players.add runs player.init on every spawn: a player alive already with the same look keeps
         // its loadout and meshes, but its look feel (recoilAnim(Y), landBobY, leanAnim*, aimVal,
         // crouchVal) starts from rest like any spawn's.
@@ -1581,6 +1594,35 @@ void client_apply_spawn(Client *client, const NetSpawnPacket *packet) {
         // ...and generateMeshes again (players.add :195119): a v10.0.3 class model showing a "uai" swap goes back to
         // the class's aID, a waiting assetTxt is taken (player_class_model.h); client_player_spawned builds it
         if (player_class_model_spawn_rebuild(player)) client_drop_player_mesh(client, player);
+    } else if (!player->active && look_same && player->mesh && player->render_you == render_you &&
+               !player_class_model_spawn_rebuild(player) && player->loadout_size <= 8) {
+        // Respawn with an intact mesh and identical look: run player_spawn() to reset timers and
+        // loadout, and keep the mesh unless the mode or Prop Hunt changed the loadout or prop.
+        const int old_loadout_size = player->loadout_size;
+        int old_loadout[8];
+        memcpy(old_loadout, player->loadout, (size_t) old_loadout_size * sizeof(int));
+        const int old_prop_id = player->prop_id;
+        player_spawn(player);
+        if (player->loadout && player->loadout_size == old_loadout_size &&
+            memcmp(player->loadout, old_loadout, (size_t) old_loadout_size * sizeof(int)) == 0 &&
+            player->prop_id == old_prop_id) {
+            reused_mesh = 1;
+        } else {
+            // Drop with the old arm count because player_meshes_fini() indexes arms by loadout_size.
+            const int new_loadout_size = player->loadout_size;
+            player->loadout_size = old_loadout_size;
+            client_drop_player_mesh(client, player);
+            player->loadout_size = new_loadout_size;
+        }
+    } else {
+        client_drop_player_mesh(client, player); // respawn: fresh loadout, timers and meshes
+        player->class_index = packet->class_index;
+        player->secondary_index = packet->secondary_index;
+        player->cosmetics = packet->cosmetics;
+        player->cosmetics_v7 = packet->cosmetics_v7; // WP-F: SPAWN V4 (shorter: none)
+        player->skins = skins;
+        player->skin_paints = paints;
+        player_spawn(player);
     }
 
     snprintf(player->name, sizeof(player->name), "%.*s", (int) sizeof(packet->name) - 1, packet->name);
@@ -1604,6 +1646,10 @@ void client_apply_spawn(Client *client, const NetSpawnPacket *packet) {
     // the marker nothing would hide it again, so nothing hides it at all.
     player->sync_seen = 0;
     player->sync_hidden = (unsigned char) (client->net_player_sync && !packet->is_you);
+    if (reused_mesh) {
+        player_swap_weapon(player, player->loadout_index, 1, 1, 1);
+        player_update_meshes(player, 0);
+    }
     client_player_spawned(client, player, packet->is_you);
 }
 
@@ -1754,7 +1800,11 @@ void client_apply_init(Client *client, const NetInitPacket *init) {
     client->net_player_sync = 0; // the server's next player sync says again whether it marks them (NET_EXT_PLAYER_SYNC)
     social_reset_server(); // WP-E part 2b: v7 social packets after the server's NET_PACKET_SOCIAL_V7
     object_manager_ui_reset(); // KrunkNative Object Manager: this server's caps are asked again
-    if (client->map_loaded) client_unload_map(client);
+    const int same_map = client->map_loaded && client->game.map && client->game.maps &&
+                         init->map_index >= 0 && (size_t) init->map_index < client->game.map_count &&
+                         client->game.map->raw_data == client->game.maps[init->map_index];
+    if (client->map_loaded && !same_map) client_unload_map(client);
+    else if (same_map) hud_gui_clear(); // map "gui" elements reset for the new round; rebuilt on next hud_gui_update
     entities_reset(); // its entities / runtime blocks went with the old map (entities.c)
     client_clear_players(client);
     client_game_events_reset(client); // next round: end screen down, fresh clock
@@ -1768,7 +1818,13 @@ void client_apply_init(Client *client, const NetInitPacket *init) {
     game_init(&client->game, init->map_index, game_mode_index_for(&client->game, init->mode_index), 0);
     if (client->game.ready && client->game.map) map_mark_built(client->game.map->raw_data); // didLoad (client_init_begin)
     mod_pack_map_loaded(client->game.map ? client->game.map->raw_data : NULL); // the map's modURL resource pack
-    client_load_map(client);
+    if (same_map && client->game.ready && client->game.map) {
+        client_reload_same_map(client);
+    } else if (same_map) {
+        client_unload_map(client); // game_init failed (e.g. invalid mode): drop the kept map
+    } else {
+        client_load_map(client);
+    }
     client->map_loaded = client->game.ready;
     // KrunkScript: the map's client script, reloaded every INIT, then start(); script packets
     // only exist on servers of protocol minor >= NET_PROTOCOL_MINOR_V7
@@ -1924,6 +1980,28 @@ static void client_handle_net_packet(Client *client, const NetPacket *packet) {
             const int version = net_packet_read_state(&state, packet->payload, packet->length);
             if (!version || !client->game.ready) break;
             client_apply_state(client, &state, version);
+            break;
+        }
+        case NET_PACKET_STATE_DELTA: {
+            if (!client->game.ready || packet->length < 2) break;
+            const uint8_t flags = packet->payload[0];
+            const uint8_t count = packet->payload[1];
+            if (flags & NET_SD_FRAME_START) client_players_hide_all(client);
+            size_t off = 2;
+            for (uint8_t i = 0; i < count; i++) {
+                int32_t uid = 0;
+                uint16_t mask = 0;
+                if (!net_state_delta_decode_header(packet->payload, packet->length, &off, &uid, &mask)) break;
+                Player *player = client_find_player(client, uid);
+                if (!player || player == client->me) {
+                    if (!net_state_delta_decode_fields(packet->payload, packet->length, &off, mask, NULL)) break;
+                    continue;
+                }
+                NetStatePacket state;
+                net_packet_from_player(&state, player);
+                if (!net_state_delta_decode_fields(packet->payload, packet->length, &off, mask, &state)) break;
+                client_apply_state(client, &state, NET_STATE_V2);
+            }
             break;
         }
         case NET_PACKET_RECON: {

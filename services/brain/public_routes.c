@@ -24,6 +24,7 @@
 #include "knsvc/loop.h"
 #include "social_ws.h"  /* social_ws_online: the footer's on-Social count */
 #include <flavor_rules.h> /* /mm/hot-seek: flavor_rotation_modes, the default mode list */
+#include <map_catalog.h>  /* /mm/hot-seek: mapPath for the web hot loader's map preload */
 #include <modes.h>        /* mode_config: a valid seek mode */
 #include <shared.h>       /* g_rotation_maps: the default map list */
 #include <krunker_maps.h> /* KRUNKER_OFFICIAL_MAP_COUNT: dsma room */
@@ -404,7 +405,14 @@ static void seek_core(kn_http_req *req, Brain *b, int64_t account_id, const char
              pick.routed ? pick.region : "", game, flavor[0] ? flavor : "base", account_id > 0 ? "account" : "guest",
              pick.lobby->game_id, pick.node->public_host, pick.node->public_port,
              registry_lobby_needs_account(pick.node, pick.lobby) ? ", online_mode" : "");
-    if (hp) cJSON_AddTrueToObject(reply, "hot"); /* the page's hot loader asked (doc/web-hot-loader.md) */
+    if (hp) {
+        cJSON_AddTrueToObject(reply, "hot"); /* the page's hot loader asked (doc/web-hot-loader.md) */
+        if (pick.lobby->map_index >= 0) {
+            const int ci = map_catalog_official_index(pick.lobby->map_index);
+            const MapCatalogEntry *me = ci >= 0 ? map_catalog_at((size_t) ci) : NULL;
+            if (me && me->path && me->path[0]) cJSON_AddStringToObject(reply, "mapPath", me->path);
+        }
+    }
     brain_reply_json(req, 200, reply);
     cJSON_Delete(reply);
 }

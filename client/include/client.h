@@ -704,13 +704,16 @@ typedef struct {
     // made by scene_init(); 0 for a probe of a model's parts (`Scene parts = {0, NULL}`, filled by
     // scene_add_player_mesh to see which meshes it would draw), which pets and class models must not remember
     unsigned char lasting;
+    size_t mesh_capacity;
 } Scene;
 
 Scene *scene_init();
+void scene_reserve(Scene*, size_t);
 void scene_add_player_mesh(Scene*, const PlayerMesh*, size_t);
 void scene_remove_player_mesh(Scene*, const PlayerMesh*, size_t);
 void scene_add_mesh(Scene*, Mesh*);
 void scene_remove_mesh(Scene*, Mesh*);
+void scene_remove_map_meshes(Scene*, const Map*);
 void scene_render(const Scene*, Camera*);
 // v10.0.7 players.add / updateLoadout `prewarm(objInstances)` for a player that is not you (deob-10.0.7.js:174280, :174456):
 // the meshes added to the scene from index `first` on draw once while out of view, hidden ones included (scene.c).

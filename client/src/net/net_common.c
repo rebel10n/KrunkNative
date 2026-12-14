@@ -10,6 +10,7 @@
 #include <ai.h>
 #include <social_v7.h> // WP-E part 2b packets
 #include <object_manager.h> // KrunkNative Object Manager packets
+#include <net_input_delta.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -203,6 +204,29 @@ void client_net_log_packet(const char *direction, const NetPacketType type, cons
             for (int i = 0; i < batch.count; i++) moving |= batch.frames[i].move_dir >= 0;
             printf("{\"type\":\"input_batch\",\"id\":%u,\"count\":%u,\"first_seq\":%d,\"last_seq\":%d,\"moving\":%d}",
                    (unsigned int) type, (unsigned int) batch.count, batch.frames[0].seq, batch.frames[batch.count - 1].seq, moving);
+            break;
+        }
+        case NET_PACKET_INPUT_DELTA: {
+            NetInputBatchPacket batch;
+            if (!net_input_delta_decode(&batch, payload, length) || !batch.count) {
+                client_net_log_bad_payload("input_delta", type, payload, length);
+                break;
+            }
+            int moving = 0;
+            for (int i = 0; i < batch.count; i++) moving |= batch.frames[i].move_dir >= 0;
+            printf("{\"type\":\"input_delta\",\"id\":%u,\"count\":%u,\"first_seq\":%d,\"last_seq\":%d,\"moving\":%d,\"bytes\":%u}",
+                   (unsigned int) type, (unsigned int) batch.count, batch.frames[0].seq, batch.frames[batch.count - 1].seq,
+                   moving, (unsigned int) length);
+            break;
+        }
+        case NET_PACKET_STATE_DELTA: {
+            if (length < 2) {
+                client_net_log_bad_payload("state_delta", type, payload, length);
+                break;
+            }
+            const uint8_t *p = payload;
+            printf("{\"type\":\"state_delta\",\"id\":%u,\"flags\":%u,\"count\":%u,\"bytes\":%u}",
+                   (unsigned int) type, (unsigned int) p[0], (unsigned int) p[1], (unsigned int) length);
             break;
         }
         case NET_PACKET_STATE: {
@@ -643,7 +667,7 @@ static void client_net_tally_ingress(const NetPacket *packet) {
     pthread_mutex_lock(&g_tally_lock);
     g_tally.ingress_packets++;
     g_tally.ingress_bytes += packet->length + NET_PACKET_HEADER_SIZE;
-    if (packet->type == NET_PACKET_STATE) { // v7 counts its "k" sync messages
+    if (packet->type == NET_PACKET_STATE || packet->type == NET_PACKET_STATE_DELTA) { // v7 counts its "k" sync messages
         const double now = glfwGetTime();
         if (g_tally_last_state < 0.0 || now - g_tally_last_state > TALLY_TICK_GAP) g_tally.ticks++;
         g_tally_last_state = now;

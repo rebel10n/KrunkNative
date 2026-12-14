@@ -28,6 +28,7 @@
 #include <social_v7.h>      // WP-E part 2b: chat / voice channels, multi-spray, taunts
 #include <comp_lobby.h>     // v7 comp lobby (lobbyPlayers): ranked matches and comp hosts
 #include <net_ext.h>         // NET_PACKET_EXT (254): the v10+ envelope
+#include <net_input_delta.h>
 #include <bot_path_net.h>    // KrunkNative: NET_EXT_KN_BOT_PATH for a spectator following a bot (net_broadcast_bot_paths)
 #include <object_manager.h>  // KrunkNative Object Manager (spawn menu): ids 250-254
 #include <server_demo.h>       // the K.P.D demo recorder (net_add_recorder)
@@ -408,6 +409,7 @@ static int net_peer_takes(const ClientConnection *client, const int type) {
 static int net_live_only_packet(const int type) {
     switch (type) {
         case NET_PACKET_STATE:       // "k"
+        case NET_PACKET_STATE_DELTA:
         case NET_PACKET_SHOT:        // "9"
         case NET_PACKET_PROJECTILE:  // "pr" (resent on spawn: net_resync_live_world)
         case NET_PACKET_AI_SHOT:     // "pr" of an AI (the AI half of the same launch)
@@ -1301,6 +1303,7 @@ static void net_free_players() {
         g_server->clients[i].spawned_at = 0.0f;
         g_server->clients[i].last_significant_move_at = g_server->now; // markPlayerUnspawned: a new idle clock
         g_server->clients[i].has_idle_position = 0;
+        memset(g_server->clients[i].state_baselines, 0, sizeof(g_server->clients[i].state_baselines));
     }
 
     for (size_t i = 0; i < g_server->game.player_count; i++) {
@@ -2116,18 +2119,28 @@ static double net_input_arrival(const ClientConnection *client) {
 // "q": every frame of the batch, in order, through the same checks as a single INPUT. The
 // client sends a batch once per clientSendRate, so its earlier frames were generated earlier:
 // each one arrives "back" by the deltas (seconds, clamped like procInputs) of the frames after it.
+static void net_handle_input_batch_frames(ClientConnection *client, const NetInputBatchPacket *batch) {
+    double arrival[NET_INPUT_BATCH_MAX];
+    double at = net_input_arrival(client);
+    for (int i = batch->count - 1; i >= 0; i--) {
+        arrival[i] = at;
+        const float delta = batch->frames[i].delta;
+        if (isfinite(delta) && delta > 0.0f) at -= MIN(delta, game_constants.max_delta);
+    }
+    const double received = arrival[batch->count ? batch->count - 1 : 0];
+    for (int i = 0; i < batch->count; i++) net_handle_input_frame(client, &batch->frames[i], arrival[i], received);
+}
+
 static void net_handle_input_batch(ClientConnection *client, const NetPacket *packet) {
     NetInputBatchPacket batch;
     if (!net_packet_read_input_batch(&batch, packet)) return;
-    double arrival[NET_INPUT_BATCH_MAX];
-    double at = net_input_arrival(client);
-    for (int i = batch.count - 1; i >= 0; i--) {
-        arrival[i] = at;
-        const float delta = batch.frames[i].delta;
-        if (isfinite(delta) && delta > 0.0f) at -= MIN(delta, game_constants.max_delta);
-    }
-    const double received = arrival[batch.count ? batch.count - 1 : 0];
-    for (int i = 0; i < batch.count; i++) net_handle_input_frame(client, &batch.frames[i], arrival[i], received);
+    net_handle_input_batch_frames(client, &batch);
+}
+
+static void net_handle_input_delta(ClientConnection *client, const NetPacket *packet) {
+    NetInputBatchPacket batch;
+    if (!net_input_delta_decode(&batch, packet->payload, packet->length)) return;
+    net_handle_input_batch_frames(client, &batch);
 }
 
 // ENT after its fields were stored (also replayed by accounts.c once a deferred join settled).
@@ -2506,6 +2519,9 @@ int net_handle_packet(ClientConnection *client, const NetPacket *packet) {
         case NET_PACKET_INPUT_BATCH: // "q"
             net_handle_input_batch(client, packet);
             break;
+        case NET_PACKET_INPUT_DELTA:
+            net_handle_input_delta(client, packet);
+            break;
         case NET_PACKET_CYCLE: // io_cycle -> cmd_cycle: requireDev, like /cycle
             if (!packet->length && net_require_dev(client, CHAT_PERM_DEV, "cycle")) net_cycle_map();
             break;
@@ -2869,6 +2885,60 @@ static void net_broadcast_inter_progress(void) {
     }
 }
 
+static NetStateBaseline *net_find_or_alloc_baseline(ClientConnection *client, const int32_t uid) {
+    NetStateBaseline *free_slot = NULL;
+    for (int i = 0; i < NET_STATE_BASELINE_MAX; i++) {
+        if (client->state_baselines[i].valid && client->state_baselines[i].uid == uid) return &client->state_baselines[i];
+        if (!client->state_baselines[i].valid && !free_slot) free_slot = &client->state_baselines[i];
+    }
+    return free_slot;
+}
+
+static void net_broadcast_states_delta(ClientConnection *client, const NetStatePacket *states,
+                                       const Player *const *state_players, const size_t state_count,
+                                       const Player *viewer) {
+    client->state_sync_tick++;
+    for (int i = 0; i < NET_STATE_BASELINE_MAX; i++) client->state_baselines[i].seen = 0;
+
+    uint8_t pkt[NET_MAX_PAYLOAD];
+    uint8_t flags = NET_SD_FRAME_START;
+    uint8_t count = 0;
+    size_t len = 2; // [flags, count]
+
+    for (size_t j = 0; j < state_count; j++) {
+        if (!game_network_relevant(&g_server->game, viewer, state_players[j])) continue;
+        NetStateBaseline *base = net_find_or_alloc_baseline(client, states[j].uid);
+        const int keyframe = ((client->state_sync_tick + (uint32_t) states[j].uid) % NET_STATE_DELTA_KEYFRAME_TICKS) == 0;
+        uint8_t entry[NET_STATE_DELTA_ENTRY_MAX];
+        const size_t elen = net_state_delta_encode_entry(entry, sizeof(entry), &states[j], base, keyframe);
+        if (!elen) continue;
+
+        if (len + elen > sizeof(pkt) || count == 255) {
+            pkt[0] = flags;
+            pkt[1] = count;
+            net_send_packet(client->fd, NET_PACKET_STATE_DELTA, pkt, (uint16_t) len);
+            flags = 0;
+            count = 0;
+            len = 2;
+        }
+        memcpy(pkt + len, entry, elen);
+        len += elen;
+        count++;
+    }
+
+    // Flush the remaining entries (or an empty FRAME_START packet so client_players_hide_all runs).
+    if (count > 0 || (flags & NET_SD_FRAME_START)) {
+        pkt[0] = flags;
+        pkt[1] = count;
+        net_send_packet(client->fd, NET_PACKET_STATE_DELTA, pkt, (uint16_t) len);
+    }
+
+    // Invalidate baselines for players no longer visible so re-entry or respawn sends a full snapshot.
+    for (int i = 0; i < NET_STATE_BASELINE_MAX; i++) {
+        if (client->state_baselines[i].valid && !client->state_baselines[i].seen) client->state_baselines[i].valid = 0;
+    }
+}
+
 static void net_broadcast_states_tick(void) {
     net_send_pings();
     if (g_server->game.end_timer > 0.0f) return;
@@ -2903,7 +2973,7 @@ static void net_broadcast_states_tick(void) {
 
     static NetSendBatch batch; // main thread only
     for (size_t i = 0; i < g_server->client_count; i++) {
-        const ClientConnection *client = &g_server->clients[i];
+        ClientConnection *client = &g_server->clients[i];
         const int spectating = net_is_spectating(client);
         // v7.1.4 game.js updateState: "k" only to `(player.active || player.spectating) &&
         // !player.locked`. A dead player (death screen and menu until its next SPAWN), one that
@@ -2912,6 +2982,10 @@ static void net_broadcast_states_tick(void) {
         // (io_killPlayer camLookAt, killer.interpolate = false) and the killer holds still there.
         if (!net_client_in_live_world(client) || (!spectating && client->player->mode.locked)) continue;
         const Player *viewer = spectating ? NULL : client->player; // spectators see everyone
+        if (net_peer_has_state_delta(client->peer_minor, client->peer_patch)) {
+            net_broadcast_states_delta(client, states, state_players, state_count, viewer);
+            continue;
+        }
         // a peer before 1.4.5 checks the 57-byte STATE exactly: it gets V1 (no step / ground / grapple / ping)
         const uint16_t size = net_peer_has_state_v2(client->peer_minor, client->peer_patch) ? NET_STATE_PACKET_V2_SIZE : NET_STATE_PACKET_V1_SIZE;
         batch.length = 0;

@@ -42,7 +42,7 @@
     if (as === 'fetch' || rel === 'preconnect') l.crossOrigin = 'anonymous';
     document.head.appendChild(l);
   };
-  var H = window.__knHot = {t0: now(), times: {}, status: 0, body: '', game: q.get('game') || '', used: false, rtc: null};
+  var H = window.__knHot = {t0: now(), times: {}, status: 0, body: '', game: q.get('game') || '', used: false, rtc: null, map: null};
   var mark = function (k) { H.times[k] = Math.round(now() - H.t0); };
 
   // 1. the client files (loader.js names them the same way: kn-build, kn-root)
@@ -53,8 +53,10 @@
   hint('preload', file('data'), 'fetch');
   var brain = (meta('kn-brain') || L.origin).replace(/\/+$/, '');
   var rtcUrl = q.get('rtc') || meta('kn-rtc');
+  var assetBase = meta('kn-asset-base') || '';
   if (origin(brain) !== L.origin) hint('preconnect', origin(brain));
   if (rtcUrl && rtcUrl !== 'off' && origin(rtcUrl) !== L.origin) hint('preconnect', origin(rtcUrl));
+  if (assetBase && origin(assetBase) !== L.origin) hint('preconnect', origin(assetBase));
 
   // 2. the seek: the saved preferences, as the C client reads them (ui_settings.c knSettings,
   //    seek_prefs.c, servers_ui.c's region choice)
@@ -80,8 +82,32 @@
       var a = null;
       try { a = H.status === 200 ? JSON.parse(H.body) : null; } catch (e) { a = null; }
       if (a && a.host && a.port) openRtc(a.host + ':' + a.port);
+      if (a && a.mapPath) preloadMap(a.mapPath);
       return H;
     });
+
+  // 2b. hot map preload: fetch the lobby's map JSON while wasm downloads so ensure_asset_file()
+  //     can adopt it from memory with zero network RTT once MAP_INFO arrives.
+  function preloadMap(relPath) {
+    if (typeof relPath !== 'string' || !relPath || relPath.indexOf('..') >= 0) return;
+    var clean = relPath.replace(/^\/+/, '');
+    if (clean.indexOf('assets/') !== 0) clean = 'assets/' + clean;
+    var base = assetBase;
+    if (base && base.charAt(base.length - 1) !== '/') base += '/';
+    var url = base + clean;
+    var m = H.map = {path: '/' + clean, url: url, buf: null, ready: false, failed: false, adopted: false, promise: null};
+    m.promise = fetch(url, {credentials: 'omit'})
+      .then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.arrayBuffer();
+      })
+      .then(function (ab) {
+        m.buf = new Uint8Array(ab);
+        m.ready = true;
+        mark('mapReady');
+      })
+      .catch(function () { m.failed = true; });
+  }
 
   // 3. the WebRTC DataChannel, as net_rtc.c opens it (one WHIP-style POST, no trickle ICE), held for
   //    the client; messages that arrive before it (none: the server waits for the knet handshake)

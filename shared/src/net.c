@@ -3,6 +3,7 @@
 #include <knet.h> // virtual (UDP) descriptors
 #include <math.h>
 #include <net_ext.h> // NetServerLinePacket (the static asserts after net_format_server_line)
+#include <net_input_delta.h>
 #include <player_anim.h> // net_reconcile: no class-model clips from a replay
 #include <stddef.h>
 #include <stdio.h>
@@ -248,6 +249,245 @@ int net_peer_has_skin_paint(const int minor, const int patch) {
 
 int net_peer_has_sound_v2(const int minor, const int patch) {
     return minor > NET_PROTOCOL_MINOR_EXT || (minor == NET_PROTOCOL_MINOR_EXT && patch >= NET_PROTOCOL_PATCH_SOUND_V2);
+}
+
+int net_peer_has_state_delta(const int minor, const int patch) {
+    return minor > NET_PROTOCOL_MINOR_EXT || (minor == NET_PROTOCOL_MINOR_EXT && patch >= NET_PROTOCOL_PATCH_STATE_DELTA);
+}
+
+static int16_t sd_quant_i16(const float v, const float scale) {
+    if (!isfinite(v)) return 0;
+    const float s = roundf(v * scale);
+    if (s <= -32767.0f) return -32767;
+    if (s >= 32767.0f) return 32767;
+    return (int16_t) s;
+}
+
+static uint8_t sd_quant_u8_unit(const float v) {
+    if (!isfinite(v) || v <= 0.0f) return 0;
+    if (v >= 1.0f) return 255;
+    return (uint8_t) roundf(v * 255.0f);
+}
+
+static uint16_t sd_quant_ping(const float v) {
+    if (!isfinite(v) || v <= 0.0f) return 0;
+    if (v >= 65535.0f) return 65535;
+    return (uint16_t) roundf(v);
+}
+
+static int sd_pos_fits_q(const float pos[3]) {
+    for (int i = 0; i < 3; i++) {
+        if (!isfinite(pos[i]) || fabsf(pos[i]) > 2040.0f) return 0;
+    }
+    return 1;
+}
+
+size_t net_state_delta_encode_entry(uint8_t *out, const size_t cap, const NetStatePacket *state,
+                                    NetStateBaseline *base, const int force_full) {
+    if (!out || !state || cap < NET_STATE_DELTA_ENTRY_MAX) return 0;
+
+    const int full = force_full || !base || !base->valid || base->uid != state->uid;
+    const int pos_q_ok = sd_pos_fits_q(state->position);
+    int16_t pos_q[3] = {0, 0, 0};
+    if (pos_q_ok) {
+        for (int i = 0; i < 3; i++) pos_q[i] = sd_quant_i16(state->position[i], 16.0f);
+    }
+    int16_t vel_q[3];
+    for (int i = 0; i < 3; i++) vel_q[i] = sd_quant_i16(state->velocity[i], 64.0f);
+    const float ang_scale = 32767.0f / (float) M_PI;
+    int16_t dir_q[2] = {
+        sd_quant_i16(player_clamp_pitch(state->direction[0]), ang_scale),
+        sd_quant_i16(player_wrap_yaw(state->direction[1]), ang_scale),
+    };
+    const int16_t health_q = sd_quant_i16(state->health, 4.0f);
+    const uint8_t loadout = (uint8_t) (state->loadout_index >= 0 && state->loadout_index < 255 ? state->loadout_index : 0);
+    const uint8_t aim_q = sd_quant_u8_unit(state->aim_val);
+    const uint8_t crouch_q = sd_quant_u8_unit(state->crouch_val);
+    const int16_t step_q = sd_quant_i16(state->step_val, 256.0f);
+    const uint8_t on_ground = state->on_ground ? 1 : 0;
+    const uint8_t grapple_active = state->grapple_active ? 1 : 0;
+    const uint16_t ping_q = sd_quant_ping(state->ping);
+
+    uint16_t mask = 0;
+    if (on_ground) mask |= NET_SD_ON_GROUND;
+    if (grapple_active) mask |= NET_SD_GRAPPLE_ACTIVE;
+    if (state->uid < 0 || state->uid > 65535) mask |= NET_SD_UID_32;
+
+    if (pos_q_ok) {
+        if (full || base->pos_is_f || memcmp(pos_q, base->pos_q, sizeof(pos_q)) != 0) mask |= NET_SD_POS_Q;
+    } else {
+        if (full || !base->pos_is_f || memcmp(state->position, base->pos_f, sizeof(state->position)) != 0) mask |= NET_SD_POS_F;
+    }
+    if (full || memcmp(vel_q, base->vel_q, sizeof(vel_q)) != 0) mask |= NET_SD_VEL;
+    if (full || memcmp(dir_q, base->dir_q, sizeof(dir_q)) != 0) mask |= NET_SD_DIR;
+    if (full || health_q != base->health_q) mask |= NET_SD_HEALTH;
+    if (full || loadout != base->loadout) mask |= NET_SD_LOADOUT;
+    if (full || aim_q != base->aim_q) mask |= NET_SD_AIM;
+    if (full || crouch_q != base->crouch_q) mask |= NET_SD_CROUCH;
+    if (full || step_q != base->step_q) mask |= NET_SD_STEP;
+    if (grapple_active && (full || !base->grapple_active || memcmp(state->grapple, base->grapple, sizeof(state->grapple)) != 0))
+        mask |= NET_SD_GRAPPLE;
+    if (full || ping_q != base->ping_q) mask |= NET_SD_PING;
+
+    size_t n = 0;
+    memcpy(out + n, &mask, sizeof(mask)); n += sizeof(mask);
+    if (mask & NET_SD_UID_32) {
+        memcpy(out + n, &state->uid, sizeof(state->uid)); n += sizeof(state->uid);
+    } else {
+        const uint16_t uid16 = (uint16_t) state->uid;
+        memcpy(out + n, &uid16, sizeof(uid16)); n += sizeof(uid16);
+    }
+    if (mask & NET_SD_POS_Q) { memcpy(out + n, pos_q, sizeof(pos_q)); n += sizeof(pos_q); }
+    if (mask & NET_SD_POS_F) { memcpy(out + n, state->position, sizeof(state->position)); n += sizeof(state->position); }
+    if (mask & NET_SD_VEL) { memcpy(out + n, vel_q, sizeof(vel_q)); n += sizeof(vel_q); }
+    if (mask & NET_SD_DIR) { memcpy(out + n, dir_q, sizeof(dir_q)); n += sizeof(dir_q); }
+    if (mask & NET_SD_HEALTH) { memcpy(out + n, &health_q, sizeof(health_q)); n += sizeof(health_q); }
+    if (mask & NET_SD_LOADOUT) { out[n++] = loadout; }
+    if (mask & NET_SD_AIM) { out[n++] = aim_q; }
+    if (mask & NET_SD_CROUCH) { out[n++] = crouch_q; }
+    if (mask & NET_SD_STEP) { memcpy(out + n, &step_q, sizeof(step_q)); n += sizeof(step_q); }
+    if (mask & NET_SD_GRAPPLE) { memcpy(out + n, state->grapple, sizeof(state->grapple)); n += sizeof(state->grapple); }
+    if (mask & NET_SD_PING) { memcpy(out + n, &ping_q, sizeof(ping_q)); n += sizeof(ping_q); }
+
+    if (base) {
+        base->uid = state->uid;
+        base->valid = 1;
+        base->seen = 1;
+        base->pos_is_f = (uint8_t) (!pos_q_ok);
+        memcpy(base->pos_q, pos_q, sizeof(pos_q));
+        memcpy(base->pos_f, state->position, sizeof(state->position));
+        memcpy(base->vel_q, vel_q, sizeof(vel_q));
+        memcpy(base->dir_q, dir_q, sizeof(dir_q));
+        base->health_q = health_q;
+        base->loadout = loadout;
+        base->aim_q = aim_q;
+        base->crouch_q = crouch_q;
+        base->step_q = step_q;
+        base->on_ground = on_ground;
+        base->grapple_active = grapple_active;
+        memcpy(base->grapple, state->grapple, sizeof(state->grapple));
+        base->ping_q = ping_q;
+    }
+    return n;
+}
+
+int net_state_delta_decode_header(const uint8_t *in, const size_t len, size_t *offset, int32_t *uid, uint16_t *mask) {
+    size_t pos = *offset;
+    if (pos + 2 > len) return 0;
+    uint16_t m;
+    memcpy(&m, in + pos, 2);
+    pos += 2;
+    int32_t id;
+    if (m & NET_SD_UID_32) {
+        if (pos + 4 > len) return 0;
+        memcpy(&id, in + pos, 4);
+        pos += 4;
+    } else {
+        if (pos + 2 > len) return 0;
+        uint16_t id16;
+        memcpy(&id16, in + pos, 2);
+        id = (int32_t) id16;
+        pos += 2;
+    }
+    *offset = pos;
+    if (uid) *uid = id;
+    if (mask) *mask = m;
+    return 1;
+}
+
+int net_state_delta_decode_fields(const uint8_t *in, const size_t len, size_t *offset, const uint16_t mask, NetStatePacket *state) {
+    size_t pos = *offset;
+    const float ang_inv = (float) M_PI / 32767.0f;
+
+    if (state) {
+        state->active = 1;
+        state->on_ground = (mask & NET_SD_ON_GROUND) ? 1 : 0;
+        state->grapple_active = (mask & NET_SD_GRAPPLE_ACTIVE) ? 1 : 0;
+    }
+
+    if (mask & NET_SD_POS_Q) {
+        if (pos + 6 > len) return 0;
+        if (state) {
+            int16_t q[3];
+            memcpy(q, in + pos, 6);
+            for (int i = 0; i < 3; i++) state->position[i] = (float) q[i] * (1.0f / 16.0f);
+        }
+        pos += 6;
+    }
+    if (mask & NET_SD_POS_F) {
+        if (pos + 12 > len) return 0;
+        if (state) memcpy(state->position, in + pos, 12);
+        pos += 12;
+    }
+    if (mask & NET_SD_VEL) {
+        if (pos + 6 > len) return 0;
+        if (state) {
+            int16_t q[3];
+            memcpy(q, in + pos, 6);
+            for (int i = 0; i < 3; i++) state->velocity[i] = (float) q[i] * (1.0f / 64.0f);
+        }
+        pos += 6;
+    }
+    if (mask & NET_SD_DIR) {
+        if (pos + 4 > len) return 0;
+        if (state) {
+            int16_t q[2];
+            memcpy(q, in + pos, 4);
+            state->direction[0] = (float) q[0] * ang_inv;
+            state->direction[1] = (float) q[1] * ang_inv;
+        }
+        pos += 4;
+    }
+    if (mask & NET_SD_HEALTH) {
+        if (pos + 2 > len) return 0;
+        if (state) {
+            int16_t q;
+            memcpy(&q, in + pos, 2);
+            state->health = (float) q * 0.25f;
+        }
+        pos += 2;
+    }
+    if (mask & NET_SD_LOADOUT) {
+        if (pos + 1 > len) return 0;
+        if (state) state->loadout_index = (int32_t) in[pos];
+        pos += 1;
+    }
+    if (mask & NET_SD_AIM) {
+        if (pos + 1 > len) return 0;
+        if (state) state->aim_val = (float) in[pos] * (1.0f / 255.0f);
+        pos += 1;
+    }
+    if (mask & NET_SD_CROUCH) {
+        if (pos + 1 > len) return 0;
+        if (state) state->crouch_val = (float) in[pos] * (1.0f / 255.0f);
+        pos += 1;
+    }
+    if (mask & NET_SD_STEP) {
+        if (pos + 2 > len) return 0;
+        if (state) {
+            int16_t q;
+            memcpy(&q, in + pos, 2);
+            state->step_val = (float) q * (1.0f / 256.0f);
+        }
+        pos += 2;
+    }
+    if (mask & NET_SD_GRAPPLE) {
+        if (pos + 12 > len) return 0;
+        if (state) memcpy(state->grapple, in + pos, 12);
+        pos += 12;
+    }
+    if (mask & NET_SD_PING) {
+        if (pos + 2 > len) return 0;
+        if (state) {
+            uint16_t q;
+            memcpy(&q, in + pos, 2);
+            state->ping = (float) q;
+        }
+        pos += 2;
+    }
+
+    *offset = pos;
+    return 1;
 }
 
 // The sound packets' V1 layouts (before patch 7): the same fields with a 24-byte name. NetSoundPacket and
@@ -496,6 +736,120 @@ int net_packet_read_input_batch(NetInputBatchPacket *batch, const NetPacket *pac
     if (!count || count > NET_INPUT_BATCH_MAX || packet->length != 1 + count * sizeof(NetInputPacket)) return 0;
     batch->count = count;
     memcpy(batch->frames, packet->payload + 1, count * sizeof(NetInputPacket));
+    return 1;
+}
+
+size_t net_input_delta_encode(uint8_t *out, const size_t cap, const NetInputPacket *frames, const size_t count) {
+    if (!out || !frames || !count || count > NET_INPUT_BATCH_MAX) return 0;
+    if (cap < NET_INPUT_DELTA_HEADER_SIZE) return 0;
+
+    const int32_t first_seq = frames[0].seq;
+    for (size_t i = 0; i < count; i++) {
+        if ((int64_t) frames[i].seq != (int64_t) first_seq + (int64_t) i) return 0;
+        if (frames[i].move_dir < -128 || frames[i].move_dir > 127) return 0;
+    }
+
+    size_t pos = 0;
+    out[pos++] = (uint8_t) count;
+    memcpy(out + pos, &first_seq, sizeof(first_seq));
+    pos += sizeof(first_seq);
+
+    NetInputPacket prev = {
+        .seq = first_seq,
+        .move_dir = -1,
+        .delta = 0.0f,
+        .x_dir = 0.0f,
+        .y_dir = 0.0f,
+        .flags = 0,
+        .swap = 0,
+        .slowdown = 0,
+        .scroll = 0,
+    };
+
+    for (size_t i = 0; i < count; i++) {
+        const NetInputPacket *f = &frames[i];
+        uint8_t mask = 0;
+        size_t need = 1;
+
+        if (memcmp(&f->delta, &prev.delta, sizeof(float)) != 0) { mask |= NET_ID_DELTA_DIFF; need += sizeof(float); }
+        if (memcmp(&f->x_dir, &prev.x_dir, sizeof(float)) != 0) { mask |= NET_ID_X_DIR; need += sizeof(float); }
+        if (memcmp(&f->y_dir, &prev.y_dir, sizeof(float)) != 0) { mask |= NET_ID_Y_DIR; need += sizeof(float); }
+        if (f->move_dir != prev.move_dir) { mask |= NET_ID_MOVE; need += 1; }
+        if (f->flags != prev.flags) { mask |= NET_ID_FLAGS; need += 1; }
+        if (f->swap != 0) { mask |= NET_ID_SWAP; need += 1; }
+        if (f->slowdown != prev.slowdown) { mask |= NET_ID_SLOWDOWN; need += 1; }
+        if (f->scroll != 0) { mask |= NET_ID_SCROLL; need += 1; }
+
+        if (pos + need > cap) return 0;
+
+        out[pos++] = mask;
+        if (mask & NET_ID_DELTA_DIFF) { memcpy(out + pos, &f->delta, sizeof(float)); pos += sizeof(float); }
+        if (mask & NET_ID_X_DIR) { memcpy(out + pos, &f->x_dir, sizeof(float)); pos += sizeof(float); }
+        if (mask & NET_ID_Y_DIR) { memcpy(out + pos, &f->y_dir, sizeof(float)); pos += sizeof(float); }
+        if (mask & NET_ID_MOVE) { const int8_t m = (int8_t) f->move_dir; memcpy(out + pos, &m, 1); pos += 1; }
+        if (mask & NET_ID_FLAGS) { out[pos++] = f->flags; }
+        if (mask & NET_ID_SWAP) { out[pos++] = f->swap; }
+        if (mask & NET_ID_SLOWDOWN) { out[pos++] = f->slowdown; }
+        if (mask & NET_ID_SCROLL) { memcpy(out + pos, &f->scroll, 1); pos += 1; }
+
+        prev = *f;
+    }
+
+    return pos;
+}
+
+int net_input_delta_decode(NetInputBatchPacket *batch, const uint8_t *in, const size_t len) {
+    if (!batch || !in || len < NET_INPUT_DELTA_HEADER_SIZE) return 0;
+
+    const uint8_t count = in[0];
+    if (!count || count > NET_INPUT_BATCH_MAX) return 0;
+
+    int32_t first_seq = 0;
+    memcpy(&first_seq, in + 1, sizeof(first_seq));
+    if ((int64_t) first_seq + (int64_t) (count - 1) > INT32_MAX) return 0;
+
+    size_t pos = NET_INPUT_DELTA_HEADER_SIZE;
+    NetInputPacket cur = {
+        .seq = first_seq,
+        .move_dir = -1,
+        .delta = 0.0f,
+        .x_dir = 0.0f,
+        .y_dir = 0.0f,
+        .flags = 0,
+        .swap = 0,
+        .slowdown = 0,
+        .scroll = 0,
+    };
+
+    for (size_t i = 0; i < count; i++) {
+        if (pos >= len) return 0;
+        const uint8_t mask = in[pos++];
+        size_t need = 0;
+        if (mask & NET_ID_DELTA_DIFF) need += sizeof(float);
+        if (mask & NET_ID_X_DIR) need += sizeof(float);
+        if (mask & NET_ID_Y_DIR) need += sizeof(float);
+        if (mask & NET_ID_MOVE) need += 1;
+        if (mask & NET_ID_FLAGS) need += 1;
+        if (mask & NET_ID_SWAP) need += 1;
+        if (mask & NET_ID_SLOWDOWN) need += 1;
+        if (mask & NET_ID_SCROLL) need += 1;
+        if (pos + need > len) return 0;
+
+        cur.seq = first_seq + (int32_t) i;
+        if (mask & NET_ID_DELTA_DIFF) { memcpy(&cur.delta, in + pos, sizeof(float)); pos += sizeof(float); }
+        if (mask & NET_ID_X_DIR) { memcpy(&cur.x_dir, in + pos, sizeof(float)); pos += sizeof(float); }
+        if (mask & NET_ID_Y_DIR) { memcpy(&cur.y_dir, in + pos, sizeof(float)); pos += sizeof(float); }
+        if (mask & NET_ID_MOVE) { int8_t m = -1; memcpy(&m, in + pos, 1); pos += 1; cur.move_dir = m; }
+        if (mask & NET_ID_FLAGS) { cur.flags = in[pos++]; }
+        if (mask & NET_ID_SWAP) { cur.swap = in[pos++]; } else { cur.swap = 0; }
+        if (mask & NET_ID_SLOWDOWN) { cur.slowdown = in[pos++]; }
+        if (mask & NET_ID_SCROLL) { memcpy(&cur.scroll, in + pos, 1); pos += 1; } else { cur.scroll = 0; }
+
+        batch->frames[i] = cur;
+    }
+
+    if (pos != len) return 0;
+    batch->count = count;
     return 1;
 }
 

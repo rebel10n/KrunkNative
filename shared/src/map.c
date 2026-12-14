@@ -1254,8 +1254,12 @@ Map *map_init_ex(const cJSON *raw_data, const int build_meshes) {
         }
     }
 
-    for (int i = 0; i < cJSON_GetArraySize(spawns); i++) {
-        const cJSON *raw_spawn = cJSON_GetArrayItem(spawns, i);
+    size_t spawn_cap = spawns ? (size_t) cJSON_GetArraySize(spawns) : 0;
+    if (spawn_cap) {
+        map->spawns = malloc(spawn_cap * sizeof(Spawn *));
+        if (!map->spawns) spawn_cap = 0;
+    }
+    for (const cJSON *raw_spawn = spawns ? spawns->child : NULL; raw_spawn; raw_spawn = raw_spawn->next) {
         if (!cJSON_IsArray(raw_spawn) || cJSON_GetArraySize(raw_spawn) < 3) continue;
 
         const vec3 position = {
@@ -1282,18 +1286,28 @@ Map *map_init_ex(const cJSON *raw_data, const int build_meshes) {
         const float spread = map_number(cJSON_GetArrayItem(raw_spawn, 7));
         spawn->spread = spread == spread ? map_clampf(spread, 0.0f, 50.0f) : 0.0f;
 
-        Spawn **new_spawns = realloc(map->spawns, (map->spawn_count + 1) * sizeof(Spawn *));
-        if (!new_spawns) {
-            free(spawn);
-            continue;
+        if (map->spawn_count >= spawn_cap) {
+            const size_t next = spawn_cap ? spawn_cap * 2 : 16;
+            Spawn **new_spawns = realloc(map->spawns, next * sizeof(Spawn *));
+            if (!new_spawns) {
+                free(spawn);
+                continue;
+            }
+            map->spawns = new_spawns;
+            spawn_cap = next;
         }
-        map->spawns = new_spawns;
         map->spawns[map->spawn_count++] = spawn;
     }
 
 #ifdef KRUNKNATIVE_CLIENT
     if (build_meshes) prefab_begin_map(objects, colors);
 #endif
+
+    size_t object_cap = objects ? (size_t) cJSON_GetArraySize(objects) : 0;
+    if (object_cap) {
+        map->objects = malloc(object_cap * sizeof(Object *));
+        if (!map->objects) object_cap = 0;
+    }
 
     // walk the list: cJSON_GetArrayItem(objects, i) starts at the head every time (quadratic)
     for (const cJSON *raw_obj = objects->child; raw_obj; raw_obj = raw_obj->next) {
@@ -1330,17 +1344,19 @@ Map *map_init_ex(const cJSON *raw_data, const int build_meshes) {
             map->dimensions.max.z = position.z + scale.z * 0.5f;
         }
 
-        Object **new_objects = realloc(map->objects, sizeof(Object *) * (map->object_count + 1));
-
-        if (!new_objects) {
-            free(object->trig ? object->trig->actions : NULL);
-            free(object->trig);
-            free(object->ramp);
-            free(object);
-            continue;
+        if (map->object_count >= object_cap) {
+            const size_t next = object_cap ? object_cap * 2 : 64;
+            Object **new_objects = realloc(map->objects, sizeof(Object *) * next);
+            if (!new_objects) {
+                free(object->trig ? object->trig->actions : NULL);
+                free(object->trig);
+                free(object->ramp);
+                free(object);
+                continue;
+            }
+            map->objects = new_objects;
+            object_cap = next;
         }
-
-        map->objects = new_objects;
         map->objects[map->object_count++] = object;
         map_index_object(map, object, raw_obj, map->object_count - 1);
     }

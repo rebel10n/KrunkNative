@@ -21,6 +21,7 @@
 #include <ks_client.h> // ks_client_no_prediction
 #include <krunker_net.h> // krunker_net_inputs_paused: an official server's "lock"
 #include <net_ext.h> // NetPlayerMoveValsPacket: the movement scheme's sendVals with a RECON
+#include <net_input_delta.h>
 #include <ui_logic.h>  // ui_setting_number ("netRate")
 #include <ui_mobile.h> // ui_mobile_active (netRate's mobile default)
 #include <GLFW/glfw3.h>
@@ -165,10 +166,22 @@ static float recon_window_seconds(const Client *client) {
 
 static void batch_flush(Client *client) {
     if (!client->net_batch_count) return;
-    NetPacket packet = {.type = NET_PACKET_INPUT_BATCH};
-    packet.payload[0] = (uint8_t) client->net_batch_count;
-    memcpy(packet.payload + 1, client->net_batch, client->net_batch_count * sizeof(NetInputPacket));
-    packet.length = (uint16_t) (1 + client->net_batch_count * sizeof(NetInputPacket));
+    NetPacket packet = {0};
+    size_t delta_len = 0;
+    if (!krunker_net_active() &&
+        (client->offline || net_peer_has_state_delta(client->net_server_minor, client->net_server_patch))) {
+        delta_len = net_input_delta_encode(packet.payload, sizeof(packet.payload),
+                                           client->net_batch, (size_t) client->net_batch_count);
+    }
+    if (delta_len > 0) {
+        packet.type = NET_PACKET_INPUT_DELTA;
+        packet.length = (uint16_t) delta_len;
+    } else {
+        packet.type = NET_PACKET_INPUT_BATCH;
+        packet.payload[0] = (uint8_t) client->net_batch_count;
+        memcpy(packet.payload + 1, client->net_batch, client->net_batch_count * sizeof(NetInputPacket));
+        packet.length = (uint16_t) (1 + client->net_batch_count * sizeof(NetInputPacket));
+    }
     client->net_batch_count = 0;
     if (delay_enabled()) delay_push(&g_recon.out, &packet);
     else send_now(client, &packet);

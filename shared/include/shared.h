@@ -2692,6 +2692,7 @@ typedef enum {
     NET_PACKET_PLAYER_INFO = 34, // S->C after SPAWN: NetPlayerInfoPacket, a player's account (level, clan, flags) for HUD/nametags
     NET_PACKET_SKINS = 35,       // S->C right before every SPAWN: NetSkinsPacket, the player's weapon / melee skins (Krunker spawn skins, meleeIndex)
     NET_PACKET_BILLBOARD_IMAGE = 36, // S->C before every INIT, after BILLBOARD: NetBillboardImagePacket (server.cfg billboard_image)
+    NET_PACKET_STATE_DELTA = 37, // S->C: batched delta/quantized player sync (patch 8+, replaces N x NET_PACKET_STATE + PLAYER_SYNC)
     // Game mode packets (shared/src/modes, Krunker v3.1.1 modes.js), numbered from 40 so the
     // core protocol above can grow without colliding.
     NET_PACKET_MODE_STATE = 40,  // S->C: NetModeStatePacket, full mode snapshot (round start, joiners)
@@ -2862,7 +2863,11 @@ NetHelloPacket net_hello_make(void); // this build's HELLO: protocol major.minor
 // A missing patch byte (2-byte HELLO) reads as 0.
 // Patch 2: NetKillPacket.fists carries NET_KILL_NUKE; servers clear it for older peers, which read
 // any non-zero fists as a fists kill.
-#define NET_PROTOCOL_PATCH 7
+#define NET_PROTOCOL_PATCH 8
+// Patch 8: NET_PACKET_STATE_DELTA (37): batched delta/quantized player state sync (replaces
+// per-player 79-byte NET_PACKET_STATE V2 + NET_EXT_PLAYER_SYNC for patch 8+ peers).
+#define NET_PROTOCOL_PATCH_STATE_DELTA 8
+int net_peer_has_state_delta(int minor, int patch);
 // Patch 7: the sound packets (NET_PACKET_SOUND, NET_PACKET_STOP_SOUND, NET_PACKET_PLAYER_SOUND) carry
 // NET_SOUND_NAME_SIZE (64-byte) names: v10.0.3's network sound inspect_monte_carlo_spin needs 25 bytes
 // (shared/include/network_sounds.h), more than the 24 before. A server sends the V1 layouts (24-byte names,
@@ -3017,6 +3022,53 @@ typedef struct {
 #define NET_STATE_PACKET_V2_SIZE (sizeof(NetStatePacket))             // + step_val, on_ground, grapple, ping
 #define NET_STATE_V1 1
 #define NET_STATE_V2 2
+
+// Batched delta/quantized player sync (NET_PACKET_STATE_DELTA, patch 8+).
+// Packet layout: [uint8_t flags, uint8_t count, entries...].
+// Each entry: [uint16_t mask, uint16_t uid (or int32_t if NET_SD_UID_32), changed fields in bit order].
+#define NET_SD_FRAME_START    0x01u // first packet of a sync tick (runs client_players_hide_all)
+#define NET_SD_POS_Q          (1u << 0)  // int16[3] position * 16 (6 B, covers [-2040, +2040])
+#define NET_SD_POS_F          (1u << 1)  // float[3] full position (12 B, fallback outside range)
+#define NET_SD_VEL            (1u << 2)  // int16[3] velocity * 64 (6 B)
+#define NET_SD_DIR            (1u << 3)  // int16[2] pitch/yaw * (32767 / pi) (4 B)
+#define NET_SD_HEALTH         (1u << 4)  // int16 health * 4 (2 B)
+#define NET_SD_LOADOUT        (1u << 5)  // uint8 loadout_index (1 B)
+#define NET_SD_AIM            (1u << 6)  // uint8 aim_val * 255 (1 B)
+#define NET_SD_CROUCH         (1u << 7)  // uint8 crouch_val * 255 (1 B)
+#define NET_SD_STEP           (1u << 8)  // int16 step_val * 256 (2 B)
+#define NET_SD_GRAPPLE        (1u << 9)  // float[3] grapple point (12 B, only when active)
+#define NET_SD_PING           (1u << 10) // uint16 ping ms (2 B)
+#define NET_SD_ON_GROUND      (1u << 11) // inline bit (0 B)
+#define NET_SD_GRAPPLE_ACTIVE (1u << 12) // inline bit (0 B)
+#define NET_SD_UID_32         (1u << 13) // uid is int32 instead of uint16
+#define NET_STATE_DELTA_ENTRY_MAX 56     // worst-case single entry bytes
+#define NET_STATE_BASELINE_MAX 64
+#define NET_STATE_DELTA_KEYFRAME_TICKS 15
+
+typedef struct {
+    int32_t uid;
+    uint8_t valid;
+    uint8_t seen;
+    uint8_t pos_is_f;
+    uint8_t loadout;
+    uint8_t aim_q;
+    uint8_t crouch_q;
+    uint8_t on_ground;
+    uint8_t grapple_active;
+    int16_t pos_q[3];
+    float pos_f[3];
+    int16_t vel_q[3];
+    int16_t dir_q[2];
+    int16_t health_q;
+    int16_t step_q;
+    uint16_t ping_q;
+    float grapple[3];
+} NetStateBaseline;
+
+size_t net_state_delta_encode_entry(uint8_t *out, size_t cap, const NetStatePacket *state,
+                                    NetStateBaseline *baseline, int force_full);
+int net_state_delta_decode_header(const uint8_t *in, size_t len, size_t *offset, int32_t *uid, uint16_t *mask);
+int net_state_delta_decode_fields(const uint8_t *in, size_t len, size_t *offset, uint16_t mask, NetStatePacket *state);
 
 // Krunker "l" (packetHandlers.ts buildLPacket, index.js reconcilePlayer): the owner's
 // authoritative movement state right after the server processed input `ack_seq`; the client

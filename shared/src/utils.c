@@ -172,6 +172,25 @@ char *asset_url(const char *path) {
 // synchronous from the caller's point of view thanks to ASYNCIFY, so the
 // existing fopen()-based loaders keep working unchanged. Returns 1 when the
 // file is available, 0 otherwise (a missing file is reported once).
+// Adopt a map JSON preloaded by platform/web/hot-loader.js into window.__knHot.map so
+// ensure_asset_file() skips the network fetch and ASYNCIFY yield when the map is already hot.
+EM_JS(int, web_hot_map_take, (const char *path_ptr, void **out_data, int *out_size), {
+    var H = typeof window !== 'undefined' ? window.__knHot : null;
+    var m = H ? H.map : null;
+    if (!m || m.adopted || !m.ready || !m.buf) return 0;
+    var path = UTF8ToString(path_ptr);
+    if (m.path !== path) return 0;
+    var n = m.buf.byteLength;
+    var ptr = _malloc(n);
+    if (!ptr) return 0;
+    HEAPU8.set(m.buf, ptr);
+    m.adopted = true;
+    m.buf = null;
+    HEAP32[out_data >> 2] = ptr;
+    HEAP32[out_size >> 2] = n;
+    return 1;
+});
+
 int ensure_asset_file(const char *path) {
     if (!path || !*path) return 0;
     char redirected[1024];
@@ -179,44 +198,46 @@ int ensure_asset_file(const char *path) {
     if (!access(path, F_OK)) return 1;
     if (web_asset_known_missing(path)) return 0;
 
-    if (g_asset_yield_hook) g_asset_yield_hook(path);
-    char *url = web_asset_url(path);
-
     void *data = NULL;
     int size = 0;
     int error = 0;
+    char *url = NULL;
 
-    emscripten_wget_data(url, &data, &size, &error);
-
-    char *fallback = error || !data ? web_asset_url_at(path, 1) : NULL;
-    if (fallback) { // the primary origin failed (missing there, or down): the other one
-        free(data);
-        data = NULL;
-        error = 0;
-        free(url);
-        url = fallback;
+    if (!web_hot_map_take(path, &data, &size)) {
+        if (g_asset_yield_hook) g_asset_yield_hook(path);
+        url = web_asset_url(path);
         emscripten_wget_data(url, &data, &size, &error);
-        if (!error && data) fprintf(stderr, "asset %s: loaded from the fallback origin\n", path);
-    }
-    char *mirror = error || !data ? web_user_asset_url(path) : NULL;
-    if (mirror) { // a community map's user asset: the brain's mirror of Krunker's host
-        free(data);
-        data = NULL;
-        error = 0;
-        free(url);
-        url = mirror;
-        emscripten_wget_data(url, &data, &size, &error);
-        if (!error && data && !user_asset_content_ok(path, data, (size_t) size)) error = 1; // a block / error page
-    }
 
-    if (error || !data) {
-        fprintf(stderr, "failed to fetch asset %s (HTTP error or missing file)\n", url);
-        web_asset_mark_missing(path);
+        char *fallback = error || !data ? web_asset_url_at(path, 1) : NULL;
+        if (fallback) { // the primary origin failed (missing there, or down): the other one
+            free(data);
+            data = NULL;
+            error = 0;
+            free(url);
+            url = fallback;
+            emscripten_wget_data(url, &data, &size, &error);
+            if (!error && data) fprintf(stderr, "asset %s: loaded from the fallback origin\n", path);
+        }
+        char *mirror = error || !data ? web_user_asset_url(path) : NULL;
+        if (mirror) { // a community map's user asset: the brain's mirror of Krunker's host
+            free(data);
+            data = NULL;
+            error = 0;
+            free(url);
+            url = mirror;
+            emscripten_wget_data(url, &data, &size, &error);
+            if (!error && data && !user_asset_content_ok(path, data, (size_t) size)) error = 1; // a block / error page
+        }
+
+        if (error || !data) {
+            fprintf(stderr, "failed to fetch asset %s (HTTP error or missing file)\n", url);
+            web_asset_mark_missing(path);
+            free(url);
+            free(data);
+            return 0;
+        }
         free(url);
-        free(data);
-        return 0;
     }
-    free(url);
 
     int written = 0;
 

@@ -115,10 +115,18 @@ int map_sanitize_json(cJSON *map);
 // like the v3.1.1 server's sanitizeCustomMapJson (map_sanitize_json). Cached for the
 // program's lifetime: callers never free it. NULL when the file is missing or invalid.
 const cJSON *map_catalog_json(size_t index);
+// Finds a catalogue entry by display name or key (case-insensitive, official entries first)
+// and loads only that single map's JSON via map_catalog_json. NULL when no entry matches.
+const cJSON *map_catalog_load_by_name(const char *name);
 // Loads every official map (one prefetch batch on the web); returns how many loaded.
 size_t map_catalog_load_official(void);
 // Catalogue index of a JSON returned by map_catalog_json, -1 when it is not one of them.
 int map_catalog_index_of_json(const cJSON *json);
+
+struct Game_t;
+// Configures rules, config, modes, weapons, and classes without calling load_default_maps(),
+// leaving game->maps = NULL and game->map_count = 0 so online startup loads maps on demand.
+void game_configure_lazy(struct Game_t *game);
 
 // Krunker's mapIndex <-> the catalogue. An official map's entry is the one whose index is mapIndex
 // (-1 when there is none); map_catalog_official_json is its JSON (NULL when there is none). A

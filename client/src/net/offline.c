@@ -199,6 +199,8 @@ static int offline_begin(Client *client, const int map_index) {
 }
 
 int local_game_start(Client *client) {
+    // Lazy online startup leaves game.maps empty; populate the default rotation before starting offline.
+    if (!client->game.map_count) game_configure(&client->game, NULL, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
     // Host Game's pick (offline_start_map), else the startup map (the first of the client's
     // map list, map_list_with_custom), else a random rotation map, like server_bin.
     int map_index = client->startup_map ? 0 : -1;

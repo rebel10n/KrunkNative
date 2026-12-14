@@ -176,40 +176,78 @@ void scene_remove_player_mesh(Scene *scene, const PlayerMesh *player_mesh, const
     }
 }
 
-void scene_add_mesh(Scene *scene, Mesh *mesh) {
-    Mesh **meshes = realloc(scene->meshes, (scene->mesh_count + 1) * sizeof(Mesh *));
+void scene_reserve(Scene *scene, const size_t capacity) {
+    if (!scene || capacity <= scene->mesh_capacity) return;
+    size_t next = scene->mesh_capacity ? scene->mesh_capacity : 64;
+    while (next < capacity) next *= 2;
+    Mesh **meshes = realloc(scene->meshes, next * sizeof(Mesh *));
     if (!meshes) return;
-
     scene->meshes = meshes;
-    scene->meshes[scene->mesh_count] = mesh;
-    scene->mesh_count++;
+    scene->mesh_capacity = next;
+}
+
+void scene_add_mesh(Scene *scene, Mesh *mesh) {
+    if (scene->mesh_count >= scene->mesh_capacity) {
+        const size_t next = scene->mesh_capacity ? scene->mesh_capacity * 2 : 64;
+        Mesh **meshes = realloc(scene->meshes, next * sizeof(Mesh *));
+        if (!meshes) return;
+        scene->meshes = meshes;
+        scene->mesh_capacity = next;
+    }
+
+    scene->meshes[scene->mesh_count++] = mesh;
 }
 
 void scene_remove_mesh(Scene *scene, Mesh *mesh) {
-    size_t index = -1;
+    if (!scene || !scene->mesh_count) return;
 
-    for (size_t i = 0; i < scene->mesh_count; i++) {
-        if (scene->meshes[i] == mesh) {
-            index = i;
-            break;
-        }
-    }
-
-    if (index == -1) return;
-
-    memmove(&scene->meshes[index], &scene->meshes[index + 1], (scene->mesh_count - index - 1) * sizeof(Mesh *)); // overlapping: memmove
-    scene->mesh_count--;
-
-    if (!scene->mesh_count) {
-        free(scene->meshes);
-        scene->meshes = NULL;
+    // Scan backwards: player and dynamic meshes sit at the tail after static map geometry.
+    for (size_t i = scene->mesh_count; i-- > 0; ) {
+        if (scene->meshes[i] != mesh) continue;
+        const size_t tail = scene->mesh_count - i - 1;
+        if (tail) memmove(&scene->meshes[i], &scene->meshes[i + 1], tail * sizeof(Mesh *));
+        scene->mesh_count--;
         return;
     }
+}
 
-    Mesh **meshes = realloc(scene->meshes, scene->mesh_count * sizeof(Mesh *));
-    if (!meshes) return;
+// Single-pass O(N) removal of all meshes belonging to a map during map unload/switch,
+// replacing the O(N^2) per-object scene_remove_mesh loop.
+void scene_remove_map_meshes(Scene *scene, const Map *map) {
+    if (!scene || !scene->mesh_count || !map || !map->object_count) return;
 
-    scene->meshes = meshes;
+    // Open-addressed pointer hash set for O(1) membership test.
+    size_t cap = 64;
+    while (cap < map->object_count * 2) cap *= 2;
+    const Mesh **table = calloc(cap, sizeof(const Mesh *));
+    if (!table) {
+        for (size_t i = 0; i < map->object_count; i++) {
+            if (map->objects[i]->mesh) scene_remove_mesh(scene, map->objects[i]->mesh);
+        }
+        return;
+    }
+    const size_t mask = cap - 1;
+    for (size_t i = 0; i < map->object_count; i++) {
+        const Mesh *m = map->objects[i]->mesh;
+        if (!m) continue;
+        size_t slot = (((uintptr_t) m >> 4) * 2654435761u) & mask;
+        while (table[slot] && table[slot] != m) slot = (slot + 1) & mask;
+        table[slot] = m;
+    }
+
+    size_t write = 0;
+    for (size_t i = 0; i < scene->mesh_count; i++) {
+        Mesh *m = scene->meshes[i];
+        size_t slot = (((uintptr_t) m >> 4) * 2654435761u) & mask;
+        int found = 0;
+        while (table[slot]) {
+            if (table[slot] == m) { found = 1; break; }
+            slot = (slot + 1) & mask;
+        }
+        if (!found) scene->meshes[write++] = m;
+    }
+    scene->mesh_count = write;
+    free(table);
 }
 
 static const Scene *sort_scene;

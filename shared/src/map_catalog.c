@@ -597,6 +597,26 @@ const cJSON *map_catalog_json(const size_t index) {
     return json;
 }
 
+const cJSON *map_catalog_load_by_name(const char *name) {
+    if (!name || !name[0]) return NULL;
+    // Prefer official entries when a community map shares a display name (e.g. Krunk_Plaza, eterno_jump).
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t i = 0; i < CATALOG_COUNT; i++) {
+            if (pass == 0 && k_catalog[i].source != MAP_SOURCE_OFFICIAL) continue;
+            if (pass == 1 && k_catalog[i].source == MAP_SOURCE_OFFICIAL) continue;
+            if (!strcasecmp_ascii(k_catalog[i].name, name) || !strcasecmp_ascii(k_catalog[i].key, name)) {
+                return map_catalog_json(i);
+            }
+            if (k_catalog[i].source == MAP_SOURCE_OFFICIAL && k_catalog[i].index >= 0 &&
+                k_catalog[i].index < MAP_CATALOG_OFFICIAL_COUNT &&
+                !strcasecmp_ascii(k_official_list_name[k_catalog[i].index], name)) {
+                return map_catalog_json(i);
+            }
+        }
+    }
+    return NULL;
+}
+
 static void catalog_prefetch(const int *indices, const size_t count) {
     char **paths = calloc(count ? count : 1, sizeof(char *));
     if (!paths) return;

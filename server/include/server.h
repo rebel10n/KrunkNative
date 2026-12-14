@@ -291,6 +291,9 @@ typedef struct {
     // this connection was dead or in the menu; resent from the game state when it spawns
     // (net.c net_resync_live_world)
     uint64_t missed_projectiles[(GAME_MAX_PROJECTILES + 63) / 64]; // bit (slot & 63) of word slot / 64
+    // Per-viewer delta state baselines for NET_PACKET_STATE_DELTA (patch 8+ peers).
+    NetStateBaseline state_baselines[NET_STATE_BASELINE_MAX];
+    uint32_t state_sync_tick;
 } ClientConnection;
 
 typedef struct {
