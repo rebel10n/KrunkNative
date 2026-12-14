@@ -4211,6 +4211,9 @@ char *asset_url(const char*);
 // does not block the frame on the network; 1 = present, 0 = still downloading, -1 = the
 // download failed (ensure_asset_file() reports it). Native: the fetch hook's answer (1 without one).
 int asset_prefetch(const char*);
+#ifdef __EMSCRIPTEN__
+int web_asset_poll_arrived(char *out, size_t cap); // pops one background-fetched MEMFS path, 1 = popped
+#endif
 // web: asset_prefetch() every path (full paths under assets_path()) and wait until all have
 // arrived or failed, so a load step pays one round trip instead of one per file. Native: the fetch
 // hook's downloads of those paths are waited for (KRUNKNATIVE_ASSET_WAIT_MS, default 10 s in all).

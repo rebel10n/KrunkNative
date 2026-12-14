@@ -593,11 +593,18 @@ static unsigned int skin_texture(const char *key) {
 static int skin_texture_exists(const char *key) {
     char *path = cosmetic_asset_path("textures", key, "png");
     if (!path) return 0;
+#ifdef __EMSCRIPTEN__
+    // Non-blocking probe on the web: do not freeze the frame for an HTTP check.
+    const int ok = asset_prefetch(path) > 0;
+    free(path);
+    return ok;
+#else
     ensure_asset_file(path);
     FILE *file = fopen(path, "rb");
     if (file) fclose(file);
     free(path);
     return file != NULL;
+#endif
 }
 
 // player.getSkinForLoadout(slot) (deob-10.0.3.js:190800-190811): which of player.skins (0 primary, 1 secondary) is the

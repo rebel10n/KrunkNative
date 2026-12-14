@@ -138,7 +138,15 @@ unsigned int load_texture(char *path) {
     texture_cache_map_itr cached = vt_get(&g_texture_cache, path);
     if (!vt_is_end(cached)) return cached.data->val;
 
+#ifdef __EMSCRIPTEN__
+    // Non-blocking on the web: queue parallel JS fetch into MEMFS and return a placeholder
+    // immediately instead of freezing the render loop with ASYNCIFY emscripten_wget_data().
+    const int pstate = asset_prefetch(path);
+    if (pstate == 0) return texture_placeholder(path);
+    const int available = pstate > 0;
+#else
     const int available = ensure_asset_file(path);
+#endif
 
     // GL wants the bottom row first. The HTML engine (html/engine/image.c) sets stb's
     // thread-local flip flag to 0 on this thread, which overrides the global flag, so the
@@ -458,7 +466,24 @@ Geometry *load_obj_model(char *path, const int transform_y) {
     Geometry *geometry = calloc(1, sizeof(Geometry));
     if (!geometry) return NULL;
 
+#ifdef __EMSCRIPTEN__
+    // Non-blocking on the web: queue parallel JS fetch into MEMFS and return an empty
+    // placeholder geometry immediately; geometry_cache_reload() fills it on arrival.
+    const int pstate = asset_prefetch(path);
+    if (pstate == 0) {
+        glGenVertexArrays(1, &geometry->vao);
+        glGenBuffers(1, &geometry->ebo);
+        glBindVertexArray(geometry->vao);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, geometry->ebo);
+        glBindVertexArray(0);
+        char *cache_path = strdup(path);
+        if (cache_path) vt_insert(&g_geometry_cache, cache_path, geometry);
+        return geometry;
+    }
+    const int available = pstate > 0;
+#else
     const int available = ensure_asset_file(path);
+#endif
     char swapped[1024];
     fastObjMesh *mesh = fast_obj_read(file_redirect(path, swapped, sizeof(swapped))); // resource pack / swapper
 

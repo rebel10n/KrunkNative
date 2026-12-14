@@ -302,15 +302,31 @@ EM_JS(int, web_asset_prefetch, (const char *path_ptr, const char *mirror_ptr), {
         });
     }).then(function (buffer) {
         delete state.pending[path];
-        if (FS.analyzePath(path).exists) return;
-        FS.mkdirTree(path.substring(0, path.lastIndexOf('/')));
-        FS.writeFile(path, new Uint8Array(buffer));
+        if (!FS.analyzePath(path).exists) {
+            FS.mkdirTree(path.substring(0, path.lastIndexOf('/')));
+            FS.writeFile(path, new Uint8Array(buffer));
+        }
+        var arrivals = Module.knArrivals || (Module.knArrivals = []);
+        arrivals.push(path);
     }).catch(function () {
         delete state.pending[path];
         state.failed[path] = 1;
     });
     return 0;
 });
+
+EM_JS(int, web_asset_poll_arrived_js, (char *out, int cap), {
+    var arrivals = Module.knArrivals;
+    if (!arrivals || !arrivals.length) return 0;
+    var path = arrivals.shift();
+    stringToUTF8(path, out, cap);
+    return 1;
+});
+
+int web_asset_poll_arrived(char *out, const size_t cap) {
+    if (!out || !cap) return 0;
+    return web_asset_poll_arrived_js(out, (int) cap);
+}
 
 int asset_prefetch(const char *path) {
     if (!path || !*path) return -1;

@@ -386,6 +386,20 @@ static int clip_load(AudioClip *clip) {
     clip_relative_path(clip->name, relative, sizeof(relative));
     char *path = concat(assets_path(), relative);
 
+#ifdef __EMSCRIPTEN__
+    // Non-blocking on the web: avoid ASYNCIFY freeze on first gunshot/footstep/UI sound.
+    const int pstate = path ? asset_prefetch(path) : -1;
+    if (pstate == 0) {
+        free(path);
+        return 0;
+    }
+    if (pstate < 0) {
+        free(path);
+        clip->state = CLIP_FAILED;
+        return 0;
+    }
+#endif
+
     unsigned char *data = NULL;
     size_t size = 0;
     const int read_error = !path || read_file(path, &data, &size);

@@ -113,11 +113,9 @@
 #include <scene_warm.h> // v10.0.4 warmScene: the match-start warm frames, every build
 #include <demo_play.h>  // the K.P.D replay player (net/demo_play.c)
 #include <hud_replay.h> // its viewer (ui/hud_replay.c) and hitbox outlines (replay_hitbox.c)
+#include <asset_fetch.h>
 #if defined(KRUNKNATIVE_HTML_ENGINE) && !defined(__EMSCRIPTEN__)
 #include <ui_logic.h>
-#ifndef __EMSCRIPTEN__
-#include <asset_fetch.h>
-#endif
 #define SCENARIO_ACTIVE() ui_scenario_active()
 #define SCENARIO_PREVIEW() ui_scenario_draws_preview()
 #define SCENARIO_NAMETAGS() ui_scenario_draws_nametags()
@@ -1335,9 +1333,7 @@ void client_frame(Client *client) {
     web_sync_canvas_size(client); // a browser resize since the last frame (startup included)
 #endif
     client_sync_window_size(client); // before anything draws: viewport, HTML layout, pbuffer
-#ifndef __EMSCRIPTEN__
-    asset_fetch_client_frame(); // fetched game content pops in (placeholders filled in place)
-#endif
+    asset_fetch_client_frame(); // fetched game content pops in (placeholders filled in place, native + web)
     gamepad_frame_begin(); // updateMouseInp's gamepad.active reset leads the game frame (gamepad.c)
     // Web: asset fetches inside the frame yield to the browser, which then composites the
     // canvas; the frame draws offscreen and reaches the canvas whole (frame_target.h).

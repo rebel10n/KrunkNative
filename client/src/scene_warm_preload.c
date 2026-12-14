@@ -23,19 +23,31 @@ int scene_warm_frame(const Scene *scene, const double now_ms) {
 
 static void preload_obj(const char *rel) {
     char *full = concat(assets_path(), rel);
+#ifdef __EMSCRIPTEN__
+    if (full) asset_prefetch(full);
+#else
     if (full) load_obj_model(full, 0);
+#endif
     free(full);
 }
 
 static void preload_texture(const char *rel) {
     char *full = concat(assets_path(), rel);
+#ifdef __EMSCRIPTEN__
+    if (full) asset_prefetch(full);
+#else
     if (full) load_texture(full);
+#endif
     free(full);
 }
 
 static void preload_gltf(const char *rel) {
     char *full = concat(assets_path(), rel);
+#ifdef __EMSCRIPTEN__
+    if (full) asset_prefetch(full);
+#else
     if (full) gltf_model_load(full);
+#endif
     free(full);
 }
 

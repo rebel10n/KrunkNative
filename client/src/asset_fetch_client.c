@@ -120,6 +120,51 @@ void asset_fetch_client_shutdown(void) {
 }
 #else
 #include <asset_fetch.h>
+#include <audio.h>
+#include <client.h>
+#include <gltf.h>
+#include <user_asset.h>
+#include <stdio.h>
+#include <string.h>
+
+static int web_sound_name(const char *rel, char *out, const size_t n) {
+    const size_t len = strlen(rel);
+    if (!strncmp(rel, "sound/", 6) && len > 10 && !strcmp(rel + len - 4, ".mp3")) {
+        snprintf(out, n, "%.*s", (int) (len - 10), rel + 6);
+        return 1;
+    }
+    if (!strncmp(rel, "user-assets/", 12) && len > 22 && !strcmp(rel + len - 10, "/sound.mp3")) {
+        snprintf(out, n, "asset:%.*s", (int) (len - 22), rel + 12);
+        return 1;
+    }
+    const char *last = strrchr(rel, '/');
+    if (!strncmp(rel, "user-assets/", 12) && last && !strncmp(last + 1, "sound_", 6) && len > 16 && !strcmp(rel + len - 4, ".mp3")) {
+        snprintf(out, n, "asset:%.*s", (int) (len - 16), rel + 12);
+        return 1;
+    }
+    return 0;
+}
+
+// Time-sliced per-frame drain of background-fetched web assets (Module.knArrivals):
+// at most 4 uploads per frame so bursts of arriving textures/models do not hitch the render loop.
+void asset_fetch_client_frame(void) {
+    char path[1024];
+    int popped = 0;
+    const char *base = assets_path();
+    const size_t blen = base ? strlen(base) : 0;
+    while (popped < 4 && web_asset_poll_arrived(path, sizeof(path))) {
+        texture_cache_reload(path);
+        geometry_cache_reload(path);
+        gltf_model_forget(path);
+        user_asset_arrived(path);
+        char name[256];
+        if (base && !strncmp(path, base, blen) && web_sound_name(path + blen, name, sizeof(name))) audio_reload(name);
+        popped++;
+    }
+    if (popped > 0) asset_arrival_bump();
+    texture_placeholders_check();
+}
+
 int asset_fetch_client_put(const char *rel, const void *data, const size_t n) {
     (void) rel;
     (void) data;
