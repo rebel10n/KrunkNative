@@ -314,7 +314,11 @@ void mode_tick(Game *game, const float delta) {
     mode_tick_dom(game, delta);
     if (mode->config.update) mode->config.update(game, delta);
 
-    // deathInfo.tillNext: forceSpawn respawns ("frs")
+    // deathInfo.tillNext: forceSpawn respawns ("frs"). Decrement every dead player's timer
+    // before invoking hooks so simultaneous respawns (e.g. round switches) do not stagger
+    // across ticks or skip remaining players when the hook modifies game->players.
+    int due_uids[64];
+    int due_count = 0;
     for (size_t i = 0; i < game->player_count; i++) {
         Player *player = game->players[i];
         if (!player || player->active || player->mode.respawn_timer <= 0.0f) continue;
@@ -323,9 +327,12 @@ void mode_tick(Game *game, const float delta) {
         if (player->mode.respawn_timer > 0.0f) continue;
 
         player->mode.respawn_timer = 0.0f;
-        if (game->hooks.respawn && mode_can_spawn(game, player)) {
+        if (due_count < (int) (sizeof(due_uids) / sizeof(due_uids[0]))) due_uids[due_count++] = player->uid;
+    }
+    for (int i = 0; i < due_count && game->hooks.respawn && game->end_timer <= 0.0f; i++) {
+        Player *player = game_find_player(game, due_uids[i]);
+        if (player && !player->active && mode_can_spawn(game, player)) {
             game->hooks.respawn(game, player->uid);
-            return; // the hook may have reshuffled game->players
         }
     }
 }
@@ -746,20 +753,43 @@ int game_get_spawn_point(Game *game, const Player *player, vec3 *position, int *
     }
 
     const int check_sight = game_is_authority(game);
-    int *sight = calloc(map->spawn_count, sizeof(int));
+    const size_t spawn_count = map->spawn_count;
+    int sight_stack[256];
+    unsigned char cand_stack[256];
+    int *sight = spawn_count <= 256 ? sight_stack : calloc(spawn_count, sizeof(int));
+    unsigned char *cand = spawn_count <= 256 ? cand_stack : calloc(spawn_count, sizeof(unsigned char));
+
+    // Pre-collect active players (for occupied checks) and counted enemies (for sight and distance)
+    // once per spawn instead of rescanning game->players for every spawn point and tier.
+    const Player *counted_stack[64];
+    const Player **counted = counted_stack;
+    size_t counted_count = 0;
+    if (game->player_count > 64) {
+        counted = malloc(game->player_count * sizeof(const Player *));
+        if (!counted) counted = counted_stack;
+    }
+    const size_t counted_cap = counted == counted_stack ? 64 : game->player_count;
+    for (size_t i = 0; i < game->player_count && counted_count < counted_cap; i++) {
+        const Player *other = game->players[i];
+        if (spawn_counts_player(player, other, team)) counted[counted_count++] = other;
+    }
+
     const Spawn *best = NULL;
 
     for (int tier = 0; tier < 3 && !best; tier++) {
         int min_sight = INT_MAX;
-        for (size_t s = 0; s < map->spawn_count; s++) {
+        for (size_t s = 0; s < spawn_count; s++) {
             const Spawn *spawn = map->spawns[s];
-            if (!spawn_candidate(game, player, spawn, spawn_team, use_comp, tier)) continue;
+            const unsigned char ok = (unsigned char) spawn_candidate(game, player, spawn, spawn_team, use_comp, tier);
+            if (cand) cand[s] = ok;
+            if (!ok) continue;
             int seen = 0;
             if (check_sight) {
                 const vec3 target = {spawn->position.x, spawn->position.y + game_constants.player_height, spawn->position.z};
-                for (size_t i = 0; i < game->player_count; i++) {
-                    const Player *other = game->players[i];
-                    if (spawn_counts_player(player, other, team) && game_ai_player_can_see(game, other, target)) seen++;
+                for (size_t i = 0; i < counted_count; i++) {
+                    if (game_ai_player_can_see(game, counted[i], target)) {
+                        if (++seen > min_sight) break; // cannot beat or tie min_sight
+                    }
                 }
             }
             if (sight) sight[s] = seen;
@@ -769,14 +799,14 @@ int game_get_spawn_point(Game *game, const Player *player, vec3 *position, int *
 
         float best_distance = -1.0f;
         int ties = 0;
-        for (size_t s = 0; s < map->spawn_count; s++) {
+        for (size_t s = 0; s < spawn_count; s++) {
+            if (cand ? !cand[s] : !spawn_candidate(game, player, map->spawns[s], spawn_team, use_comp, tier)) continue;
+            if (sight && sight[s] != min_sight) continue;
             const Spawn *spawn = map->spawns[s];
-            if (!spawn_candidate(game, player, spawn, spawn_team, use_comp, tier) || (sight && sight[s] != min_sight)) continue;
 
             float distance = 0.0f;
-            for (size_t i = 0; i < game->player_count; i++) {
-                const Player *other = game->players[i];
-                if (spawn_counts_player(player, other, team)) distance += spawn_distance(spawn, other->position);
+            for (size_t i = 0; i < counted_count; i++) {
+                distance += spawn_distance(spawn, counted[i]->position);
             }
 
             if (mode && (mode->config.flags || mode->config.oneflag)) {
@@ -803,7 +833,9 @@ int game_get_spawn_point(Game *game, const Player *player, vec3 *position, int *
         }
     }
 
-    free(sight);
+    if (counted != counted_stack) free(counted);
+    if (sight != sight_stack) free(sight);
+    if (cand != cand_stack) free(cand);
     if (!best) return 0;
     *position = best->spread > 0.0f ? spawn_point_spread(game, best, best->spread + 7.0f) : best->position;
     *direction = best->direction;

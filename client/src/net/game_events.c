@@ -1004,7 +1004,7 @@ static void events_round_switch(Client *client) {
     hud_ui_round_switch(client);
     menu_view_overview(client);
     client->spawn_requested = 0;
-    client->net_death_time = glfwGetTime();
+    client->net_death_time = client_death_clock(client);
     client->net_respawn_delay = 3.0f; // setTimeout(.., 3000)
     client->net_death_menu_pending = 1;
 }

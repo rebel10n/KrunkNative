@@ -1593,6 +1593,7 @@ void client_apply_spawn(Client *client, const NetSpawnPacket *packet) {
     player->position.x = packet->position[0];
     player->position.y = packet->position[1];
     player->position.z = packet->position[2];
+    player->last_position = player->position;
     player->direction.x = packet->direction[0];
     player->direction.y = packet->direction[1];
 
@@ -2390,6 +2391,13 @@ void client_tick_textures(Client *client, const float now) {
 void client_enter_game(Client *client) {
     if (!client->game.ready) return;
 
+    // Release an unanswered ENT after 2.5 s so a silent server drop or lost packet
+    // never leaves the client stuck unable to spawn or respawn.
+    if (client->spawn_requested && glfwGetTime() - client->spawn_requested_at >= 2.5) {
+        client->spawn_requested = 0;
+        if (!client->me) client->in_game = 0;
+    }
+
     // Spectating (window.Bf5): enterGame acts again only once the Spectate switch is off
     // (`Bf5 && !co`): one plain ENT, and the spectator view stays until our SPAWN.
     const int leave_spectate = spectate_active() && !spectate_requested();
@@ -2446,6 +2454,7 @@ void client_enter_game(Client *client) {
 
     if (client->offline || socket >= 0) {
         client->spawn_requested = 1; // SPAWN clears it
+        client->spawn_requested_at = glfwGetTime();
         combat_send_streak_slots(client); // WP-B: v7 ENT streakIndexes, ahead of the ENT (1.3+ servers)
         client_send_pc_stat(client);      // WP-E: v7 ENT pcStatIndex, ahead of the ENT (1.3+ servers)
         client_send_look(client);         // official lobbies: ENTER_GAME skinColIndex / hairCol / chatCol / titleIndex

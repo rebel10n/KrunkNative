@@ -247,6 +247,42 @@ static void run_map(Game *game, const char *name, const cJSON *json) {
     }
 }
 
+static int g_respawn_hook_count;
+static void test_respawn_hook(Game *game, const int uid) {
+    Player *p = game_find_player(game, uid);
+    if (p && !p->active) {
+        player_spawn(p);
+        g_respawn_hook_count++;
+    }
+}
+
+static void check_respawn_regressions(Game *game, const cJSON *json) {
+    // 1. player_spawn resets last_position to the new spawn position (not the previous death spot).
+    start(game, json, MODE_ID_FFA, 1);
+    Player *p = add_player(game, 500, 0);
+    p->position = (vec3) {999.0f, -500.0f, 999.0f};
+    p->last_position = p->position;
+    player_spawn(p);
+    CHECK(fabsf(p->last_position.x - p->position.x) < 1e-3f &&
+          fabsf(p->last_position.y - p->position.y) < 1e-3f &&
+          fabsf(p->last_position.z - p->position.z) < 1e-3f,
+          "player_spawn resets last_position to new spawn");
+
+    // 2. Simultaneous forceSpawn / round-switch timers respawn all due players in the same tick.
+    start(game, json, MODE_ID_FFA, 1);
+    game->hooks.respawn = test_respawn_hook;
+    g_respawn_hook_count = 0;
+    Player *ps[4];
+    for (int i = 0; i < 4; i++) {
+        ps[i] = add_player(game, 600 + i, 0);
+        ps[i]->active = 0;
+        ps[i]->mode.respawn_timer = 0.001f;
+    }
+    game_tick(game, 1.0f, 0.05f);
+    CHECK(g_respawn_hook_count == 4, "all 4 due players respawned on one tick (got %d)", g_respawn_hook_count);
+    for (int i = 0; i < 4; i++) CHECK(ps[i]->active == 1, "player %d active after batch respawn", i);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static const char *names[] = {"311_burg", "311_kanji", "311_sandstorm"}; // the v3.1.1 maps
@@ -265,6 +301,7 @@ int main(void) {
         // many rounds: the old pick was a coin toss, collisions need a few tries to show
         const int before = g_failures;
         for (int round = 0; round < 20; round++) run_map(&game, names[m], json);
+        if (m == 0) check_respawn_regressions(&game, json);
         printf("  %-10s %s\n", names[m], g_failures == before ? "ok" : "FAILED");
     }
 

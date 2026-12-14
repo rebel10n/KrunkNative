@@ -610,7 +610,7 @@ static void net_game_kill(Game *game, const Player *victim, const Player *killer
 static void net_game_respawn(Game *game, const int uid) {
     (void) game;
     ClientConnection *client = net_client_by_id(uid);
-    if (client && client->player && !client->player->active && g_server->game.end_timer <= 0.0f) net_spawn_client(client);
+    if (client && client->player && !client->player->active && net_spectator_index(client->id) < 0 && g_server->game.end_timer <= 0.0f) net_spawn_client(client);
 }
 
 // GameHooks.alloc_uid: a bot player's uid comes from the connection id counter, so no
@@ -1259,7 +1259,14 @@ static void net_request_spawn(ClientConnection *client) {
         game_send_end_late(&g_server->game, client->id);
         return;
     }
-    if (!game_can_spawn(&g_server->game, client->player)) return; // shared with the offline client
+    if (client->player && client->player->active) return; // already alive: ignore duplicate ENT
+    if (!game_can_spawn(&g_server->game, client->player)) {
+        // Tell the client the enter was refused so it clears spawn_requested and returns
+        // to the menu instead of staying stuck with spawn_requested=1.
+        const char *reason = !mode_can_spawn(&g_server->game, client->player) ? "No lives remaining" : "";
+        net_send_enter_failed(client, reason);
+        return;
+    }
     // canSpawn: the map load-in hold, then a team and a class picked in the comp menu
     const char *blocked = game_spawn_block(&g_server->game, client->id);
     if (blocked) {
@@ -1274,8 +1281,9 @@ static void net_request_spawn(ClientConnection *client) {
 // the client returns to the menu with its enter cleared, so the player may click to play again; the message is
 // a red server line. A pre-EXT peer gets the line as a notice.
 static void net_send_enter_failed(ClientConnection *client, const char *text) {
+    if (!text) text = "";
     if (client->peer_minor < NET_PROTOCOL_MINOR_EXT) {
-        accounts_notice(client, text);
+        if (text[0]) accounts_notice(client, text);
         return;
     }
     const size_t len = strlen(text) + 1;

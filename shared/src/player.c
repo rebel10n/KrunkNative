@@ -283,6 +283,7 @@ void player_spawn(Player *player) {
     int spawn_direction = 0;
     const int has_spawn = game_get_spawn_point(player->game, player, &spawn_position, &spawn_direction);
     if (has_spawn) player->position = spawn_position;
+    player->last_position = player->position;
     player->direction.x = 0.0f;
     player->direction.y = -(float) M_PI / 2.0f * (1.0f + (float) spawn_direction);
 

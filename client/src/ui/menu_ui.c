@@ -183,7 +183,7 @@ static int client_pointer_locked(const Client *client) {
     if (ui_mobile_active()) return 1;
 #ifdef __EMSCRIPTEN__
     (void) client;
-    return EM_ASM_INT({ return document.pointerLockElement ? 1 : 0; });
+    return EM_ASM_INT({ return document.pointerLockElement && !Module.knLockExiting ? 1 : 0; });
 #else
     return glfwGetInputMode(client->window, GLFW_CURSOR) == GLFW_CURSOR_DISABLED;
 #endif
@@ -193,23 +193,33 @@ static int client_pointer_locked(const Client *client) {
 // Pointer lock on the web. Browsers grant it asynchronously and may refuse it: no user
 // activation (unless the page itself released the last lock), and Chrome refuses every
 // request for ~1.25 s after the user left the lock with Escape. A refusal fires
-// pointerlockerror (counted here) and rejects the promise Chrome returns, which is
-// swallowed instead of logging "Uncaught (in promise)". Used instead of emscripten's
-// glfwSetInputMode(GLFW_CURSOR_DISABLED), which requests the lock with no such handling.
+// pointerlockerror or rejects the returned promise; both clear knLockPending and bump
+// knLockErrors so clicks are not blacked out for 1.5 s and menu_lock_ready does not stall.
 EM_JS(void, web_pointer_lock, (int on), {
     var canvas = document.getElementById('canvas');
     if (!Module.knLockWatch) {
         Module.knLockWatch = true;
         Module.knLockErrors = 0;
         Module.knLockPending = 0;
-        document.addEventListener('pointerlockerror', function () { Module.knLockErrors++; Module.knLockPending = 0; });
-        document.addEventListener('pointerlockchange', function () { if (document.pointerLockElement) Module.knLockPending = 0; });
+        Module.knLockExiting = 0;
+        document.addEventListener('pointerlockerror', function () {
+            if (Module.knLockPending) { Module.knLockErrors++; Module.knLockPending = 0; }
+            else Module.knLockErrors++;
+        });
+        document.addEventListener('pointerlockchange', function () {
+            if (document.pointerLockElement) Module.knLockPending = 0;
+            Module.knLockExiting = 0;
+        });
     }
     if (!on) {
         Module.knLockPending = 0;
-        if (document.pointerLockElement && document.exitPointerLock) document.exitPointerLock();
+        if (document.pointerLockElement && document.exitPointerLock) {
+            Module.knLockExiting = 1;
+            document.exitPointerLock();
+        }
         return;
     }
+    Module.knLockExiting = 0;
     if (!canvas || !canvas.requestPointerLock || document.pointerLockElement === canvas) return;
     // one request at a time: a second one while the first is pending only fires a
     // spurious pointerlockchange (pointerLockElement still null)
@@ -218,7 +228,9 @@ EM_JS(void, web_pointer_lock, (int on), {
     Module.knLockPending = now;
     try {
         var p = canvas.requestPointerLock();
-        if (p && p.catch) p.catch(function () {});
+        if (p && p.catch) p.catch(function () {
+            if (Module.knLockPending) { Module.knLockErrors++; Module.knLockPending = 0; }
+        });
     } catch (e) { Module.knLockErrors++; Module.knLockPending = 0; }
 });
 

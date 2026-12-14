@@ -851,6 +851,7 @@ typedef struct {
     unsigned char in_game:1;
     unsigned char spawn_requested:1;
     unsigned char map_loaded:1;
+    double spawn_requested_at;     // glfwGetTime() of the in-flight ENT (timeout clears stale requests)
     unsigned char net_connected:1;
     unsigned char net_thread_running:1;
     // Offline (client/src/net/offline.c): connected to the in-process sandbox server
