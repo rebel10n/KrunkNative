@@ -1,6 +1,7 @@
 // KrunkNative Object Manager (shared/include/object_manager.h): the rules, the authority's request
 // handling, the extra loadout weapons and the spawned map objects (both sides). Not a v7 feature.
 #include <object_manager.h>
+#include <map_spatial.h>
 #include <ai.h>
 #include <bots.h>
 #include <map_ai.h>
@@ -677,6 +678,7 @@ static int spawned_add(Game *game, ObjectManager *om, cJSON *record, const int o
         }
         game->map->objects = grown;
         game->map->objects[game->map->object_count++] = object;
+        map_spatial_invalidate(game->map);
     } else if (uid < 0 || !world_put_object(game, (size_t) uid, object)) {
         map_object_free(object);
         return -1;
@@ -694,6 +696,7 @@ static void spawned_remove(Game *game, const int uid) {
     o->active = 0;
     o->destroyed = 1;
     o->collision_type = COLLISION_TYPE_NONE;
+    map_spatial_invalidate(game->map);
     if (o->pickup) game_pickup_disable(game, uid);
     if (game_is_authority(game)) spawned_send(game, NET_TARGET_ALL, OM_SPAWNED_REMOVE, uid, o);
 }
@@ -892,6 +895,7 @@ static int om_replace(Game *game, ObjectManager *om, const int uid, cJSON *recor
     const cJSON *old_raw = old->raw;
     if (old->pickup) game_pickup_disable(game, uid);
     game->map->objects[uid] = o;
+    map_spatial_invalidate(game->map);
     map_object_free(old);
     for (cJSON *item = om->records->child; old_raw && item; item = item->next) { // its record leaves the round's
         if (item != old_raw) continue;
@@ -1040,6 +1044,7 @@ static void om_map_swap(Game *game, OmMapEdit *e, Object *next) {
     if (current == next) return;
     if (current->pickup) game_pickup_disable(game, e->uid); // (a stand-in pickup re-registers below)
     game->map->objects[e->uid] = next;
+    map_spatial_invalidate(game->map);
     if (current == e->original) {
 #ifdef KRUNKNATIVE_CLIENT
         map_post_object_detach(current, e->uid);
@@ -1628,6 +1633,7 @@ Object *object_manager_predict_spawn(Game *game, Player *player, const int item,
     }
     game->map->objects = grown;
     game->map->objects[game->map->object_count++] = object;
+    map_spatial_invalidate(game->map);
     game->world.predicted_builds = 1;
     if (uid) *uid = (int) game->map->object_count - 1;
     return object;

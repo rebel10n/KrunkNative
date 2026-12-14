@@ -115,6 +115,8 @@ static void game_configure_base(
         game->map_count = 0;
     }
     game->maps = NULL;
+    free(game->map_catalog_ids);
+    game->map_catalog_ids = NULL;
 
     if (game->mode_count) {
         free(game->modes);
@@ -172,6 +174,22 @@ void game_configure_lazy(Game *game) {
     game_configure_base(game, NULL, NULL, 0, NULL, 0, NULL, 0);
 }
 
+static void game_sync_catalog_ids(Game *game) {
+    if (!game || !game->map_count) return;
+    size_t len = 0;
+    if (game->map_catalog_ids) {
+        while (game->map_catalog_ids[len] != MAP_CATALOG_ID_END) len++;
+        if (len >= game->map_count) return;
+    }
+    int *grown = realloc(game->map_catalog_ids, (game->map_count + 1) * sizeof(int));
+    if (!grown) return;
+    for (size_t i = len; i < game->map_count; i++) {
+        grown[i] = game->maps && game->maps[i] ? map_catalog_index_of_json(game->maps[i]) : -1;
+    }
+    grown[game->map_count] = MAP_CATALOG_ID_END;
+    game->map_catalog_ids = grown;
+}
+
 void game_configure(
     Game *game, const GameConfig *config,
     const cJSON **maps, const size_t map_count,
@@ -184,36 +202,37 @@ void game_configure(
     if (map_count) {
         game->maps = maps;
         game->map_count = map_count;
-    } else if (flavor_current()->rules) {
-        // Krunker Strike: FRVR's map pool, each map listed StrikeMap.weight times (mapPool's
-        // mapWeight; game_init then picks uniformly), never the v7 rotation (map_catalog.c)
-        load_default_maps();
+        game->map_catalog_ids = malloc((map_count + 1) * sizeof(int));
+        if (game->map_catalog_ids) {
+            for (size_t i = 0; i < map_count; i++) {
+                game->map_catalog_ids[i] = maps[i] ? map_catalog_index_of_json(maps[i]) : -1;
+            }
+            game->map_catalog_ids[map_count] = MAP_CATALOG_ID_END;
+        }
+    } else {
+        // Lazy public rotation (both Krunker Strike weighted pool and base rotationMaps):
+        // record catalogue indices in map_catalog_ids[] and only hold already-cached JSON pointers
+        // so server_bin does not parse all 47 official maps up front.
         const size_t total = map_catalog_rotation(NULL, 0);
         int *pool = total ? malloc(total * sizeof(int)) : NULL;
         const size_t n = pool ? map_catalog_rotation(pool, total) : 0;
         game->maps = n ? calloc(n, sizeof(cJSON *)) : NULL;
-        game->map_count = 0;
-        for (size_t i = 0; game->maps && i < n; i++) {
-            if (pool[i] >= 0 && pool[i] < MAP_CATALOG_OFFICIAL_COUNT && g_maps[pool[i]]) game->maps[game->map_count++] = g_maps[pool[i]];
-        }
-        free(pool);
-        if (!game->map_count) {
-            free(game->maps);
-            game->maps = NULL;
-        }
-    } else {
-        load_default_maps();
-
-        game->map_count = sizeof(g_rotation_maps) / sizeof(g_rotation_maps[0]);
-        game->maps = calloc(game->map_count, sizeof(cJSON*));
-
-        if (game->maps) {
-            for (size_t i = 0; i < game->map_count; i++) {
-                game->maps[i] = g_maps[g_rotation_maps[i]];
+        game->map_catalog_ids = n ? malloc((n + 1) * sizeof(int)) : NULL;
+        if (game->maps && game->map_catalog_ids) {
+            for (size_t i = 0; i < n; i++) {
+                game->map_catalog_ids[i] = pool[i];
+                game->maps[i] = pool[i] >= 0 ? map_catalog_cached_json((size_t) pool[i]) : NULL;
             }
+            game->map_catalog_ids[n] = MAP_CATALOG_ID_END;
+            game->map_count = n;
         } else {
+            free(game->maps);
+            free(game->map_catalog_ids);
+            game->maps = NULL;
+            game->map_catalog_ids = NULL;
             game->map_count = 0;
         }
+        free(pool);
     }
 }
 
@@ -225,12 +244,22 @@ void game_init(Game *game, int map_index, int mode_index, const unsigned char is
 
     if (!game->map_count || !game->mode_count) return;
 
+    game_sync_catalog_ids(game);
+
     // Neither given (a public server's first round, or no end-screen picks): a playable random
     // pair of the rotation (v7.1.4 server startup). A hosted game keeps v7 init's independent
     // config.maps / config.modes picks below (game.js:3428-3429).
     if (map_index < 0 && mode_index < 0 && !game_config_is_custom(game)) game_pick_rotation_pair(game, &map_index, &mode_index);
 
-    const int map_to_load = map_index >= 0 && map_index < game->map_count ? map_index : (int) pcg32_boundedrand(game->map_count);
+    const int map_to_load = map_index >= 0 && map_index < (int) game->map_count ? map_index : (int) pcg32_boundedrand((uint32_t) game->map_count);
+    const int prev_cat_id = game->map && game->map->raw_data ? map_catalog_index_of_json(game->map->raw_data) : -1;
+    const int new_cat_id = game_map_catalog_id(game, (size_t) map_to_load);
+
+    // Materialize the selected catalogue map on demand so game->maps[current_map_index] is always non-NULL.
+    if (new_cat_id >= 0 && !game->maps[map_to_load]) {
+        game->maps[map_to_load] = map_catalog_json((size_t) new_cat_id);
+    }
+
     const int map_changed = !game->map || game->map->raw_data != game->maps[map_to_load];
 
     // current_mode_index (and mode_index) index game->modes; game->modes holds mode ids.
@@ -245,6 +274,14 @@ void game_init(Game *game, int map_index, int mode_index, const unsigned char is
 
         if (game->map) map_fini(game->map);
         game->map = new_map;
+
+        // Evict the previous catalogue map on server lobbies so only the active map's cJSON stays in RAM.
+        if (game->server && prev_cat_id >= 0 && prev_cat_id != new_cat_id) {
+            for (size_t i = 0; i < game->map_count; i++) {
+                if (game_map_catalog_id(game, i) == prev_cat_id) game->maps[i] = NULL;
+            }
+            map_catalog_evict((size_t) prev_cat_id);
+        }
     } else {
         map_reset(game->map);
     }

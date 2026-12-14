@@ -3,6 +3,7 @@
 #include <flavor.h> // map_list_with_custom: Krunker Strike rotates its own pool
 #include <prefabs.h>
 #include <terrain.h> // map_terrain_free (WP-B)
+#include <map_spatial.h>
 #include <cJSON.h>
 #include <math.h>
 #include <stdio.h>
@@ -1388,6 +1389,7 @@ void map_reset(Map *map) {
         if (object->mesh && !object->no_vis) ((Mesh *) object->mesh)->visible = object->active;
 #endif
     }
+    map_spatial_invalidate(map);
 }
 
 Object *map_object_from_json(const Map *map, const cJSON *raw_obj, const int build_meshes) {
@@ -1446,6 +1448,7 @@ void map_fini(Map *map) {
     map->object_count = 0;
     map->objects = NULL;
 
+    map_spatial_free(map);
     map_terrain_free(map); // WP-B: the cached map.terrain
     free(map->modes);
     free(map->tris);

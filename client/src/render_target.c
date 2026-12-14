@@ -198,16 +198,21 @@ static void post_timing_begin(void) {}
 // grade (LUT + vignette) uniforms of the final composite program. grade_uniforms returns 1 when the LUT is bound.
 static float bloom_strength_now(void) { return rt_cinematic() ? RT_CINE_BLOOM_STRENGTH : BLOOM_STRENGTH; }
 static int grade_uniforms(const unsigned int program, const int out_w, const int out_h) {
+    static GlUniform u_grade_on = GL_UNIFORM_INIT("grade_on");
+    static GlUniform u_grade_lut = GL_UNIFORM_INIT("grade_lut");
+    static GlUniform u_grade_lut_size = GL_UNIFORM_INIT("grade_lut_size");
+    static GlUniform u_grade_vignette = GL_UNIFORM_INIT("grade_vignette");
+    static GlUniform u_grade_aspect = GL_UNIFORM_INIT("grade_aspect");
     const int on = rt_grade_bind();
-    glUniform1i(glGetUniformLocation(program, "grade_on"), on);
+    gl_uniform_1i(&u_grade_on, program, on);
     // Always give the sampler3D its own unit, even with the grade off: left at its default (unit 0) it shares the
     // 2D `scene` sampler's unit, which ES 3.0 / WebGL / ANGLE reject as a draw error (two sampler types on one
     // unit), so the composite drew nothing there and the window showed only the clear colour.
-    glUniform1i(glGetUniformLocation(program, "grade_lut"), RT_GRADE_UNIT);
+    gl_uniform_1i(&u_grade_lut, program, RT_GRADE_UNIT);
     if (!on) return 0;
-    glUniform1f(glGetUniformLocation(program, "grade_lut_size"), (float) RT_GRADE_LUT_SIZE);
-    glUniform1f(glGetUniformLocation(program, "grade_vignette"), RT_GRADE_VIGNETTE);
-    glUniform1f(glGetUniformLocation(program, "grade_aspect"), out_h > 0 ? (float) out_w / (float) out_h : 1.0f);
+    gl_uniform_1f(&u_grade_lut_size, program, (float) RT_GRADE_LUT_SIZE);
+    gl_uniform_1f(&u_grade_vignette, program, RT_GRADE_VIGNETTE);
+    gl_uniform_1f(&u_grade_aspect, program, out_h > 0 ? (float) out_w / (float) out_h : 1.0f);
     return 1;
 }
 static void grade_unbind(const int on) {
@@ -553,7 +558,8 @@ static int bloom_run(const unsigned int scene) {
     glUniform1i(rt.bloom_loc_source, 0);
     const int cine = rt_cinematic();
     glUniform1f(rt.bloom_loc_radius, cine ? RT_CINE_BLOOM_RADIUS : BLOOM_RADIUS);
-    glUniform1f(glGetUniformLocation(rt.bloom_program, "knee"), cine ? RT_CINE_BLOOM_KNEE : 0.0f);
+    static GlUniform u_bloom_knee = GL_UNIFORM_INIT("knee");
+    gl_uniform_1f(&u_bloom_knee, rt.bloom_program, cine ? RT_CINE_BLOOM_KNEE : 0.0f);
     glBindVertexArray(rt.vao);
     bloom_draw(scene, rt.width, rt.height, 0, 0); // prefilter
     for (int i = 1; i < rt.bloom_levels; i++) bloom_draw(rt.bloom_tex[i - 1], rt.bloom_w[i - 1], rt.bloom_h[i - 1], i, 1);

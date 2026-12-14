@@ -625,11 +625,11 @@ static int net_game_alloc_uid(Game *game) {
 static int net_alloc_player_number() {
     const unsigned short limit = g_server->config.max_players ? g_server->config.max_players : 8;
 
-    for (int i = 1; i <= limit && i < 32; i++) {
-        const unsigned int bit = 1u << i;
-        if (g_server->used_player_numbers & bit) continue;
+    for (int i = 1; i <= limit && i < 128; i++) {
+        const uint64_t bit = 1ULL << (i & 63);
+        if (g_server->used_player_numbers[i >> 6] & bit) continue;
 
-        g_server->used_player_numbers |= bit;
+        g_server->used_player_numbers[i >> 6] |= bit;
         return i;
     }
 
@@ -637,9 +637,9 @@ static int net_alloc_player_number() {
 }
 
 static void net_release_player_number(ClientConnection *client) {
-    if (!client || client->player_number <= 0 || client->player_number >= 32) return;
+    if (!client || client->player_number <= 0 || client->player_number >= 128) return;
 
-    g_server->used_player_numbers &= ~(1u << client->player_number);
+    g_server->used_player_numbers[client->player_number >> 6] &= ~(1ULL << (client->player_number & 63));
     client->player_number = 0;
 }
 
@@ -2894,12 +2894,13 @@ static NetStateBaseline *net_find_or_alloc_baseline(ClientConnection *client, co
     return free_slot;
 }
 
-static void net_broadcast_states_delta(ClientConnection *client, const NetStatePacket *states,
+static void net_broadcast_states_delta(ClientConnection *client, NetSendBatch *batch, const NetStatePacket *states,
                                        const Player *const *state_players, const size_t state_count,
                                        const Player *viewer) {
     client->state_sync_tick++;
     for (int i = 0; i < NET_STATE_BASELINE_MAX; i++) client->state_baselines[i].seen = 0;
 
+    batch->length = 0;
     uint8_t pkt[NET_MAX_PAYLOAD];
     uint8_t flags = NET_SD_FRAME_START;
     uint8_t count = 0;
@@ -2916,7 +2917,10 @@ static void net_broadcast_states_delta(ClientConnection *client, const NetStateP
         if (len + elen > sizeof(pkt) || count == 255) {
             pkt[0] = flags;
             pkt[1] = count;
-            net_send_packet(client->fd, NET_PACKET_STATE_DELTA, pkt, (uint16_t) len);
+            if (!net_batch_append(batch, NET_PACKET_STATE_DELTA, pkt, (uint16_t) len)) {
+                net_batch_flush(client, batch);
+                net_batch_append(batch, NET_PACKET_STATE_DELTA, pkt, (uint16_t) len);
+            }
             flags = 0;
             count = 0;
             len = 2;
@@ -2930,8 +2934,12 @@ static void net_broadcast_states_delta(ClientConnection *client, const NetStateP
     if (count > 0 || (flags & NET_SD_FRAME_START)) {
         pkt[0] = flags;
         pkt[1] = count;
-        net_send_packet(client->fd, NET_PACKET_STATE_DELTA, pkt, (uint16_t) len);
+        if (!net_batch_append(batch, NET_PACKET_STATE_DELTA, pkt, (uint16_t) len)) {
+            net_batch_flush(client, batch);
+            net_batch_append(batch, NET_PACKET_STATE_DELTA, pkt, (uint16_t) len);
+        }
     }
+    net_batch_flush(client, batch);
 
     // Invalidate baselines for players no longer visible so re-entry or respawn sends a full snapshot.
     for (int i = 0; i < NET_STATE_BASELINE_MAX; i++) {
@@ -2947,12 +2955,16 @@ static void net_broadcast_states_tick(void) {
     net_broadcast_bot_paths(); // KrunkNative: the spectated bot's route (throttled per spectator)
     net_broadcast_inter_progress(); // the followed player's interact / charge bars (v10 "p" / "mp")
 
-    static double next_state_at; // gameserver.ts K_PACKET_INTERVAL_MS
     const double state_now = net_time();
-    if (state_now < next_state_at) return;
+    if (state_now < g_server->next_state_at) return;
     // WP-E: the round's networkData send rate (config.serverSendFrequency 10, mode.sendR)
     const NetNetworkDataPacket *rates = game_network_data(&g_server->game);
-    next_state_at = state_now + 1.0 / (rates->send_hz ? rates->send_hz : NET_STATE_SEND_HZ);
+    const double period = 1.0 / (double) (rates->send_hz ? rates->send_hz : NET_STATE_SEND_HZ);
+    if (g_server->next_state_at == 0.0 || state_now - g_server->next_state_at > period * 2.0) {
+        g_server->next_state_at = state_now + period;
+    } else {
+        g_server->next_state_at += period;
+    }
 
     NetStatePacket states[256];
     const Player *state_players[256];
@@ -2983,7 +2995,7 @@ static void net_broadcast_states_tick(void) {
         if (!net_client_in_live_world(client) || (!spectating && client->player->mode.locked)) continue;
         const Player *viewer = spectating ? NULL : client->player; // spectators see everyone
         if (net_peer_has_state_delta(client->peer_minor, client->peer_patch)) {
-            net_broadcast_states_delta(client, states, state_players, state_count, viewer);
+            net_broadcast_states_delta(client, &batch, states, state_players, state_count, viewer);
             continue;
         }
         // a peer before 1.4.5 checks the 57-byte STATE exactly: it gets V1 (no step / ground / grapple / ping)

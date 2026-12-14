@@ -119,13 +119,17 @@ static struct {
     float pmin[3], pmax[3]; // playerBounds
     MmBlip blips[MM_BLIPS_MAX];
     double last_ms;
-    HtmlElem dirs;         // #knMiniMapDirs: the four letters
-    char dirs_key[64];
+    HtmlElem dirs;         // #knMiniMapDirs: rotated container for the four letters
+    HtmlElem dir_labels[4]; // #knMiniMapDir0..3: N/E/S/W label elements
+    int dirs_shown;        // -1 unknown, 0 hidden, 1 shown
+    float dirs_radius;     // last applied label radius, < 0 unset
+    float dirs_yaw;        // last applied yaw (rad)
+    int dirs_yaw_set;      // 1 once dirs_yaw has been applied
     // updateImage: the map's "mmId" image
     int image_asset;       // the asset the image was loaded for, 0 none
     unsigned char *image;  // straight RGBA8, NULL until loaded / failed
     int image_w, image_h;
-} g_mm = {.enabled = -1, .applied = -1, .type = -1, .custom_override = -1, .last_ms = -1.0};
+} g_mm = {.enabled = -1, .applied = -1, .type = -1, .custom_override = -1, .last_ms = -1.0, .dirs_shown = -1, .dirs_radius = -1.0f};
 
 void hud_minimap_set_custom_override(const int custom) { g_mm.custom_override = custom < 0 ? -1 : !!custom; }
 void hud_minimap_spectator_toggle(void) { g_mm.spec_hidden = !g_mm.spec_hidden; }
@@ -353,41 +357,61 @@ static void mm_apply_scale(const float scale) {
     snprintf(px, sizeof(px), "%g", scale);
     html_dom_set_style(html_dom_root(), "--mm-scale", px);
     cc_resize(&g_mm.cv, g_mm.width, g_mm.width);
-    g_mm.dirs_key[0] = 0;
+    g_mm.dirs_radius = -1.0f;
 }
 
 // drawCardinalDirections' letters: 8px GameFont, centred W / 2 - 10 * scale from the centre at
 // yaw + k * 90 degrees, turned with it (the ring is drawn on the canvas).
+// Create the 4 fixed-offset children once and rotate the container via CSS transform on yaw changes
+// so turning the camera never triggers html_dom_set_html / a full LayoutTree rebuild.
 static void mm_directions(const int shown, const float yaw) {
     if (!g_mm.dirs && shown) {
         const HtmlElem holder = html_dom_by_id("miniMapOverlay");
         if (!holder) return;
         html_dom_insert_html(holder, HTML_INSERT_BEFORE_END,
-            "<div id='knMiniMapDirs' style='position:absolute;left:50%;top:50%;width:0;height:0;pointer-events:none'></div>");
+            "<div id='knMiniMapDirs' style='position:absolute;left:50%;top:50%;width:0;height:0;pointer-events:none'>"
+            "<div style='position:absolute;left:0;top:0;width:0;height:0;transform:rotate(0deg)'>"
+            "<div id='knMiniMapDir0' style='position:absolute;left:-10px;width:20px;top:0px;height:10px;line-height:10px;text-align:center;font-family:gamefont;font-size:8px;color:#fff'>N</div></div>"
+            "<div style='position:absolute;left:0;top:0;width:0;height:0;transform:rotate(90deg)'>"
+            "<div id='knMiniMapDir1' style='position:absolute;left:-10px;width:20px;top:0px;height:10px;line-height:10px;text-align:center;font-family:gamefont;font-size:8px;color:#fff'>E</div></div>"
+            "<div style='position:absolute;left:0;top:0;width:0;height:0;transform:rotate(180deg)'>"
+            "<div id='knMiniMapDir2' style='position:absolute;left:-10px;width:20px;top:0px;height:10px;line-height:10px;text-align:center;font-family:gamefont;font-size:8px;color:#fff'>S</div></div>"
+            "<div style='position:absolute;left:0;top:0;width:0;height:0;transform:rotate(270deg)'>"
+            "<div id='knMiniMapDir3' style='position:absolute;left:-10px;width:20px;top:0px;height:10px;line-height:10px;text-align:center;font-family:gamefont;font-size:8px;color:#fff'>W</div></div>"
+            "</div>");
         g_mm.dirs = html_dom_by_id("knMiniMapDirs");
-        g_mm.dirs_key[0] = 0;
+        for (int k = 0; k < 4; k++) {
+            char id[20];
+            snprintf(id, sizeof(id), "knMiniMapDir%d", k);
+            g_mm.dir_labels[k] = html_dom_by_id(id);
+        }
+        g_mm.dirs_shown = -1;
+        g_mm.dirs_radius = -1.0f;
+        g_mm.dirs_yaw_set = 0;
     }
     if (!g_mm.dirs) return;
-    char key[64];
-    snprintf(key, sizeof(key), "%d|%.4f|%d", shown, shown ? yaw : 0.0f, g_mm.width);
-    if (!strcmp(key, g_mm.dirs_key)) return;
-    snprintf(g_mm.dirs_key, sizeof(g_mm.dirs_key), "%s", key);
-    html_dom_set_display(g_mm.dirs, shown ? "block" : "none");
-    if (!shown) return;
-    static const char *const letters[4] = {"N", "E", "S", "W"};
-    char html[2048];
-    size_t len = 0;
-    html[0] = 0;
-    const float radius = (float) g_mm.width / 2.0f - g_mm.scale * 10.0f;
-    for (int k = 0; k < 4; k++) {
-        const float deg = (yaw * 180.0f / (float) M_PI) + (float) k * 90.0f;
-        len += (size_t) snprintf(html + len, sizeof(html) - len,
-            "<div style='position:absolute;left:0;top:0;width:0;height:0;transform:rotate(%.3fdeg)'>"
-            "<div style='position:absolute;left:-10px;width:20px;top:%.2fpx;height:10px;line-height:10px;text-align:center;"
-            "font-family:gamefont;font-size:8px;color:#fff'>%s</div></div>", deg, -radius - 5.0f, letters[k]);
-        if (len >= sizeof(html)) break;
+    const int vis = shown ? 1 : 0;
+    if (g_mm.dirs_shown != vis) {
+        g_mm.dirs_shown = vis;
+        html_dom_set_display(g_mm.dirs, vis ? "block" : "none");
     }
-    html_dom_set_html(g_mm.dirs, html);
+    if (!vis) return;
+    const float radius = (float) g_mm.width / 2.0f - g_mm.scale * 10.0f;
+    if (radius != g_mm.dirs_radius) {
+        g_mm.dirs_radius = radius;
+        char top[32];
+        snprintf(top, sizeof(top), "%.2fpx", -radius - 5.0f);
+        for (int k = 0; k < 4; k++) {
+            if (g_mm.dir_labels[k]) html_dom_set_style(g_mm.dir_labels[k], "top", top);
+        }
+    }
+    if (!g_mm.dirs_yaw_set || fabsf(yaw - g_mm.dirs_yaw) >= 0.0001f) {
+        g_mm.dirs_yaw = yaw;
+        g_mm.dirs_yaw_set = 1;
+        char tf[48];
+        snprintf(tf, sizeof(tf), "rotate(%.3fdeg)", yaw * 180.0f / (float) M_PI);
+        html_dom_set_style(g_mm.dirs, "transform", tf);
+    }
 }
 
 /* ------------------------------------------------------------ minimap update */

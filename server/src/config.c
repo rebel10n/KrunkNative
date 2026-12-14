@@ -306,7 +306,7 @@ static void gs_load_billboards_file(GsConfig *cfg, const char *path) {
 // shared/src/game_config.c), only the ones present, clamped like a dedicated server's
 // applyConfig (maxD). server.cfg values arrive as text ("game.canSlide 0"): each is typed by its
 // option first, with this file's number / bool spellings.
-#define GS_GAME_MAX_PLAYERS 31 // the lobby cap (gameserver.max_players), below v7's maxD 50
+#define GS_GAME_MAX_PLAYERS 64 // lobby cap (gameserver.max_players)
 
 // The serverConfig option of a key in any case: server.cfg lowercases its keys (game.gametime).
 static const GameConfigOption *gs_game_option(const char *key) {
@@ -410,10 +410,10 @@ int gs_config_from_json(GsConfig *cfg, const cJSON *s, char *err, const size_t e
     }
 
     // lobby
-    gs_read_int(s, "max_players", &cfg->max_players, 1, 31);
-    gs_read_mode_table_int(s, "mode_max_players", cfg->mode_max_players, 31);
-    gs_read_int(s, "team_size", &cfg->team_size, 0, 15);
-    gs_read_mode_table_int(s, "mode_team_size", cfg->mode_team_size, 15);
+    gs_read_int(s, "max_players", &cfg->max_players, 1, GS_GAME_MAX_PLAYERS);
+    gs_read_mode_table_int(s, "mode_max_players", cfg->mode_max_players, GS_GAME_MAX_PLAYERS);
+    gs_read_int(s, "team_size", &cfg->team_size, 0, GS_GAME_MAX_PLAYERS / 2);
+    gs_read_mode_table_int(s, "mode_team_size", cfg->mode_team_size, GS_GAME_MAX_PLAYERS / 2);
 
     const int maps = gs_read_lines(s, "maps", &cfg->maps[0][0], sizeof(cfg->maps[0]), GS_MAX_LIST);
     if (maps >= 0) cfg->map_count = maps;
@@ -1021,7 +1021,7 @@ int gs_lobby_size(const GsConfig *cfg, const int mode_id) {
         if (team > 0) size = team * 2;
     }
     if (mode_id >= 0 && mode_id < MODE_COUNT && cfg->mode_max_players[mode_id] > 0) size = cfg->mode_max_players[mode_id];
-    return size < 1 ? 1 : size > 31 ? 31 : size; // player numbers are bits of a uint32
+    return size < 1 ? 1 : size > GS_GAME_MAX_PLAYERS ? GS_GAME_MAX_PLAYERS : size;
 }
 
 float gs_round_seconds(const GsConfig *cfg, const int mode_id) {

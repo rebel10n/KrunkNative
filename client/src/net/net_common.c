@@ -691,12 +691,17 @@ void client_net_queue_packet(Client *client, const NetPacket *packet) {
         snprintf(client->net_disconnect_code, sizeof(client->net_disconnect_code), "%s", error.code[0] ? error.code : "000000");
     }
 
-    NetPacket *new_packets = realloc(client->net_packets, (client->net_packet_count + 1) * sizeof(NetPacket));
-
-    if (new_packets) {
+    if (client->net_packet_count >= client->net_packets_cap) {
+        const size_t new_cap = client->net_packets_cap ? client->net_packets_cap * 2 : 32;
+        NetPacket *new_packets = realloc(client->net_packets, new_cap * sizeof(NetPacket));
+        if (!new_packets) {
+            pthread_mutex_unlock(&client->net_lock);
+            return;
+        }
         client->net_packets = new_packets;
-        client->net_packets[client->net_packet_count++] = *packet;
+        client->net_packets_cap = new_cap;
     }
+    client->net_packets[client->net_packet_count++] = *packet;
 
     pthread_mutex_unlock(&client->net_lock);
 }

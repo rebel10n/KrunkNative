@@ -32,5 +32,6 @@ void hud_v10_end_signup(int show);
 // Places the banner under the Double XP button (or at v10's place when the stats block leaves room): the
 // end card's rects after a layout. Called when the card renders and when the banner shows.
 void hud_v10_end_signup_place(void);
+void hud_v10_end_signup_tick(void);
 
 #endif

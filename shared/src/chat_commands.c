@@ -527,9 +527,14 @@ static void run_toggle(ChatCtx *c, const char *label, const ToggleGet get, const
 }
 
 static const char *map_name(const Game *game, const int index) {
-    if (index < 0 || (size_t) index >= game->map_count || !game->maps[index]) return NULL;
-    const cJSON *name = cJSON_GetObjectItem(game->maps[index], "name");
-    return cJSON_IsString(name) ? name->valuestring : NULL;
+    if (index < 0 || (size_t) index >= game->map_count) return NULL;
+    if (game->maps && game->maps[index]) {
+        const cJSON *name = cJSON_GetObjectItem(game->maps[index], "name");
+        return cJSON_IsString(name) ? name->valuestring : NULL;
+    }
+    const int cat_id = game_map_catalog_id(game, (size_t) index);
+    const MapCatalogEntry *entry = cat_id >= 0 ? map_catalog_at((size_t) cat_id) : NULL;
+    return entry ? entry->name : NULL;
 }
 
 static const char *mode_alias(const int id) {
@@ -1296,7 +1301,14 @@ static void cmd_map(ChatCtx *c) {
     // MAPS (first word / prefix), then custom_maps by name: the catalogue (map_catalog.c)
     const int entry = map_catalog_find(arg);
     if (entry >= 0) {
-        const int slot = map_catalog_slot(&game->maps, &game->map_count, (size_t) entry);
+        int slot = -1;
+        for (size_t i = 0; i < game->map_count; i++) {
+            if (game_map_catalog_id(game, i) == entry) {
+                slot = (int) i;
+                break;
+            }
+        }
+        if (slot < 0) slot = map_catalog_slot(&game->maps, &game->map_count, (size_t) entry);
         if (slot >= 0 && c->host->change_map) c->host->change_map(c->host->user, slot, game->current_mode_index);
         return; // cycleToMap / loadCustomMapByName: silent
     }

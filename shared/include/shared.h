@@ -560,6 +560,7 @@ typedef struct {
 
     size_t object_count;
     Object **objects;
+    struct MapSpatial_t *spatial; // 3D spatial grid + shootable AABB cache (map_spatial.h)
 
     struct {
         vec3 min;
@@ -2307,6 +2308,7 @@ typedef struct Game_t {
     Weapon **weapons;
     ClassConfig *classes;
     const cJSON **maps;
+    int *map_catalog_ids; // parallel to maps[]: >= 0 = map_catalog index (loaded on demand), -1 = custom JSON
     int *modes;
 
     size_t map_count;

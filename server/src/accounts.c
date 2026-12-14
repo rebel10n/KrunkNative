@@ -363,8 +363,14 @@ static cJSON *acc_hello(void) {
     for (size_t i = 0; i < g_server->game.mode_count; i++) cJSON_AddItemToArray(modes, cJSON_CreateNumber(g_server->game.modes[i]));
     cJSON *maps = cJSON_AddArrayToObject(hello, "maps");
     for (size_t i = 0; i < g_server->game.map_count; i++) {
-        const cJSON *name = cJSON_GetObjectItem(g_server->game.maps[i], "name");
-        if (cJSON_IsString(name)) cJSON_AddItemToArray(maps, cJSON_CreateString(name->valuestring));
+        const cJSON *name = g_server->game.maps ? cJSON_GetObjectItem(g_server->game.maps[i], "name") : NULL;
+        if (cJSON_IsString(name)) {
+            cJSON_AddItemToArray(maps, cJSON_CreateString(name->valuestring));
+        } else {
+            const int cat_id = game_map_catalog_id(&g_server->game, i);
+            const MapCatalogEntry *entry = cat_id >= 0 ? map_catalog_at((size_t) cat_id) : NULL;
+            if (entry && entry->name) cJSON_AddItemToArray(maps, cJSON_CreateString(entry->name));
+        }
     }
     return hello;
 }
@@ -4341,12 +4347,32 @@ static void acc_host_apply(const cJSON *frame, const cJSON *custom_map) {
         chosen[0] = custom_map;
         map_count = 1;
     }
-    if (!map_count) {
-        for (size_t i = 0; i < g_server->game.map_count && map_count < GS_MAX_LIST; i++) chosen[map_count++] = g_server->game.maps[i];
+    const cJSON **maps = NULL;
+    if (map_count) {
+        maps = calloc(map_count, sizeof(cJSON *));
+        if (maps) memcpy(maps, chosen, map_count * sizeof(cJSON *));
+        else map_count = 0;
+    } else if (g_server->game.map_count) {
+        // Keep custom maps if any; if all slots are catalogue maps, pass NULL/0 so game_configure()
+        // preserves lazy on-demand loading without materializing the full rotation.
+        int has_custom = 0;
+        for (size_t i = 0; i < g_server->game.map_count; i++) {
+            if (game_map_catalog_id(&g_server->game, i) < 0) has_custom = 1;
+        }
+        if (has_custom) {
+            for (size_t i = 0; i < g_server->game.map_count && map_count < GS_MAX_LIST; i++) {
+                const cJSON *m = g_server->game.maps ? g_server->game.maps[i] : NULL;
+                if (!m) {
+                    const int cat_id = game_map_catalog_id(&g_server->game, i);
+                    if (cat_id >= 0) m = map_catalog_json((size_t) cat_id);
+                }
+                if (m) chosen[map_count++] = m;
+            }
+            maps = map_count ? calloc(map_count, sizeof(cJSON *)) : NULL;
+            if (maps) memcpy(maps, chosen, map_count * sizeof(cJSON *));
+            else map_count = 0;
+        }
     }
-    const cJSON **maps = map_count ? calloc(map_count, sizeof(cJSON *)) : NULL;
-    if (maps) memcpy(maps, chosen, map_count * sizeof(cJSON *));
-    else map_count = 0;
 
     int *modes = NULL;
     size_t mode_count = 0;

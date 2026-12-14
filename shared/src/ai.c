@@ -15,6 +15,7 @@
 // - The built-in kinds' own trigger actions (Jack O' Lantern 62, Mirror Image 65) are backend KR
 //   actions, no-ops without kn_brain (Decision 4): the kinds carry no trigger.
 #include <ai.h>
+#include <map_spatial.h>
 #include <ai_parts.h> // v10.0.3 AI parts: preciseHits, ai.solid, the playAnim hold
 #include <ks_game.h> // v10.0.3 onAIDamage / onAIPartDamage / onAIDeath
 #include <net_ext.h>
@@ -860,20 +861,55 @@ static int ai_can_see_from_pad(const Game *game, const vec3 feet, const float he
     if (!game->map) return 1;
     const double ox = feet.x, oz = feet.z;
     const double oy = feet.y + height - game_constants.camera_height;
-    const double ix = 1.0 / (target.x - feet.x), iy = 1.0 / (target.y - feet.y), iz = 1.0 / (target.z - feet.z);
+    const double dx = (double) target.x - feet.x, dy = (double) target.y - feet.y, dz = (double) target.z - feet.z;
+    const double ix = 1.0 / dx, iy = 1.0 / dy, iz = 1.0 / dz;
 
-    for (size_t i = 0; i < game->map->object_count; i++) {
-        const Object *object = game->map->objects[i];
-        if (!ai_object_blocks(object) || object->complex_coll) continue;
-        const vec3 size = object_box_size(object);
-        const double hx = fmax(0.0, size.x * 0.5 - pad), hz = fmax(0.0, size.z * 0.5 - pad);
-        const double cy = object->position.y + size.y * 0.5, hy = fmax(0.0, size.y * 0.5 - pad);
-        const double a = (object->position.x - hx - ox) * ix, b = (object->position.x + hx - ox) * ix;
-        const double c = (cy - hy - oy) * iy, d = (cy + hy - oy) * iy;
-        const double e = (object->position.z - hz - oz) * iz, f = (object->position.z + hz - oz) * iz;
-        const double near = js_max(js_max(js_min(a, b), js_min(c, d)), js_min(e, f));
-        const double far = js_min(js_min(js_max(a, b), js_max(c, d)), js_max(e, f));
-        if (!(far < 0.0) && !(near > far) && near == near && near != 0.0 && near < 1.0) return 0;
+    const MapSpatial *spatial = map_spatial_get(game->map);
+    if (spatial) {
+        const double neg_pad = pad < 0.0 ? -pad : 0.0;
+        const float eps_x = (float) (fmax(1e-3, fabs(dx) * 1e-5) + neg_pad);
+        const float eps_y = (float) (fmax(1e-3, fabs(dy) * 1e-5) + neg_pad);
+        const float eps_z = (float) (fmax(1e-3, fabs(dz) * 1e-5) + neg_pad);
+        const float rmin_x = (float) fmin(ox, ox + dx) - eps_x;
+        const float rmax_x = (float) fmax(ox, ox + dx) + eps_x;
+        const float rmin_y = (float) fmin(oy, oy + dy) - eps_y;
+        const float rmax_y = (float) fmax(oy, oy + dy) + eps_y;
+        const float rmin_z = (float) fmin(oz, oz + dz) - eps_z;
+        const float rmax_z = (float) fmax(oz, oz + dz) + eps_z;
+        const MapShootableBox *boxes = spatial->shootables;
+        const size_t box_count = spatial->shootable_count;
+        for (size_t i = 0; i < box_count; i++) {
+            const MapShootableBox *sb = &boxes[i];
+            if (!(sb->flags & MAP_SHOOT_AI_LOS)) continue;
+            if (sb->max_x < rmin_x || sb->min_x > rmax_x ||
+                sb->max_y < rmin_y || sb->min_y > rmax_y ||
+                sb->max_z < rmin_z || sb->min_z > rmax_z) continue;
+            const Object *object = game->map->objects[sb->object_index];
+            if (!object->active) continue;
+            const vec3 size = object_box_size(object);
+            const double hx = fmax(0.0, size.x * 0.5 - pad), hz = fmax(0.0, size.z * 0.5 - pad);
+            const double cy = object->position.y + size.y * 0.5, hy = fmax(0.0, size.y * 0.5 - pad);
+            const double a = (object->position.x - hx - ox) * ix, b = (object->position.x + hx - ox) * ix;
+            const double c = (cy - hy - oy) * iy, d = (cy + hy - oy) * iy;
+            const double e = (object->position.z - hz - oz) * iz, f = (object->position.z + hz - oz) * iz;
+            const double near = js_max(js_max(js_min(a, b), js_min(c, d)), js_min(e, f));
+            const double far = js_min(js_min(js_max(a, b), js_max(c, d)), js_max(e, f));
+            if (!(far < 0.0) && !(near > far) && near == near && near != 0.0 && near < 1.0) return 0;
+        }
+    } else {
+        for (size_t i = 0; i < game->map->object_count; i++) {
+            const Object *object = game->map->objects[i];
+            if (!ai_object_blocks(object) || object->complex_coll) continue;
+            const vec3 size = object_box_size(object);
+            const double hx = fmax(0.0, size.x * 0.5 - pad), hz = fmax(0.0, size.z * 0.5 - pad);
+            const double cy = object->position.y + size.y * 0.5, hy = fmax(0.0, size.y * 0.5 - pad);
+            const double a = (object->position.x - hx - ox) * ix, b = (object->position.x + hx - ox) * ix;
+            const double c = (cy - hy - oy) * iy, d = (cy + hy - oy) * iy;
+            const double e = (object->position.z - hz - oz) * iz, f = (object->position.z + hz - oz) * iz;
+            const double near = js_max(js_max(js_min(a, b), js_min(c, d)), js_min(e, f));
+            const double far = js_min(js_min(js_max(a, b), js_max(c, d)), js_max(e, f));
+            if (!(far < 0.0) && !(near > far) && near == near && near != 0.0 && near < 1.0) return 0;
+        }
     }
 #ifdef WORLD_HAVE_TERRAIN_FRACTION // canSee's terrain.raycast (WP-B, shared/include/world.h)
     const vec3 eye = {feet.x, (float) oy, feet.z};

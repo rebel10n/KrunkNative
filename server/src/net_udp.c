@@ -26,7 +26,8 @@ typedef int socklen_t;
 #define NET_UDP_FLUSH_INTERVAL 0.002  // net thread flush cadence (acks, resends, keepalives)
 
 typedef struct {
-    int used;
+    int slot;                     // index in g_udp.peers[]
+    int active_pos;               // index in g_udp.active_slots[]
     int added;                    // handed to net_add_client()
     int fd;                       // virtual descriptor (NET_VIRTUAL_FD_BASE + slot, generation in the high bits)
     int state;                    // PEER_*
@@ -45,13 +46,15 @@ enum { PEER_PENDING_ADD = 1, PEER_ACTIVE, PEER_DEAD, PEER_LINGER };
 
 static struct {
     pthread_mutex_t lock;
-    int fd;
+    int fd_plus_1;                // 0 = closed, otherwise fd + 1 (keeps g_udp in .bss, not .data)
     KnetCookieKey key;
-    UdpPeer peers[NET_UDP_MAX_PEERS];
+    UdpPeer *peers[NET_UDP_MAX_PEERS];
+    int active_slots[NET_UDP_MAX_PEERS];
+    int active_count;
     unsigned int generation;
     KnetSim sim;
     double last_flush;
-} g_udp = {.lock = PTHREAD_MUTEX_INITIALIZER, .fd = -1};
+} g_udp = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 static double udp_now(void) {
     struct timespec ts;
@@ -64,7 +67,7 @@ int net_udp_enabled(void) {
     return !value || strcmp(value, "0") != 0;
 }
 
-int net_udp_fd(void) { return g_udp.fd; }
+int net_udp_fd(void) { return g_udp.fd_plus_1 - 1; }
 
 static const ServerTransport g_udp_transport;
 
@@ -72,23 +75,25 @@ static UdpPeer *udp_peer_by_fd(const int fd) {
     if (fd < NET_VIRTUAL_FD_BASE) return NULL;
     const int slot = (fd - NET_VIRTUAL_FD_BASE) & 0xffff;
     if (slot >= NET_UDP_MAX_PEERS) return NULL;
-    UdpPeer *peer = &g_udp.peers[slot];
-    return peer->used && peer->fd == fd ? peer : NULL;
+    UdpPeer *peer = g_udp.peers[slot];
+    return peer && peer->fd == fd ? peer : NULL;
 }
 
 static UdpPeer *udp_peer_by_addr(const struct sockaddr_in *addr) {
-    for (int i = 0; i < NET_UDP_MAX_PEERS; i++) {
-        UdpPeer *peer = &g_udp.peers[i];
-        if (peer->used && peer->addr.sin_addr.s_addr == addr->sin_addr.s_addr && peer->addr.sin_port == addr->sin_port) return peer;
+    for (int i = 0; i < g_udp.active_count; i++) {
+        UdpPeer *peer = g_udp.peers[g_udp.active_slots[i]];
+        if (peer && peer->addr.sin_addr.s_addr == addr->sin_addr.s_addr && peer->addr.sin_port == addr->sin_port) return peer;
     }
     return NULL;
 }
 
 static void udp_sendto(const struct sockaddr_in *addr, const uint8_t *data, const size_t length) {
+    const int fd = g_udp.fd_plus_1 - 1;
+    if (fd < 0) return;
 #ifdef WIN32
-    sendto(g_udp.fd, (const char *) data, (int) length, 0, (const struct sockaddr *) addr, sizeof(*addr));
+    sendto(fd, (const char *) data, (int) length, 0, (const struct sockaddr *) addr, sizeof(*addr));
 #else
-    sendto(g_udp.fd, data, length, 0, (const struct sockaddr *) addr, sizeof(*addr));
+    sendto(fd, data, length, 0, (const struct sockaddr *) addr, sizeof(*addr));
 #endif
 }
 
@@ -98,9 +103,20 @@ static void udp_emit(void *user, const uint8_t *data, const size_t length) {
 }
 
 static void udp_peer_free(UdpPeer *peer) {
+    if (!peer) return;
+    const int slot = peer->slot;
+    const int pos = peer->active_pos;
+    if (pos >= 0 && pos < g_udp.active_count && g_udp.active_slots[pos] == slot) {
+        const int last_slot = g_udp.active_slots[--g_udp.active_count];
+        if (pos < g_udp.active_count) {
+            g_udp.active_slots[pos] = last_slot;
+            if (g_udp.peers[last_slot]) g_udp.peers[last_slot]->active_pos = pos;
+        }
+    }
+    g_udp.peers[slot] = NULL;
     knet_conn_free(&peer->conn);
     free(peer->inbox);
-    memset(peer, 0, sizeof(*peer));
+    free(peer);
 }
 
 // Called with g_udp.lock held (transport -> game packets).
@@ -207,7 +223,7 @@ int net_udp_open(const char *host, const unsigned short port) {
     if (knet_sim_active(&g_udp.sim)) {
         server_log("[udp] loss simulation: drop %d%% dup %d%% reorder %d%% (inbound)", g_udp.sim.drop, g_udp.sim.dup, g_udp.sim.reorder);
     }
-    g_udp.fd = fd;
+    g_udp.fd_plus_1 = fd + 1;
     net_set_virtual_send(udp_send);
     server_transport_register(&g_udp_transport); // net_broadcast_states flushes it every tick
     server_log("Listening on UDP port %u (game + server-info query)", (unsigned int) port);
@@ -216,10 +232,13 @@ int net_udp_open(const char *host, const unsigned short port) {
 
 static UdpPeer *udp_peer_alloc(void) {
     for (int i = 0; i < NET_UDP_MAX_PEERS; i++) {
-        UdpPeer *peer = &g_udp.peers[i];
-        if (peer->used) continue;
-        memset(peer, 0, sizeof(*peer));
-        peer->used = 1;
+        if (g_udp.peers[i]) continue;
+        UdpPeer *peer = calloc(1, sizeof(UdpPeer));
+        if (!peer) return NULL;
+        peer->slot = i;
+        peer->active_pos = g_udp.active_count;
+        g_udp.active_slots[g_udp.active_count++] = i;
+        g_udp.peers[i] = peer;
         g_udp.generation = (g_udp.generation + 1) & 0xfff;
         peer->fd = NET_VIRTUAL_FD_BASE + i + (int) (g_udp.generation << 16);
         return peer;
@@ -227,10 +246,11 @@ static UdpPeer *udp_peer_alloc(void) {
     return NULL;
 }
 
-static uint32_t udp_token(void) {
+// Low 8 bits carry the peer slot index for O(1) lookup on KNET_DATA/KNET_DISCONNECT.
+static uint32_t udp_token(const int slot) {
     uint32_t token = 0;
-    while (!token) udp_random_bytes((uint8_t *) &token, sizeof(token));
-    return token;
+    while (!(token >> 8)) udp_random_bytes((uint8_t *) &token, sizeof(token));
+    return (token & ~0xffu) | (uint32_t) (slot & 0xff);
 }
 
 // The forwarded address of a net-bridge/wt relay is trusted from this machine only, the
@@ -265,7 +285,7 @@ static void udp_handshake(const struct sockaddr_in *from, const uint8_t *in, con
     peer->state = PEER_PENDING_ADD;
     peer->addr = *from;
     peer->salt = info.salt;
-    knet_conn_init(&peer->conn, udp_token(), now);
+    knet_conn_init(&peer->conn, udp_token(peer->slot), now);
     const int loopback = (ntohl(from->sin_addr.s_addr) >> 24) == 127;
     if (info.forwarded[0] && loopback) snprintf(peer->forwarded, sizeof(peer->forwarded), "%s", info.forwarded);
     if (peer->forwarded[0]) udp_deliver(peer, NET_PACKET_FORWARDED, (const uint8_t *) peer->forwarded, (uint16_t) strlen(peer->forwarded));
@@ -295,8 +315,11 @@ static void udp_handle_datagram(void *user, const uint8_t *in, const size_t leng
             return;
         case KNET_DATA:
         case KNET_DISCONNECT: {
-            UdpPeer *peer = udp_peer_by_addr(&ctx->from);
-            if (!peer || knet_datagram_token(in, length) != peer->conn.token) return;
+            const uint32_t token = knet_datagram_token(in, length);
+            UdpPeer *peer = g_udp.peers[token & 0xff];
+            if (!peer || peer->conn.token != token ||
+                peer->addr.sin_addr.s_addr != ctx->from.sin_addr.s_addr ||
+                peer->addr.sin_port != ctx->from.sin_port) return;
             int closed = 0;
             knet_conn_receive(&peer->conn, in, length, ctx->now, udp_deliver, peer, &closed);
             if (closed) {
@@ -311,9 +334,9 @@ static void udp_handle_datagram(void *user, const uint8_t *in, const size_t leng
 }
 
 static void udp_flush_locked(const double now) {
-    for (int i = 0; i < NET_UDP_MAX_PEERS; i++) {
-        UdpPeer *peer = &g_udp.peers[i];
-        if (!peer->used || peer->state == PEER_DEAD) continue;
+    for (int i = g_udp.active_count - 1; i >= 0; i--) {
+        UdpPeer *peer = g_udp.peers[g_udp.active_slots[i]];
+        if (!peer || peer->state == PEER_DEAD) continue;
         if (knet_conn_timed_out(&peer->conn, now) || peer->conn.failed || peer->overflow) {
             if (peer->state == PEER_LINGER) {
                 udp_peer_free(peer);
@@ -335,16 +358,17 @@ static void udp_flush_locked(const double now) {
 }
 
 void net_udp_receive(void) {
-    if (g_udp.fd < 0) return;
+    const int fd = g_udp.fd_plus_1 - 1;
+    if (fd < 0) return;
     uint8_t in[2048];
     UdpDatagramContext ctx;
     pthread_mutex_lock(&g_udp.lock);
     for (int budget = 0; budget < 4096; budget++) {
         socklen_t from_length = sizeof(ctx.from);
 #ifdef WIN32
-        const int got = recvfrom(g_udp.fd, (char *) in, (int) sizeof(in), 0, (struct sockaddr *) &ctx.from, &from_length);
+        const int got = recvfrom(fd, (char *) in, (int) sizeof(in), 0, (struct sockaddr *) &ctx.from, &from_length);
 #else
-        const ssize_t got = recvfrom(g_udp.fd, in, sizeof(in), 0, (struct sockaddr *) &ctx.from, &from_length);
+        const ssize_t got = recvfrom(fd, in, sizeof(in), 0, (struct sockaddr *) &ctx.from, &from_length);
 #endif
         if (got <= 0) break; // EAGAIN (or ICMP errors on Windows): nothing more now
         ctx.now = udp_now();
@@ -356,21 +380,21 @@ void net_udp_receive(void) {
 }
 
 void net_udp_flush_all(void) {
-    if (g_udp.fd < 0) return;
+    if (g_udp.fd_plus_1 <= 0) return;
     pthread_mutex_lock(&g_udp.lock);
     udp_flush_locked(udp_now());
     pthread_mutex_unlock(&g_udp.lock);
 }
 
 void net_udp_service(void) {
-    if (g_udp.fd < 0) return;
+    if (g_udp.fd_plus_1 <= 0) return;
     // net_add_client() sends (INIT, ...) through udp_send, which takes g_udp.lock: collect first.
     ClientConnection joiners[16];
     int joiner_count = 0;
     pthread_mutex_lock(&g_udp.lock);
-    for (int i = 0; i < NET_UDP_MAX_PEERS && joiner_count < 16; i++) {
-        UdpPeer *peer = &g_udp.peers[i];
-        if (!peer->used) continue;
+    for (int i = g_udp.active_count - 1; i >= 0 && joiner_count < 16; i--) {
+        UdpPeer *peer = g_udp.peers[g_udp.active_slots[i]];
+        if (!peer) continue;
         if (peer->state == PEER_DEAD && !peer->added) {
             udp_peer_free(peer); // died before net_add_client took it
             continue;
@@ -415,7 +439,7 @@ void net_udp_close(const int fd) {
     pthread_mutex_lock(&g_udp.lock);
     UdpPeer *peer = udp_peer_by_fd(fd);
     if (peer) {
-        if (peer->state == PEER_DEAD || g_udp.fd < 0) {
+        if (peer->state == PEER_DEAD || g_udp.fd_plus_1 <= 0) {
             udp_peer_free(peer);
         } else {
             peer->state = PEER_LINGER; // the ERROR / LEAVE just queued still reaches it
@@ -428,14 +452,17 @@ void net_udp_close(const int fd) {
 }
 
 void net_udp_shutdown(void) {
-    if (g_udp.fd < 0) return;
+    if (g_udp.fd_plus_1 <= 0) return;
     // Up to 300 ms for the lingering peers' last reliable bytes (kick reasons, "server stopping").
     for (int i = 0; i < 60; i++) {
         net_udp_receive();
         net_udp_flush_all();
         int lingering = 0;
         pthread_mutex_lock(&g_udp.lock);
-        for (int p = 0; p < NET_UDP_MAX_PEERS; p++) lingering += g_udp.peers[p].used && g_udp.peers[p].state == PEER_LINGER;
+        for (int p = 0; p < g_udp.active_count; p++) {
+            const UdpPeer *peer = g_udp.peers[g_udp.active_slots[p]];
+            lingering += peer && peer->state == PEER_LINGER;
+        }
         pthread_mutex_unlock(&g_udp.lock);
         if (!lingering) break;
 #ifdef WIN32
@@ -446,17 +473,20 @@ void net_udp_shutdown(void) {
 #endif
     }
     pthread_mutex_lock(&g_udp.lock);
-    for (int p = 0; p < NET_UDP_MAX_PEERS; p++) {
-        UdpPeer *peer = &g_udp.peers[p];
-        if (!peer->used) continue;
+    while (g_udp.active_count > 0) {
+        UdpPeer *peer = g_udp.peers[g_udp.active_slots[g_udp.active_count - 1]];
+        if (!peer) {
+            g_udp.active_count--;
+            continue;
+        }
         uint8_t out[8];
         udp_emit(peer, out, knet_build_disconnect(out, peer->conn.token));
         udp_peer_free(peer);
     }
     net_set_virtual_send(NULL);
     server_transport_unregister(&g_udp_transport);
-    NET_UDP_CLOSE(g_udp.fd);
-    g_udp.fd = -1;
+    NET_UDP_CLOSE(g_udp.fd_plus_1 - 1);
+    g_udp.fd_plus_1 = 0;
     pthread_mutex_unlock(&g_udp.lock);
 }
 
@@ -476,13 +506,20 @@ static int udp_transport_poll(ClientConnection *client) {
     return 1;
 }
 
-// One knet message per frame (STATE rides the unreliable channel).
+// Batch all frames in one g_udp.lock acquisition instead of locking per frame.
 static void udp_transport_send_frames(const int fd, const uint8_t *frames, const size_t length) {
-    for (size_t at = 0; at + NET_PACKET_HEADER_SIZE <= length;) {
-        const uint16_t size = (uint16_t) ((frames[at + 1] << 8) | frames[at + 2]);
-        net_send_packet(fd, (NetPacketType) frames[at], frames + at + NET_PACKET_HEADER_SIZE, size);
-        at += NET_PACKET_HEADER_SIZE + size;
+    pthread_mutex_lock(&g_udp.lock);
+    UdpPeer *peer = udp_peer_by_fd(fd);
+    if (peer && (peer->state == PEER_ACTIVE || peer->state == PEER_PENDING_ADD)) {
+        for (size_t at = 0; at + NET_PACKET_HEADER_SIZE <= length;) {
+            const uint8_t type = frames[at];
+            const uint16_t size = (uint16_t) ((frames[at + 1] << 8) | frames[at + 2]);
+            if (at + NET_PACKET_HEADER_SIZE + size > length) break;
+            knet_conn_send(&peer->conn, type, frames + at + NET_PACKET_HEADER_SIZE, size, net_packet_channel(type));
+            at += NET_PACKET_HEADER_SIZE + size;
+        }
     }
+    pthread_mutex_unlock(&g_udp.lock);
 }
 
 static double udp_transport_input_received_at(const int fd) {

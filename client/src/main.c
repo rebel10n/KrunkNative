@@ -729,6 +729,41 @@ static void client_resolve_flavor(int *argc, char **argv) {
     *argc = out;
 }
 
+static NetPacket *g_net_drain_buf = NULL;
+static size_t g_net_drain_cap = 0;
+
+static void client_net_queue_fini(Client *client) {
+    pthread_mutex_lock(&client->net_lock);
+    free(client->net_packets);
+    client->net_packets = NULL;
+    client->net_packet_count = 0;
+    client->net_packets_cap = 0;
+    pthread_mutex_unlock(&client->net_lock);
+    free(g_net_drain_buf);
+    g_net_drain_buf = NULL;
+    g_net_drain_cap = 0;
+}
+
+// Start compiling core gameplay shaders on driver threads during GL init so shader_compile()
+// adopts the in-flight jobs on first use instead of hitching on first shot or map load.
+static void prewarm_core_shaders(void) {
+    static const char *const pairs[][2] = {
+        {"shaders/vfx.vert", "shaders/vfx.frag"},
+        {"shaders/sky.vert", "shaders/sky.frag"},
+        {"shaders/shadow.vert", "shaders/shadow.frag"},
+        {"shaders/quad.vert", "shaders/quad.frag"},
+        {"shaders/quad.vert", "shaders/text.frag"},
+    };
+    const char *base = assets_path();
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+        char *vert = concat(base, pairs[i][0]);
+        char *frag = concat(base, pairs[i][1]);
+        if (vert && frag) shader_compile_async(vert, frag, NULL);
+        free(vert);
+        free(frag);
+    }
+}
+
 int main(int argc, char **argv) {
     kn_debug_init_env(); // KRUNKNATIVE_DEBUG; a --debug flag on the command line overrides it (klog.h)
 #ifdef __EMSCRIPTEN__
@@ -1080,6 +1115,7 @@ int main(int argc, char **argv) {
     headless_swap_interval(0);
 #endif
     startup_banner(); // build, platform, GL backend + renderer (web: v7's console badges)
+    prewarm_core_shaders();
     // v3.1.1 render defaults (camera far from renderDist, window mode, KRUNKNATIVE_RESOLUTION
     // / _FRAME_CAP / _VSYNC overrides) before the page pushes the stored settings.
     if (!SCENARIO_ACTIVE()) client_render_settings_init(&INSTANCE);
@@ -1210,6 +1246,7 @@ int main(int argc, char **argv) {
         const int status = ui_scenario_run(&INSTANCE);
         INSTANCE.net_should_quit = 1;
         local_game_stop(&INSTANCE);
+        client_net_queue_fini(&INSTANCE);
         client_class_preview_fini(&INSTANCE);
         viewer_embed_fini();
         spin_wheel_fini();
@@ -1243,6 +1280,7 @@ int main(int argc, char **argv) {
     }
 
     local_game_stop(&INSTANCE);
+    client_net_queue_fini(&INSTANCE);
     asset_fetch_client_shutdown(); // stops the content downloads before the caches go
     mod_pack_shutdown(); // the extracted resource pack files
     ks_client_unload(&INSTANCE); // KrunkScript: script objects / DIVs / sounds
@@ -2039,9 +2077,15 @@ void client_tick_net(Client *client) {
 
     const size_t packet_count = client->net_packet_count;
     NetPacket *packets = client->net_packets;
+    const size_t packets_cap = client->net_packets_cap;
 
-    client->net_packet_count = 0;
-    client->net_packets = NULL;
+    if (packet_count > 0) {
+        client->net_packets = g_net_drain_buf;
+        client->net_packets_cap = g_net_drain_cap;
+        client->net_packet_count = 0;
+        g_net_drain_buf = packets;
+        g_net_drain_cap = packets_cap;
+    }
 
     pthread_mutex_unlock(&client->net_lock);
 
@@ -2049,8 +2093,6 @@ void client_tick_net(Client *client) {
         if (!client_recon_delay_inbound(client, &packets[i])) client_handle_net_packet(client, &packets[i]);
     }
     client_recon_drain_delayed(client, client_handle_net_packet); // KRUNKNATIVE_NET_DELAY_MS (off by default)
-
-    free(packets);
 }
 
 // The framebuffer size resize_viewport() last applied to the viewport, the HTML layout and the

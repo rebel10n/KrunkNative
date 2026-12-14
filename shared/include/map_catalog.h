@@ -112,9 +112,43 @@ const char *map_catalog_thumb(const MapCatalogEntry *entry, char *out, size_t si
 int map_sanitize_json(cJSON *map);
 
 // The map's JSON, read and parsed on first use (prefetch-aware on the web) and sanitised
-// like the v3.1.1 server's sanitizeCustomMapJson (map_sanitize_json). Cached for the
-// program's lifetime: callers never free it. NULL when the file is missing or invalid.
+// like the v3.1.1 server's sanitizeCustomMapJson (map_sanitize_json). Cached until
+// map_catalog_evict() frees it: callers never free it directly. NULL when missing or invalid.
 const cJSON *map_catalog_json(size_t index);
+// Returns the cached JSON for `index` without loading from disk (NULL if not currently loaded).
+const cJSON *map_catalog_cached_json(size_t index);
+// Frees a cached catalogue map's cJSON tree (and clears g_maps[mapIndex] for official maps)
+// so idle maps do not hold heap memory. The map reloads on demand via map_catalog_json().
+void map_catalog_evict(size_t index);
+
+// Map feature bitmask used by mode compatibility checks (game_config.c).
+enum {
+    MAP_FEATURE_OBJECTIVE = 1,
+    MAP_FEATURE_FLAG = 2,
+    MAP_FEATURE_DOM = 4,
+    MAP_FEATURE_SITE = 8,
+};
+
+#define MAP_CATALOG_MAX_MODES 64
+
+typedef struct {
+    unsigned char loaded;
+    unsigned char features; // MAP_FEATURE_* bitmask
+    unsigned char mode_count;
+    int16_t modes[MAP_CATALOG_MAX_MODES];
+} MapCatalogMeta;
+
+// Lightweight cached metadata (features bitmask + matchmaking mode list) for catalogue entry `index`.
+// Populated when map_catalog_json() loads a map, or probed on first query by parsing and
+// immediately freeing the temporary cJSON tree. NULL out of range or unreadable.
+const MapCatalogMeta *map_catalog_meta(size_t index);
+int map_catalog_features(size_t index);
+int map_catalog_modes(size_t index, int *out, int max);
+
+// Sentinel stored at the end of Game.map_catalog_ids so readers never index past its allocation
+// even if Game.maps / map_count grows via map_catalog_slot().
+#define MAP_CATALOG_ID_END (-2)
+
 // Finds a catalogue entry by display name or key (case-insensitive, official entries first)
 // and loads only that single map's JSON via map_catalog_json. NULL when no entry matches.
 const cJSON *map_catalog_load_by_name(const char *name);
@@ -124,6 +158,8 @@ size_t map_catalog_load_official(void);
 int map_catalog_index_of_json(const cJSON *json);
 
 struct Game_t;
+// Returns the catalogue index for slot `slot` in `game`, or -1 if custom / out of range.
+int game_map_catalog_id(const struct Game_t *game, size_t slot);
 // Configures rules, config, modes, weapons, and classes without calling load_default_maps(),
 // leaving game->maps = NULL and game->map_count = 0 so online startup loads maps on demand.
 void game_configure_lazy(struct Game_t *game);

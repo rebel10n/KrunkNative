@@ -55,19 +55,19 @@ void ui_update(UI *ui) {
 }
 
 void ui_fill_rect_(UI *ui, const unsigned int shader, const float x, const float y, const float width, const float height) {
+    static GlUniform u_offset = GL_UNIFORM_INIT("offset");
+    static GlUniform u_scale = GL_UNIFORM_INIT("scale");
+
     const float offset_x = (x + width * 0.5f) / ui->width * 2.0f - 1.0f;
     const float offset_y = 1.0f - (y + height * 0.5f) / ui->height * 2.0f;
 
     const float scale_x = width / ui->width;
     const float scale_y = height / ui->height;
 
-    const int offset = glGetUniformLocation(shader, "offset");
-    const int scale = glGetUniformLocation(shader, "scale");
-
     glBindVertexArray(ui->vao);
 
-    glUniform2f(offset, offset_x, offset_y);
-    glUniform2f(scale, scale_x, scale_y);
+    gl_uniform_2f(&u_offset, shader, offset_x, offset_y);
+    gl_uniform_2f(&u_scale, shader, scale_x, scale_y);
 
     glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
 }

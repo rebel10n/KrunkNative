@@ -408,7 +408,7 @@ static int parse_args(const int argc, char **argv, ServerArgs *args) {
         if (arg_value(argc, argv, &i, "--max-players", &value)) {
             char *end = NULL;
             const long n = value ? strtol(value, &end, 10) : 0;
-            if (!value || !end || *end || n < 1 || n > 31) return 0;
+            if (!value || !end || *end || n < 1 || n > 64) return 0;
             args->max_players = (int) n;
             continue;
         }
@@ -586,6 +586,16 @@ static void server_sleep_until(const double deadline) {
 #ifdef WIN32
         // Sleep() granularity is ~1-15 ms; spin the last couple of milliseconds.
         if (remaining > 0.002) Sleep((DWORD) ((remaining - 0.002) * 1000.0));
+#elif defined(__linux__)
+        // TIMER_ABSTIME avoids relative-sleep drift and wakeup latency accumulation at 60-240 Hz.
+        struct timespec abs_ts;
+        abs_ts.tv_sec = (time_t) deadline;
+        abs_ts.tv_nsec = (long) ((deadline - (double) abs_ts.tv_sec) * 1e9);
+        if (abs_ts.tv_nsec >= 1000000000L) {
+            abs_ts.tv_sec++;
+            abs_ts.tv_nsec -= 1000000000L;
+        }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &abs_ts, NULL);
 #else
         struct timespec sleep_ts;
         sleep_ts.tv_sec = (time_t) remaining;
@@ -600,6 +610,7 @@ static void server_run_tick_loop(void) {
     clock_gettime(CLOCK_MONOTONIC, &start_ts);
 
     double last_tick = timespec_seconds(&start_ts);
+    double next_tick = last_tick;
     double stats_window_start = last_tick;
     unsigned int stats_ticks = 0;
     float stats_max_ms = 0.0f;
@@ -641,7 +652,11 @@ static void server_run_tick_loop(void) {
         pthread_mutex_unlock(&g_server->lock);
 
         const unsigned short tick_rate = g_server->config.tick_rate ? g_server->config.tick_rate : 30;
-        server_sleep_until(tick_start + 1.0 / tick_rate);
+        const double step = 1.0 / (double) tick_rate;
+        next_tick += step;
+        // Clamp if the server stalled > 2 ticks so it does not burst-spin to catch up.
+        if (tick_start - next_tick > step * 2.0) next_tick = tick_start + step;
+        server_sleep_until(next_tick);
     }
 }
 

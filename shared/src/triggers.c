@@ -11,6 +11,7 @@
 // is destroyed), map.manager.interfaces are the objects with an interface id and collision.
 // Everything that changes game state runs on the authority only (Krunker `io`).
 #include <shared.h>
+#include <map_spatial.h>
 #include <prop_hunt.h> // Prop Hunt: the Seeker penalty
 #include <ai.h>
 #include <ks_game.h> // v10.0.3 onObjectDamage / onObjectDestroyed
@@ -234,6 +235,7 @@ void game_destroy_object(Game *game, Object *object, Player *by) {
     object->health = 0.0f;
     object->destroyed = 1;
     object->destroyed_by = by ? by->uid : -1;
+    map_spatial_invalidate(game->map);
     send_object_state(game, map_object_uid(game, object), NET_OBJECT_DESTROY, 0); // destObjs.push(uid); "do"
 }
 
@@ -246,6 +248,7 @@ void game_respawn_object(Game *game, Object *object, int *chain) {
     object->active = 1;
     object->respawn_time = object->respawn_random ? 0.0f : object->respawn_time_start;
     object->health = object->start_health;
+    map_spatial_invalidate(game->map);
     send_object_state(game, map_object_uid(game, object), NET_OBJECT_RESPAWN, 0); // "ro"
     // v7.1.4: onRespawn fires with destroyedBy, which may be null (v3.1.1 required destroyedBy)
     if (event_is(object, TRIGGER_EVENT_ON_RESPAWN)) game_on_trigger(game, destroyed_by(game, object), object, chain);
@@ -254,6 +257,7 @@ void game_respawn_object(Game *game, Object *object, int *chain) {
 
 void game_set_gate(Game *game, Object *object, const int active) {
     object->active = (unsigned char) !!active;
+    map_spatial_invalidate(game->map);
     send_object_state(game, map_object_uid(game, object), NET_OBJECT_GATE, object->active); // "gte"
 }
 

@@ -23,6 +23,7 @@
 // - without scripts.shared a client still places its entities from the baselines (v10 runs none of
 //   game.update's entity half without hooks, so its meshes would stay where buildBody put them).
 #include "ks_game_internal.h"
+#include <map_spatial.h>
 #include <ks_entities.h>
 #include <net_ext.h>
 #include <ruleset.h> // game_constants_of: dltMx
@@ -541,6 +542,7 @@ static Object *append_object(KsGame *kg, cJSON *record, size_t *uid)
     o->destroyed_by = -1;
     map->objects[map->object_count] = o;
     *uid = map->object_count++;
+    map_spatial_invalidate(map);
     return o;
 }
 
@@ -553,6 +555,7 @@ static void retire_object(KsGame *kg, const size_t uid, const Object *object)
     o->active = 0;
     o->destroyed = 1;
     o->collision_type = COLLISION_TYPE_NONE;
+    map_spatial_invalidate(kg->game ? kg->game->map : NULL);
 }
 
 // The server's objects leave the map at a reset (a new round: world_remove_builds kept them); a client's are freed
@@ -568,6 +571,7 @@ static void drop_objects(KsGame *kg)
             else map->objects[kept++] = o;
         }
         map->object_count = kept;
+        map_spatial_invalidate(map);
     }
     cJSON_Delete(kg->ents.records);
     kg->ents.records = NULL;
@@ -677,6 +681,7 @@ static void place_body(KsGame *kg, KsEntity *e, const double dx, const double dy
         o->scale = (vec3) {(float) (p->size[0] * ac + p->size[2] * as), (float) p->size[1], (float) (p->size[0] * as + p->size[2] * ac)};
         if (moved && e->arch->coll > 0 && !o->no_player_col) carry_players(kg, e, o, was, size_was, dx, dy, dz);
     }
+    if (e->part_count > 0 && kg->game) map_spatial_invalidate(kg->game->map);
 }
 
 // ---------------------------------------------------------------------------

@@ -20,6 +20,7 @@
 #include <ui_logic.h>
 #include <backend_ui.h> // active_account
 #include <v10_menu.h>   // v10_menu_page
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -178,7 +179,16 @@ void hud_v10_end_signup(const int show) {
 // .tabBody: overflow-y auto) is capped by the excess, so it scrolls inside the cap and the button moves up.
 // KrunkNative's addition: v10 has no such cap, and a short list (or a one-map card) is never capped.
 #define V10_SIGNUP_MARGIN 8.0    // the banner's bottom margin in the window (CSS px)
+#define V10_SIGNUP_MIN_GAP 12.0  // minimum clearance below #endButtonsHolder so Double XP is never cut off
 #define V10_SIGNUP_LIST_MIN 60.0 // the least the list shrinks to (layout px); below it the card keeps its height
+
+static struct {
+    double btn_bottom;
+    double ui_y;
+    double ui_h;
+    double vh;
+    int valid;
+} g_signup_place_cache;
 
 void hud_v10_end_signup_place(void) {
     if (!hud_v10_page()) return;
@@ -187,7 +197,10 @@ void hud_v10_end_signup_place(void) {
     const HtmlElem btn = html_dom_by_id("endButtonsHolder");
     const HtmlElem box = el ? html_dom_query(el, ".signup-rewards-container") : 0;
     const HtmlElem list = html_dom_by_id("endLayoutHolder");
-    if (!box || !ui || !btn || !html_dom_is_shown(el)) return;
+    if (!box || !ui || !btn || !html_dom_is_shown(el)) {
+        g_signup_place_cache.valid = 0;
+        return;
+    }
     if (list) html_dom_set_style(list, "max-height", ""); // the previous cap: measured again below
     HtmlRect r_ui, r_btn, r_box;
     if (!html_dom_get_rect(ui, &r_ui) || !html_dom_get_rect(btn, &r_btn) || !html_dom_get_rect(box, &r_box)) return;
@@ -199,8 +212,9 @@ void hud_v10_end_signup_place(void) {
     // the banner's visual top (page px) at the lowest it may go: its bottom edge MARGIN above the window's
     const double limit = vh - V10_SIGNUP_MARGIN - r_box.h;
     double button_bottom = r_btn.y + r_btn.h;
+    const double min_gap_px = V10_SIGNUP_MIN_GAP * scale;
     HtmlRect r_list;
-    const double excess = button_bottom - limit;
+    const double excess = (button_bottom + min_gap_px) - limit;
     if (list && excess > 0.5 && html_dom_get_rect(list, &r_list) && (r_list.h - excess) / scale >= V10_SIGNUP_LIST_MIN) {
         char max_css[32];
         snprintf(max_css, sizeof(max_css), "%.2fpx", (r_list.h - excess) / scale);
@@ -209,18 +223,45 @@ void hud_v10_end_signup_place(void) {
     }
     const double half = html_dom_offset_height(box) / 2.0; // translate(-50%, -50%)
     const double v10_visual = r_ui.y + (V10_SIGNUP_TOP - half) * scale;
-    // v10 leaves the banner at 850 while the button is above it: the 42 px gap is only kept when
-    // the card (the vote cards push it down) would otherwise reach the banner, not whenever the
-    // gap is smaller than that. seq-end-results: the button's bottom is 3 px above the banner and
-    // v10 keeps its place (KN used to move it down by the gap).
+    const double min_visual = button_bottom + min_gap_px;
     double visual = v10_visual;
-    if (button_bottom > v10_visual) {
+    if (min_visual > v10_visual) {
         visual = button_bottom + V10_SIGNUP_GAP * scale;
         if (visual > limit) visual = limit;
-        if (visual < button_bottom) visual = button_bottom;
+        if (visual < min_visual) visual = min_visual;
     }
     const double top = (visual - r_ui.y) / scale + half; // the css top: the box's centre (layout px)
     char css[32];
     snprintf(css, sizeof(css), "%.2fpx", top);
     html_dom_set_style(el, "top", css);
+    g_signup_place_cache.btn_bottom = button_bottom;
+    g_signup_place_cache.ui_y = r_ui.y;
+    g_signup_place_cache.ui_h = r_ui.h;
+    g_signup_place_cache.vh = vh;
+    g_signup_place_cache.valid = 1;
+}
+
+// Re-place the signup banner if late images/fonts, vote cards, or a window resize shift #endButtonsHolder.
+void hud_v10_end_signup_tick(void) {
+    if (!hud_v10_page()) return;
+    const HtmlElem el = html_dom_by_id("matchEndSignupIncentives");
+    if (!el || !html_dom_is_shown(el)) {
+        g_signup_place_cache.valid = 0;
+        return;
+    }
+    const HtmlElem ui = html_dom_by_id("endUI");
+    const HtmlElem btn = html_dom_by_id("endButtonsHolder");
+    if (!ui || !btn) return;
+    HtmlRect r_ui, r_btn;
+    if (!html_dom_get_rect(ui, &r_ui) || !html_dom_get_rect(btn, &r_btn)) return;
+    float vw, vh, dpr;
+    html_dom_viewport(&vw, &vh, &dpr);
+    const double btn_bottom = r_btn.y + r_btn.h;
+    if (!g_signup_place_cache.valid ||
+        fabs(btn_bottom - g_signup_place_cache.btn_bottom) > 1.0 ||
+        fabs(r_ui.y - g_signup_place_cache.ui_y) > 1.0 ||
+        fabs(r_ui.h - g_signup_place_cache.ui_h) > 1.0 ||
+        fabs((double) vh - g_signup_place_cache.vh) > 1.0) {
+        hud_v10_end_signup_place();
+    }
 }

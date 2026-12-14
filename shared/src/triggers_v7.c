@@ -7,6 +7,7 @@
 // Authority only (v7 game.isServer; the offline sandbox server is one). The conditions are in
 // shared/src/triggers_conditions.c, the 72 actions in shared/src/triggers_actions.c.
 #include <shared.h>
+#include <map_spatial.h>
 #include "triggers_internal.h"
 #include <ks_storage_data.h> // WP6: Load Data values (parseFloat)
 #include <net_ext.h>          // NET_EXT_VALUE_TEXT: a string "cv" / "gv"
@@ -775,6 +776,7 @@ void trigger_round_reset(Game *game) {
             (float) pcg32_boundedrand(10001) / 100.0f <= object->spawn_chance) {
             object->destroyed = 0;
             object->active = 1;
+            map_spatial_invalidate(map);
         }
         TriggerData *t = object->trig;
         if (!t) continue;

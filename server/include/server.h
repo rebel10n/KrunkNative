@@ -302,9 +302,10 @@ typedef struct {
     size_t client_count;
     ClientConnection *clients;
     int next_client_id;
-    unsigned int used_player_numbers;
+    uint64_t used_player_numbers[2]; // bits 1..127 (supports 64+ player lobbies)
     float now;
     double tick_wall;              // CLOCK_MONOTONIC seconds when the running/last game_tick started
+    double next_state_at;          // drift-free schedule for NET_STATE_SEND_HZ broadcasts
     pthread_mutex_t lock;
 
     ServerConfig config;

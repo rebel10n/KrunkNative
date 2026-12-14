@@ -6,6 +6,7 @@
 // teleportFromNode, "mo" / "mf"), object animations ("ana") and the world part of the join sync.
 // Runs on the authority (server / offline sandbox server) and, for prediction, on the client.
 #include <world.h>
+#include <map_spatial.h>
 #include <ai_parts.h> // v10.0.3 ai.solid collision tris
 #include <ks_entities.h> // LIVE_OBJECTS assets' complexCollision triangles
 #include <net_ext.h> // NET_SERVER_NAMES_TEXT (world_send_finish_chat)
@@ -334,6 +335,17 @@ void world_player_pvp_zones(Player *player) {
     player->force_pvp = 0;
     const Game *game = player->game;
     if (player->noclip || !game->map) return;
+    const MapSpatial *spatial = map_spatial_get(game->map);
+    if (spatial) {
+        if (!spatial->pvp_zone_count) return;
+        for (size_t k = 0; k < spatial->pvp_zone_count; k++) {
+            const Object *object = game->map->objects[spatial->pvp_zones[k]];
+            if (!(object->no_pvp || object->force_pvp) || !object->active || !world_collides_padded(player, object)) continue;
+            if (object->no_pvp) player->no_pvp = 1;
+            else player->force_pvp = 1;
+        }
+        return;
+    }
     for (size_t i = 0; i < game->map->object_count; i++) {
         const Object *object = game->map->objects[i];
         if (!(object->no_pvp || object->force_pvp) || !object->active || !world_collides_padded(player, object)) continue;
@@ -471,7 +483,7 @@ void world_player_colls_end(Player *player) {
 
 // ---------------------------------------------------------------- node moves / animation
 
-static void world_move_object(Object *object, const vec3 feet) {
+static void world_move_object(Map *map, Object *object, const vec3 feet) {
 #ifdef KRUNKNATIVE_CLIENT
     Mesh *mesh = object->mesh;
     if (mesh) {
@@ -482,6 +494,7 @@ static void world_move_object(Object *object, const vec3 feet) {
     }
 #endif
     object->position = feet; // game.moveObj (bottom centre; a ramp's line stays, as in v7)
+    map_spatial_invalidate(map);
 }
 
 static WorldMovedObject *world_moved_find(Game *game, const int index) {
@@ -516,7 +529,7 @@ int world_teleport_object_to_node(Game *game, Object *object, const int node_id)
         moved->origin = object->position; // orgX / orgY / orgZ
     }
     moved->node = node_id;
-    world_move_object(object, node->position);
+    world_move_object(game->map, object, node->position);
     if (game_is_authority(game)) world_send_move(game, NET_TARGET_ALL, index, NET_OBJECT_MOVE_TO_NODE, node_id);
     return 1;
 }
@@ -554,7 +567,7 @@ int world_move_dyn_object(Game *game, Object *object, const vec3 center) {
         moved->node = -1; // changedObjs, not a teleport
         moved->origin = object->position;
     }
-    world_move_object(object, (vec3) {center.x, center.y - s.y * 0.5f, center.z});
+    world_move_object(game->map, object, (vec3) {center.x, center.y - s.y * 0.5f, center.z});
     const vec3 d = {center.x - old.x, center.y - old.y, center.z - old.z};
     const float dist = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
     if (object->collision_type != COLLISION_TYPE_NONE && dist > 0.0f) { // isSimpleObjectSolid
@@ -594,7 +607,7 @@ void world_reset_object_position(Game *game, Object *object) {
     const int index = world_object_index(game, object);
     WorldMovedObject *moved = index >= 0 ? world_moved_find(game, index) : NULL;
     if (!moved || moved->node < 0) return; // a moveObject change is no movedObjs entry
-    world_move_object(object, moved->origin);
+    world_move_object(game->map, object, moved->origin);
     *moved = game->world.moved[--game->world.moved_count]; // movedObjs.splice (order is not observable but in the join list)
     if (game_is_authority(game)) world_send_move(game, NET_TARGET_ALL, index, NET_OBJECT_MOVE_FROM_NODE, 0);
 }
@@ -636,7 +649,7 @@ void world_round_start(Game *game) {
     // same map (map_reset instead of a new generate), so the moved objects go home first.
     for (size_t i = game->world.moved_count; i-- > 0;) {
         Object *object = world_object_at(game, game->world.moved[i].object);
-        if (object) world_move_object(object, game->world.moved[i].origin);
+        if (object) world_move_object(game->map, object, game->world.moved[i].origin);
     }
     game->world.moved_count = 0;
     world_remove_builds(game); // finishInit: removeBuilds

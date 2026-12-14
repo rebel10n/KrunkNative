@@ -347,10 +347,11 @@ static unsigned int gltf_texture(GltfModel *model, const int index, const int sa
     g_active_texture = texture;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, sampler ? gl_wrap(sampler->wrap_s) : GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, sampler ? gl_wrap(sampler->wrap_t) : GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gl_filter(sampler ? sampler->min_filter : 0, GL_LINEAR_MIPMAP_LINEAR));
+    const GLint min_filter = gl_filter(sampler ? sampler->min_filter : 0, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl_filter(sampler ? sampler->mag_filter : 0, GL_LINEAR) == GL_NEAREST ? GL_NEAREST : GL_LINEAR);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    glGenerateMipmap(GL_TEXTURE_2D);
+    if (min_filter != GL_NEAREST && min_filter != GL_LINEAR) glGenerateMipmap(GL_TEXTURE_2D);
     stbi_image_free(pixels);
 
     model->textures[index] = texture;

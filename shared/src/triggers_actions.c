@@ -16,6 +16,7 @@
 // Select-index actions (47, 50, 51, 61, 64) index the runtime tables directly with the raw value,
 // as v7 does (§3.7 "Select-index quirk").
 #include <shared.h>
+#include <map_spatial.h>
 #include "triggers_internal.h"
 #include "modes/mode_internal.h"
 #include <modes_v7.h>
@@ -492,6 +493,7 @@ void trigger_action_execute(Game *game, Player *h, const TriggerSource *j, const
                 // there (v7 bug, fixed: the gate state goes out)
                 if (d->gate && !d->active) game_set_gate(game, d, 1);
                 d->active = 1;
+                map_spatial_invalidate(map);
             }
             break;
         case TRIGGER_ACTION_END_ROUND:

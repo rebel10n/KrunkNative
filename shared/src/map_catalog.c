@@ -28,6 +28,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 // file_: the v10.0.2 file's stem under assets/maps/official/ (krunker_maps.h, the official list's index)
 // thumb: the card's picture (ui/img/maps/...), NULL none; an official map's is map_<index>.png
@@ -159,6 +162,7 @@ _Static_assert(MAP_CATALOG_OFFICIAL_COUNT == KRUNKER_OFFICIAL_MAP_COUNT, "MAP_CA
 
 static cJSON *g_catalog_json[CATALOG_COUNT];
 static unsigned char g_catalog_failed[CATALOG_COUNT];
+static MapCatalogMeta g_catalog_meta[CATALOG_COUNT];
 
 // The Games window orders. v3.1.1's were recorded from its offline server (win-games.html
 // capture: Popular by file mtime, New by birthtime); v7.1.4 has no recorded order, so the v7
@@ -563,6 +567,44 @@ static char *catalog_path(const size_t index) {
     return concat(assets_path(), strike ? strike->path : k_catalog[index].path);
 }
 
+static void catalog_extract_meta(const size_t index, const cJSON *json) {
+    if (index >= CATALOG_COUNT || !cJSON_IsObject(json)) return;
+    MapCatalogMeta *m = &g_catalog_meta[index];
+    int features = 0;
+    const cJSON *objects = cJSON_GetObjectItemCaseSensitive(json, "objects");
+    if (cJSON_IsArray(objects)) {
+        const cJSON *obj;
+        cJSON_ArrayForEach(obj, objects) {
+            switch (map_raw_object_prefab(obj)) {
+                case PREFAB_OBJECTIVE: features |= MAP_FEATURE_OBJECTIVE; break;
+                case PREFAB_FLAG: features |= MAP_FEATURE_FLAG; break;
+                case PREFAB_DOMINATION_ZONE: features |= MAP_FEATURE_DOM; break;
+                case PREFAB_BOMB_SITE: features |= MAP_FEATURE_SITE; break;
+                default: break;
+            }
+        }
+    }
+    m->features = (unsigned char) features;
+
+    const cJSON *cfg = cJSON_GetObjectItemCaseSensitive(json, "config");
+    const cJSON *list = cJSON_IsObject(cfg) ? cJSON_GetObjectItemCaseSensitive(cfg, "modes") : NULL;
+    if (!cJSON_IsArray(list)) list = cJSON_GetObjectItemCaseSensitive(json, "modes");
+    int n = 0;
+    if (cJSON_IsArray(list)) {
+        const cJSON *entry;
+        cJSON_ArrayForEach(entry, list) {
+            if (n < MAP_CATALOG_MAX_MODES && cJSON_IsNumber(entry)) m->modes[n++] = (int16_t) entry->valuedouble;
+        }
+    }
+    if (!n) m->modes[n++] = MODE_ID_FFA;
+    m->mode_count = (unsigned char) n;
+    m->loaded = 1;
+}
+
+const cJSON *map_catalog_cached_json(const size_t index) {
+    return index < CATALOG_COUNT ? g_catalog_json[index] : NULL;
+}
+
 const cJSON *map_catalog_json(const size_t index) {
     if (index >= CATALOG_COUNT) return NULL;
     if (g_catalog_json[index] || g_catalog_failed[index]) return g_catalog_json[index];
@@ -594,7 +636,88 @@ const cJSON *map_catalog_json(const size_t index) {
     else if (strcmp(name->valuestring, k_catalog[index].name)) cJSON_ReplaceItemInObjectCaseSensitive(json, "name", cJSON_CreateString(k_catalog[index].name));
     catalog_mark_v3_planes(index, json);
     g_catalog_json[index] = json;
+    if (k_catalog[index].source == MAP_SOURCE_OFFICIAL &&
+        k_catalog[index].index >= 0 && k_catalog[index].index < MAP_CATALOG_OFFICIAL_COUNT) {
+        g_maps[k_catalog[index].index] = json;
+    }
+    catalog_extract_meta(index, json);
     return json;
+}
+
+void map_catalog_evict(const size_t index) {
+    if (index >= CATALOG_COUNT) return;
+    if (g_catalog_json[index]) {
+        cJSON_Delete(g_catalog_json[index]);
+        g_catalog_json[index] = NULL;
+        if (k_catalog[index].source == MAP_SOURCE_OFFICIAL &&
+            k_catalog[index].index >= 0 && k_catalog[index].index < MAP_CATALOG_OFFICIAL_COUNT) {
+            g_maps[k_catalog[index].index] = NULL;
+        }
+#ifdef __GLIBC__
+        malloc_trim(0);
+#endif
+    }
+}
+
+const MapCatalogMeta *map_catalog_meta(const size_t index) {
+    if (index >= CATALOG_COUNT) return NULL;
+    if (g_catalog_meta[index].loaded) return &g_catalog_meta[index];
+    if (g_catalog_json[index]) {
+        catalog_extract_meta(index, g_catalog_json[index]);
+        return &g_catalog_meta[index];
+    }
+    if (g_catalog_failed[index]) return NULL;
+
+    char *path = catalog_path(index);
+    unsigned char *buffer = NULL;
+    size_t length = 0;
+    if (!path || read_file(path, &buffer, &length)) {
+        g_catalog_failed[index] = 1;
+        free(path);
+        return NULL;
+    }
+    free(path);
+    cJSON *json = cJSON_ParseWithLength((const char *) buffer, length);
+    free(buffer);
+    if (!cJSON_IsObject(json)) {
+        cJSON_Delete(json);
+        g_catalog_failed[index] = 1;
+        return NULL;
+    }
+    catalog_extract_meta(index, json);
+    cJSON_Delete(json);
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
+    return &g_catalog_meta[index];
+}
+
+int map_catalog_features(const size_t index) {
+    const MapCatalogMeta *m = map_catalog_meta(index);
+    return m ? (int) m->features : 0;
+}
+
+int map_catalog_modes(const size_t index, int *out, const int max) {
+    const MapCatalogMeta *m = map_catalog_meta(index);
+    int n = 0;
+    if (m) {
+        for (int i = 0; i < (int) m->mode_count && n < max; i++) out[n++] = m->modes[i];
+    }
+    if (!n && max > 0) out[n++] = MODE_ID_FFA;
+    return n;
+}
+
+int game_map_catalog_id(const Game *game, const size_t slot) {
+    if (!game || slot >= game->map_count) return -1;
+    if (game->map_catalog_ids) {
+        for (size_t i = 0; i <= slot; i++) {
+            if (game->map_catalog_ids[i] == MAP_CATALOG_ID_END) {
+                return game->maps && game->maps[slot] ? map_catalog_index_of_json(game->maps[slot]) : -1;
+            }
+        }
+        return game->map_catalog_ids[slot];
+    }
+    return game->maps && game->maps[slot] ? map_catalog_index_of_json(game->maps[slot]) : -1;
 }
 
 const cJSON *map_catalog_load_by_name(const char *name) {

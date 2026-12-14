@@ -4,6 +4,7 @@
 // (custMod -> addRamp). Its uid is its index in map->objects, the same on the server and every
 // client (a joiner pads the uids of builds destroyed before it joined).
 #include <world.h>
+#include <map_spatial.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,7 @@ static int build_push(Map *map, Object *object) {
     if (!objects) return 0;
     map->objects = objects;
     map->objects[map->object_count++] = object;
+    map_spatial_invalidate(map);
     return 1;
 }
 
@@ -130,6 +132,7 @@ static void build_drop_prediction(Map *map, const size_t i) {
     Object *object = map->objects[i];
     if (!object->spawned) {
         build_make_placeholder(object);
+        map_spatial_invalidate(map);
         return;
     }
     Object *gap = build_make(0, (vec3) {0.0f, -100000.0f, 0.0f}, (vec3) {0.0f, 0.0f, 0.0f}, 0.0f);
@@ -138,11 +141,13 @@ static void build_drop_prediction(Map *map, const size_t i) {
         object->destroyed = 1;
         object->collision_type = COLLISION_TYPE_NONE;
         object->predicted_ms = 0.0f;
+        map_spatial_invalidate(map);
         return;
     }
     build_make_placeholder(gap);
     map_object_free(object);
     map->objects[i] = gap;
+    map_spatial_invalidate(map);
 }
 
 void world_cancel_prediction(Game *game, const int uid, const Object *object) {
@@ -225,6 +230,7 @@ void world_apply_build_packet(Game *game, const NetBuildPacket *packet) {
         if (map->objects[uid]->spawned) map_object_free(map->objects[uid]); // a stale Object Manager object
         else build_free(map->objects[uid]);
         map->objects[uid] = object;
+        map_spatial_invalidate(map);
     } else if (!build_push(map, object)) {
         build_free(object);
         return;
@@ -237,6 +243,7 @@ void world_apply_build_packet(Game *game, const NetBuildPacket *packet) {
         if (i == uid || !other->dynamic || other->predicted_ms <= 0.0f || other->build_index != object->build_index) continue;
         if (fabsf(other->position.x - feet.x) < 0.01f && fabsf(other->position.y - feet.y) < 0.01f && fabsf(other->position.z - feet.z) < 0.01f) {
             build_make_placeholder(other);
+            map_spatial_invalidate(map);
             break;
         }
     }
@@ -256,6 +263,7 @@ void world_remove_builds(Game *game) {
         else map->objects[kept++] = object;
     }
     map->object_count = kept;
+    map_spatial_invalidate(map);
 }
 
 // KrunkNative Object Manager (client): put `object` at exactly the server's `uid`, after the map's
@@ -281,6 +289,7 @@ int world_put_object(Game *game, const size_t uid, Object *object) {
         if (old->spawned) map_object_free(old); // our predicted Object Manager object
         else build_free(old);
         map->objects[uid] = object;
+        map_spatial_invalidate(map);
         return 1;
     }
     return build_push(map, object);

@@ -48,6 +48,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <strings.h>
 
 #define BOT_PI 3.14159265358979323846f
@@ -233,6 +236,10 @@ static void bot_items_load(void) {
         };
     }
     cJSON_Delete(json);
+#ifdef __GLIBC__
+    // skins.json expands to ~20 MB of transient cJSON nodes; return freed arena pages to the OS.
+    malloc_trim(0);
+#endif
 }
 
 // f2112(weapon, type, classIndex, rarity): a store index of `type` (0 = a weapon skin for
@@ -2200,7 +2207,9 @@ void game_bots_tick(Game *game, const float delta) {
     const float dt = delta_s * 1000.0f; // bots.update(delta * deltaMlt), ms
 
     bot_quota_tick(game, bots, dt);
-    bots->path_budget = 3; // A* searches per tick (v7 nb_update budget)
+    // Keep A* search rate ~90-128/sec across 30/60/128 Hz instead of scaling linearly with tick_rate.
+    const int budget = dt > 0.0f ? (int) ceilf(dt * 0.09f) : 1;
+    bots->path_budget = budget < 1 ? 1 : budget > 3 ? 3 : budget;
     for (int i = 0; i < bots->count; i++) {
         GameBot *bot = &bots->list[i];
         if (!bot->player) {

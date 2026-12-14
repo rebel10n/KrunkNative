@@ -1,4 +1,5 @@
 #include <shared.h>
+#include <map_spatial.h>
 #include <defuse.h> // v10.0.3 Defuse: the sites / bomb holds of player.update
 #include <prop_hunt.h> // Prop Hunt: the disguise a spawn resets / gives
 #include <player_anim.h> // v10 PLAYER_ANIM: the Jump / Melee clips of an animated class model
@@ -984,7 +985,19 @@ void player_do_map_collisions(Player *player, const Input *input, const float mo
     world_player_tris(player);        // WP-B: the tris (cpx) capsule pass before the objects (player.js:1337-1350)
     world_player_colls_begin(player); // WP-B: collidingObjs of onEnterObject / onExitObject
 
-    for (size_t i = 0; i < game->map->object_count; i++) {
+    const int prev_in_object = player->in_object;
+    int kept_in_object = 0;
+
+    int32_t cell_buf[512];
+    int32_t *cell_ids = NULL;
+    int cell_heap = 0;
+    const MapSpatial *spatial = map_spatial_get(game->map);
+    const size_t cell_count = spatial ? map_spatial_cell_collect(spatial, cell[0], cell[1], cell[2], cell_buf, 512, &cell_ids, &cell_heap) : 0;
+    const size_t loop_count = spatial && cell_ids ? cell_count : game->map->object_count;
+
+    for (size_t ci = 0; ci < loop_count; ci++) {
+        const size_t i = spatial && cell_ids ? (size_t) cell_ids[ci] : ci;
+        if (i >= game->map->object_count) continue;
         const Object *object = game->map->objects[i];
         if (object->complex_coll) continue; // WP-B: cpx objects collide through their tris only (applyToQuad skips them)
         MovementBox box;
@@ -996,6 +1009,7 @@ void player_do_map_collisions(Player *player, const Input *input, const float mo
             if (player->in_object == (int) i + 1) player->in_object = 0; // left the onEnter trigger
             continue;
         }
+        if (prev_in_object == (int) i + 1) kept_in_object = 1;
         world_player_colls_touch(player, (int) i); // WP-B: vA541 (saveColls)
         if (object->prefab == PREFAB_PERK_MACHINE) zombies_perk_machine_touch(game, player, (int) i); // WP-H gotFreeP
 
@@ -1293,6 +1307,8 @@ void player_do_map_collisions(Player *player, const Input *input, const float mo
             }
         }
     }
+    if (cell_heap) free(cell_ids);
+    if (prev_in_object > 0 && !kept_in_object && player->in_object == prev_in_object) player->in_object = 0;
 
     world_player_colls_end(player);  // WP-B: onExitObject for the objects left this tick
     defuse_player_collide(player, input, delta, recon); // v10.0.3 Defuse: plant on a site / defuse at the bomb (defuse.c)
@@ -1826,13 +1842,28 @@ static void srm_ramp_bounce(Player *player, const Object *ramp, const double ang
 // collidingRamp: map.manager.getGridArrays(x, y, z).find(o => o.ramp && player.collides(o)), the first
 // ramp of the player's grid cell (map order) the player's box touches
 static const Object *srm_colliding_ramp(const Player *player) {
-    const Map *map = player->game->map;
+    Map *map = player->game->map;
+    if (!map) return NULL;
     const int cell[3] = {
         (int) floorf(player->position.x / MOVEMENT_QUAD_SIZE),
         (int) floorf(player->position.y / MOVEMENT_QUAD_SIZE),
         (int) floorf(player->position.z / MOVEMENT_QUAD_SIZE),
     };
-    for (size_t i = 0; map && i < map->object_count; i++) {
+    const MapSpatial *spatial = map_spatial_get(map);
+    if (spatial) {
+        MapSpatialCellIter it;
+        map_spatial_cell_iter(spatial, cell[0], cell[1], cell[2], &it);
+        int32_t idx;
+        while (map_spatial_cell_next(&it, &idx)) {
+            const Object *object = map->objects[idx];
+            if (!object->ramp || object->complex_coll || object->collision_type == COLLISION_TYPE_NONE) continue;
+            MovementBox box;
+            movement_box(object, &box);
+            if (movement_in_cell(cell, &box, object) && movement_collides(player, object, &box)) return object;
+        }
+        return NULL;
+    }
+    for (size_t i = 0; i < map->object_count; i++) {
         const Object *object = map->objects[i];
         if (!object->ramp || object->complex_coll || object->collision_type == COLLISION_TYPE_NONE) continue;
         MovementBox box;
@@ -3127,17 +3158,52 @@ int player_can_damage(const Player *dealer, const Player *victim) { return comba
 // game hitBoxPad 0.6, 0.1 in Ranked, + class hbS / hbH; v3.1.1 padded by mode.hitBoxPad || 1).
 static void combat_trace(Player *shooter, const vec3 origin, const vec3 dir, const int include_players, HitList *hits) {
     Game *game = shooter->game;
+    const MapSpatial *spatial = map_spatial_get(game->map);
+    if (spatial) {
+        const float eps_x = fmaxf(1e-3f, fabsf(dir.x) * 1e-5f);
+        const float eps_y = fmaxf(1e-3f, fabsf(dir.y) * 1e-5f);
+        const float eps_z = fmaxf(1e-3f, fabsf(dir.z) * 1e-5f);
+        const float rmin_x = fminf(origin.x, origin.x + dir.x) - eps_x;
+        const float rmax_x = fmaxf(origin.x, origin.x + dir.x) + eps_x;
+        const float rmin_y = fminf(origin.y, origin.y + dir.y) - eps_y;
+        const float rmax_y = fmaxf(origin.y, origin.y + dir.y) + eps_y;
+        const float rmin_z = fminf(origin.z, origin.z + dir.z) - eps_z;
+        const float rmax_z = fmaxf(origin.z, origin.z + dir.z) + eps_z;
+        const MapShootableBox *boxes = spatial->shootables;
+        const size_t box_count = spatial->shootable_count;
+        for (size_t i = 0; i < box_count; i++) {
+            const MapShootableBox *b = &boxes[i];
+            if (!(b->flags & MAP_SHOOT_COMBAT)) continue;
+            float t;
+            if (game->ks && (b->flags & MAP_SHOOT_KS_ENTITY)) {
+                const Object *object = game->map->objects[b->object_index];
+                if (!object->active) continue;
+                if (!ks_entities_object_ray(game, object, shooter, origin, dir, &t)) t = map_spatial_ray_box(origin, dir, b);
+                if (t <= 0.0f || t > 1.0f) continue;
+                hit_list_push(hits, (Hit) {object, NULL, t});
+                continue;
+            }
+            if (b->max_x < rmin_x || b->min_x > rmax_x ||
+                b->max_y < rmin_y || b->min_y > rmax_y ||
+                b->max_z < rmin_z || b->min_z > rmax_z) continue;
+            t = map_spatial_ray_box(origin, dir, b);
+            if (t <= 0.0f || t > 1.0f) continue;
+            const Object *object = game->map->objects[b->object_index];
+            if (!object->active) continue;
+            hit_list_push(hits, (Hit) {object, NULL, t});
+        }
+    } else {
+        for (size_t i = 0; i < game->map->object_count; i++) {
+            const Object *object = game->map->objects[i];
+            if (!combat_object_shootable(object)) continue;
 
-    for (size_t i = 0; i < game->map->object_count; i++) {
-        const Object *object = game->map->objects[i];
-        if (!combat_object_shootable(object)) continue;
+            // v10.0.3: an entity part is its yawed box (rayVsPart), its own nd rider's shot passes (deob-10.0.3.js:195986-195989, :196604-196607)
+            float t;
+            if (!game->ks || !ks_entities_object_ray(game, object, shooter, origin, dir, &t)) t = line_in_rect(origin, dir, object->position, object_box_size(object));
+            if (t <= 0.0f || t > 1.0f) continue;
 
-        // v10.0.3: an entity part is its yawed box (rayVsPart), its own nd rider's shot passes (deob-10.0.3.js:195986-195989, :196604-196607)
-        float t;
-        if (!game->ks || !ks_entities_object_ray(game, object, shooter, origin, dir, &t)) t = line_in_rect(origin, dir, object->position, object_box_size(object));
-        if (t <= 0.0f || t > 1.0f) continue;
-
-        hit_list_push(hits, (Hit) {object, NULL, t});
+            hit_list_push(hits, (Hit) {object, NULL, t});
+        }
     }
     // v10.0.3 LIVE_OBJECTS: a complexCollision asset stops the ray on its model's hit mesh (rayProxy.rayDst, :212263): a hit
     // with no object, player or AI, like the terrain's
@@ -3217,17 +3283,50 @@ int game_raycast(Game *game, const vec3 origin, vec3 dir, const float range, con
     const Object *object_hit = NULL;
     const Player *player_hit = NULL;
 
-    for (size_t i = 0; i < game->map->object_count; i++) {
-        const Object *object = game->map->objects[i];
-        if (!game_object_shootable(object)) continue;
-        if (object->dyn && !(flags & GAME_RAY_DYNAMIC)) continue;
-        const float t = line_in_rect(origin, seg, object->position, object_box_size(object));
-        if (t <= 0.0f || t > 1.0f || t >= best) continue;
-        best = t;
-        kind = GAME_RAY_OBJECT;
-        object_index = (int) i;
-        object_hit = object;
-        player_hit = NULL;
+    const MapSpatial *spatial = map_spatial_get(game->map);
+    if (spatial) {
+        const float eps_x = fmaxf(1e-3f, fabsf(seg.x) * 1e-5f);
+        const float eps_y = fmaxf(1e-3f, fabsf(seg.y) * 1e-5f);
+        const float eps_z = fmaxf(1e-3f, fabsf(seg.z) * 1e-5f);
+        const float rmin_x = fminf(origin.x, origin.x + seg.x) - eps_x;
+        const float rmax_x = fmaxf(origin.x, origin.x + seg.x) + eps_x;
+        const float rmin_y = fminf(origin.y, origin.y + seg.y) - eps_y;
+        const float rmax_y = fmaxf(origin.y, origin.y + seg.y) + eps_y;
+        const float rmin_z = fminf(origin.z, origin.z + seg.z) - eps_z;
+        const float rmax_z = fmaxf(origin.z, origin.z + seg.z) + eps_z;
+        const int allow_dyn = (flags & GAME_RAY_DYNAMIC) != 0;
+        const MapShootableBox *boxes = spatial->shootables;
+        const size_t box_count = spatial->shootable_count;
+        for (size_t i = 0; i < box_count; i++) {
+            const MapShootableBox *b = &boxes[i];
+            if (!(b->flags & MAP_SHOOT_GAME_RAY)) continue;
+            if ((b->flags & MAP_SHOOT_DYN) && !allow_dyn) continue;
+            if (b->max_x < rmin_x || b->min_x > rmax_x ||
+                b->max_y < rmin_y || b->min_y > rmax_y ||
+                b->max_z < rmin_z || b->min_z > rmax_z) continue;
+            const float t = map_spatial_ray_box(origin, seg, b);
+            if (t <= 0.0f || t > 1.0f || t >= best) continue;
+            const Object *object = game->map->objects[b->object_index];
+            if (!object->active) continue;
+            best = t;
+            kind = GAME_RAY_OBJECT;
+            object_index = b->object_index;
+            object_hit = object;
+            player_hit = NULL;
+        }
+    } else {
+        for (size_t i = 0; i < game->map->object_count; i++) {
+            const Object *object = game->map->objects[i];
+            if (!game_object_shootable(object)) continue;
+            if (object->dyn && !(flags & GAME_RAY_DYNAMIC)) continue;
+            const float t = line_in_rect(origin, seg, object->position, object_box_size(object));
+            if (t <= 0.0f || t > 1.0f || t >= best) continue;
+            best = t;
+            kind = GAME_RAY_OBJECT;
+            object_index = (int) i;
+            object_hit = object;
+            player_hit = NULL;
+        }
     }
 
     if (flags & GAME_RAY_PLAYERS) {
@@ -4091,11 +4190,35 @@ static void combat_try_grapple(Player *player, const int fire) {
     const vec3 origin = {player->position.x, (float) eye, player->position.z};
     const vec3 dir = combat_shot_vector((float) range, player->direction.x, player->direction.y);
     float best = 2.0f;
-    for (size_t i = 0; game->map && i < game->map->object_count; i++) {
-        const Object *object = game->map->objects[i];
-        if (!combat_object_shootable(object) || object->no_grapple) continue;
-        const float t = line_in_rect(origin, dir, object->position, object_box_size(object));
-        if (t > 0.0f && t <= 1.0f && t < best) best = t;
+    const MapSpatial *spatial = game->map ? map_spatial_get(game->map) : NULL;
+    if (spatial) {
+        const float eps_x = fmaxf(1e-3f, fabsf(dir.x) * 1e-5f);
+        const float eps_y = fmaxf(1e-3f, fabsf(dir.y) * 1e-5f);
+        const float eps_z = fmaxf(1e-3f, fabsf(dir.z) * 1e-5f);
+        const float rmin_x = fminf(origin.x, origin.x + dir.x) - eps_x;
+        const float rmax_x = fmaxf(origin.x, origin.x + dir.x) + eps_x;
+        const float rmin_y = fminf(origin.y, origin.y + dir.y) - eps_y;
+        const float rmax_y = fmaxf(origin.y, origin.y + dir.y) + eps_y;
+        const float rmin_z = fminf(origin.z, origin.z + dir.z) - eps_z;
+        const float rmax_z = fmaxf(origin.z, origin.z + dir.z) + eps_z;
+        const MapShootableBox *boxes = spatial->shootables;
+        const size_t box_count = spatial->shootable_count;
+        for (size_t i = 0; i < box_count; i++) {
+            const MapShootableBox *b = &boxes[i];
+            if (!(b->flags & MAP_SHOOT_COMBAT) || (b->flags & MAP_SHOOT_NO_GRAPPLE)) continue;
+            if (b->max_x < rmin_x || b->min_x > rmax_x ||
+                b->max_y < rmin_y || b->min_y > rmax_y ||
+                b->max_z < rmin_z || b->min_z > rmax_z) continue;
+            const float t = map_spatial_ray_box(origin, dir, b);
+            if (t > 0.0f && t <= 1.0f && t < best && game->map->objects[b->object_index]->active) best = t;
+        }
+    } else {
+        for (size_t i = 0; game->map && i < game->map->object_count; i++) {
+            const Object *object = game->map->objects[i];
+            if (!combat_object_shootable(object) || object->no_grapple) continue;
+            const float t = line_in_rect(origin, dir, object->position, object_box_size(object));
+            if (t > 0.0f && t <= 1.0f && t < best) best = t;
+        }
     }
     if (best > 1.0f) return;
     const double dist = range * best;

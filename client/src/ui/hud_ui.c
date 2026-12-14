@@ -4348,6 +4348,7 @@ static void hud_end_step(const Client *client, const double now_ms) {
         ui->end_phase = 2;
         hud_end_results(client); // hides the title
     }
+    if (ui->ended && ui->end_phase == 2) hud_v10_end_signup_tick();
     if (ui->end_title_only && now_ms - ui->end_start_ms >= END_ANIM_MS - 1e-3) ui->end_title_only = 0; // the title alone is done
     // Krunker Strike's round end draws its own title (strike_hud.c: the victory banner, then the lean screen),
     // so v10's canvas title stays off there: one result message on screen at a time

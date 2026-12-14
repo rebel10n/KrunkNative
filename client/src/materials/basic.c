@@ -570,7 +570,11 @@ void basic_material_update_uniforms(Material *base) {
     // with offset = map tox/toy + the animation offset (kept in repeat units: frame index /
     // scroll progress, main.c) and rotation the map "tro" (v7 Texture.rotation).
     const float sx = material->texture_repeat.x, sy = material->texture_repeat.y;
-    const float rc = cosf(material->texture_rotation), rs = sinf(material->texture_rotation);
+    float rc = 1.0f, rs = 0.0f;
+    if (material->texture_rotation != 0.0f) {
+        rc = cosf(material->texture_rotation);
+        rs = sinf(material->texture_rotation);
+    }
     const float transform[9] = {
         sx * rc, sx * rs, material->texture_offset.x * sx + material->texture_base_offset.x,
         -sy * rs, sy * rc, material->texture_offset.y * sy + material->texture_base_offset.y,

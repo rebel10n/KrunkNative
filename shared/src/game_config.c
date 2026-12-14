@@ -28,6 +28,7 @@
 #include <string.h>
 #include <ruleset.h>
 #include <flavor_rules.h> // Krunker Strike: its classes, lobby defaults
+#include <map_catalog.h>
 
 // ---------------------------------------------------------------- option tables
 
@@ -1919,7 +1920,12 @@ static int gc_map_modes(const cJSON *map, int *out, const int max) {
 // KN difference (decisions.md "Public mode rotation"): v7 trusts a map's config.modes. KN also
 // checks the map has the objects the mode plays on, because maps without config.modes (custom
 // maps, KN maps, the top-level v3 "modes") fall back to lists that were never checked.
-enum { GC_MAP_OBJECTIVE = 1, GC_MAP_FLAG = 2, GC_MAP_DOM = 4, GC_MAP_SITE = 8 };
+enum {
+    GC_MAP_OBJECTIVE = MAP_FEATURE_OBJECTIVE,
+    GC_MAP_FLAG = MAP_FEATURE_FLAG,
+    GC_MAP_DOM = MAP_FEATURE_DOM,
+    GC_MAP_SITE = MAP_FEATURE_SITE,
+};
 
 static int gc_map_features(const cJSON *map) {
     int features = 0;
@@ -1934,6 +1940,27 @@ static int gc_map_features(const cJSON *map) {
         }
     }
     return features;
+}
+
+static int gc_slot_modes(const Game *game, const size_t slot, int *out, const int max) {
+    if (game->maps && game->maps[slot]) return gc_map_modes(game->maps[slot], out, max);
+    const int cat_id = game_map_catalog_id(game, slot);
+    return cat_id >= 0 ? map_catalog_modes((size_t) cat_id, out, max) : gc_map_modes(NULL, out, max);
+}
+
+static int gc_slot_features(const Game *game, const size_t slot) {
+    if (game->maps && game->maps[slot]) return gc_map_features(game->maps[slot]);
+    const int cat_id = game_map_catalog_id(game, slot);
+    return cat_id >= 0 ? map_catalog_features((size_t) cat_id) : 0;
+}
+
+static int gc_slot_lists_mode(const Game *game, const size_t slot, const int mode_id) {
+    int modes[64];
+    const int n = gc_slot_modes(game, slot, modes, 64);
+    for (int k = 0; k < n; k++) {
+        if (modes[k] == mode_id) return 1;
+    }
+    return 0;
 }
 
 static int gc_mode_fits(const GameModeConfig *mode, const int features) {
@@ -1968,13 +1995,12 @@ int game_pick_rotation_pair(const Game *game, int *map_index, int *mode_index) {
     const int strict = game->mode_count > 1;
     int eligible = 0, pick_map = -1, pick_mode = -1;
     for (size_t i = 0; i < game->map_count; i++) {
-        const cJSON *map = game->maps[i];
-        const int features = gc_map_features(map);
+        const int features = gc_slot_features(game, i);
         int candidates = 0, chosen = -1;
         for (size_t m = 0; m < game->mode_count; m++) {
             const GameModeConfig *mode = gc_mode(game->modes[m]);
             if (!mode || (strict && mode->prevent_custom)) continue;
-            if (!gc_map_lists_mode(map, game->modes[m]) || !gc_mode_fits(mode, features)) continue;
+            if (!gc_slot_lists_mode(game, i, game->modes[m]) || !gc_mode_fits(mode, features)) continue;
             int dup = 0; // a mode listed twice in game->modes counts once
             for (size_t d = 0; d < m; d++) dup |= game->modes[d] == game->modes[m];
             if (dup) continue;
@@ -2019,8 +2045,8 @@ static void gc_gen_match_list(Game *game, GameConfigState *st) {
     int normal = 0, party = 0, events = 0;
     for (size_t i = 0; i < game->map_count; i++) {
         int modes[64];
-        const int n = gc_map_modes(game->maps[i], modes, 64);
-        const int features = gc_map_features(game->maps[i]);
+        const int n = gc_slot_modes(game, i, modes, 64);
+        const int features = gc_slot_features(game, i);
         for (int k = 0; k < n; k++) {
             const GameModeConfig *mode = gc_mode(modes[k]);
             if (!mode) continue;
@@ -2133,9 +2159,20 @@ static void gc_fill_votes(const Game *game, const GameConfigState *st, NetMatchV
         e->mode_id = st->mts_mode[i];
         e->map_index = st->mts_map[i];
         for (int v = 0; v < st->vote_count; v++) e->votes += st->vote_pick[v] == i; // weight 1
-        const cJSON *map = st->mts_map[i] >= 0 && (size_t) st->mts_map[i] < game->map_count ? game->maps[st->mts_map[i]] : NULL;
-        const cJSON *name = gc_item(map, "name");
-        snprintf(e->map_name, sizeof(e->map_name), "%s", cJSON_IsString(name) ? name->valuestring : "");
+        const int slot = st->mts_map[i];
+        const char *map_name_str = "";
+        if (slot >= 0 && (size_t) slot < game->map_count) {
+            const cJSON *map = game->maps ? game->maps[slot] : NULL;
+            const cJSON *name = gc_item(map, "name");
+            if (cJSON_IsString(name)) {
+                map_name_str = name->valuestring;
+            } else {
+                const int cat_id = game_map_catalog_id(game, (size_t) slot);
+                const MapCatalogEntry *entry = cat_id >= 0 ? map_catalog_at((size_t) cat_id) : NULL;
+                if (entry && entry->name) map_name_str = entry->name;
+            }
+        }
+        snprintf(e->map_name, sizeof(e->map_name), "%s", map_name_str);
     }
 }
 

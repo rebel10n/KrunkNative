@@ -2,7 +2,12 @@
 // v3.1.1's social page sends the way its offline server does (matchmaker/socialWs.ts,
 // matchmaker/publicRoutes.ts), for a server without accounts.
 #include <social.h>
-#include <map_catalog.h> // MAP_CATEGORY_COUNT
+#include <map_catalog.h> // MAP_CATEGORY_COUNT, map_catalog_at
+
+#if defined(__GNUC__) && !defined(_WIN32)
+// krunker_link_test links social.c without map_catalog.c; keep map_catalog_at weak so it still links.
+__attribute__((weak)) const MapCatalogEntry *map_catalog_at(size_t index);
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,21 +88,42 @@ int social_assembly_push(SocialAssembly *a, const void *payload, const size_t le
 size_t social_maps_from_game(const Game *game, SocialMapInfo *out, const size_t max) {
     if (!game || !out) return 0;
     size_t count = 0;
+    int ids_ended = !game->map_catalog_ids;
     for (size_t i = 0; i < game->map_count && count < max; i++) {
-        const cJSON *map = game->maps[i];
-        if (!map) continue;
-        const cJSON *name = cJSON_GetObjectItemCaseSensitive(map, "name");
-        if (!cJSON_IsString(name) || !name->valuestring[0]) continue;
-        int duplicate = 0;
-        for (size_t j = 0; j < count; j++) duplicate |= !strcmp(out[j].name, name->valuestring);
-        if (duplicate) continue;
-        const cJSON *creator = cJSON_GetObjectItemCaseSensitive(map, "creator");
-        const cJSON *description = cJSON_GetObjectItemCaseSensitive(map, "description");
+        int cat_id = -1;
+        if (!ids_ended) {
+            if (game->map_catalog_ids[i] == MAP_CATALOG_ID_END) ids_ended = 1;
+            else cat_id = game->map_catalog_ids[i];
+        }
+        const cJSON *map = game->maps ? game->maps[i] : NULL;
+        const char *map_name = NULL;
+        const char *map_creator = NULL;
+        const char *map_desc = "";
         int featured = 0;
-        for (size_t j = 0; j < sizeof(g_maps) / sizeof(g_maps[0]); j++) featured |= g_maps[j] == map;
-        out[count].name = name->valuestring;
-        out[count].creator = cJSON_IsString(creator) && creator->valuestring[0] ? creator->valuestring : (featured ? "Krunker" : "Community");
-        out[count].description = cJSON_IsString(description) ? description->valuestring : "";
+        if (map) {
+            const cJSON *name = cJSON_GetObjectItemCaseSensitive(map, "name");
+            if (!cJSON_IsString(name) || !name->valuestring[0]) continue;
+            map_name = name->valuestring;
+            const cJSON *creator = cJSON_GetObjectItemCaseSensitive(map, "creator");
+            const cJSON *description = cJSON_GetObjectItemCaseSensitive(map, "description");
+            for (size_t j = 0; j < sizeof(g_maps) / sizeof(g_maps[0]); j++) featured |= g_maps[j] == map;
+            map_creator = cJSON_IsString(creator) && creator->valuestring[0] ? creator->valuestring : (featured ? "Krunker" : "Community");
+            map_desc = cJSON_IsString(description) ? description->valuestring : "";
+        } else if (cat_id >= 0) {
+            const MapCatalogEntry *entry = map_catalog_at ? map_catalog_at((size_t) cat_id) : NULL;
+            if (!entry || !entry->name || !entry->name[0]) continue;
+            map_name = entry->name;
+            featured = entry->source == MAP_SOURCE_OFFICIAL;
+            map_creator = entry->creator && entry->creator[0] ? entry->creator : (featured ? "Krunker" : "Community");
+        } else {
+            continue;
+        }
+        int duplicate = 0;
+        for (size_t j = 0; j < count; j++) duplicate |= !strcmp(out[j].name, map_name);
+        if (duplicate) continue;
+        out[count].name = map_name;
+        out[count].creator = map_creator;
+        out[count].description = map_desc;
         out[count].featured = featured;
         out[count].category = -1; // the catalogue keeps no categories (creations.c catalog_row: category "", map_category -1)
         out[count].category_name = "";

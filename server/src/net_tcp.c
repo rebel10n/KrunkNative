@@ -58,31 +58,33 @@ static void net_set_nodelay(const int fd) {
 // ------------------------------------------------------------------ TCP transport
 
 static int tcp_poll(ClientConnection *client) {
-    char buffer[1024];
-    int read;
+    char buffer[8192];
+    for (int reads = 0; reads < 16; reads++) {
+        const int read = (int) recv(client->fd, buffer, sizeof(buffer), 0);
+        if (read <= 0) {
+            if (read < 0 && WOULD_BLOCK(NET_ERRNO)) return 1;
 
-    if ((read = recv(client->fd, buffer, sizeof(buffer), 0)) <= 0) {
-        if (read < 0 && WOULD_BLOCK(NET_ERRNO)) return 1;
+            net_remove_client(client);
+            return 0;
+        }
 
-        net_remove_client(client);
-        return 0;
-    }
+        if (!net_buffer_push(&client->read_buffer, buffer, (size_t) read)) {
+            net_remove_client(client);
+            return 0;
+        }
 
-    if (!net_buffer_push(&client->read_buffer, buffer, (size_t) read)) {
-        net_remove_client(client);
-        return 0;
-    }
+        NetPacket packet;
+        int result;
 
-    NetPacket packet;
-    int result;
+        while ((result = net_buffer_next(&client->read_buffer, &packet)) > 0) {
+            if (!net_handle_packet(client, &packet)) return 0;
+        }
 
-    while ((result = net_buffer_next(&client->read_buffer, &packet)) > 0) {
-        if (!net_handle_packet(client, &packet)) return 0;
-    }
-
-    if (result < 0) {
-        net_remove_client(client);
-        return 0;
+        if (result < 0) {
+            net_remove_client(client);
+            return 0;
+        }
+        if ((size_t) read < sizeof(buffer)) break;
     }
 
     return 1;
@@ -138,7 +140,7 @@ static const ServerTransport g_tcp_transport = {
 // Block until the listen socket or a client socket has data (5 ms at most, so pending kicks
 // and should_quit are still seen promptly). A fixed 1 ms sleep here delayed every PONG
 // (and input) by up to a millisecond plus timer slack.
-#define NET_WAIT_MAX_FDS 128
+#define NET_WAIT_MAX_FDS 256
 #define NET_WAIT_TIMEOUT_MS 5
 static void net_wait_readable(const int server_socket) {
 #ifdef WIN32
@@ -209,7 +211,7 @@ void net_main() {
         NET_ERROR(server_socket, "Failed to bind to port %d (is it in use?), quitting...", g_server->config.listen_port);
     }
 
-    if (listen(server_socket, 5) < 0) NET_ERROR(server_socket, "Failed to listen on port %d, quitting...", g_server->config.listen_port);
+    if (listen(server_socket, SOMAXCONN) < 0) NET_ERROR(server_socket, "Failed to listen on port %d, quitting...", g_server->config.listen_port);
 
     net_set_nonblocking(server_socket);
 
@@ -230,36 +232,36 @@ void net_main() {
         pthread_mutex_unlock(&g_server->lock);
         net_udp_flush_all(); // the handlers' replies leave now, not after the next poll
 
-        struct sockaddr_in client_addr;
+        int accepted_any = 0;
+        for (int batch = 0; batch < 32; batch++) {
+            struct sockaddr_in client_addr;
 #ifdef WIN32
-        int client_addr_size = sizeof(client_addr);
+            int client_addr_size = sizeof(client_addr);
 #else
-        socklen_t client_addr_size = sizeof(client_addr);
+            socklen_t client_addr_size = sizeof(client_addr);
 #endif
 
-        const int client = (int) accept(server_socket, (struct  sockaddr *) &client_addr, &client_addr_size);
-
-        if (client < 0) {
-            if (WOULD_BLOCK(NET_ERRNO)) {
-                net_wait_readable(server_socket);
-                continue;
+            const int client = (int) accept(server_socket, (struct sockaddr *) &client_addr, &client_addr_size);
+            if (client < 0) {
+                if (WOULD_BLOCK(NET_ERRNO)) break;
+                CLOSE_SOCKET(server_socket);
+                return;
             }
+            accepted_any = 1;
 
-            break;
+            net_set_nonblocking(client);
+            net_set_nodelay(client);
+
+            ClientConnection conn = {};
+            conn.fd = client;
+            conn.addr = client_addr;
+            conn.transport = &g_tcp_transport;
+
+            pthread_mutex_lock(&g_server->lock);
+            net_add_client(&conn);
+            pthread_mutex_unlock(&g_server->lock);
         }
-
-        net_set_nonblocking(client);
-        net_set_nodelay(client);
-
-        ClientConnection conn = {};
-
-        conn.fd = client;
-        conn.addr = client_addr;
-        conn.transport = &g_tcp_transport;
-
-        pthread_mutex_lock(&g_server->lock);
-        net_add_client(&conn);
-        pthread_mutex_unlock(&g_server->lock);
+        if (!accepted_any) net_wait_readable(server_socket);
     }
 
     CLOSE_SOCKET(server_socket);

@@ -958,6 +958,7 @@ typedef struct {
     double last_frame_time;        // glfwGetTime() of the previous client_frame()
 
     size_t net_packet_count;
+    size_t net_packets_cap;
     NetPacket *net_packets;
 
     // HTML menu state (client/src/ui/menu_ui.c)

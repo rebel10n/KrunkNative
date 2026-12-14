@@ -89,6 +89,7 @@ struct BotNav_t {
     uint32_t generation;
     int32_t *heap;
     float *heap_f;
+    int heap_cap;
 };
 
 static const int k_dx[8] = {1, -1, 0, 0, 1, 1, -1, -1};
@@ -530,6 +531,9 @@ static BotNav *nav_build(const Map *map, const float border_h) {
     nav->cell_first[nav->w * nav->h] = nav->node_count;
     free(cands);
     if (!nav->node_count) goto fail;
+    // Shrink nodes from raw candidate count down to the actual surviving node_count.
+    NavNode *shrunk = realloc(nav->nodes, (size_t) nav->node_count * sizeof(NavNode));
+    if (shrunk) nav->nodes = shrunk;
 
     // links
     for (int cell = 0; cell < nav->w * nav->h; cell++) {
@@ -656,8 +660,9 @@ static BotNav *nav_build(const Map *map, const float border_h) {
     nav->g = malloc((size_t) nav->node_count * sizeof(float));
     nav->parent = malloc((size_t) nav->node_count * sizeof(int32_t));
     nav->stamp = calloc((size_t) nav->node_count, sizeof(uint32_t));
-    nav->heap = malloc((size_t) nav->node_count * 8 * sizeof(int32_t));
-    nav->heap_f = malloc((size_t) nav->node_count * 8 * sizeof(float));
+    nav->heap_cap = nav->node_count < 1024 ? (nav->node_count > 0 ? nav->node_count : 16) : 1024;
+    nav->heap = malloc((size_t) nav->heap_cap * sizeof(int32_t));
+    nav->heap_f = malloc((size_t) nav->heap_cap * sizeof(float));
     if (!nav->g || !nav->parent || !nav->stamp || !nav->heap || !nav->heap_f) goto fail;
     return nav;
 
@@ -772,6 +777,19 @@ static int nav_nearest_any(const BotNav *nav, const vec3 p, const int search) {
 }
 
 static void heap_push(BotNav *nav, int *size, const int node, const float f) {
+    if (*size >= nav->heap_cap) {
+        const int next_cap = nav->heap_cap ? nav->heap_cap * 2 : 1024;
+        int32_t *h = realloc(nav->heap, (size_t) next_cap * sizeof(int32_t));
+        float *hf = realloc(nav->heap_f, (size_t) next_cap * sizeof(float));
+        if (!h || !hf) {
+            if (h) nav->heap = h;
+            if (hf) nav->heap_f = hf;
+            return;
+        }
+        nav->heap = h;
+        nav->heap_f = hf;
+        nav->heap_cap = next_cap;
+    }
     int i = (*size)++;
     while (i > 0) {
         const int parent = (i - 1) / 2;
