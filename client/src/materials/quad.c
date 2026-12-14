@@ -6,17 +6,23 @@ static unsigned int shader_program = 0;
 
 void quad_material_update_uniforms(Material *base) {
     QuadMaterial *material = (QuadMaterial *) base;
-    const int color = glGetUniformLocation(material->base.program, "color");
-    const int aspect = glGetUniformLocation(material->base.program, "aspect");
-    const int r_clip = glGetUniformLocation(material->base.program, "r_clip");
-
-    const int border_bottom_left_radius = glGetUniformLocation(material->base.program, "border_bottom_left_radius");
-    const int border_bottom_right_radius = glGetUniformLocation(material->base.program, "border_bottom_right_radius");
-    const int border_top_left_radius = glGetUniformLocation(material->base.program, "border_top_left_radius");
-    const int border_top_right_radius = glGetUniformLocation(material->base.program, "border_top_right_radius");
-
-    const int texture = glGetUniformLocation(material->base.program, "tex");
-    const int texture_viewport = glGetUniformLocation(material->base.program, "tex_viewport");
+    static unsigned int cached_program = 0;
+    static int color = -1, aspect = -1, r_clip = -1;
+    static int border_bottom_left_radius = -1, border_bottom_right_radius = -1;
+    static int border_top_left_radius = -1, border_top_right_radius = -1;
+    static int texture = -1, texture_viewport = -1;
+    if (cached_program != material->base.program) {
+        cached_program = material->base.program;
+        color = glGetUniformLocation(cached_program, "color");
+        aspect = glGetUniformLocation(cached_program, "aspect");
+        r_clip = glGetUniformLocation(cached_program, "r_clip");
+        border_bottom_left_radius = glGetUniformLocation(cached_program, "border_bottom_left_radius");
+        border_bottom_right_radius = glGetUniformLocation(cached_program, "border_bottom_right_radius");
+        border_top_left_radius = glGetUniformLocation(cached_program, "border_top_left_radius");
+        border_top_right_radius = glGetUniformLocation(cached_program, "border_top_right_radius");
+        texture = glGetUniformLocation(cached_program, "tex");
+        texture_viewport = glGetUniformLocation(cached_program, "tex_viewport");
+    }
 
     glUniform4f(color, material->color.x, material->color.y, material->color.z, material->color.w);
     glUniform1f(aspect, material->aspect);

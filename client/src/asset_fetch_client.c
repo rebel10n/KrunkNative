@@ -122,6 +122,7 @@ void asset_fetch_client_shutdown(void) {
 #include <asset_fetch.h>
 #include <audio.h>
 #include <client.h>
+#include <emscripten.h>
 #include <gltf.h>
 #include <user_asset.h>
 #include <stdio.h>
@@ -146,13 +147,15 @@ static int web_sound_name(const char *rel, char *out, const size_t n) {
 }
 
 // Time-sliced per-frame drain of background-fetched web assets (Module.knArrivals):
-// at most 4 uploads per frame so bursts of arriving textures/models do not hitch the render loop.
+// at most 4 uploads and 4.0 ms per frame (always at least 1) so bursts of large textures/models
+// do not blow past the 16.6 ms frame budget.
 void asset_fetch_client_frame(void) {
     char path[1024];
     int popped = 0;
+    const double start_ms = emscripten_get_now();
     const char *base = assets_path();
     const size_t blen = base ? strlen(base) : 0;
-    while (popped < 4 && web_asset_poll_arrived(path, sizeof(path))) {
+    while (popped < 4 && (popped == 0 || emscripten_get_now() - start_ms < 4.0) && web_asset_poll_arrived(path, sizeof(path))) {
         texture_cache_reload(path);
         geometry_cache_reload(path);
         gltf_model_forget(path);

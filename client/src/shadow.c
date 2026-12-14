@@ -448,21 +448,30 @@ static float shadow_determinant3(const float m[16]) {
          + m[2] * (m[4] * m[9] - m[5] * m[8]);
 }
 
-static void shadow_draw_caster(Mesh *mesh, const int double_sided, const int transform) {
-    if (!mesh->visible || !mesh->geometry) return;
+typedef struct {
+    unsigned int vao;
+    int cull;
+    int front_cw;
+} ShadowPassState;
+
+static void shadow_draw_caster(Mesh *mesh, const int double_sided, const int transform, ShadowPassState *st) {
+    if (!mesh->visible || !mesh->geometry || !mesh->geometry->index_count) return;
     mesh_update_transform_matrix(mesh);
     if (double_sided) {
-        glDisable(GL_CULL_FACE);
+        if (st->cull != 0) { glDisable(GL_CULL_FACE); st->cull = 0; }
     } else {
         // Native geometry is counter-clockwise outward; draw only back faces, and keep
         // that true for mirrored (negative-determinant) transforms.
-        glEnable(GL_CULL_FACE);
-        glFrontFace(shadow_determinant3(mesh->transform_matrix) < 0.0f ? GL_CW : GL_CCW);
-        glCullFace(GL_FRONT);
+        if (st->cull != 1) { glEnable(GL_CULL_FACE); st->cull = 1; }
+        const int cw = shadow_determinant3(mesh->transform_matrix) < 0.0f ? 1 : 0;
+        if (st->front_cw != cw) { glFrontFace(cw ? GL_CW : GL_CCW); st->front_cw = cw; }
     }
     glUniformMatrix4fv(transform, 1, GL_TRUE, mesh->transform_matrix);
-    glBindVertexArray(mesh->geometry->vao);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->geometry->ebo);
+    if (st->vao != mesh->geometry->vao) {
+        glBindVertexArray(mesh->geometry->vao);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->geometry->ebo);
+        st->vao = mesh->geometry->vao;
+    }
     glDrawElements(GL_TRIANGLES, mesh->geometry->index_count, GL_UNSIGNED_INT, NULL);
 }
 
@@ -597,12 +606,20 @@ void shadow_update(void) {
 
     glUseProgram(shadow.program);
     g_active_shader = shadow.program;
-    glUniformMatrix4fv(glGetUniformLocation(shadow.program, "light_view_projection"), 1, GL_TRUE, shadow.light_view_projection);
-    const int transform = glGetUniformLocation(shadow.program, "transform");
+    static unsigned int u_shadow_prog;
+    static int u_light_vp = -1, u_transform = -1;
+    if (u_shadow_prog != shadow.program) {
+        u_shadow_prog = shadow.program;
+        u_light_vp = glGetUniformLocation(shadow.program, "light_view_projection");
+        u_transform = glGetUniformLocation(shadow.program, "transform");
+    }
+    glUniformMatrix4fv(u_light_vp, 1, GL_TRUE, shadow.light_view_projection);
 
+    glCullFace(GL_FRONT);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
-    for (size_t i = 0; i < shadow.caster_count; i++) shadow_draw_caster(shadow.casters[i], shadow.caster_double_sided[i], transform);
-    for (size_t i = 0; i < g_dynamic_count; i++) shadow_draw_caster(g_dynamic_casters[i], 0, transform);
+    ShadowPassState st = {.vao = 0, .cull = -1, .front_cw = -1};
+    for (size_t i = 0; i < shadow.caster_count; i++) shadow_draw_caster(shadow.casters[i], shadow.caster_double_sided[i], u_transform, &st);
+    for (size_t i = 0; i < g_dynamic_count; i++) shadow_draw_caster(g_dynamic_casters[i], 0, u_transform, &st);
     g_dynamic_count = 0;
 
     glDisable(GL_CULL_FACE);

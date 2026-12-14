@@ -426,11 +426,18 @@ void scene_render(const Scene *scene, Camera *camera) {
     size_t indices[scene->mesh_count ? scene->mesh_count : 1];
     size_t transparent[scene->mesh_count ? scene->mesh_count : 1];
     size_t draw_count = 0, transparent_count = 0;
+    int last_transparent = -1; // GL_BLEND as the last visible mesh leaves it, culled or not
 
     for (size_t i = 0; i < scene->mesh_count; i++) {
         Mesh *mesh = scene->meshes[i];
         mesh_update_transform_matrix(mesh); // hidden ones too: other code reads their matrix (cached: cheap)
         if (!mesh->visible && !mesh->prewarm) continue; // a hidden mesh still to prewarm draws once out of view (below)
+
+        // Cull non-prewarm meshes before sorting transparents so off-screen geometry never enters qsort().
+        if (!mesh->prewarm && g_frustum_culling && scene_mesh_culled(mesh, frustum)) {
+            if (mesh->visible) last_transparent = mesh->material->transparent ? 1 : 0;
+            continue;
+        }
 
         if (mesh->material->transparent) {
             // only the camera-space depth (row 2 of view * model, translation column) is sorted on
@@ -448,7 +455,6 @@ void scene_render(const Scene *scene, Camera *camera) {
     const size_t opaque_count = draw_count; // Box Office RT water / glass: the opaque frame is copied here (rt.h)
     draw_count += transparent_count;
 
-    int last_transparent = -1; // GL_BLEND as the last visible mesh leaves it, culled or not
     int entry_blend = -1;      // GL_BLEND before a hidden mesh's prewarm draw, when no visible mesh sets it afterwards
     // The camera uniforms are the same for every draw of this call: each program gets them once
     // (the uniform cache would skip the repeats, but only after resolving and comparing 3 matrices
@@ -473,10 +479,9 @@ void scene_render(const Scene *scene, Camera *camera) {
                 mesh->prewarm--; // gives up after its frames, as the bundle stops retrying (:206044, :206072)
                 continue;
             }
-            if (!mesh->visible && entry_blend < 0) entry_blend = glIsEnabled(GL_BLEND) ? 1 : 0;
+            if (!mesh->visible && entry_blend < 0)
+                entry_blend = g_draw_current.blend >= 0 ? g_draw_current.blend : (glIsEnabled(GL_BLEND) ? 1 : 0);
             mesh->prewarm = 0;
-        } else if (g_frustum_culling && scene_mesh_culled(mesh, frustum)) {
-            continue;
         }
 
         if (mesh->geometry->vao != vao_bound || !vao_bound) {

@@ -6,8 +6,13 @@ static unsigned int shader_program = 0;
 
 void text_material_update_uniforms(Material *base) {
     TextMaterial *material = (TextMaterial *) base;
-    const int color = glGetUniformLocation(material->base.program, "color");
-    const int texture = glGetUniformLocation(material->base.program, "tex");
+    static unsigned int cached_program = 0;
+    static int color = -1, texture = -1;
+    if (cached_program != material->base.program) {
+        cached_program = material->base.program;
+        color = glGetUniformLocation(cached_program, "color");
+        texture = glGetUniformLocation(cached_program, "tex");
+    }
 
     glUniform4f(color, material->color.x, material->color.y, material->color.z, material->color.w);
 

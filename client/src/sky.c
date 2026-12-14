@@ -289,23 +289,46 @@ void sky_render(Camera *camera) {
     glUseProgram(sky.program);
     g_active_shader = sky.program;
 
-    glUniformMatrix4fv(glGetUniformLocation(sky.program, "transform"), 1, GL_TRUE, transform);
-    glUniformMatrix4fv(glGetUniformLocation(sky.program, "camera_world_inverse"), 1, GL_TRUE, camera->world_inverse_matrix);
-    glUniformMatrix4fv(glGetUniformLocation(sky.program, "camera_projection"), 1, GL_TRUE, camera->projection_matrix);
-    glUniform2f(glGetUniformLocation(sky.program, "tex_offset"),
-        sky.mov_dir == 0 ? sky.tex_offset : 0.0f, sky.mov_dir == 0 ? 0.0f : sky.tex_offset);
-    glUniform1i(glGetUniformLocation(sky.program, "use_texture"), sky.textured);
-    glUniform1i(glGetUniformLocation(sky.program, "tex"), 0);
-    glUniform1i(glGetUniformLocation(sky.program, "emissive_mode"), sky.emissive);
-    glUniform3f(glGetUniformLocation(sky.program, "emissive_color"), sky.emissive_color.x, sky.emissive_color.y, sky.emissive_color.z);
-    glUniform1i(glGetUniformLocation(sky.program, "use_emissive_map"), sky.emissive_texture != 0);
-    glUniform1i(glGetUniformLocation(sky.program, "emissive_map"), SKY_EMISSIVE_TEXTURE_UNIT);
-    glUniform3f(glGetUniformLocation(sky.program, "first_color"), sky.stops[0].x, sky.stops[0].y, sky.stops[0].z);
-    glUniform3f(glGetUniformLocation(sky.program, "middle_color"), sky.stops[1].x, sky.stops[1].y, sky.stops[1].z);
-    glUniform3f(glGetUniformLocation(sky.program, "end_color"), sky.stops[2].x, sky.stops[2].y, sky.stops[2].z);
-    glUniform1i(glGetUniformLocation(sky.program, "tone_mapping"), g_render_lighting.tone_mapping);
-    glUniform1f(glGetUniformLocation(sky.program, "tone_mapping_exposure"), g_render_lighting.tone_mapping_exposure);
-    glUniform1f(glGetUniformLocation(sky.program, "cine_exposure"), rt_grade_exposure()); // Cinematic curve (rt_grade.c), 0 off
+    // Cache uniform locations per program to avoid 17 WebGL glGetUniformLocation() calls every frame.
+    static unsigned int u_prog;
+    static int u_transform, u_cam_inv, u_cam_proj, u_tex_off, u_use_tex, u_tex, u_emissive_mode, u_emissive_col,
+               u_use_emissive_map, u_emissive_map, u_first_col, u_mid_col, u_end_col, u_tone_map, u_tone_exp, u_cine_exp;
+    if (u_prog != sky.program) {
+        u_prog = sky.program;
+        u_transform = glGetUniformLocation(sky.program, "transform");
+        u_cam_inv = glGetUniformLocation(sky.program, "camera_world_inverse");
+        u_cam_proj = glGetUniformLocation(sky.program, "camera_projection");
+        u_tex_off = glGetUniformLocation(sky.program, "tex_offset");
+        u_use_tex = glGetUniformLocation(sky.program, "use_texture");
+        u_tex = glGetUniformLocation(sky.program, "tex");
+        u_emissive_mode = glGetUniformLocation(sky.program, "emissive_mode");
+        u_emissive_col = glGetUniformLocation(sky.program, "emissive_color");
+        u_use_emissive_map = glGetUniformLocation(sky.program, "use_emissive_map");
+        u_emissive_map = glGetUniformLocation(sky.program, "emissive_map");
+        u_first_col = glGetUniformLocation(sky.program, "first_color");
+        u_mid_col = glGetUniformLocation(sky.program, "middle_color");
+        u_end_col = glGetUniformLocation(sky.program, "end_color");
+        u_tone_map = glGetUniformLocation(sky.program, "tone_mapping");
+        u_tone_exp = glGetUniformLocation(sky.program, "tone_mapping_exposure");
+        u_cine_exp = glGetUniformLocation(sky.program, "cine_exposure");
+    }
+
+    glUniformMatrix4fv(u_transform, 1, GL_TRUE, transform);
+    glUniformMatrix4fv(u_cam_inv, 1, GL_TRUE, camera->world_inverse_matrix);
+    glUniformMatrix4fv(u_cam_proj, 1, GL_TRUE, camera->projection_matrix);
+    glUniform2f(u_tex_off, sky.mov_dir == 0 ? sky.tex_offset : 0.0f, sky.mov_dir == 0 ? 0.0f : sky.tex_offset);
+    glUniform1i(u_use_tex, sky.textured);
+    glUniform1i(u_tex, 0);
+    glUniform1i(u_emissive_mode, sky.emissive);
+    glUniform3f(u_emissive_col, sky.emissive_color.x, sky.emissive_color.y, sky.emissive_color.z);
+    glUniform1i(u_use_emissive_map, sky.emissive_texture != 0);
+    glUniform1i(u_emissive_map, SKY_EMISSIVE_TEXTURE_UNIT);
+    glUniform3f(u_first_col, sky.stops[0].x, sky.stops[0].y, sky.stops[0].z);
+    glUniform3f(u_mid_col, sky.stops[1].x, sky.stops[1].y, sky.stops[1].z);
+    glUniform3f(u_end_col, sky.stops[2].x, sky.stops[2].y, sky.stops[2].z);
+    glUniform1i(u_tone_map, g_render_lighting.tone_mapping);
+    glUniform1f(u_tone_exp, g_render_lighting.tone_mapping_exposure);
+    glUniform1f(u_cine_exp, rt_grade_exposure()); // Cinematic curve (rt_grade.c), 0 off
 
     if (sky.textured) {
         glActiveTexture(GL_TEXTURE0);

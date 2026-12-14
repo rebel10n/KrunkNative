@@ -92,7 +92,9 @@ static unsigned int texture_placeholder(const char *path) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, black);
+#ifndef __EMSCRIPTEN__
     glGenerateMipmap(GL_TEXTURE_2D);
+#endif
     cache_texture(path, texture_id);
     char *pending_path = strdup(path);
     PendingTexture *grown = pending_path ? realloc(g_pending_textures, (g_pending_count + 1) * sizeof(PendingTexture)) : NULL;
@@ -125,7 +127,9 @@ int texture_placeholders_check(void) {
             g_active_texture = pending.texture;
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, checker_pixels());
+#ifndef __EMSCRIPTEN__
             glGenerateMipmap(GL_TEXTURE_2D); // a new size: rt_filtering.c's mipmapped min filter needs the chain (GL_NEAREST ignores it)
+#endif
             given_up++;
         }
         free(pending.path);
@@ -176,7 +180,9 @@ unsigned int load_texture(char *path) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, texture);
+#ifndef __EMSCRIPTEN__
     glGenerateMipmap(GL_TEXTURE_2D);
+#endif
 
     stbi_image_free(texture);
     cache_texture(path, texture_id);
@@ -201,7 +207,9 @@ int texture_cache_reload(const char *path) {
     glBindTexture(GL_TEXTURE_2D, texture_id);
     g_active_texture = texture_id;
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+#ifndef __EMSCRIPTEN__
     glGenerateMipmap(GL_TEXTURE_2D);
+#endif
     stbi_image_free(pixels);
     return 1;
 }

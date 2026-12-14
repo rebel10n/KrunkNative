@@ -1930,21 +1930,38 @@ static void batch_flush(Camera *camera, const int screen_space) {
     glUseProgram(vfx.program);
     g_active_shader = vfx.program;
 
-    glUniform1i(glGetUniformLocation(vfx.program, "screen_space"), screen_space);
-    glUniform1i(glGetUniformLocation(vfx.program, "tex"), VFX_TEXTURE_UNIT);
+    static unsigned int u_prog = 0;
+    static int u_screen_space = -1, u_tex = -1, u_cam_inv = -1, u_cam_proj = -1;
+    static int u_fog_color = -1, u_fog_near = -1, u_fog_far = -1;
+    static int u_use_texture = -1, u_fog_enabled = -1;
+    if (u_prog != vfx.program) {
+        u_prog = vfx.program;
+        u_screen_space = glGetUniformLocation(u_prog, "screen_space");
+        u_tex = glGetUniformLocation(u_prog, "tex");
+        u_cam_inv = glGetUniformLocation(u_prog, "camera_world_inverse");
+        u_cam_proj = glGetUniformLocation(u_prog, "camera_projection");
+        u_fog_color = glGetUniformLocation(u_prog, "fog_color");
+        u_fog_near = glGetUniformLocation(u_prog, "fog_near");
+        u_fog_far = glGetUniformLocation(u_prog, "fog_far");
+        u_use_texture = glGetUniformLocation(u_prog, "use_texture");
+        u_fog_enabled = glGetUniformLocation(u_prog, "fog_enabled");
+    }
+
+    glUniform1i(u_screen_space, screen_space);
+    glUniform1i(u_tex, VFX_TEXTURE_UNIT);
 
     if (!screen_space) {
-        glUniformMatrix4fv(glGetUniformLocation(vfx.program, "camera_world_inverse"), 1, GL_TRUE, camera->world_inverse_matrix);
-        glUniformMatrix4fv(glGetUniformLocation(vfx.program, "camera_projection"), 1, GL_TRUE, camera->projection_matrix);
+        glUniformMatrix4fv(u_cam_inv, 1, GL_TRUE, camera->world_inverse_matrix);
+        glUniformMatrix4fv(u_cam_proj, 1, GL_TRUE, camera->projection_matrix);
     }
 
     const vec4 fog = g_render_lighting.fog_color;
-    glUniform4f(glGetUniformLocation(vfx.program, "fog_color"), fog.x, fog.y, fog.z, fog.w);
-    glUniform1f(glGetUniformLocation(vfx.program, "fog_near"), g_render_lighting.fog_near);
-    glUniform1f(glGetUniformLocation(vfx.program, "fog_far"), g_render_lighting.fog_far);
+    glUniform4f(u_fog_color, fog.x, fog.y, fog.z, fog.w);
+    glUniform1f(u_fog_near, g_render_lighting.fog_near);
+    glUniform1f(u_fog_far, g_render_lighting.fog_far);
 
-    const int use_texture_location = glGetUniformLocation(vfx.program, "use_texture");
-    const int fog_location = glGetUniformLocation(vfx.program, "fog_enabled");
+    const int use_texture_location = u_use_texture;
+    const int fog_location = u_fog_enabled;
 
     glBindVertexArray(vfx.vao);
     glBindBuffer(GL_ARRAY_BUFFER, vfx.vbo);
