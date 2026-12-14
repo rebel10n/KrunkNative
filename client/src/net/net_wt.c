@@ -33,11 +33,9 @@ static int g_wt_quick_drops;         // consecutive knet sessions lost within WT
 
 enum { WT_IDLE, WT_OPENING, WT_HANDSHAKE, WT_UP };
 
-static const NetDgramBackend wt_backend;
-// Preference order (net_web.c falls back to raw WebSocket after the last one):
-// holyWisp v2 (WebTransport QUIC DATAGRAM + automatic Safari WS fallback) when configured,
-// else WebRTC DataChannel (net_rtc.c), else raw WebTransport (net_wt.c).
-static const NetDgramBackend *const g_backends[] = {&net_wisp_backend, &net_rtc_backend, &wt_backend};
+// Single unified transport backend: holyWisp 0-byte raw UDP (/knet/) over WebTransport QUIC DATAGRAM
+// with automatic Safari/firewall WebSocket binary fallback (client/src/net/net_wisp.c).
+static const NetDgramBackend *const g_backends[] = {&net_wisp_backend};
 #define WT_BACKEND_COUNT ((int) (sizeof(g_backends) / sizeof(g_backends[0])))
 
 static struct {
@@ -67,83 +65,12 @@ static struct {
 static double wt_now(void) { return emscripten_get_now() / 1000.0; }
 
 // ------------------------------------------------------------------ browser side
-EM_JS(int, kn_wt_wanted, (void), {
-    try {
-        const q = new URLSearchParams(location.search);
-        const t = q.get('transport');
-        if (t === 'ws' || t === 'rtc' || (q.get('ws') && t !== 'wt')) return 0; // an explicit ?ws= endpoint wants that WebSocket
-        if (t !== 'wt' && typeof Module !== 'undefined' && Module['krunkNativeWtUrl'] === 'off') return 0; // kn-wt meta
-    } catch (e) {}
-    return typeof WebTransport !== 'undefined' ? 1 : 0;
-});
-
-EM_JS(void, kn_wt_open, (const char *target_c, int gen), {
-    const target = UTF8ToString(target_c);
-    (async () => {
-        try {
-            let url = null, hashes = [];
-            try { url = new URLSearchParams(location.search).get('wt'); } catch (e) {}
-            if (!url && Module['krunkNativeWtUrl'] && Module['krunkNativeWtUrl'] !== 'off') url = Module['krunkNativeWtUrl']; // kn-wt meta (loader.js)
-            if (!url) {
-                const r = await fetch('wt.json', {cache: 'no-store'});
-                if (!r.ok) throw new Error('no WebTransport relay (wt.json ' + r.status + ')');
-                const info = await r.json();
-                url = info.url || ('https://' + location.hostname + ':' + info.port + (info.path || '/native'));
-                if (info.certHash) {
-                    hashes = [{algorithm: 'sha-256', value: Uint8Array.from(atob(info.certHash), c => c.charCodeAt(0))}];
-                }
-            }
-            if (target) url += (url.indexOf('?') >= 0 ? '&' : '?') + 'target=' + encodeURIComponent(target);
-            console.log('[wt] connecting to ' + url);
-            const wt = new WebTransport(url, hashes.length ? {serverCertificateHashes: hashes} : {});
-            Module.knWt = {wt: wt, writer: null};
-            wt.closed.then(() => _kn_dg_on_close(gen), () => _kn_dg_on_close(gen));
-            await wt.ready;
-            if (Module.knWt === undefined || Module.knWt.wt !== wt) return; // closed meanwhile
-            Module.knWt.writer = wt.datagrams.writable.getWriter();
-            _kn_dg_on_open(gen);
-            const reader = wt.datagrams.readable.getReader();
-            for (;;) {
-                const {value, done} = await reader.read();
-                if (done) break;
-                const p = _malloc(value.length);
-                HEAPU8.set(value, p);
-                _kn_dg_on_datagram(gen, p, value.length);
-                _free(p);
-            }
-        } catch (e) {
-            const msg = e && e.message ? e.message : e;
-            // no relay configured (wt.json missing): an info line, the WebSocket carries the game
-            if (/^no WebTransport relay/.test(msg)) console.info('[wt] ' + msg + ': the game uses the WebSocket');
-            else console.warn('[wt] ' + msg);
-            _kn_dg_on_close(gen);
-        }
-    })();
-});
-
-EM_JS(void, kn_wt_send, (const uint8_t *data, int length), {
-    const w = Module.knWt && Module.knWt.writer;
-    if (w) w.write(HEAPU8.slice(data, data + length)).catch(() => {});
-});
-
 // The page's ?ws= parameter ("" when absent), malloc'd.
 EM_JS(char *, kn_page_ws_param, (void), {
     let ws = "";
     try { ws = new URLSearchParams(location.search).get('ws') || ""; } catch (e) {}
     return stringToNewUTF8(ws);
 });
-
-EM_JS(void, kn_wt_close, (void), {
-    const s = Module.knWt;
-    Module.knWt = undefined;
-    if (s) { try { s.wt.close(); } catch (e) {} }
-});
-
-static int wt_wanted(void) { return kn_wt_wanted(); }
-static void wt_open(const char *target, const int gen) { kn_wt_open(target, gen); }
-static void wt_send(const uint8_t *data, const int length) { kn_wt_send(data, length); }
-static void wt_close(void) { kn_wt_close(); }
-static const NetDgramBackend wt_backend = {"webtransport", wt_wanted, wt_open, wt_send, wt_close, NULL};
 
 // ------------------------------------------------------------------ knet glue
 static void wt_emit(void *user, const uint8_t *data, const size_t length) {
@@ -154,7 +81,7 @@ static void wt_emit(void *user, const uint8_t *data, const size_t length) {
 static const char *wt_name(void) { return g_wt.backend ? g_wt.backend->name : "datagram transport"; }
 
 static const char *wt_label_of(const NetDgramBackend *backend) {
-    return backend == &net_wisp_backend ? "holyWisp" : backend == &net_rtc_backend ? "WebRTC" : backend == &wt_backend ? "WebTransport" : "datagram transport";
+    return backend == &net_wisp_backend ? "holyWisp" : "datagram transport";
 }
 
 static void wt_backend_close(void) {

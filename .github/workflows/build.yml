@@ -520,8 +520,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: net-bridge/package-lock.json
 
       - uses: actions/setup-go@v7
         with:
@@ -543,10 +541,6 @@ jobs:
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
-      - name: net-bridge dependencies
-        working-directory: net-bridge
-        run: npm ci
 
       # client/tests/melee_assets_test checks the melee models and textures the client loads, and
       # shared/tests/ks_game_v1003_test (AI parts, entity bodies, live asset hit meshes) loads the skinned GLB

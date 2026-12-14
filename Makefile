@@ -1117,7 +1117,7 @@ launcher-online-e2e: build ## Launcher-started client: finder + matchmaker reque
 	$(if $(EGL_DEVICE),KRUNKNATIVE_EGL_DEVICE=$(EGL_DEVICE),) timeout 600 $(PYTHON) -I launcher/tests/launcher_online_e2e.py $(DEBUG_DIR)
 
 .PHONY: smoke smoke-native smoke-ui smoke-web lint check
-check: test ks-test editor-mcp-test lint bridge-check deploy-test krunker-build-test live-data-verify ## Everything CI runs that does not need a display
+check: test ks-test editor-mcp-test lint deploy-test krunker-build-test live-data-verify ## Everything CI runs that does not need a display
 
 .PHONY: deploy-test
 deploy-test: ## The asset CDN split (deploy/asset-shards.json) + the edge game-server render (Box Office + Krunker Strike instances, firewall, net-bridge allowlist; needs ansible-playbook, else skipped); the brain's user-asset proxy from a fake krunkbox .env (ansible, skipped without it)

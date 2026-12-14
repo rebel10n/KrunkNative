@@ -94,30 +94,6 @@ jobs:
           KN_CMAKE_ARGS: ${{ steps.meta.outputs.cmake_flags }}
         run: TARGETS="kn_brain kn_migrate" deploy/ansible/build.sh bookworm
 
-      # Pinned Go, never the runner's preinstalled one; GOTOOLCHAIN=local so a go.mod asking
-      # for a newer Go fails here instead of silently downloading another toolchain.
-      - name: Check the Go pin against net-bridge/*/go.mod
-        run: |
-          set -euo pipefail
-          for mod in net-bridge/*/go.mod; do
-            want="$(awk '$1 == "go" { print $2 }' "$mod")"
-            echo "$mod: go $want"
-            [ "$want" = "$GO_VERSION" ] || { echo "::error file=$mod::go $want, deploy-kru.yml pins GO_VERSION=$GO_VERSION"; exit 1; }
-          done
-
-      - name: Setup Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          check-latest: false
-          cache: true
-          cache-dependency-path: net-bridge/*/go.sum
-
-      - name: Go toolchain
-        run: |
-          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
-          go version
-
       # ci_config: deploy/ansible/ssh_config with divide -> its CI key (the jump in front of kru,
       # -o ProxyJump=divide from inventory group divide; ssh passes -F on to the jump) and the
       # host keys checked everywhere. The kru connection itself takes -i id_kru and KRU_HOST below.

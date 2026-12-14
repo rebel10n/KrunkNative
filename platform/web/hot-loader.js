@@ -52,10 +52,10 @@
   hint('preload', file('wasm'), 'fetch');
   hint('preload', file('data'), 'fetch');
   var brain = (meta('kn-brain') || L.origin).replace(/\/+$/, '');
-  var rtcUrl = q.get('rtc') || meta('kn-rtc');
+  var knetUrl = q.get('knet') || q.get('wisp') || meta('kn-knet') || meta('kn-wisp') || 'https://play.krunk.io/knet/';
   var assetBase = meta('kn-asset-base') || '';
   if (origin(brain) !== L.origin) hint('preconnect', origin(brain));
-  if (rtcUrl && rtcUrl !== 'off' && origin(rtcUrl) !== L.origin) hint('preconnect', origin(rtcUrl));
+  if (knetUrl && knetUrl !== 'off' && origin(knetUrl) !== L.origin) hint('preconnect', origin(knetUrl));
   if (assetBase && origin(assetBase) !== L.origin) hint('preconnect', origin(assetBase));
 
   // 2. the seek: the saved preferences, as the C client reads them (ui_settings.c knSettings,
@@ -81,7 +81,6 @@
     .then(function () {
       var a = null;
       try { a = H.status === 200 ? JSON.parse(H.body) : null; } catch (e) { a = null; }
-      if (a && a.host && a.port) openRtc(a.host + ':' + a.port);
       if (a && a.mapPath) preloadMap(a.mapPath);
       return H;
     });
@@ -107,48 +106,5 @@
         mark('mapReady');
       })
       .catch(function () { m.failed = true; });
-  }
-
-  // 3. the WebRTC DataChannel, as net_rtc.c opens it (one WHIP-style POST, no trickle ICE), held for
-  //    the client; messages that arrive before it (none: the server waits for the knet handshake)
-  //    are kept in order
-  function openRtc(target) {
-    // ("" = the dev gateway's rtc.json next to the page, as net_rtc.c)
-    if (rtcUrl === 'off' || typeof RTCPeerConnection === 'undefined') return;
-    var s = H.rtc = {target: target, pc: null, dc: null, open: false, failed: '', msgs: [], adopted: false, url: '', peer: '', remote: ''};
-    var fail = function (why) {
-      if (s.adopted || s.failed) return;
-      s.failed = why;
-      try { if (s.dc) s.dc.close(); } catch (e) {}
-      try { if (s.pc) s.pc.close(); } catch (e) {}
-      mark('rtcFailed');
-    };
-    (rtcUrl ? Promise.resolve(rtcUrl) : fetch('rtc.json', {cache: 'no-store'}).then(function (r) {
-      if (!r.ok) throw new Error('no WebRTC gateway configured (rtc.json ' + r.status + ')');
-      return r.json().then(function (j) { return j.url; });
-    })).then(function (url) {
-      url += (url.indexOf('?') >= 0 ? '&' : '?') + 'target=' + encodeURIComponent(target);
-      s.url = url;
-      var pc = s.pc = new RTCPeerConnection({iceServers: []});
-      var dc = s.dc = pc.createDataChannel('knet', {ordered: false, maxRetransmits: 0});
-      dc.binaryType = 'arraybuffer';
-      dc.onopen = function () { s.open = true; mark('rtcOpen'); };
-      dc.onmessage = function (e) { if (!s.adopted) s.msgs.push(e.data); };
-      dc.onclose = function () { if (!s.adopted) fail('the data channel closed before the client took it'); };
-      pc.onconnectionstatechange = function () { if (pc.connectionState === 'failed') fail('the peer connection failed'); };
-      return pc.createOffer().then(function (o) { return pc.setLocalDescription(o); }).then(function () {
-        return fetch(url, {method: 'POST', headers: {'Content-Type': 'application/sdp'}, body: pc.localDescription.sdp});
-      }).then(function (res) {
-        s.peer = res.headers.get('X-KN-RTC-Peer') || '';
-        return res.text().then(function (body) {
-          if (!res.ok) throw new Error('signaling: the gateway refused (HTTP ' + res.status + ')');
-          mark('rtcAnswer');
-          s.remote = body;
-          return pc.setRemoteDescription({type: 'answer', sdp: body});
-        });
-      });
-    }).catch(function (e) { fail(String(e && e.message || e)); });
-    // a channel nobody took (the client failed to start, or seeked elsewhere) is not kept open
-    setTimeout(function () { if (!s.adopted) fail('the client did not take the channel within 90 s'); }, 90000);
   }
 })();

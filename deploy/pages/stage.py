@@ -45,7 +45,7 @@ import asset_shards
 import ga
 
 CLIENT_FILES = ("client.js", "client.wasm", "client.data")
-KNOBS = ("kn-build", "kn-asset-base", "kn-config", "kn-brain", "kn-bridge", "kn-rtc", "kn-wt")
+KNOBS = ("kn-build", "kn-asset-base", "kn-config", "kn-brain", "kn-knet", "kn-bridge", "kn-rtc", "kn-wt")
 CONFIG_FILE = "kn-config.json"
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 URL_RE = re.compile(r"^https?://[^\s\"'<>]+/$")
@@ -180,7 +180,8 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--asset-base", default="")
     ap.add_argument("--brain", default="")
-    ap.add_argument("--bridge", default="", help='net-bridge /native WebSocket URL; "" = same origin')
+    ap.add_argument("--knet", default="https://play.krunk.io/knet/", help='holyWisp 0-byte raw UDP /knet/ endpoint; "off" = disabled')
+    ap.add_argument("--bridge", default="", help='legacy WebSocket URL; "" = same origin')
     ap.add_argument("--rtc", default="off", help='WebRTC gateway signaling URL (net-bridge/rtc); "off" = no WebRTC (no rtc.json fetch)')
     ap.add_argument("--wt", default="off", help='WebTransport relay URL; "off" = WebSocket only (no wt.json fetch)')
     ap.add_argument("--ga-id", default="off", help='GA4 measurement id (KN_GA_ID); "" or "off" = no analytics')
@@ -216,7 +217,7 @@ def main():
         os.rename(os.path.join(args.out, name), os.path.join(args.out, "%s.%s.%s" % (stem, build, ext)))
 
     values = {"kn-build": build, "kn-asset-base": asset_base, "kn-config": CONFIG_FILE if config else "",
-              "kn-brain": args.brain, "kn-bridge": args.bridge, "kn-rtc": args.rtc, "kn-wt": args.wt}
+              "kn-brain": args.brain, "kn-knet": args.knet, "kn-bridge": args.bridge, "kn-rtc": args.rtc, "kn-wt": args.wt}
     pages = 0
     for path in game_pages(args.out):
         with open(path, encoding="utf-8") as f:
