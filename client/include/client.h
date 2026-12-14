@@ -1069,6 +1069,7 @@ typedef struct {
     void (*close)(void);
     void (*describe)(char *out, size_t size); // netinfo lines about the browser session (may be NULL)
 } NetDgramBackend;
+extern const NetDgramBackend net_wisp_backend;
 extern const NetDgramBackend net_rtc_backend;
 int net_wt_connect(Client*);
 int net_wt_active(void);

@@ -34,8 +34,10 @@ static int g_wt_quick_drops;         // consecutive knet sessions lost within WT
 enum { WT_IDLE, WT_OPENING, WT_HANDSHAKE, WT_UP };
 
 static const NetDgramBackend wt_backend;
-// Preference order (net_web.c falls back to the WebSocket after the last one).
-static const NetDgramBackend *const g_backends[] = {&net_rtc_backend, &wt_backend};
+// Preference order (net_web.c falls back to raw WebSocket after the last one):
+// holyWisp v2 (WebTransport QUIC DATAGRAM + automatic Safari WS fallback) when configured,
+// else WebRTC DataChannel (net_rtc.c), else raw WebTransport (net_wt.c).
+static const NetDgramBackend *const g_backends[] = {&net_wisp_backend, &net_rtc_backend, &wt_backend};
 #define WT_BACKEND_COUNT ((int) (sizeof(g_backends) / sizeof(g_backends[0])))
 
 static struct {
@@ -152,7 +154,7 @@ static void wt_emit(void *user, const uint8_t *data, const size_t length) {
 static const char *wt_name(void) { return g_wt.backend ? g_wt.backend->name : "datagram transport"; }
 
 static const char *wt_label_of(const NetDgramBackend *backend) {
-    return backend == &net_rtc_backend ? "WebRTC" : backend == &wt_backend ? "WebTransport" : "datagram transport";
+    return backend == &net_wisp_backend ? "holyWisp" : backend == &net_rtc_backend ? "WebRTC" : backend == &wt_backend ? "WebTransport" : "datagram transport";
 }
 
 static void wt_backend_close(void) {
