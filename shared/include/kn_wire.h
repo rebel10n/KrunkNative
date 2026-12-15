@@ -3,20 +3,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// KNW1: lightweight, zero-JSON, LZ4-block-compressed binary wire protocol for
-// Web Workers, Service Workers, MessagePort (worker-to-worker), BroadcastChannel,
-// and iframe postMessage communication. Byte-for-byte identical to ui/js/kn-wire.js.
+// KNW1: lightweight, zero-JSON binary wire protocol for Web Workers, Service Workers,
+// MessagePort (worker-to-worker), BroadcastChannel, and iframe postMessage communication.
+// Byte-for-byte identical to ui/js/kn-wire.js.
 
 #define KNW_MAGIC0 0x4Bu // 'K'
 #define KNW_MAGIC1 0x57u // 'W'
 #define KNW_VERSION 1u
 
 #define KNW_FLAG_VER_MASK 0x03u
-#define KNW_FLAG_LZ       0x04u // payload is LZ4-block compressed (preceded by varuint raw_len)
 #define KNW_FLAG_HAS_ID   0x08u // 4-byte u32 LE req_id follows the 4-byte header
 
 #define KNW_MAX_RAW_LEN (32u * 1024u * 1024u)
-#define KNW_LZ_THRESHOLD 64u
 
 // Standard opcodes (0x80..0xFF reserved for app/custom worker-to-worker messages)
 enum {
@@ -108,17 +106,11 @@ float knw_read_f32(KnwReader *r);
 double knw_read_f64(KnwReader *r);
 const uint8_t *knw_read_bytes(KnwReader *r, size_t len);
 
-// LZ4-style block compression/decompression (exact match with ui/js/kn-wire.js)
-// Returns compressed size (>0), or 0 if incompressible / dst too small.
-size_t knw_lz_compress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap);
-// Returns decompressed size (== dst_len on success), or 0 on corrupt input / overflow.
-size_t knw_lz_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len);
-
-// High-level KNW1 frame encode/decode (auto-compresses when compress != 0 && payload_len >= KNW_LZ_THRESHOLD)
+// High-level KNW1 frame encode/decode (4-byte header + optional 4-byte req_id + payload).
 // Returns heap-allocated frame bytes (caller frees) and sets *out_len, or NULL on error.
 uint8_t *knw_encode_frame(uint8_t opcode, uint32_t req_id, int has_id,
                           const uint8_t *payload, size_t payload_len,
-                          int compress, size_t *out_len);
+                          size_t *out_len);
 
 // Decodes a KNW1 frame into `out`. Returns 1 on success, 0 on invalid/corrupt frame.
 int knw_decode_frame(const uint8_t *frame, size_t frame_len, KnwFrame *out);

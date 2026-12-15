@@ -55,60 +55,51 @@ static void test_primitives(void) {
     knw_writer_free(&w);
 }
 
-static void test_lz_and_frames(void) {
-    // Repetitive structured payload (representative of editor/worker messages)
+static void test_frames(void) {
     KnwWriter pw;
-    knw_writer_init(&pw, 1024);
-    knw_val_array(&pw, 32);
-    for (int i = 0; i < 32; i++) {
+    knw_writer_init(&pw, 256);
+    knw_val_array(&pw, 8);
+    for (int i = 0; i < 8; i++) {
         knw_val_imap(&pw, 3);
         knw_write_varuint(&pw, 1); knw_val_int(&pw, i);
-        knw_write_varuint(&pw, 2); knw_val_cstr(&pw, "frontier_tree_prefab_instance");
+        knw_write_varuint(&pw, 2); knw_val_cstr(&pw, "frontier_tree");
         knw_write_varuint(&pw, 3); knw_val_bool(&pw, i & 1);
     }
-    CHECK(!pw.err && pw.len > 500, "payload built");
+    CHECK(!pw.err && pw.len > 64, "payload built");
 
     size_t flen = 0;
-    uint8_t *frame = knw_encode_frame(KNW_OP_CHANNEL_MSG, 4242u, 1, pw.data, pw.len, 1, &flen);
-    CHECK(frame != NULL && flen > 0, "encoded frame");
-    CHECK((frame[2] & KNW_FLAG_LZ) != 0, "LZ flag set on compressible payload");
+    uint8_t *frame = knw_encode_frame(KNW_OP_CHANNEL_MSG, 4242u, 1, pw.data, pw.len, &flen);
+    CHECK(frame != NULL && flen == 8 + pw.len, "encoded frame with 8B header (with req_id)");
     CHECK((frame[2] & KNW_FLAG_HAS_ID) != 0, "HAS_ID flag set");
-    CHECK(flen < pw.len / 3, "compressed frame < 1/3 raw size");
 
     KnwFrame out;
-    CHECK(knw_decode_frame(frame, flen, &out) == 1, "decode compressed frame");
+    CHECK(knw_decode_frame(frame, flen, &out) == 1, "decode frame");
     CHECK(out.opcode == KNW_OP_CHANNEL_MSG, "opcode match");
     CHECK(out.req_id == 4242u, "req_id match");
     CHECK(out.payload_len == pw.len && memcmp(out.payload, pw.data, pw.len) == 0, "roundtrip bytes exact");
     knw_frame_free(&out);
     free(frame);
 
-    // Small payload should skip compression
     const uint8_t tiny[] = {1, 2, 3, 4, 5};
-    frame = knw_encode_frame(KNW_OP_PING, 0, 0, tiny, sizeof(tiny), 1, &flen);
-    CHECK(frame != NULL && (frame[2] & KNW_FLAG_LZ) == 0, "small frame uncompressed");
-    CHECK(flen == 4 + sizeof(tiny), "small frame exact 4B header overhead");
+    frame = knw_encode_frame(KNW_OP_PING, 0, 0, tiny, sizeof(tiny), &flen);
+    CHECK(frame != NULL && flen == 4 + sizeof(tiny), "small frame exact 4B header overhead");
     CHECK(knw_decode_frame(frame, flen, &out) == 1 && out.payload_len == sizeof(tiny), "decode small frame");
     knw_frame_free(&out);
     free(frame);
 
-    // Malformed / truncated / decompression bomb frames rejected cleanly
     const uint8_t bad_magic[] = {0x00, 0x00, 0x01, 0x01};
     CHECK(knw_decode_frame(bad_magic, sizeof(bad_magic), &out) == 0, "reject bad magic");
     const uint8_t bad_ver[] = {KNW_MAGIC0, KNW_MAGIC1, 0x02, 0x01};
     CHECK(knw_decode_frame(bad_ver, sizeof(bad_ver), &out) == 0, "reject bad version");
-    const uint8_t bad_lz[] = {KNW_MAGIC0, KNW_MAGIC1, KNW_VERSION | KNW_FLAG_LZ, 0x01, 0x20, 0xF0, 0x00};
-    CHECK(knw_decode_frame(bad_lz, sizeof(bad_lz), &out) == 0, "reject corrupt LZ");
-    // Bomb claiming > 32 MiB raw_len
-    const uint8_t bomb[] = {KNW_MAGIC0, KNW_MAGIC1, KNW_VERSION | KNW_FLAG_LZ, 0x01, 0x80, 0x80, 0x80, 0x80, 0x01, 0x00};
-    CHECK(knw_decode_frame(bomb, sizeof(bomb), &out) == 0, "reject >32MiB raw_len bomb");
+    const uint8_t trunc_id[] = {KNW_MAGIC0, KNW_MAGIC1, KNW_VERSION | KNW_FLAG_HAS_ID, 0x01, 0x00};
+    CHECK(knw_decode_frame(trunc_id, sizeof(trunc_id), &out) == 0, "reject truncated req_id");
 
     knw_writer_free(&pw);
 }
 
 int main(void) {
     test_primitives();
-    test_lz_and_frames();
+    test_frames();
     printf("kn_wire_test: %d checks, %d failures\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

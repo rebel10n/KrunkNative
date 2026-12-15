@@ -1,6 +1,6 @@
-// KNW1: lightweight, zero-JSON, LZ4-block-compressed binary wire protocol for
-// Web Workers, Service Workers, MessagePort (worker-to-worker), BroadcastChannel,
-// and iframe postMessage communication. Byte-for-byte compatible with shared/src/kn_wire.c.
+// KNW1: lightweight, zero-JSON binary wire protocol for Web Workers, Service Workers,
+// MessagePort (worker-to-worker), BroadcastChannel, and iframe postMessage communication.
+// Byte-for-byte compatible with shared/src/kn_wire.c.
 (function (root) {
   'use strict';
 
@@ -8,10 +8,7 @@
   var MAGIC1 = 0x57; // 'W'
   var VERSION = 1;
   var FLAG_VER_MASK = 0x03;
-  var FLAG_LZ = 0x04;
   var FLAG_HAS_ID = 0x08;
-  var MAX_RAW_LEN = 32 * 1024 * 1024;
-  var LZ_THRESHOLD = 64;
 
   var OP = {
     PING: 0x01,
@@ -287,171 +284,38 @@
     }
   };
 
-  // ---- Synchronous LZ4-style block codec (reusable 4096-entry hash table)
-  var HASH_SIZE = 4096;
-  var hashTable = new Int32Array(HASH_SIZE);
-
-  function lzCompress(src, dstCap) {
-    var srcLen = src.length;
-    if (srcLen < 12 || dstCap <= 0) return null;
-    hashTable.fill(-1);
-    var dst = new Uint8Array(dstCap);
-    var ip = 0, anchor = 0, op = 0;
-    var mflimit = srcLen - 12;
-    var matchlimit = srcLen - 5;
-
-    while (ip <= mflimit) {
-      var v = (src[ip] | (src[ip + 1] << 8) | (src[ip + 2] << 16) | (src[ip + 3] << 24)) >>> 0;
-      var h = (Math.imul(v, 2654435761) >>> 20) & 0xfff;
-      var ref = hashTable[h];
-      hashTable[h] = ip;
-
-      if (ref < 0 || ip - ref === 0 || ip - ref > 65535 ||
-          src[ref] !== src[ip] || src[ref + 1] !== src[ip + 1] ||
-          src[ref + 2] !== src[ip + 2] || src[ref + 3] !== src[ip + 3]) {
-        ip++;
-        continue;
-      }
-
-      var litLen = ip - anchor;
-      var matchLen = 4;
-      while (ip + matchLen < matchlimit && src[ref + matchLen] === src[ip + matchLen]) matchLen++;
-
-      var mlCode = matchLen - 4;
-      var litExtra = litLen >= 15 ? Math.floor((litLen - 15) / 255) + 1 : 0;
-      var mlExtra = mlCode >= 15 ? Math.floor((mlCode - 15) / 255) + 1 : 0;
-      if (op + 1 + litExtra + litLen + 2 + mlExtra > dstCap) return null;
-
-      dst[op++] = ((litLen >= 15 ? 15 : litLen) << 4) | (mlCode >= 15 ? 15 : mlCode);
-      if (litLen >= 15) {
-        var rem = litLen - 15;
-        while (rem >= 255) { dst[op++] = 255; rem -= 255; }
-        dst[op++] = rem;
-      }
-      if (litLen) {
-        dst.set(src.subarray(anchor, ip), op);
-        op += litLen;
-      }
-      var dist = ip - ref;
-      dst[op++] = dist & 0xff;
-      dst[op++] = (dist >>> 8) & 0xff;
-      if (mlCode >= 15) {
-        var mrem = mlCode - 15;
-        while (mrem >= 255) { dst[op++] = 255; mrem -= 255; }
-        dst[op++] = mrem;
-      }
-
-      ip += matchLen;
-      anchor = ip;
-      if (ip <= mflimit) {
-        var p2 = ip - 2;
-        var v2 = (src[p2] | (src[p2 + 1] << 8) | (src[p2 + 2] << 16) | (src[p2 + 3] << 24)) >>> 0;
-        hashTable[(Math.imul(v2, 2654435761) >>> 20) & 0xfff] = p2;
-      }
-    }
-
-    var lastLit = srcLen - anchor;
-    var lastExtra = lastLit >= 15 ? Math.floor((lastLit - 15) / 255) + 1 : 0;
-    if (op + 1 + lastExtra + lastLit > dstCap) return null;
-    dst[op++] = (lastLit >= 15 ? 15 : lastLit) << 4;
-    if (lastLit >= 15) {
-      var lrem = lastLit - 15;
-      while (lrem >= 255) { dst[op++] = 255; lrem -= 255; }
-      dst[op++] = lrem;
-    }
-    if (lastLit) {
-      dst.set(src.subarray(anchor, srcLen), op);
-      op += lastLit;
-    }
-    return dst.subarray(0, op);
-  }
-
-  function lzDecompress(src, dstLen) {
-    var srcLen = src.length;
-    if (srcLen === 0 || dstLen <= 0 || dstLen > MAX_RAW_LEN) return null;
-    var dst = new Uint8Array(dstLen);
-    var ip = 0, op = 0;
-    while (ip < srcLen) {
-      var token = src[ip++];
-      var litLen = token >>> 4;
-      if (litLen === 15) {
-        var b;
-        do {
-          if (ip >= srcLen) return null;
-          b = src[ip++];
-          litLen += b;
-          if (litLen > dstLen - op) return null;
-        } while (b === 255);
-      }
-      if (litLen > srcLen - ip || litLen > dstLen - op) return null;
-      if (litLen) {
-        dst.set(src.subarray(ip, ip + litLen), op);
-        ip += litLen;
-        op += litLen;
-      }
-      if (ip >= srcLen) break;
-
-      if (ip + 2 > srcLen) return null;
-      var dist = src[ip] | (src[ip + 1] << 8);
-      ip += 2;
-      if (dist === 0 || dist > op) return null;
-
-      var matchLen = (token & 0x0f) + 4;
-      if ((token & 0x0f) === 15) {
-        var mb;
-        do {
-          if (ip >= srcLen) return null;
-          mb = src[ip++];
-          matchLen += mb;
-          if (matchLen > dstLen - op) return null;
-        } while (mb === 255);
-      }
-      if (matchLen > dstLen - op) return null;
-      var ref = op - dist;
-      for (var i = 0; i < matchLen; i++) dst[op++] = dst[ref++];
-    }
-    return op === dstLen ? dst : null;
-  }
-
   // ---- High-level frame encode / decode
   function encodeFrame(opcode, payload, opts) {
     var o = opts || {};
     var hasId = typeof o.reqId === 'number';
-    var compress = o.compress !== false;
-    var rawBytes;
+    var body;
     if (payload === null || payload === undefined) {
-      rawBytes = new Uint8Array(0);
+      body = new Uint8Array(0);
     } else if (o.raw && payload instanceof Uint8Array) {
-      rawBytes = payload;
+      body = payload;
     } else if (o.raw && payload instanceof ArrayBuffer) {
-      rawBytes = new Uint8Array(payload);
+      body = new Uint8Array(payload);
     } else {
       var vw = new Writer(64);
       vw.value(payload);
-      rawBytes = vw.finish();
+      body = vw.finish();
     }
 
     var flags = VERSION | (hasId ? FLAG_HAS_ID : 0);
-    var body = rawBytes;
-    if (compress && rawBytes.length >= LZ_THRESHOLD) {
-      var comp = lzCompress(rawBytes, rawBytes.length - 4);
-      if (comp && comp.length < rawBytes.length - 4) {
-        flags |= FLAG_LZ;
-        body = comp;
-      }
+    var hdrLen = hasId ? 8 : 4;
+    var out = new Uint8Array(hdrLen + body.length);
+    out[0] = MAGIC0;
+    out[1] = MAGIC1;
+    out[2] = flags;
+    out[3] = opcode & 0xff;
+    if (hasId) {
+      var id = o.reqId >>> 0;
+      out[4] = id & 0xff;
+      out[5] = (id >>> 8) & 0xff;
+      out[6] = (id >>> 16) & 0xff;
+      out[7] = (id >>> 24) & 0xff;
     }
-
-    var w = new Writer(16 + body.length);
-    w.u8(MAGIC0);
-    w.u8(MAGIC1);
-    w.u8(flags);
-    w.u8(opcode & 0xff);
-    if (hasId) w.u32(o.reqId >>> 0);
-    if (flags & FLAG_LZ) w.varuint(rawBytes.length);
-    w.bytes(body);
-    // Return an exact-sized Uint8Array whose .buffer can be transferred zero-copy.
-    var out = new Uint8Array(w.len);
-    out.set(w.buf.subarray(0, w.len));
+    if (body.length) out.set(body, hdrLen);
     return out;
   }
 
@@ -469,14 +333,7 @@
       if ((flags & FLAG_VER_MASK) !== VERSION) return null;
       var opcode = r.u8();
       var reqId = (flags & FLAG_HAS_ID) ? r.u32() : 0;
-      var payload;
-      if (flags & FLAG_LZ) {
-        var rawLen = r.varuint();
-        payload = lzDecompress(r.buf.subarray(r.pos), rawLen);
-        if (!payload) return null;
-      } else {
-        payload = r.buf.subarray(r.pos);
-      }
+      var payload = r.buf.subarray(r.pos);
       var res = { opcode: opcode, flags: flags, hasId: !!(flags & FLAG_HAS_ID), reqId: reqId, payload: payload, value: undefined };
       if ((!opts || !opts.raw) && payload.length > 0) {
         res.value = new Reader(payload).value();
@@ -553,14 +410,11 @@
     MAGIC0: MAGIC0,
     MAGIC1: MAGIC1,
     VERSION: VERSION,
-    FLAG_LZ: FLAG_LZ,
     FLAG_HAS_ID: FLAG_HAS_ID,
     OP: OP,
     VAL: VAL,
     Writer: Writer,
     Reader: Reader,
-    lzCompress: lzCompress,
-    lzDecompress: lzDecompress,
     encodeFrame: encodeFrame,
     decodeFrame: decodeFrame,
     isFrame: isFrame,

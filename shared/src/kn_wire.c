@@ -181,167 +181,22 @@ const uint8_t *knw_read_bytes(KnwReader *r, size_t len) {
     return p;
 }
 
-// ---- LZ4-style block codec (4096-entry hash table, 4-byte min match, 65535 max distance)
-
-#define KNW_HASH_LOG 12u
-#define KNW_HASH_SIZE (1u << KNW_HASH_LOG)
-#define KNW_MIN_MATCH 4u
-
-static inline uint32_t knw_hash4(const uint8_t *p) {
-    const uint32_t v = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
-    return (v * 2654435761u) >> (32u - KNW_HASH_LOG);
-}
-
-size_t knw_lz_compress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
-    if (!src || !dst || src_len < 12 || dst_cap == 0) return 0;
-    int32_t table[KNW_HASH_SIZE];
-    for (size_t i = 0; i < KNW_HASH_SIZE; i++) table[i] = -1;
-
-    size_t ip = 0, anchor = 0, op = 0;
-    const size_t mflimit = src_len - 12;
-    const size_t matchlimit = src_len - 5;
-
-    while (ip <= mflimit) {
-        const uint32_t h = knw_hash4(src + ip);
-        const int32_t ref_i = table[h];
-        table[h] = (int32_t) ip;
-
-        if (ref_i < 0 || (ip - (size_t) ref_i) == 0 || (ip - (size_t) ref_i) > 65535u ||
-            memcmp(src + ref_i, src + ip, KNW_MIN_MATCH) != 0) {
-            ip++;
-            continue;
-        }
-
-        const size_t ref = (size_t) ref_i;
-        const size_t lit_len = ip - anchor;
-        size_t match_len = KNW_MIN_MATCH;
-        while (ip + match_len < matchlimit && src[ref + match_len] == src[ip + match_len]) match_len++;
-
-        const size_t ml_code = match_len - KNW_MIN_MATCH;
-        const size_t lit_extra = lit_len >= 15 ? (lit_len - 15) / 255 + 1 : 0;
-        const size_t ml_extra = ml_code >= 15 ? (ml_code - 15) / 255 + 1 : 0;
-        if (op + 1 + lit_extra + lit_len + 2 + ml_extra > dst_cap) return 0;
-
-        dst[op++] = (uint8_t) (((lit_len >= 15 ? 15u : lit_len) << 4) | (ml_code >= 15 ? 15u : ml_code));
-        if (lit_len >= 15) {
-            size_t rem = lit_len - 15;
-            while (rem >= 255) { dst[op++] = 255; rem -= 255; }
-            dst[op++] = (uint8_t) rem;
-        }
-        if (lit_len) {
-            memcpy(dst + op, src + anchor, lit_len);
-            op += lit_len;
-        }
-        const uint16_t dist = (uint16_t) (ip - ref);
-        dst[op++] = (uint8_t) (dist & 0xffu);
-        dst[op++] = (uint8_t) (dist >> 8);
-        if (ml_code >= 15) {
-            size_t rem = ml_code - 15;
-            while (rem >= 255) { dst[op++] = 255; rem -= 255; }
-            dst[op++] = (uint8_t) rem;
-        }
-
-        ip += match_len;
-        anchor = ip;
-        if (ip <= mflimit) table[knw_hash4(src + ip - 2)] = (int32_t) (ip - 2);
-    }
-
-    // Trailing literals
-    const size_t last_lit = src_len - anchor;
-    const size_t lit_extra = last_lit >= 15 ? (last_lit - 15) / 255 + 1 : 0;
-    if (op + 1 + lit_extra + last_lit > dst_cap) return 0;
-    dst[op++] = (uint8_t) ((last_lit >= 15 ? 15u : last_lit) << 4);
-    if (last_lit >= 15) {
-        size_t rem = last_lit - 15;
-        while (rem >= 255) { dst[op++] = 255; rem -= 255; }
-        dst[op++] = (uint8_t) rem;
-    }
-    if (last_lit) {
-        memcpy(dst + op, src + anchor, last_lit);
-        op += last_lit;
-    }
-    return op;
-}
-
-size_t knw_lz_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len) {
-    if (!src || !dst || src_len == 0) return 0;
-    size_t ip = 0, op = 0;
-    while (ip < src_len) {
-        const uint8_t token = src[ip++];
-        size_t lit_len = (size_t) (token >> 4);
-        if (lit_len == 15) {
-            uint8_t b;
-            do {
-                if (ip >= src_len) return 0;
-                b = src[ip++];
-                lit_len += b;
-                if (lit_len > dst_len - op) return 0;
-            } while (b == 255);
-        }
-        if (lit_len > src_len - ip || lit_len > dst_len - op) return 0;
-        if (lit_len) {
-            memcpy(dst + op, src + ip, lit_len);
-            ip += lit_len;
-            op += lit_len;
-        }
-        if (ip >= src_len) break;
-
-        if (ip + 2 > src_len) return 0;
-        const size_t dist = (size_t) src[ip] | ((size_t) src[ip + 1] << 8);
-        ip += 2;
-        if (dist == 0 || dist > op) return 0;
-
-        size_t match_len = (size_t) (token & 0x0fu) + KNW_MIN_MATCH;
-        if ((token & 0x0fu) == 15) {
-            uint8_t b;
-            do {
-                if (ip >= src_len) return 0;
-                b = src[ip++];
-                match_len += b;
-                if (match_len > dst_len - op) return 0;
-            } while (b == 255);
-        }
-        if (match_len > dst_len - op) return 0;
-        size_t ref = op - dist;
-        for (size_t i = 0; i < match_len; i++) dst[op++] = dst[ref++];
-    }
-    return op == dst_len ? op : 0;
-}
-
 uint8_t *knw_encode_frame(uint8_t opcode, uint32_t req_id, int has_id,
                           const uint8_t *payload, size_t payload_len,
-                          int compress, size_t *out_len) {
+                          size_t *out_len) {
     if (out_len) *out_len = 0;
     if (payload_len > KNW_MAX_RAW_LEN) return NULL;
 
-    uint8_t flags = KNW_VERSION | (has_id ? KNW_FLAG_HAS_ID : 0u);
-    uint8_t *lz_buf = NULL;
-    const uint8_t *body = payload;
-    size_t body_len = payload_len;
-
-    if (compress && payload && payload_len >= KNW_LZ_THRESHOLD) {
-        const size_t cap = payload_len - 4; // only compress if it saves > 4 bytes
-        lz_buf = malloc(cap);
-        if (lz_buf) {
-            const size_t csize = knw_lz_compress(payload, payload_len, lz_buf, cap);
-            if (csize > 0 && csize < cap) {
-                flags |= KNW_FLAG_LZ;
-                body = lz_buf;
-                body_len = csize;
-            }
-        }
-    }
+    const uint8_t flags = KNW_VERSION | (has_id ? KNW_FLAG_HAS_ID : 0u);
 
     KnwWriter w;
-    knw_writer_init(&w, 16 + body_len);
+    knw_writer_init(&w, 8 + payload_len);
     knw_write_u8(&w, KNW_MAGIC0);
     knw_write_u8(&w, KNW_MAGIC1);
     knw_write_u8(&w, flags);
     knw_write_u8(&w, opcode);
     if (has_id) knw_write_u32(&w, req_id);
-    if (flags & KNW_FLAG_LZ) knw_write_varuint(&w, payload_len);
-    if (body && body_len) knw_write_bytes(&w, body, body_len);
-    free(lz_buf);
+    if (payload && payload_len) knw_write_bytes(&w, payload, payload_len);
 
     if (w.err) {
         knw_writer_free(&w);
@@ -365,28 +220,12 @@ int knw_decode_frame(const uint8_t *frame, size_t frame_len, KnwFrame *out) {
     if (flags & KNW_FLAG_HAS_ID) req_id = knw_read_u32(&r);
     if (r.err) return 0;
 
-    uint8_t *payload = NULL;
-    size_t payload_len = 0;
-    if (flags & KNW_FLAG_LZ) {
-        const uint64_t raw_len = knw_read_varuint(&r);
-        if (r.err || raw_len == 0 || raw_len > KNW_MAX_RAW_LEN) return 0;
-        payload_len = (size_t) raw_len;
-        payload = malloc(payload_len + 1);
-        if (!payload) return 0;
-        const size_t got = knw_lz_decompress(r.data + r.pos, r.len - r.pos, payload, payload_len);
-        if (got != payload_len) {
-            free(payload);
-            return 0;
-        }
-        payload[payload_len] = 0;
-    } else {
-        payload_len = r.len - r.pos;
-        if (payload_len > KNW_MAX_RAW_LEN) return 0;
-        payload = malloc(payload_len + 1);
-        if (!payload) return 0;
-        if (payload_len) memcpy(payload, r.data + r.pos, payload_len);
-        payload[payload_len] = 0;
-    }
+    const size_t payload_len = r.len - r.pos;
+    if (payload_len > KNW_MAX_RAW_LEN) return 0;
+    uint8_t *payload = malloc(payload_len + 1);
+    if (!payload) return 0;
+    if (payload_len) memcpy(payload, r.data + r.pos, payload_len);
+    payload[payload_len] = 0;
 
     out->opcode = opcode;
     out->flags = flags;

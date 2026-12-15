@@ -1014,7 +1014,7 @@ EM_JS(int, kn_viewer_request_capture_js, (int size), {
     var frame = document.getElementById('knSmPreview');
     if (!frame || !frame.contentWindow) return 0;
     if (typeof KNWire !== 'undefined' && KNWire && KNWire.post) {
-        KNWire.post(frame.contentWindow, KNWire.OP.VIEWER_CAPTURE_REQ, size, { targetOrigin: '*', compress: false });
+        KNWire.post(frame.contentWindow, KNWire.OP.VIEWER_CAPTURE_REQ, size, { targetOrigin: '*' });
     } else {
         frame.contentWindow.postMessage({type: 'capturePreview', size: size}, '*');
     }
@@ -1026,7 +1026,7 @@ EM_JS(void, kn_viewer_post_capture_js, (const unsigned char *png, int n), {
     if (!window.parent || window.parent === window) return;
     var bytes = HEAPU8.subarray(png, png + n);
     if (typeof KNWire !== 'undefined' && KNWire && KNWire.post) {
-        KNWire.post(window.parent, KNWire.OP.VIEWER_CAPTURE_RESP, bytes, { raw: true, compress: false, targetOrigin: '*' });
+        KNWire.post(window.parent, KNWire.OP.VIEWER_CAPTURE_RESP, bytes, { raw: true, targetOrigin: '*' });
         return;
     }
     var s = '';
