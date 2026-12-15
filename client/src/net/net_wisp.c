@@ -67,20 +67,32 @@ EM_JS(void, kn_wisp_open, (const char *target_c, int gen), {
 
     const forceWs = q.get('knet_ws') === '1' || q.get('wisp_ws') === '1';
 
-    // Parse port from target "host:port" (IPv4, hostname, or "[::1]:port") without backslash escapes in EM_JS.
+    // Parse host and port from target "host:port" (IPv4, hostname, or "[::1]:port") without backslash escapes in EM_JS.
+    let targetHost = "";
     let port = 21015;
     if (target) {
         if (target.charCodeAt(0) === 91) {
             const rb = target.indexOf(']:');
-            if (rb > 1) port = parseInt(target.slice(rb + 2), 10) || 21015;
+            if (rb > 1) {
+                targetHost = target.slice(1, rb);
+                port = parseInt(target.slice(rb + 2), 10) || 21015;
+            }
         } else {
             const idx = target.lastIndexOf(':');
-            if (idx > 0) port = parseInt(target.slice(idx + 1), 10) || 21015;
-            else {
+            if (idx > 0) {
+                targetHost = target.slice(0, idx);
+                port = parseInt(target.slice(idx + 1), 10) || 21015;
+            } else {
                 const n = parseInt(target, 10);
                 if (n > 0 && n <= 65535) port = n;
             }
         }
+    }
+    // Support per-edge hostname templates (e.g. "https://{host}/knet/") when holyWisp runs on each game edge.
+    if (baseUrl.indexOf('{host}') >= 0) {
+        const resolvedHost = (targetHost && targetHost !== '127.0.0.1' && targetHost !== 'localhost' && targetHost !== '::1')
+            ? targetHost : 'play.krunk.io';
+        baseUrl = baseUrl.replace('{host}', resolvedHost);
     }
 
     // 0-RTT lobby switch: reuse an already-open WebTransport /knet/ session to the same baseUrl

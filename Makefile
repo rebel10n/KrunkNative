@@ -689,14 +689,17 @@ android-release: ## Signed release APK over https://krunk.io/ (ANDROID_APP=strik
 ios-prepare: ## Copy dist/web into platform/ios/web (then: cd platform/ios && xcodegen generate, on macOS)
 	platform/ios/prepare.sh $(DIST_WEB)
 
-# --------------------------------------------------------------------------- net-bridge
+# --------------------------------------------------------------------------- holyWisp local dev
 
-.PHONY: bridge bridge-install bridge-check
-bridge-install: ## Install net-bridge dependencies
-	cd $(BRIDGE_DIR) && npm install
+HOLYWISP_BIN  ?= $(shell command -v holywisp 2>/dev/null || echo ../holyWisp/build/release/holywisp)
+HOLYWISP_PORT ?= 8443
+HOLYWISP_CONF ?= dev/holywisp.conf
+.PHONY: holywisp-check holywisp-dev
+holywisp-check: ## Validate local holyWisp dev config (dev/holywisp.conf)
+	$(HOLYWISP_BIN) -t --nginx-config $(HOLYWISP_CONF)
 
-bridge: $(BRIDGE_DIR)/node_modules ## Host dist/web/ and bridge /native WebSocket <-> native TCP server (port 8080)
-	cd $(BRIDGE_DIR) && npm run web
+holywisp-dev: ## Run holyWisp locally serving dist/web, /mm/ -> kn_brain, and 0-byte /knet/ -> server_bin UDP
+	$(HOLYWISP_BIN) --host 127.0.0.1 --port $(HOLYWISP_PORT) --nginx-config $(HOLYWISP_CONF) --allow-loopback on --allow-udp on
 
 # The v10 client's bridge in C (server/bridge, doc: tools/krunker-local/README.md): the official v10 client's
 # WebSocket (msgpack, v10 labels) on ws://V10_BIND:V10_LISTEN/ws, translated to a KrunkerBox game server's TCP
@@ -735,34 +738,7 @@ playable-check-stable: build ## Playability check three times in a row (single p
 playable-node: build ## Playability check from Node (the same assertions as playable-check; headless; exit 1 on a FAIL)
 	node tools/krunker-local/playable-node.mjs
 
-bridge-check: $(BRIDGE_DIR)/node_modules ## Typecheck + unit-test net-bridge, and test the WebRTC gateway when Go is installed
-	cd $(BRIDGE_DIR) && npm run typecheck && npm test
-	@if command -v go >/dev/null; then cd $(BRIDGE_DIR)/rtc && GOTOOLCHAIN=local go test ./...; else echo "go not installed, skipping net-bridge/rtc tests"; fi
-
-# WebTransport relay (net-bridge/wt, doc/transport.md): HTTP/3 on UDP WT_ADDR, datagrams 1:1 to
-# the game server's UDP port. Without WT_CERT/WT_KEY it makes a self-signed cert and writes its
-# hash to $(DIST_WEB)/wt.json (serverCertificateHashes; the web client fetches it).
-WT_BIN  := $(BRIDGE_DIR)/wt/kn-wt
-WT_ADDR ?= :8443
-.PHONY: wt wt-build
-wt-build: ## Build the WebTransport relay (net-bridge/wt/kn-wt, needs Go)
-	cd $(BRIDGE_DIR)/wt && go build -trimpath -o kn-wt .
-
-wt: wt-build ## Run the WebTransport <-> UDP relay on UDP $(WT_ADDR) (WT_CERT=/WT_KEY= for a real certificate)
-	$(WT_BIN) -addr $(WT_ADDR) -info-file $(DIST_WEB)/wt.json $(if $(WT_CERT),-cert $(WT_CERT) -key $(WT_KEY))
-
-# WebRTC gateway (net-bridge/rtc, doc/transport.md): signaling over HTTP on RTC_HTTP, ICE/DTLS on
-# the one UDP port RTC_ICE; DataChannel messages 1:1 to the game server's UDP port. Writes
-# $(DIST_WEB)/rtc.json (the gateway URL; the web client fetches it when kn-rtc is empty).
-RTC_BIN  := $(BRIDGE_DIR)/rtc/kn-rtc
-RTC_HTTP ?= 127.0.0.1:8085
-RTC_ICE  ?= :21100
-.PHONY: rtc rtc-build
-rtc-build: ## Build the WebRTC gateway (net-bridge/rtc/kn-rtc, needs Go)
-	cd $(BRIDGE_DIR)/rtc && go build -trimpath -o kn-rtc .
-
-rtc: rtc-build ## Run the WebRTC <-> UDP gateway (signaling http $(RTC_HTTP), ICE udp $(RTC_ICE))
-	$(RTC_BIN) -http $(RTC_HTTP) -ice-addr $(RTC_ICE) -info-file $(DIST_WEB)/rtc.json
+# (legacy bridge-check, wt, rtc targets retired in favor of holywisp-check / holywisp-dev)
 
 alt-test: build ## The alt manager's vault: AES-256-GCM vectors, tamper and wrong-key rejection, no plaintext on disk, profile switching, the file keystore and the store (headless, file keystore)
 	cd $(DEBUG_DIR) && env -u DISPLAY -u WAYLAND_DISPLAY ctest -R '^alt_vault_test$$' --output-on-failure
