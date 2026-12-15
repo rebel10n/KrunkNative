@@ -196,21 +196,19 @@ EM_JS(void, kn_wisp_open, (const char *target_c, int gen), {
             const wtUrl = withPort(baseUrl.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:'));
             s.mode = 'knet-wt';
             const wt = s.wt = new WebTransport(wtUrl);
-            wt.closed.then(() => {
-                if (s.closed || Module.knKnet !== s) return;
-                const g = s.gen;
-                s.destroy();
-                Module.knKnet = null;
-                _kn_dg_on_close(g);
-            }, () => {
-                if (s.closed || Module.knKnet !== s) return;
-                const g = s.gen;
-                s.destroy();
-                Module.knKnet = null;
-                _kn_dg_on_close(g);
-            });
+            // Swallow unhandled rejection on wt.closed while wt.ready is pending; only wire teardown
+            // after wt.ready succeeds so a failed WebTransport open falls through to catch -> openWs().
+            wt.closed.catch(() => {});
             await wt.ready;
             if (s.closed || Module.knKnet !== s) { wt.close(); return; }
+            const onWtClosed = () => {
+                if (s.closed || Module.knKnet !== s) return;
+                const g = s.gen;
+                s.destroy();
+                Module.knKnet = null;
+                _kn_dg_on_close(g);
+            };
+            wt.closed.then(onWtClosed, onWtClosed);
             // Open the bidi control stream so subsequent lobby switches can send 2-byte [port u16 LE] at 0-RTT.
             try {
                 const bidi = await wt.createBidirectionalStream();
