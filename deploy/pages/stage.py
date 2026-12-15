@@ -38,6 +38,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import urllib.request
 
@@ -178,7 +179,8 @@ _JS_REGEX_PREV = set("([{:;,=!?&|+-*~%^<>")
 _JS_REGEX_KW = frozenset(("return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "else", "do", "yield", "await"))
 
 
-def strip_css_comments(src):
+def minify_css(src):
+    # Strip comments while preserving string literals, then collapse whitespace/newlines.
     out, i, n = [], 0, len(src)
     while i < n:
         c = src[i]
@@ -201,10 +203,60 @@ def strip_css_comments(src):
         else:
             out.append(c)
             i += 1
-    return re.sub(r"\n[ \t]*\n+", "\n", "".join(out))
+    # Minify outside string literals so quoted content and calc() spacing stay intact.
+    s = "".join(out)
+    res, i, n = [], 0, len(s)
+    buf = []
+
+    def flush_css(chunk):
+        chunk = re.sub(r"\s+", " ", chunk)
+        chunk = re.sub(r"\s*([{}:;,>~])\s*", r"\1", chunk)
+        chunk = chunk.replace(";}", "}")
+        return chunk
+
+    while i < n:
+        c = s[i]
+        if c in ('"', "'"):
+            if buf:
+                res.append(flush_css("".join(buf)))
+                buf.clear()
+            q = c
+            lit = [c]
+            i += 1
+            while i < n:
+                ch = s[i]
+                lit.append(ch)
+                i += 1
+                if ch == "\\" and i < n:
+                    lit.append(s[i])
+                    i += 1
+                elif ch == q:
+                    break
+            res.append("".join(lit))
+        else:
+            buf.append(c)
+            i += 1
+    if buf:
+        res.append(flush_css("".join(buf)))
+    return "".join(res).strip()
 
 
-def strip_js_comments(src):
+_JS_MINIFIER = None
+
+
+def _detect_js_minifier():
+    global _JS_MINIFIER
+    if _JS_MINIFIER is None:
+        if shutil.which("esbuild"):
+            _JS_MINIFIER = "esbuild"
+        elif shutil.which("terser"):
+            _JS_MINIFIER = "terser"
+        else:
+            _JS_MINIFIER = "python"
+    return _JS_MINIFIER
+
+
+def _strip_js_comments_py(src):
     out, i, n = [], 0, len(src)
     prev_tok = ""
     while i < n:
@@ -271,32 +323,67 @@ def strip_js_comments(src):
             prev_tok = tok
             i = j
         elif c.isspace():
-            out.append(c)
+            out.append("\n" if c == "\n" else " ")
             i += 1
         else:
             out.append(c)
             prev_tok = c
             i += 1
-    return re.sub(r"[ \t]+\n", "\n", re.sub(r"\n[ \t]*\n+", "\n", "".join(out)))
+    lines = [ln.strip() for ln in "".join(out).splitlines() if ln.strip()]
+    return "\n".join(lines)
 
 
-def strip_html_comments(src):
+def minify_js(src):
+    tool = _detect_js_minifier()
+    if tool == "esbuild":
+        r = subprocess.run(["esbuild", "--loader=js", "--minify"], input=src, text=True, capture_output=True)
+        if r.returncode == 0 and r.stdout:
+            return r.stdout.strip()
+    elif tool == "terser":
+        r = subprocess.run(["terser", "--compress", "--mangle"], input=src, text=True, capture_output=True)
+        if r.returncode == 0 and r.stdout:
+            return r.stdout.strip()
+    return _strip_js_comments_py(src)
+
+
+def minify_html(src):
+    placeholders = []
+
+    def hold(val):
+        key = "\x00KNPH%d\x00" % len(placeholders)
+        placeholders.append((key, val))
+        return key
+
     def repl_script(m):
-        attrs = m.group(1)
-        if re.search(r"\bsrc\s*=", attrs, re.I) or re.search(r'type\s*=\s*["\']?application/(ld\+)?json', attrs, re.I):
-            return m.group(0)
-        return "<script" + attrs + ">" + strip_js_comments(m.group(2)) + "</script>"
+        attrs, body = m.group(1), m.group(2)
+        if re.search(r"\bsrc\s*=", attrs, re.I):
+            return hold(m.group(0))
+        if re.search(r'type\s*=\s*["\']?application/(ld\+)?json', attrs, re.I):
+            try:
+                body = json.dumps(json.loads(body), separators=(",", ":"))
+            except Exception:
+                pass
+            return hold("<script" + attrs + ">" + body + "</script>")
+        return hold("<script" + attrs + ">" + minify_js(body) + "</script>")
 
     def repl_style(m):
-        return "<style" + m.group(1) + ">" + strip_css_comments(m.group(2)) + "</style>"
+        return hold("<style" + m.group(1) + ">" + minify_css(m.group(2)) + "</style>")
+
+    def repl_pre(m):
+        return hold(m.group(0))
 
     src = re.sub(r"<script([^>]*)>(.*?)</script>", repl_script, src, flags=re.I | re.S)
     src = re.sub(r"<style([^>]*)>(.*?)</style>", repl_style, src, flags=re.I | re.S)
+    src = re.sub(r"<(pre|textarea)\b[^>]*>.*?</\1>", repl_pre, src, flags=re.I | re.S)
     src = re.sub(r"<!--(?!\[if).*?-->", "", src, flags=re.S)
-    return re.sub(r"\n[ \t]*\n+", "\n", src)
+    src = re.sub(r">\s+<", "><", src)
+    src = re.sub(r"[ \t\r\n]+", " ", src).strip()
+    for key, val in placeholders:
+        src = src.replace(key, val)
+    return src
 
 
-def strip_public_comments(root):
+def minify_public_assets(root):
     for d, _ds, fs in os.walk(root):
         for name in fs:
             path = os.path.join(d, name)
@@ -304,24 +391,24 @@ def strip_public_comments(root):
             if low.endswith(".css"):
                 with open(path, encoding="utf-8", errors="surrogateescape") as f:
                     src = f.read()
-                stripped = strip_css_comments(src)
-                if stripped != src:
+                out = minify_css(src)
+                if out != src:
                     with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
-                        f.write(stripped)
+                        f.write(out)
             elif low.endswith(".js"):
                 with open(path, encoding="utf-8", errors="surrogateescape") as f:
                     src = f.read()
-                stripped = strip_js_comments(src)
-                if stripped != src:
+                out = minify_js(src)
+                if out != src:
                     with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
-                        f.write(stripped)
+                        f.write(out)
             elif low.endswith(".html"):
                 with open(path, encoding="utf-8", errors="surrogateescape") as f:
                     src = f.read()
-                stripped = strip_html_comments(src)
-                if stripped != src:
+                out = minify_html(src)
+                if out != src:
                     with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
-                        f.write(stripped)
+                        f.write(out)
 
 
 def main():
@@ -356,7 +443,7 @@ def main():
         shutil.rmtree(args.out)
     shutil.copytree(dist, args.out, symlinks=False,
                     ignore=lambda d, names: ["assets"] if os.path.samefile(d, dist) and "assets" in names else [])
-    strip_public_comments(args.out)
+    minify_public_assets(args.out)
 
     digest = hashlib.sha256()
     for name in CLIENT_FILES:
@@ -379,11 +466,20 @@ def main():
             f.write(page)
         pages += 1
     ga.inject_dir(args.out, ga_id)
+    for d, _ds, fs in os.walk(args.out):
+        for name in fs:
+            if name.lower().endswith(".html"):
+                p = os.path.join(d, name)
+                with open(p, encoding="utf-8", errors="surrogateescape") as f:
+                    s = f.read()
+                m = minify_html(s)
+                if m != s:
+                    with open(p, "w", encoding="utf-8", errors="surrogateescape") as f:
+                        f.write(m)
 
     if config:
         with open(os.path.join(args.out, CONFIG_FILE), "w") as f:
-            json.dump(config, f, indent=1, sort_keys=True)
-            f.write("\n")
+            json.dump(config, f, separators=(",", ":"), sort_keys=True)
 
     if args.target == "cloudflare":
         with open(os.path.join(args.out, "_headers"), "w") as f:
