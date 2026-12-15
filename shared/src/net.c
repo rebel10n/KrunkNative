@@ -282,6 +282,13 @@ static int sd_pos_fits_q(const float pos[3]) {
     return 1;
 }
 
+static float sd_wrap_yaw_pi(float yaw) {
+    yaw = player_wrap_yaw(yaw);
+    if (yaw > (float) M_PI) yaw -= 2.0f * (float) M_PI;
+    else if (yaw < -(float) M_PI) yaw += 2.0f * (float) M_PI;
+    return yaw;
+}
+
 size_t net_state_delta_encode_entry(uint8_t *out, const size_t cap, const NetStatePacket *state,
                                     NetStateBaseline *base, const int force_full) {
     if (!out || !state || cap < NET_STATE_DELTA_ENTRY_MAX) return 0;
@@ -297,7 +304,7 @@ size_t net_state_delta_encode_entry(uint8_t *out, const size_t cap, const NetSta
     const float ang_scale = 32767.0f / (float) M_PI;
     int16_t dir_q[2] = {
         sd_quant_i16(player_clamp_pitch(state->direction[0]), ang_scale),
-        sd_quant_i16(player_wrap_yaw(state->direction[1]), ang_scale),
+        sd_quant_i16(sd_wrap_yaw_pi(state->direction[1]), ang_scale),
     };
     const int16_t health_q = sd_quant_i16(state->health, 4.0f);
     const uint8_t loadout = (uint8_t) (state->loadout_index >= 0 && state->loadout_index < 255 ? state->loadout_index : 0);

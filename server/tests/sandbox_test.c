@@ -1174,6 +1174,20 @@ static void test_state_delta(void) {
           net_state_delta_decode_fields(buf, move_len, &off, mask, &dst) && off == move_len, "decode move delta");
     CHECK(fabsf(dst.position[0] - src.position[0]) < 0.07f && fabsf(dst.direction[1] - src.direction[1]) < 0.001f &&
           fabsf(dst.health - 85.0f) < 0.3f && dst.loadout_index == 1, "unchanged fields preserved across delta");
+
+    // Full 360-degree yaw roundtrip: bot_wrap() produces [0, 2*PI) and player_wrap_yaw() produces (-2*PI, 2*PI).
+    // Values in (PI, 2*PI) and (-2*PI, -PI) must wrap into [-PI, PI] instead of clamping to +-PI.
+    const float yaws[] = {0.0f, 1.57f, 3.14f, 3.5f, 4.712389f, 6.0f, -3.5f, -4.712389f, -6.0f};
+    for (size_t i = 0; i < sizeof(yaws) / sizeof(yaws[0]); i++) {
+        src.direction[1] = yaws[i];
+        const size_t ylen = net_state_delta_encode_entry(buf, sizeof(buf), &src, &base, 0);
+        CHECK(ylen > 0, "yaw %g encoded", yaws[i]);
+        off = 0;
+        CHECK(net_state_delta_decode_header(buf, ylen, &off, &uid, &mask) &&
+              net_state_delta_decode_fields(buf, ylen, &off, mask, &dst) && off == ylen, "decode yaw %g", yaws[i]);
+        const float err = fabsf(atan2f(sinf(dst.direction[1] - yaws[i]), cosf(dst.direction[1] - yaws[i])));
+        CHECK(err < 0.001f, "yaw %g roundtrip err=%g (decoded %g)", yaws[i], err, dst.direction[1]);
+    }
 }
 
 int main(void) {
