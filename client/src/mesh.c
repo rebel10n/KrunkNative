@@ -88,10 +88,15 @@ static void snapshot_take(MeshTransformSnapshot *s, const MeshTransform *t) {
     s->scale = t->scale;
 }
 
+static float mesh_recenter_y_value(const Mesh *mesh) {
+    return (mesh->recenter_y && mesh->geometry) ? mesh->geometry->bound_center[1] : 0.0f;
+}
+
 // 1 when every node of the chain still has the address and values transform_matrix was built from.
 static int transform_cache_valid(const Mesh *mesh) {
     const int depth = mesh->_xf_cache_depth;
     if (depth <= 0 || depth > MESH_XF_CACHE_DEPTH) return 0;
+    if (mesh->_xf_cache_center_y != mesh_recenter_y_value(mesh)) return 0;
     const MeshTransform *t = &mesh->transform;
     for (int i = 0; i < depth; i++, t = t->parent) {
         MeshTransformSnapshot now;
@@ -105,14 +110,15 @@ static int transform_cache_valid(const Mesh *mesh) {
 void mesh_update_transform_matrix(Mesh *mesh) {
     if (transform_cache_valid(mesh)) return;
 
-    static const float identity[] = {
+    const float cy = mesh_recenter_y_value(mesh);
+    const float initial[] = {
         1.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, -cy,
         0.0f, 0.0f, 1.0f, 0.0f,
         0.0f, 0.0f, 0.0f, 1.0f,
     };
 
-    memcpy(mesh->transform_matrix, identity, sizeof(identity));
+    memcpy(mesh->transform_matrix, initial, sizeof(initial));
 
     float tmp[16];
     int depth = 0;
@@ -122,6 +128,7 @@ void mesh_update_transform_matrix(Mesh *mesh) {
         if (depth < MESH_XF_CACHE_DEPTH) snapshot_take(&mesh->_xf_cache[depth], transform);
         depth++;
     }
+    mesh->_xf_cache_center_y = cy;
     mesh->_xf_cache_depth = depth <= MESH_XF_CACHE_DEPTH ? depth : 0; // deeper chains: no cache
 }
 

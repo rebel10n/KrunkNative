@@ -160,12 +160,13 @@ static void user_asset_pending_add(Object *object, Mesh *mesh, const char *path,
 static void user_asset_place_obj(Mesh *mesh, const Object *object, const float scale) {
     const vec3 r = object->rotation;
     const float cx = cosf(r.x), sx = sinf(r.x), cy = cosf(r.y), sy = sinf(r.y), cz = cosf(r.z), sz = sinf(r.z);
-    const float local_y = object->scale.y * 0.5f - mesh->geometry->bound_center[1] * scale;
+    const float local_y = object->scale.y * 0.5f;
     // second column of Rx * Ry * Rz
     const vec3 up = {-cy * sz, cx * cz - sx * sy * sz, sx * cz + cx * sy * sz};
     mesh->transform.position = (vec3) {object->position.x + up.x * local_y, object->position.y + up.y * local_y, object->position.z + up.z * local_y};
     mesh->transform.rotation = r;
     mesh->transform.scale = (vec3) {scale, scale, scale};
+    mesh->recenter_y = 1;
 }
 
 // a GLTF / GLB model's instance under its carrier (loadAnimMesh), registered for user_asset_map_*

@@ -230,7 +230,8 @@ static int class_build_model(PlayerClassModel *m, const Player *player, const Cl
     }
     m->mesh = model.mesh;
     m->mesh->transform.parent = &m->holder;
-    m->mesh->transform.position.y = -m->mesh->geometry->bound_center[1]; // geometry.translate(0, -boundingBox centre y, 0)
+    m->mesh->transform.position.y = 0.0f;
+    m->mesh->recenter_y = 1; // geometry.translate(0, -boundingBox centre y, 0), live across async OBJ arrival
     // getMat's material (the lighting setting's): normalMap and specularMap from applyAssetCompanionMaps, flipY false
     // over the OBJ's flipped base map (sampled at 1 - v)
     BasicMaterial *b = (BasicMaterial *) m->mesh->material;

@@ -1836,15 +1836,17 @@ static Mesh *prefab_build_ladder(Object *object, const cJSON *raw_obj, const Pre
 }
 
 // A model mesh at (x, y, z) with the XYZ rotation of m and uniform scale; when recentre is set
-// (loadMesh offsetH / asset), the geometry is shifted so its bounding-box centre is the origin
-// and the mesh is placed at p + R * (0, offset_h, 0) (render.js similatePosRot).
+// (loadMesh offsetH / asset), mesh->recenter_y shifts local geometry Y by -bound_center[1] inside
+// mesh_update_transform_matrix() and the mesh is placed at p + R * (0, offset_h, 0) (render.js
+// similatePosRot). Keeping recentering dynamic prevents async-streamed models from floating when
+// their placeholder had bound_center[1] == 0.
 static void prefab_place_model(Mesh *mesh, const vec3 p, const float rot[9], const float scale, const int recentre, const float offset_h) {
-    vec3 local = {0.0f, 0.0f, 0.0f};
-    if (recentre) local.y = offset_h - mesh->geometry->bound_center[1] * scale;
+    vec3 local = {0.0f, recentre ? offset_h : 0.0f, 0.0f};
     const vec3 offset = prefab_mat3_apply(rot, local);
     mesh->transform.position = (vec3) {p.x + offset.x, p.y + offset.y, p.z + offset.z};
     mesh->transform.rotation = prefab_euler_from_matrix(rot);
     mesh->transform.scale = (vec3) {scale, scale, scale};
+    mesh->recenter_y = recentre ? 1 : 0;
 }
 
 static void prefab_model_glow(BasicMaterial *material, const char *emissive_src) {

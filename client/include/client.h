@@ -506,6 +506,7 @@ typedef struct {
     float _camera_space_matrix[16]; // temporary - used during scene depth sort
     // mesh_update_transform_matrix's cache: _xf_cache_depth nodes (0 = none: zeroed meshes recompute)
     int _xf_cache_depth;
+    float _xf_cache_center_y;
     MeshTransformSnapshot _xf_cache[MESH_XF_CACHE_DEPTH];
 
     Material *material;
@@ -513,6 +514,11 @@ typedef struct {
     // Krunker receiveShadow, inverted so calloc'd meshes (players, props) receive by
     // default; map objects set it from their prefab in shadow.c.
     unsigned char no_shadow_receive:1;
+    // Shift local geometry Y by -geometry->bound_center[1] inside mesh_update_transform_matrix()
+    // (Three.js loadMesh geometry.translate(0, -boundingBox.center.y, 0)). Kept dynamic rather
+    // than baked into transform.position so models that stream in asynchronously snap cleanly
+    // once geometry_cache_reload() populates bound_center.
+    unsigned char recenter_y:1;
     // v10.0.7 prewarm (deob-10.0.7.js:207795-207797): frames left to draw this mesh once while it is out of view, so the
     // driver's first-draw work for it (program link, texture residency) is done before anyone sees it (scene_prewarm_since)
     unsigned short prewarm;
