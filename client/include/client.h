@@ -894,6 +894,8 @@ typedef struct {
     int net_status_close_code;
     char net_status_close_reason[24];
     int net_session_connected;     // transport-private: a session was established (disconnect vs. failed connect)
+    int net_reconnecting;          // live /knet/ edge migration in progress (keeps game/UI state intact)
+    int net_auto_play_on_connect;  // fallback KNET_RESET full rejoin: auto-enter play once map/INIT is ready
     unsigned net_session_seq;      // under net_lock: bumped by every session that connects (a new game's INIT leaves the old game)
     char net_address[64];          // server address/port, for net_main() and error messages
     char net_ws_url[512];          // web: game WebSocket URL override (brain seek webUrl / /native?target=), "" = default (net_web.c)
@@ -1072,6 +1074,7 @@ typedef struct {
     void (*open)(const char *target, int gen);   // async; reports through kn_dg_on_open/_datagram/_close/_fail(gen)
     void (*send)(const uint8_t *data, int length);
     void (*close)(void);
+    void (*abort)(void);                         // immediate teardown without keeping warm idle session (for reconnect)
     void (*describe)(char *out, size_t size); // netinfo lines about the browser session (may be NULL)
 } NetDgramBackend;
 extern const NetDgramBackend net_wisp_backend;

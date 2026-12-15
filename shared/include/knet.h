@@ -40,7 +40,15 @@ enum {
                                   //   [type1][len2 BE][payload] the receiver delivers before closing: a relay
                                   //   that ends the session (net-bridge/rtc stopping) says why with an
                                   //   ERROR frame (NetErrorPacket). Older receivers ignore the tail.
+    KNET_MIGRATE = 0x08,          // C->S [type][token4][migrate_seq8 BE][mac8 LE]: authenticated endpoint rebind
+    KNET_MIGRATE_ACK = 0x09,      // S->C [type][token4][migrate_seq8 BE]
+    KNET_RESET = 0x0A,            // S->C [type][token4]: unknown or expired peer token on KNET_MIGRATE
 };
+
+#define KNET_ACCEPT_EX_SIZE 17
+#define KNET_MIGRATE_SIZE 21
+#define KNET_MIGRATE_ACK_SIZE 13
+#define KNET_RESET_SIZE 5
 
 #define KNET_DATA_HEADER 15
 #define KNET_MSG_RELIABLE 0x10    // [0x10][offset4][len2][bytes]
@@ -189,8 +197,9 @@ size_t knet_build_disconnect_frame(uint8_t *out, uint32_t token, uint8_t type, c
 size_t knet_build_connect_request(uint8_t *out, uint32_t salt);
 // Client: CHALLENGE -> CONNECT_RESPONSE (forwarded = NULL natively). 0 = not our challenge.
 size_t knet_client_answer_challenge(const uint8_t *in, size_t length, uint32_t salt, uint8_t *out);
-// Client: 1 = ACCEPT (token set), -1 = DENY (reason copied), 0 = something else.
+// Client: 1 = ACCEPT (token set, optional resume_key set when extended 17-byte ACCEPT), -1 = DENY (reason copied), 0 = something else.
 int knet_client_read_accept(const uint8_t *in, size_t length, uint32_t salt, uint32_t *token, char *reason, size_t reason_size);
+int knet_client_read_accept_ex(const uint8_t *in, size_t length, uint32_t salt, uint32_t *token, uint64_t *resume_key, char *reason, size_t reason_size);
 
 typedef struct {
     uint8_t key[16];
@@ -207,8 +216,18 @@ typedef struct {
 size_t knet_server_handshake(const KnetCookieKey *key, uint32_t peer_ip, uint16_t peer_port, double now,
                              const uint8_t *in, size_t length, uint8_t *out, int *accepted, KnetConnectInfo *info);
 size_t knet_build_accept(uint8_t *out, uint32_t salt, uint32_t token);
+size_t knet_build_accept_ex(uint8_t *out, uint32_t salt, uint32_t token, uint64_t resume_key);
 size_t knet_build_deny(uint8_t *out, uint32_t salt, const char *reason);
-uint32_t knet_datagram_token(const uint8_t *in, size_t length); // DATA / DISCONNECT token, 0 otherwise
+uint32_t knet_datagram_token(const uint8_t *in, size_t length); // DATA / DISCONNECT / MIGRATE token, 0 otherwise
+
+// Authenticated peer migration (survives relay restarts changing UDP source port).
+size_t knet_build_migrate(uint8_t *out, uint32_t token, uint64_t migrate_seq, uint64_t resume_key);
+int knet_parse_migrate_header(const uint8_t *in, size_t length, uint32_t *token_out, uint64_t *seq_out);
+int knet_verify_migrate(const uint8_t *in, size_t length, uint32_t *token_out, uint64_t *seq_out, uint64_t resume_key);
+size_t knet_build_migrate_ack(uint8_t *out, uint32_t token, uint64_t migrate_seq);
+int knet_read_migrate_ack(const uint8_t *in, size_t length, uint32_t token, uint64_t migrate_seq);
+size_t knet_build_reset(uint8_t *out, uint32_t token);
+int knet_read_reset(const uint8_t *in, size_t length, uint32_t token);
 
 uint64_t knet_siphash(const uint8_t key[16], const uint8_t *data, size_t length);
 

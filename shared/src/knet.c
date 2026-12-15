@@ -6,8 +6,13 @@
 // ------------------------------------------------------------------ byte helpers
 static void put16(uint8_t *p, const uint16_t v) { p[0] = (uint8_t) (v >> 8); p[1] = (uint8_t) v; }
 static void put32(uint8_t *p, const uint32_t v) { p[0] = (uint8_t) (v >> 24); p[1] = (uint8_t) (v >> 16); p[2] = (uint8_t) (v >> 8); p[3] = (uint8_t) v; }
+static void put64(uint8_t *p, const uint64_t v) {
+    put32(p, (uint32_t) (v >> 32));
+    put32(p + 4, (uint32_t) v);
+}
 static uint16_t get16(const uint8_t *p) { return (uint16_t) ((p[0] << 8) | p[1]); }
 static uint32_t get32(const uint8_t *p) { return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) | ((uint32_t) p[2] << 8) | p[3]; }
+static uint64_t get64(const uint8_t *p) { return ((uint64_t) get32(p) << 32) | get32(p + 4); }
 
 // a - b for wrapping 16-bit sequence numbers
 static int seq_diff(const uint16_t a, const uint16_t b) { return (int16_t) (uint16_t) (a - b); }
@@ -119,6 +124,13 @@ size_t knet_build_accept(uint8_t *out, const uint32_t salt, const uint32_t token
     return 9;
 }
 
+size_t knet_build_accept_ex(uint8_t *out, const uint32_t salt, const uint32_t token, const uint64_t resume_key) {
+    const size_t base = knet_build_accept(out, salt, token);
+    if (!resume_key) return base;
+    put64(out + base, resume_key);
+    return KNET_ACCEPT_EX_SIZE;
+}
+
 size_t knet_build_deny(uint8_t *out, const uint32_t salt, const char *reason) {
     size_t n = reason ? strlen(reason) : 0;
     if (n > 200) n = 200;
@@ -129,9 +141,11 @@ size_t knet_build_deny(uint8_t *out, const uint32_t salt, const char *reason) {
     return 6 + n;
 }
 
-int knet_client_read_accept(const uint8_t *in, const size_t length, const uint32_t salt, uint32_t *token, char *reason, const size_t reason_size) {
+int knet_client_read_accept_ex(const uint8_t *in, const size_t length, const uint32_t salt, uint32_t *token,
+                               uint64_t *resume_key, char *reason, const size_t reason_size) {
     if (length >= 9 && in[0] == KNET_ACCEPT && get32(in + 1) == salt) {
         *token = get32(in + 5);
+        if (resume_key) *resume_key = length >= KNET_ACCEPT_EX_SIZE ? get64(in + 9) : 0;
         return *token ? 1 : 0;
     }
     if (length >= 6 && in[0] == KNET_DENY && get32(in + 1) == salt) {
@@ -147,9 +161,89 @@ int knet_client_read_accept(const uint8_t *in, const size_t length, const uint32
     return 0;
 }
 
+int knet_client_read_accept(const uint8_t *in, const size_t length, const uint32_t salt, uint32_t *token, char *reason, const size_t reason_size) {
+    return knet_client_read_accept_ex(in, length, salt, token, NULL, reason, reason_size);
+}
+
 uint32_t knet_datagram_token(const uint8_t *in, const size_t length) {
-    if ((in[0] == KNET_DATA && length >= KNET_DATA_HEADER) || (in[0] == KNET_DISCONNECT && length >= 5)) return get32(in + 1);
+    if ((in[0] == KNET_DATA && length >= KNET_DATA_HEADER) ||
+        (in[0] == KNET_DISCONNECT && length >= 5) ||
+        (in[0] == KNET_MIGRATE && length >= KNET_MIGRATE_SIZE)) {
+        return get32(in + 1);
+    }
     return 0;
+}
+
+static void knet_migrate_sipkey(const uint64_t resume_key, uint8_t key_out[16]) {
+    const uint64_t k1 = resume_key ^ 0x9e3779b97f4a7c15ULL;
+    for (int i = 0; i < 8; i++) {
+        key_out[i] = (uint8_t) (resume_key >> (8 * i));
+        key_out[8 + i] = (uint8_t) (k1 >> (8 * i));
+    }
+}
+
+static uint64_t knet_migrate_mac(const uint32_t token, const uint64_t migrate_seq, const uint64_t resume_key) {
+    uint8_t sipkey[16];
+    uint8_t msg[12];
+    knet_migrate_sipkey(resume_key, sipkey);
+    put32(msg, token);
+    put64(msg + 4, migrate_seq);
+    return knet_siphash(sipkey, msg, sizeof(msg));
+}
+
+size_t knet_build_migrate(uint8_t *out, const uint32_t token, const uint64_t migrate_seq, const uint64_t resume_key) {
+    out[0] = KNET_MIGRATE;
+    put32(out + 1, token);
+    put64(out + 5, migrate_seq);
+    const uint64_t mac = knet_migrate_mac(token, migrate_seq, resume_key);
+    for (int i = 0; i < 8; i++) out[13 + i] = (uint8_t) (mac >> (8 * i));
+    return KNET_MIGRATE_SIZE;
+}
+
+int knet_parse_migrate_header(const uint8_t *in, const size_t length, uint32_t *token_out, uint64_t *seq_out) {
+    if (!in || length < KNET_MIGRATE_SIZE || in[0] != KNET_MIGRATE) return 0;
+    const uint32_t token = get32(in + 1);
+    const uint64_t seq = get64(in + 5);
+    if (!token || !seq) return 0;
+    if (token_out) *token_out = token;
+    if (seq_out) *seq_out = seq;
+    return 1;
+}
+
+int knet_verify_migrate(const uint8_t *in, const size_t length, uint32_t *token_out, uint64_t *seq_out, const uint64_t resume_key) {
+    uint32_t token = 0;
+    uint64_t seq = 0;
+    if (!resume_key || !knet_parse_migrate_header(in, length, &token, &seq)) return 0;
+    const uint64_t expect = knet_migrate_mac(token, seq, resume_key);
+    uint8_t diff = 0;
+    for (int i = 0; i < 8; i++) diff |= in[13 + i] ^ (uint8_t) (expect >> (8 * i));
+    if (diff != 0) return 0;
+    if (token_out) *token_out = token;
+    if (seq_out) *seq_out = seq;
+    return 1;
+}
+
+size_t knet_build_migrate_ack(uint8_t *out, const uint32_t token, const uint64_t migrate_seq) {
+    out[0] = KNET_MIGRATE_ACK;
+    put32(out + 1, token);
+    put64(out + 5, migrate_seq);
+    return KNET_MIGRATE_ACK_SIZE;
+}
+
+int knet_read_migrate_ack(const uint8_t *in, const size_t length, const uint32_t token, const uint64_t migrate_seq) {
+    if (!in || length < KNET_MIGRATE_ACK_SIZE || in[0] != KNET_MIGRATE_ACK) return 0;
+    return get32(in + 1) == token && get64(in + 5) == migrate_seq;
+}
+
+size_t knet_build_reset(uint8_t *out, const uint32_t token) {
+    out[0] = KNET_RESET;
+    put32(out + 1, token);
+    return KNET_RESET_SIZE;
+}
+
+int knet_read_reset(const uint8_t *in, const size_t length, const uint32_t token) {
+    if (!in || length < KNET_RESET_SIZE || in[0] != KNET_RESET) return 0;
+    return get32(in + 1) == token;
 }
 
 size_t knet_build_disconnect(uint8_t *out, const uint32_t token) {

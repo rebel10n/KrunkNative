@@ -29,9 +29,14 @@
 #define WT_BACKOFF_FIRST 20.0        // s before a backend that failed to open is tried again
 #define WT_BACKOFF_MAX 300.0         // ... doubling per consecutive failure up to this
 #define WT_STABLE_SECONDS 10.0       // a knet session that lasted this long is not a quick drop (retry budget)
+#define WT_STALL_RECONNECT_S 3.0     // seconds without inbound datagram before probing live reconnect
+#define WT_RECONNECT_WINDOW_S 18.0   // total budget to migrate/rejoin seamlessly across edge restarts
+#define WT_OPEN_ATTEMPT_STALL_S 4.0  // max wait for a single reconnect transport open attempt
+#define WT_MIGRATE_TIMEOUT_S 2.5     // max wait for KNET_MIGRATE_ACK before falling back to fresh handshake
+#define WT_MIGRATE_RESEND_S 0.15     // resend KNET_MIGRATE every 150 ms while migrating
 static int g_wt_quick_drops;         // consecutive knet sessions lost within WT_STABLE_SECONDS (NET_RETRY_BUDGET)
 
-enum { WT_IDLE, WT_OPENING, WT_HANDSHAKE, WT_UP };
+enum { WT_IDLE, WT_OPENING, WT_HANDSHAKE, WT_UP, WT_RECONNECTING, WT_MIGRATING };
 
 // Single unified transport backend: holyWisp 0-byte raw UDP (/knet/) over WebTransport QUIC DATAGRAM
 // with automatic Safari/firewall WebSocket binary fallback (client/src/net/net_wisp.c).
@@ -57,12 +62,23 @@ static struct {
     size_t handshake_length;
     long interval;
     int reconnect_pending;
+    int seamless_retry_pending;
     int closing;         // net_wt_close: the caller decides what comes next
+    int had_live_game;
+    int reconnect_attempts;
+    uint64_t resume_key;
+    uint64_t migrate_seq;
+    double reconnect_started;
+    double attempt_started_at;
+    double migrate_started, migrate_sent;
+    uint8_t migrate_out[KNET_MIGRATE_SIZE];
+    char active_target[128];
     KnetConn conn;
     KnetSim sim;
 } g_wt;
 
 static double wt_now(void) { return emscripten_get_now() / 1000.0; }
+static void wt_tick(void *user);
 
 // ------------------------------------------------------------------ browser side
 // The page's ?ws= parameter ("" when absent), malloc'd.
@@ -86,6 +102,20 @@ static const char *wt_label_of(const NetDgramBackend *backend) {
 
 static void wt_backend_close(void) {
     if (g_wt.backend) g_wt.backend->close();
+}
+
+static void wt_backend_abort(void) {
+    if (g_wt.backend && g_wt.backend->abort) g_wt.backend->abort();
+    else wt_backend_close();
+}
+
+static void wt_start_fresh_handshake(void) {
+    g_wt.state = WT_HANDSHAKE;
+    g_wt.salt = (uint32_t) (emscripten_random() * 4294967295.0) | 1u;
+    g_wt.handshake_length = knet_build_connect_request(g_wt.handshake_out, g_wt.salt);
+    g_wt.handshake_started = wt_now();
+    g_wt.handshake_sent = -1.0;
+    wt_tick(NULL);
 }
 
 static int wt_backend_index(const NetDgramBackend *backend) {
@@ -151,14 +181,17 @@ static void wt_explain(Client *client, const char *why) {
 
 static void wt_finish(const char *why) {
     Client *client = g_wt.client;
-    const int was_up = g_wt.state == WT_UP;
+    const int was_up = g_wt.state == WT_UP || g_wt.state == WT_RECONNECTING || g_wt.state == WT_MIGRATING || g_wt.had_live_game;
     const int was_attempt = g_wt.state != WT_IDLE && !was_up;
     if (g_wt.state == WT_IDLE) return;
     wt_stop_timer();
+    if (client) client->net_reconnecting = 0;
     if (was_up && client && !g_wt.closing) wt_explain(client, why);
     if (was_up) {
-        uint8_t bye[8];
-        wt_emit(NULL, bye, knet_build_disconnect(bye, g_wt.conn.token));
+        if (g_wt.conn.token) {
+            uint8_t bye[8];
+            wt_emit(NULL, bye, knet_build_disconnect(bye, g_wt.conn.token));
+        }
         client_net_note(g_wt.closing ? NET_NOTE_INFO : NET_NOTE_WARN,
                         "%s session ended after %.0f s (%s; sent %llu / received %llu datagrams, %llu resent segments, rtt %d ms)", wt_name(),
                         wt_now() - g_wt.up_at, why, (unsigned long long) g_wt.conn.stats.datagrams_sent,
@@ -167,7 +200,10 @@ static void wt_finish(const char *why) {
         knet_conn_free(&g_wt.conn);
     }
     g_wt.state = WT_IDLE;
-    wt_backend_close();
+    g_wt.had_live_game = 0;
+    g_wt.resume_key = 0;
+    if (g_wt.closing) wt_backend_close();
+    else wt_backend_abort();
     if (!client || g_wt.closing) {
         if (was_up && client) {
             pthread_mutex_lock(&client->net_lock);
@@ -194,6 +230,27 @@ static void wt_finish(const char *why) {
         }
     } else if (was_attempt) {
         const int index = wt_backend_index(g_wt.backend);
+        if (g_wt.backend == &net_wisp_backend && WT_BACKEND_COUNT == 1) {
+            int failures = 1;
+            if (index >= 0) {
+                failures = ++g_wt.health[index].failures;
+                g_wt.health[index].failed_at = wt_now();
+                g_wt.health[index].retry_at = 0.0; // /native is retired: never blacklist /knet/
+                snprintf(g_wt.health[index].reason, sizeof(g_wt.health[index].reason), "%s", why);
+            }
+            if (failures >= NET_RETRY_BUDGET && !client->net_should_quit && !client->offline && !client->net_hold_retry) {
+                client_net_give_up(client, failures);
+            } else if (!g_wt.reconnect_pending && !client->net_should_quit && !client->offline && !client->net_hold_retry) {
+                static const int initial_delays[] = {200, 400, 800, 1500, 2000};
+                const int di = failures - 1 < 4 ? failures - 1 : 4;
+                const int delay_ms = initial_delays[di < 0 ? 0 : di];
+                g_wt.reconnect_pending = 1;
+                client_net_note(NET_NOTE_WARN, "%s unavailable (%s); retrying %s in %d ms", wt_name(), why, wt_label_of(g_wt.backend),
+                                delay_ms);
+                emscripten_async_call(wt_reconnect_later, client, delay_ms);
+            }
+            return;
+        }
         double wait = WT_BACKOFF_FIRST;
         if (index >= 0) {
             g_wt.health[index].failures++;
@@ -211,6 +268,52 @@ static void wt_finish(const char *why) {
     }
 }
 
+static void wt_seamless_retry_later(void *user) {
+    Client *client = user;
+    g_wt.seamless_retry_pending = 0;
+    if (g_wt.state != WT_RECONNECTING || g_wt.closing || !client || client != g_wt.client || client->net_should_quit || client->offline ||
+        client->net_hold_retry) {
+        return;
+    }
+    if (!g_wt.backend) {
+        wt_finish("no datagram backend available");
+        return;
+    }
+    g_wt.gen++;
+    g_wt.attempt_started_at = wt_now();
+    g_wt.backend->open(g_wt.active_target, g_wt.gen);
+}
+
+static void wt_begin_reconnect(const char *why) {
+    Client *client = g_wt.client;
+    if (!client || g_wt.closing || client->net_should_quit || client->offline || client->net_hold_retry) {
+        wt_finish(why);
+        return;
+    }
+    const double now = wt_now();
+    if (g_wt.state == WT_UP) {
+        g_wt.reconnect_started = now;
+        g_wt.reconnect_attempts = 0;
+        client->net_reconnecting = 1;
+        client_net_note(NET_NOTE_INFO, "%s connection interrupted (%s); preserving game state and reconnecting", wt_name(), why);
+    } else if (now - g_wt.reconnect_started >= WT_RECONNECT_WINDOW_S) {
+        wt_finish("could not reconnect after edge restart");
+        return;
+    }
+    wt_backend_abort();
+    g_wt.state = WT_RECONNECTING;
+    g_wt.attempt_started_at = 0.0;
+    g_wt.migrate_seq++;
+    if (!g_wt.seamless_retry_pending) {
+        static const int delays_ms[] = {50, 150, 300, 500, 1000};
+        const int idx = g_wt.reconnect_attempts < 4 ? g_wt.reconnect_attempts : 4;
+        const int delay_ms = delays_ms[idx < 0 ? 0 : idx];
+        g_wt.reconnect_attempts++;
+        g_wt.seamless_retry_pending = 1;
+        emscripten_async_call(wt_seamless_retry_later, client, delay_ms);
+    }
+}
+
 static void wt_tick(void *user) {
     (void) user;
     const double now = wt_now();
@@ -220,6 +323,10 @@ static void wt_tick(void *user) {
     }
     if (g_wt.state == WT_HANDSHAKE) {
         if ((now - g_wt.handshake_started) * 1000.0 > WT_HANDSHAKE_TIMEOUT) {
+            if (g_wt.reconnect_started > 0.0) {
+                wt_begin_reconnect("knet handshake timed out during edge restart");
+                return;
+            }
             wt_finish("no knet handshake answer from the game server through the gateway");
             return;
         }
@@ -229,9 +336,40 @@ static void wt_tick(void *user) {
         }
         return;
     }
+    if (g_wt.state == WT_RECONNECTING) {
+        if (now - g_wt.reconnect_started >= WT_RECONNECT_WINDOW_S) {
+            wt_finish("could not reconnect after edge restart");
+            return;
+        }
+        if (g_wt.attempt_started_at > 0.0 && !g_wt.seamless_retry_pending && now - g_wt.attempt_started_at >= WT_OPEN_ATTEMPT_STALL_S) {
+            wt_begin_reconnect("reconnect open attempt stalled");
+        }
+        return;
+    }
+    if (g_wt.state == WT_MIGRATING) {
+        if (now - g_wt.reconnect_started >= WT_RECONNECT_WINDOW_S) {
+            wt_finish("could not migrate session after edge restart");
+            return;
+        }
+        if (now - g_wt.migrate_started >= WT_MIGRATE_TIMEOUT_S) {
+            Client *client = g_wt.client;
+            client_net_note(NET_NOTE_WARN, "%s peer migration timed out; starting fresh handshake on open link", wt_name());
+            if (client && client->in_game && client->me) client->net_auto_play_on_connect = 1;
+            knet_conn_free(&g_wt.conn);
+            g_wt.resume_key = 0;
+            g_wt.had_live_game = 0;
+            wt_start_fresh_handshake();
+            return;
+        }
+        if (now - g_wt.migrate_sent >= WT_MIGRATE_RESEND_S) {
+            wt_emit(NULL, g_wt.migrate_out, KNET_MIGRATE_SIZE);
+            g_wt.migrate_sent = now;
+        }
+        return;
+    }
     if (g_wt.state != WT_UP) return;
-    if (knet_conn_timed_out(&g_wt.conn, now)) {
-        wt_finish("no datagram from the server for 10 s");
+    if (now - g_wt.conn.last_received_at >= WT_STALL_RECONNECT_S) {
+        wt_begin_reconnect("no datagram from the server for 3 s");
         return;
     }
     if (g_wt.conn.failed) {
@@ -245,13 +383,28 @@ static void wt_tick_interval(void *user) { wt_tick(user); }
 
 // The browser session is open (DataChannel open / WebTransport ready): start the knet handshake.
 EMSCRIPTEN_KEEPALIVE void kn_dg_on_open(const int gen) {
-    if (gen != g_wt.gen || g_wt.state != WT_OPENING) return;
-    g_wt.state = WT_HANDSHAKE;
-    g_wt.salt = (uint32_t) (emscripten_random() * 4294967295.0) | 1u;
-    g_wt.handshake_length = knet_build_connect_request(g_wt.handshake_out, g_wt.salt);
-    g_wt.handshake_started = wt_now();
-    g_wt.handshake_sent = -1.0;
-    wt_tick(NULL);
+    if (gen != g_wt.gen) return;
+    if (g_wt.state == WT_OPENING) {
+        wt_start_fresh_handshake();
+        return;
+    }
+    if (g_wt.state == WT_RECONNECTING) {
+        if (g_wt.resume_key && g_wt.had_live_game && g_wt.conn.token) {
+            g_wt.state = WT_MIGRATING;
+            g_wt.migrate_seq++;
+            knet_build_migrate(g_wt.migrate_out, g_wt.conn.token, g_wt.migrate_seq, g_wt.resume_key);
+            g_wt.migrate_started = wt_now();
+            g_wt.migrate_sent = g_wt.migrate_started;
+            wt_emit(NULL, g_wt.migrate_out, KNET_MIGRATE_SIZE);
+        } else {
+            Client *client = g_wt.client;
+            if (client && client->in_game && client->me) client->net_auto_play_on_connect = 1;
+            if (g_wt.had_live_game) knet_conn_free(&g_wt.conn);
+            g_wt.resume_key = 0;
+            g_wt.had_live_game = 0;
+            wt_start_fresh_handshake();
+        }
+    }
 }
 
 static void wt_handshake_datagram(const uint8_t *data, const size_t length) {
@@ -265,8 +418,9 @@ static void wt_handshake_datagram(const uint8_t *data, const size_t length) {
         return;
     }
     uint32_t token = 0;
+    uint64_t resume_key = 0;
     char reason[128] = "";
-    const int accepted = knet_client_read_accept(data, length, g_wt.salt, &token, reason, sizeof(reason));
+    const int accepted = knet_client_read_accept_ex(data, length, g_wt.salt, &token, &resume_key, reason, sizeof(reason));
     if (accepted < 0) {
         char message[160];
         snprintf(message, sizeof(message), "Server refused the connection: %s", reason[0] ? reason : "denied");
@@ -283,6 +437,11 @@ static void wt_handshake_datagram(const uint8_t *data, const size_t length) {
     knet_sim_from_env(&g_wt.sim, ((uint64_t) token << 32) | g_wt.salt);
     g_wt.state = WT_UP;
     g_wt.up_at = wt_now();
+    g_wt.resume_key = resume_key;
+    g_wt.had_live_game = 1;
+    g_wt.reconnect_attempts = 0;
+    g_wt.reconnect_started = 0.0;
+    client->net_reconnecting = 0;
     const int index = wt_backend_index(g_wt.backend);
     if (index >= 0) g_wt.health[index].failures = 0;
     pthread_mutex_lock(&client->net_lock);
@@ -301,7 +460,10 @@ static void wt_receive(void *user, const uint8_t *data, const size_t length) {
     (void) user;
     int closed = 0;
     knet_conn_receive(&g_wt.conn, data, length, wt_now(), wt_deliver, g_wt.client, &closed);
-    if (closed) wt_finish("server closed the session");
+    if (closed) {
+        g_wt.had_live_game = 0; // explicit server/knet disconnect ends the session cleanly
+        wt_finish("server closed the session");
+    }
 }
 
 EMSCRIPTEN_KEEPALIVE void kn_dg_on_datagram(const int gen, const uint8_t *data, const int length) {
@@ -310,6 +472,40 @@ EMSCRIPTEN_KEEPALIVE void kn_dg_on_datagram(const int gen, const uint8_t *data, 
         wt_handshake_datagram(data, (size_t) length);
         return;
     }
+    if (g_wt.state == WT_MIGRATING) {
+        if (knet_read_migrate_ack(data, (size_t) length, g_wt.conn.token, g_wt.migrate_seq)) {
+            g_wt.conn.last_received_at = wt_now();
+            g_wt.state = WT_UP;
+            g_wt.reconnect_attempts = 0;
+            g_wt.reconnect_started = 0.0;
+            if (g_wt.client) g_wt.client->net_reconnecting = 0;
+            knet_conn_flush(&g_wt.conn, wt_now(), wt_emit, NULL);
+            client_net_note(NET_NOTE_INFO, "%s session seamlessly migrated (token %08x, state preserved)", wt_name(), g_wt.conn.token);
+            return;
+        }
+        if (knet_read_reset(data, (size_t) length, g_wt.conn.token)) {
+            Client *client = g_wt.client;
+            client_net_note(NET_NOTE_WARN, "%s server peer reset (token %08x); rejoining cleanly", wt_name(), g_wt.conn.token);
+            if (client && client->in_game && client->me) client->net_auto_play_on_connect = 1;
+            if (client) client->net_reconnecting = 0;
+            knet_conn_free(&g_wt.conn);
+            g_wt.resume_key = 0;
+            g_wt.had_live_game = 0;
+            g_wt.reconnect_started = 0.0;
+            wt_start_fresh_handshake();
+            return;
+        }
+        if (data[0] == KNET_DATA && knet_datagram_token(data, (size_t) length) == g_wt.conn.token) {
+            // MIGRATE_ACK was lost but server already updated peer->addr and is streaming KNET_DATA.
+            g_wt.state = WT_UP;
+            g_wt.reconnect_attempts = 0;
+            g_wt.reconnect_started = 0.0;
+            if (g_wt.client) g_wt.client->net_reconnecting = 0;
+            client_net_note(NET_NOTE_INFO, "%s session seamlessly resumed on server data (token %08x)", wt_name(), g_wt.conn.token);
+        } else {
+            return;
+        }
+    }
     if (g_wt.state != WT_UP) return;
     knet_sim_filter(&g_wt.sim, data, (size_t) length, wt_receive, NULL);
     if (g_wt.state == WT_UP) knet_conn_flush(&g_wt.conn, wt_now(), wt_emit, NULL); // acks ride on whatever is due
@@ -317,6 +513,14 @@ EMSCRIPTEN_KEEPALIVE void kn_dg_on_datagram(const int gen, const uint8_t *data, 
 
 EMSCRIPTEN_KEEPALIVE void kn_dg_on_close(const int gen) {
     if (gen != g_wt.gen) return;
+    if (g_wt.state == WT_UP || g_wt.state == WT_RECONNECTING || g_wt.state == WT_MIGRATING) {
+        wt_begin_reconnect("the gateway closed the session");
+        return;
+    }
+    if (g_wt.state == WT_HANDSHAKE && g_wt.reconnect_started > 0.0) {
+        wt_begin_reconnect("gateway closed during rejoin handshake");
+        return;
+    }
     wt_finish(g_wt.state == WT_OPENING ? "could not open a session" : "the gateway closed the session");
 }
 
@@ -324,7 +528,8 @@ EMSCRIPTEN_KEEPALIVE void kn_dg_on_close(const int gen) {
 // drops the connection without a word, so the game server frees the player at once instead of
 // keeping it for KNET_TIMEOUT.
 EMSCRIPTEN_KEEPALIVE void kn_dg_bye(void) {
-    if (g_wt.state != WT_UP) return;
+    if (g_wt.state != WT_UP && g_wt.state != WT_MIGRATING) return;
+    if (!g_wt.conn.token) return;
     uint8_t bye[8];
     wt_emit(NULL, bye, knet_build_disconnect(bye, g_wt.conn.token));
 }
@@ -335,6 +540,10 @@ EMSCRIPTEN_KEEPALIVE void kn_dg_on_fail(const int gen, char *reason) {
     snprintf(g_wt.fail_reason, sizeof(g_wt.fail_reason), "%s", reason ? reason : "failed");
     free(reason);
     if (gen != g_wt.gen) return;
+    if (g_wt.state == WT_UP || g_wt.state == WT_RECONNECTING || g_wt.state == WT_MIGRATING) {
+        wt_begin_reconnect(g_wt.fail_reason);
+        return;
+    }
     wt_finish(g_wt.fail_reason);
 }
 
@@ -386,6 +595,13 @@ int net_wt_connect(Client *client) {
     g_wt.gen++;
     g_wt.state = WT_OPENING;
     g_wt.opened_at = wt_now();
+    g_wt.resume_key = 0;
+    g_wt.had_live_game = 0;
+    g_wt.migrate_seq = 0;
+    g_wt.reconnect_started = 0.0;
+    g_wt.reconnect_attempts = 0;
+    g_wt.attempt_started_at = 0.0;
+    client->net_reconnecting = 0;
     if (!g_wt.interval) g_wt.interval = emscripten_set_interval(wt_tick_interval, 10, NULL); // open timeout, then knet
     char target[128];
     wt_target_from(client->net_ws_url, target, sizeof(target));
@@ -394,8 +610,9 @@ int net_wt_connect(Client *client) {
         wt_target_from(page_ws, target, sizeof(target));
         free(page_ws);
     }
+    snprintf(g_wt.active_target, sizeof(g_wt.active_target), "%s", target);
     client_net_note(NET_NOTE_INFO, "trying the %s transport%s%s", backend->name, target[0] ? " to " : "", target);
-    backend->open(target, g_wt.gen);
+    backend->open(g_wt.active_target, g_wt.gen);
     return 1;
 }
 
@@ -412,14 +629,16 @@ EMSCRIPTEN_KEEPALIVE const char *kn_wt_stats(void) {
     return json;
 }
 
-int net_wt_active(void) { return g_wt.state == WT_UP; }
+int net_wt_active(void) { return g_wt.state == WT_UP || g_wt.state == WT_RECONNECTING || g_wt.state == WT_MIGRATING; }
 int net_wt_busy(void) { return g_wt.state != WT_IDLE; }
 
 int net_wt_send(const NetPacketType type, const void *payload, const uint16_t length) {
-    if (g_wt.state != WT_UP || length > NET_MAX_PAYLOAD) return 0;
+    if (!net_wt_active() || length > NET_MAX_PAYLOAD) return 0;
+    const int channel = net_packet_channel((uint8_t) type);
+    if (g_wt.state != WT_UP && channel != KNET_SEND_RELIABLE) return 1; // drop stale unreliable inputs while migrating
     client_net_log_packet("=>", type, payload, length);
-    const int ok = knet_conn_send(&g_wt.conn, (uint8_t) type, payload, length, net_packet_channel((uint8_t) type));
-    if (ok) knet_conn_flush(&g_wt.conn, wt_now(), wt_emit, NULL);
+    const int ok = knet_conn_send(&g_wt.conn, (uint8_t) type, payload, length, channel);
+    if (ok && g_wt.state == WT_UP) knet_conn_flush(&g_wt.conn, wt_now(), wt_emit, NULL);
     return ok;
 }
 
@@ -427,8 +646,11 @@ int net_wt_send(const NetPacketType type, const void *payload, const uint16_t le
 void net_wt_close(const int reconnect) {
     if (g_wt.state == WT_IDLE) return;
     Client *client = g_wt.client;
-    if (client && g_wt.state == WT_UP) client->net_close_intended = 1; // a switch / quit, not a drop (events.c)
+    if (client && (g_wt.state == WT_UP || g_wt.had_live_game)) client->net_close_intended = 1; // a switch / quit, not a drop (events.c)
     g_wt.closing = 1; // no WebSocket fallback / delayed retry from wt_finish
+    g_wt.had_live_game = 0;
+    g_wt.resume_key = 0;
+    if (client) client->net_reconnecting = 0;
     wt_finish("closed by the client");
     g_wt.closing = 0;
     if (reconnect && client) net_web_connect(client); // (a backend in its backoff stays skipped)

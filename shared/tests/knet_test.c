@@ -130,11 +130,33 @@ static void test_handshake(void) {
     CHECK(!accepted, "tampered cookie accepted");
 
     uint32_t token = 0;
+    uint64_t resume_key = 0;
     char reason[64];
     n = knet_build_accept(out, salt, 0xdeadbeefu);
-    CHECK(knet_client_read_accept(out, n, salt, &token, reason, sizeof(reason)) == 1 && token == 0xdeadbeefu, "accept");
+    CHECK(knet_client_read_accept_ex(out, n, salt, &token, &resume_key, reason, sizeof(reason)) == 1 && token == 0xdeadbeefu && resume_key == 0,
+          "accept 9B");
+    n = knet_build_accept_ex(out, salt, 0xdeadbeefu, 0x1122334455667788ULL);
+    CHECK(n == KNET_ACCEPT_EX_SIZE && knet_client_read_accept_ex(out, n, salt, &token, &resume_key, reason, sizeof(reason)) == 1 &&
+          token == 0xdeadbeefu && resume_key == 0x1122334455667788ULL, "accept ex");
     n = knet_build_deny(out, salt, "Server full");
     CHECK(knet_client_read_accept(out, n, salt, &token, reason, sizeof(reason)) == -1 && !strcmp(reason, "Server full"), "deny");
+
+    uint8_t mig[KNET_MIGRATE_SIZE], ack[KNET_MIGRATE_ACK_SIZE], rst[KNET_RESET_SIZE];
+    const uint64_t rkey = 0xfeedfacecafebeefULL;
+    CHECK(knet_build_migrate(mig, 0xdeadbeefu, 1ULL, rkey) == KNET_MIGRATE_SIZE, "migrate size");
+    CHECK(knet_datagram_token(mig, KNET_MIGRATE_SIZE) == 0xdeadbeefu, "migrate token");
+    uint32_t mt = 0;
+    uint64_t mseq = 0;
+    CHECK(knet_verify_migrate(mig, KNET_MIGRATE_SIZE, &mt, &mseq, rkey) && mt == 0xdeadbeefu && mseq == 1ULL, "verify migrate");
+    CHECK(!knet_verify_migrate(mig, KNET_MIGRATE_SIZE, &mt, &mseq, rkey ^ 1ULL), "wrong migrate key accepted");
+    mig[15] ^= 1;
+    CHECK(!knet_verify_migrate(mig, KNET_MIGRATE_SIZE, &mt, &mseq, rkey), "tampered migrate mac accepted");
+    CHECK(knet_build_migrate_ack(ack, 0xdeadbeefu, 2ULL) == KNET_MIGRATE_ACK_SIZE, "migrate ack size");
+    CHECK(knet_read_migrate_ack(ack, KNET_MIGRATE_ACK_SIZE, 0xdeadbeefu, 2ULL), "read migrate ack");
+    CHECK(!knet_read_migrate_ack(ack, KNET_MIGRATE_ACK_SIZE, 0xdeadbeefu, 1ULL), "stale migrate ack accepted");
+    CHECK(knet_build_reset(rst, 0xdeadbeefu) == KNET_RESET_SIZE, "reset size");
+    CHECK(knet_read_reset(rst, KNET_RESET_SIZE, 0xdeadbeefu), "read reset");
+    CHECK(!knet_read_reset(rst, KNET_RESET_SIZE, 0x12345678u), "foreign reset accepted");
     printf("handshake OK\n");
 }
 
@@ -245,10 +267,64 @@ static void test_disconnect_frame(void) {
     printf("disconnect frame OK\n");
 }
 
+static void test_migration_in_flight(void) {
+    static Link ab, ba;
+    static KnetConn a, b;
+    static Sink sink_a, sink_b;
+    memset(&ab, 0, sizeof(ab));
+    memset(&ba, 0, sizeof(ba));
+    memset(&sink_a, 0, sizeof(sink_a));
+    memset(&sink_b, 0, sizeof(sink_b));
+    sink_b.last_state = -1;
+    ab.latency = ba.latency = 0.02;
+    knet_conn_init(&a, 0x10203001u, 0.0);
+    knet_conn_init(&b, 0x10203001u, 0.0);
+
+    uint32_t queued = 0;
+    double now = 0.0;
+    const double dt = 0.005;
+    int migrated = 0;
+    for (int tick = 0; now < 15.0; tick++) {
+        now = tick * dt;
+        ab.now = ba.now = now;
+        if (queued < 80 && (tick % 3) == 0) send_reliable(&a, queued++, 400);
+
+        // Simulate a 1.2s edge restart outage around t=1.0..2.2s where packets are dropped and a
+        // fresh MIGRATE/MIGRATE_ACK happens on a new UDP endpoint while keeping KnetConn alive.
+        const int outage = now >= 1.0 && now < 2.2;
+        if (!outage && !migrated && now >= 2.2) {
+            uint8_t mig[KNET_MIGRATE_SIZE], ack[KNET_MIGRATE_ACK_SIZE];
+            const uint64_t rkey = 0xabcdef0123456789ULL;
+            knet_build_migrate(mig, b.token, 1ULL, rkey);
+            CHECK(knet_verify_migrate(mig, KNET_MIGRATE_SIZE, NULL, NULL, rkey), "live migrate verify");
+            knet_build_migrate_ack(ack, b.token, 1ULL);
+            CHECK(knet_read_migrate_ack(ack, KNET_MIGRATE_ACK_SIZE, b.token, 1ULL), "live migrate ack");
+            b.last_received_at = now;
+            migrated = 1;
+        }
+        knet_conn_flush(&a, now, link_emit, &ab);
+        knet_conn_flush(&b, now, link_emit, &ba);
+        if (outage) {
+            ab.count = 0;
+            ba.count = 0;
+        } else {
+            link_deliver(&ab, &b, &sink_b);
+            link_deliver(&ba, &a, &sink_a);
+        }
+        if (migrated && sink_b.reliable_frames == 80 && !knet_conn_unacked(&a)) break;
+    }
+    CHECK(migrated && sink_b.reliable_frames == 80 && knet_conn_unacked(&a) == 0,
+          "migration reliable delivery failed (%zu/80 unacked=%zu)", sink_b.reliable_frames, knet_conn_unacked(&a));
+    knet_conn_free(&a);
+    knet_conn_free(&b);
+    printf("migration in-flight OK\n");
+}
+
 int main(void) {
     test_handshake();
     test_timeout();
     test_disconnect_frame();
+    test_migration_in_flight();
     run_session(0, 0, 0, 0.0005, "clean (loopback)");
     run_session(0, 0, 0, 0.05, "50 ms");
     run_session(5, 0, 0, 0.03, "5% drop 30 ms");

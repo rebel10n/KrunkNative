@@ -1792,6 +1792,11 @@ static void menu_poll_connection(Client *client) {
     const int in_play = client->in_game && client->me && !spectate_active();
     if (status == NET_STATUS_CONNECTED) {
         client->net_connected = 1;
+        if (client->net_auto_play_on_connect) {
+            client->net_auto_play_on_connect = 0;
+            client->menu_play_pending = 1; // menu_try_play re-enters play automatically after KNET_RESET fallback
+            client_set_menu_open(client, 0);
+        }
         if (g_play_on_rejoin) {
             g_play_on_rejoin = 0;
             // the rejoin's session (not one a player picked since, which rejoin_cancel ended): entered as Play enters one

@@ -23,6 +23,7 @@ typedef int socklen_t;
 #define NET_UDP_MAX_PEERS 256
 #define NET_UDP_INBOX_MAX 4096        // queued inbound game packets per peer before it is dropped
 #define NET_UDP_LINGER 2.0            // seconds a closed peer keeps resending its last reliable bytes
+#define NET_UDP_PEER_TIMEOUT 20.0     // seconds of silence before an active peer is dropped (survives edge restarts)
 #define NET_UDP_FLUSH_INTERVAL 0.002  // net thread flush cadence (acks, resends, keepalives)
 
 typedef struct {
@@ -33,6 +34,8 @@ typedef struct {
     int state;                    // PEER_*
     struct sockaddr_in addr;
     uint32_t salt;
+    uint64_t resume_key;
+    uint64_t last_migrate_seq;
     KnetConn conn;
     NetPacket *inbox;             // complete game packets for the game handlers
     size_t inbox_count, inbox_head, inbox_cap;
@@ -269,7 +272,7 @@ static void udp_handshake(const struct sockaddr_in *from, const uint8_t *in, con
 
     UdpPeer *peer = udp_peer_by_addr(from);
     if (peer && peer->salt == info.salt && peer->state != PEER_DEAD && peer->state != PEER_LINGER) {
-        udp_sendto(from, out, knet_build_accept(out, info.salt, peer->conn.token)); // our ACCEPT was lost
+        udp_sendto(from, out, knet_build_accept_ex(out, info.salt, peer->conn.token, peer->resume_key)); // our ACCEPT was lost
         return;
     }
     if (peer) {
@@ -285,11 +288,14 @@ static void udp_handshake(const struct sockaddr_in *from, const uint8_t *in, con
     peer->state = PEER_PENDING_ADD;
     peer->addr = *from;
     peer->salt = info.salt;
+    peer->last_migrate_seq = 0;
+    peer->resume_key = 0;
+    while (!peer->resume_key) udp_random_bytes((uint8_t *) &peer->resume_key, sizeof(peer->resume_key));
     knet_conn_init(&peer->conn, udp_token(peer->slot), now);
     const int loopback = (ntohl(from->sin_addr.s_addr) >> 24) == 127;
     if (info.forwarded[0] && loopback) snprintf(peer->forwarded, sizeof(peer->forwarded), "%s", info.forwarded);
     if (peer->forwarded[0]) udp_deliver(peer, NET_PACKET_FORWARDED, (const uint8_t *) peer->forwarded, (uint16_t) strlen(peer->forwarded));
-    udp_sendto(from, out, knet_build_accept(out, info.salt, peer->conn.token));
+    udp_sendto(from, out, knet_build_accept_ex(out, info.salt, peer->conn.token, peer->resume_key));
 }
 
 typedef struct {
@@ -328,6 +334,38 @@ static void udp_handle_datagram(void *user, const uint8_t *in, const size_t leng
             }
             return;
         }
+        case KNET_MIGRATE: {
+            uint32_t token = 0;
+            uint64_t seq = 0;
+            if (!knet_parse_migrate_header(in, length, &token, &seq)) return;
+            UdpPeer *peer = g_udp.peers[token & 0xff];
+            if (!peer || peer->conn.token != token || peer->state == PEER_DEAD || peer->state == PEER_LINGER) {
+                uint8_t reset[KNET_RESET_SIZE];
+                udp_sendto(&ctx->from, reset, knet_build_reset(reset, token));
+                return;
+            }
+            if (!peer->resume_key || !knet_verify_migrate(in, length, &token, &seq, peer->resume_key)) return;
+            if (seq < peer->last_migrate_seq) return;
+            if (seq == peer->last_migrate_seq &&
+                (peer->addr.sin_addr.s_addr != ctx->from.sin_addr.s_addr || peer->addr.sin_port != ctx->from.sin_port)) {
+                return;
+            }
+            if (seq > peer->last_migrate_seq) {
+                const int moved = peer->addr.sin_addr.s_addr != ctx->from.sin_addr.s_addr ||
+                                  peer->addr.sin_port != ctx->from.sin_port;
+                peer->addr = ctx->from;
+                peer->last_migrate_seq = seq;
+                peer->conn.last_received_at = ctx->now;
+                if (moved) {
+                    server_log("[udp] migrated peer %08x to %s:%u (seq %llu)", token, inet_ntoa(peer->addr.sin_addr),
+                               (unsigned int) ntohs(peer->addr.sin_port), (unsigned long long) seq);
+                }
+            }
+            uint8_t ack[KNET_MIGRATE_ACK_SIZE];
+            udp_sendto(&peer->addr, ack, knet_build_migrate_ack(ack, token, seq));
+            knet_conn_flush(&peer->conn, ctx->now, udp_emit, peer);
+            return;
+        }
         default:
             return;
     }
@@ -337,7 +375,10 @@ static void udp_flush_locked(const double now) {
     for (int i = g_udp.active_count - 1; i >= 0; i--) {
         UdpPeer *peer = g_udp.peers[g_udp.active_slots[i]];
         if (!peer || peer->state == PEER_DEAD) continue;
-        if (knet_conn_timed_out(&peer->conn, now) || peer->conn.failed || peer->overflow) {
+        const int timed_out = peer->state == PEER_LINGER
+                                  ? knet_conn_timed_out(&peer->conn, now)
+                                  : (now - peer->conn.last_received_at > NET_UDP_PEER_TIMEOUT);
+        if (timed_out || peer->conn.failed || peer->overflow) {
             if (peer->state == PEER_LINGER) {
                 udp_peer_free(peer);
                 continue;
