@@ -146,7 +146,7 @@ verify_stage() {
     local result=0
     if ! curl --noproxy '*' --fail --silent --show-error \
         --resolve "krunk.io:$verify_port:127.0.0.1" \
-        "http://krunk.io:$verify_port/index.html" | grep -F '<!-- kn-hot-loader -->' >/dev/null; then
+        "http://krunk.io:$verify_port/index.html" | grep -E '__knHot|<!-- kn-hot-loader -->' >/dev/null; then
         echo 'owned.sh: staged index.html is missing the early hot loader' >&2
         result=1
     fi

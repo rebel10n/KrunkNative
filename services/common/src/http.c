@@ -591,21 +591,45 @@ static void dispatch(kn_http_conn *c, req_impl *r) {
 
 /* ------------------------------------------------------------------ connection processing */
 
+static int peer_is_trusted_proxy(const char *peer) {
+    if (!peer || !*peer) return 0;
+    if (!strcmp(peer, "127.0.0.1") || !strcmp(peer, "::1") || !strncmp(peer, "::ffff:127.", 11)) return 1;
+    if (!strncmp(peer, "10.", 3) || !strncmp(peer, "192.168.", 8)) return 1;
+    if (!strncmp(peer, "172.", 4)) {
+        const int second = atoi(peer + 4);
+        if (second >= 16 && second <= 31) return 1;
+    }
+    return 0;
+}
+
+static int valid_ip_literal(const char *s, const size_t len) {
+    if (len == 0 || len > 45) return 0;
+    for (size_t i = 0; i < len; i++) {
+        const unsigned char c = (unsigned char) s[i];
+        const int ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '.' || c == ':';
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
 static void forwarded_addr(const kn_http_server *s, req_impl *r, const char *peer) {
     snprintf(r->remote, sizeof r->remote, "%s", peer);
-    if (!s->cfg.trust_proxy) return;
+    if (!s->cfg.trust_proxy || !peer_is_trusted_proxy(peer)) return;
     const char *real = kn_http_header_get(&r->pub, "X-Real-IP");
     const char *xff = kn_http_header_get(&r->pub, "X-Forwarded-For");
     if (real && *real) {
-        snprintf(r->remote, sizeof r->remote, "%s", real);
+        while (*real == ' ') real++;
+        size_t len = strlen(real);
+        while (len > 0 && real[len - 1] == ' ') len--;
+        if (valid_ip_literal(real, len)) snprintf(r->remote, sizeof r->remote, "%.*s", (int) len, real);
     } else if (xff && *xff) {
         /* the right-most entry was added by our (trusted) proxy */
         const char *last = strrchr(xff, ',');
         last = last ? last + 1 : xff;
         while (*last == ' ') last++;
-        snprintf(r->remote, sizeof r->remote, "%s", last);
-        char *e = r->remote + strlen(r->remote);
-        while (e > r->remote && e[-1] == ' ') *--e = 0;
+        size_t len = strlen(last);
+        while (len > 0 && last[len - 1] == ' ') len--;
+        if (valid_ip_literal(last, len)) snprintf(r->remote, sizeof r->remote, "%.*s", (int) len, last);
     }
 }
 

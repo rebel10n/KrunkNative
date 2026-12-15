@@ -150,6 +150,7 @@ void ocean_load(const Map *map) {
         glBindTexture(GL_TEXTURE_2D, g_ocean.normal_texture); // three.js TextureLoader defaults: linear, mipmapped
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glGenerateMipmap(GL_TEXTURE_2D); // web load_texture skips mipmaps for GL_NEAREST; ocean needs the chain
         g_active_texture = g_ocean.normal_texture;
     }
 

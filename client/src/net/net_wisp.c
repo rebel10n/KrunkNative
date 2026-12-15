@@ -60,8 +60,8 @@ EM_JS(void, kn_wisp_open, (const char *target_c, int gen), {
     if (!baseUrl) baseUrl = 'https://play.krunk.io/knet/';
     if (baseUrl === 'off') {
         const p = stringToNewUTF8('holyWisp /knet/ disabled');
+        // _kn_dg_on_fail takes ownership of p and frees it (net_wt.c).
         _kn_dg_on_fail(gen, p);
-        _free(p);
         return;
     }
 
@@ -98,11 +98,12 @@ EM_JS(void, kn_wisp_open, (const char *target_c, int gen), {
     // 0-RTT lobby switch: reuse an already-open WebTransport /knet/ session to the same baseUrl
     // by sending the 2-byte [port u16 LE] control message on the bidi stream (hw_knet_raw_on_control).
     const prev = Module.knKnet;
-    if (!forceWs && prev && prev.mode === 'knet-wt' && prev.baseUrl === baseUrl && prev.wt && prev.wtWriter && prev.wtCtrlWriter && !prev.closed) {
+    if (!forceWs && prev && prev.mode === 'knet-wt' && prev.baseUrl === baseUrl && prev.wt && prev.wtWriter && prev.wtCtrlWriter && prev.hadRx && !prev.closed) {
         if (prev.idleTimer) { clearTimeout(prev.idleTimer); prev.idleTimer = 0; }
         prev.gen = gen;
         prev.port = port;
         prev.paused = false;
+        prev.hadRx = false;
         const rebind = new Uint8Array([port & 0xff, (port >> 8) & 0xff]);
         prev.wtCtrlWriter.write(rebind).then(() => {
             if (Module.knKnet === prev && prev.gen === gen && !prev.closed) _kn_dg_on_open(gen);
@@ -123,6 +124,8 @@ EM_JS(void, kn_wisp_open, (const char *target_c, int gen), {
         baseUrl: baseUrl,
         port: port,
         closed: false,
+        opened: false,
+        hadRx: false,
         paused: false,
         idleTimer: 0,
         wt: null,
@@ -142,6 +145,7 @@ EM_JS(void, kn_wisp_open, (const char *target_c, int gen), {
 
     const deliverRaw = (pkt) => {
         if (s.closed || s.paused || Module.knKnet !== s || !pkt || !pkt.length) return;
+        s.hadRx = true;
         const p = _malloc(pkt.length);
         HEAPU8.set(pkt, p);
         _kn_dg_on_datagram(s.gen, p, pkt.length);
@@ -154,9 +158,8 @@ EM_JS(void, kn_wisp_open, (const char *target_c, int gen), {
         s.destroy();
         Module.knKnet = null;
         const p = stringToNewUTF8(String(why || 'holyWisp /knet/ failed'));
+        // _kn_dg_on_fail frees p and triggers teardown via wt_finish().
         _kn_dg_on_fail(g, p);
-        _free(p);
-        _kn_dg_on_close(g);
     };
 
     const openWs = () => {
@@ -192,6 +195,13 @@ EM_JS(void, kn_wisp_open, (const char *target_c, int gen), {
     }
 
     (async () => {
+        const onWtClosed = () => {
+            if (s.closed || Module.knKnet !== s) return;
+            const g = s.gen;
+            s.destroy();
+            Module.knKnet = null;
+            _kn_dg_on_close(g);
+        };
         try {
             const wtUrl = withPort(baseUrl.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:'));
             s.mode = 'knet-wt';
@@ -201,13 +211,6 @@ EM_JS(void, kn_wisp_open, (const char *target_c, int gen), {
             wt.closed.catch(() => {});
             await wt.ready;
             if (s.closed || Module.knKnet !== s) { wt.close(); return; }
-            const onWtClosed = () => {
-                if (s.closed || Module.knKnet !== s) return;
-                const g = s.gen;
-                s.destroy();
-                Module.knKnet = null;
-                _kn_dg_on_close(g);
-            };
             wt.closed.then(onWtClosed, onWtClosed);
             // Open the bidi control stream so subsequent lobby switches can send 2-byte [port u16 LE] at 0-RTT.
             try {
@@ -216,22 +219,26 @@ EM_JS(void, kn_wisp_open, (const char *target_c, int gen), {
             } catch (e) {}
             if (s.closed || Module.knKnet !== s) { wt.close(); return; }
             s.wtWriter = wt.datagrams.writable.getWriter();
+            s.opened = true;
             _kn_dg_on_open(s.gen);
-
-            const reader = wt.datagrams.readable.getReader();
-            for (;;) {
-                const {value, done} = await reader.read();
-                if (done || s.closed || Module.knKnet !== s) break;
-                deliverRaw(value);
-            }
         } catch (e) {
-            // QUIC/WebTransport blocked or unavailable (e.g. Safari/firewall): fall back to 0-byte /knet/ WebSocket.
+            // QUIC/WebTransport blocked or unavailable before open (e.g. Safari/firewall): fall back to /knet/ WebSocket.
             if (s.closed || Module.knKnet !== s) return;
             try { if (s.wt) s.wt.close(); } catch (err) {}
             s.wt = s.wtWriter = s.wtCtrlWriter = null;
             console.info('[knet] WebTransport unavailable (' + (e && e.message || e) + '), falling back to /knet/ WebSocket');
             openWs();
+            return;
         }
+        try {
+            const reader = s.wt.datagrams.readable.getReader();
+            for (;;) {
+                const {value, done} = await reader.read();
+                if (done || s.closed || Module.knKnet !== s) break;
+                deliverRaw(value);
+            }
+        } catch (e) {}
+        onWtClosed();
     })();
 });
 
@@ -250,9 +257,9 @@ EM_JS(void, kn_wisp_send, (const uint8_t *data, int length), {
 EM_JS(void, kn_wisp_close, (void), {
     const s = Module.knKnet;
     if (!s) return;
-    // Keep a healthy WebTransport session warm for 5 s so an immediate lobby switch can 0-RTT rebind via
-    // the 2-byte [port u16 LE] control message; tear down WebSocket or broken sessions immediately.
-    if (s.mode === 'knet-wt' && s.wt && s.wtCtrlWriter && !s.closed) {
+    // Keep a verified-healthy WebTransport session (hadRx) warm for 5 s so an immediate lobby switch
+    // can 0-RTT rebind via [port u16 LE]; tear down WebSocket or blackholed/timed-out sessions immediately.
+    if (s.mode === 'knet-wt' && s.wt && s.wtCtrlWriter && s.hadRx && !s.closed) {
         s.paused = true;
         if (s.idleTimer) clearTimeout(s.idleTimer);
         s.idleTimer = setTimeout(() => {

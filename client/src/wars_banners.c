@@ -285,14 +285,12 @@ static void place(Banner *b) {
     const Object *node = g_wb.map->objects[b->object];
     Mesh *mesh = b->mesh;
     const vec3 r = node->rotation; // [xR, yR, zR] = r (:188820-188823)
-    const float cx = cosf(r.x), sx = sinf(r.x), cy = cosf(r.y), sy = sinf(r.y), cz = cosf(r.z), sz = sinf(r.z);
-    const vec3 up = {-cy * sz, cx * cz - sx * sy * sz, sx * cz + cx * sy * sz}; // the second column of Rx * Ry * Rz
     const float centre_y = mesh->geometry ? mesh->geometry->bound_center[1] : 0.0f;
-    const float off = centre_y * WARS_BANNER_SCALE;
     const vec3 at = {node->position.x, node->position.y + node->scale.y / 2.0f, node->position.z};
-    mesh->transform.position = (vec3) {at.x - up.x * off, at.y - up.y * off, at.z - up.z * off};
+    mesh->transform.position = at;
     mesh->transform.rotation = r;
     mesh->transform.scale = (vec3) {WARS_BANNER_SCALE, WARS_BANNER_SCALE, WARS_BANNER_SCALE};
+    mesh->recenter_y = 1;
     BasicMaterial *material = (BasicMaterial *) mesh->material;
     const float *d = k_kinds[b->kind].decal;
     // krLocalPos is the re-centred geometry's: here the geometry keeps its own y, so the box moves up by its centre

@@ -61,6 +61,7 @@ HEADERS = """# deploy/pages/assets_cdn.py
 /*
   Access-Control-Allow-Origin: *
   Access-Control-Expose-Headers: Content-Length, Content-Range, ETag
+  Cross-Origin-Resource-Policy: cross-origin
   Timing-Allow-Origin: *
   X-Content-Type-Options: nosniff
 /assets/*

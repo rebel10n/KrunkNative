@@ -256,6 +256,13 @@ static long dc_call(const char *method, const char *url, const char *auth, const
 static cJSON *dc_token(const char *grant, const char *value) {
     char *cid = curl_easy_escape(NULL, D.client_id, 0), *sec = curl_easy_escape(NULL, D.client_secret, 0);
     char *val = curl_easy_escape(NULL, value, 0), *redir = curl_easy_escape(NULL, D.redirect_uri, 0);
+    if (!cid || !sec || !val || !redir) {
+        curl_free(cid);
+        curl_free(sec);
+        curl_free(val);
+        curl_free(redir);
+        return NULL;
+    }
     kn_buf form = {0};
     if (!strcmp(grant, "authorization_code"))
         kn_buf_appendf(&form, "client_id=%s&client_secret=%s&grant_type=authorization_code&code=%s&redirect_uri=%s", cid, sec, val, redir);
@@ -266,6 +273,7 @@ static cJSON *dc_token(const char *grant, const char *value) {
     curl_free(sec);
     curl_free(val);
     curl_free(redir);
+    if (!form.data) return NULL;
     char url[320];
     snprintf(url, sizeof url, "%s/oauth2/token", D.api_url);
     Body b = {0};
@@ -352,6 +360,7 @@ static void *job_thread(void *arg) {
 }
 
 static int job_start(Job *j) {
+    if (atomic_load(&g_live) >= 64) return -1; // cap concurrent Discord OAuth worker threads
     pthread_t t;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -440,7 +449,7 @@ static void h_status(kn_http_req *req, void *ud) {
 /* ================================================================== POST /discord/link */
 
 static int return_ok(const char *to) {
-    if (!to || !*to || strlen(to) > 500) return 0;
+    if (!to || !*to || strlen(to) > 500 || strpbrk(to, "\r\n") != NULL) return 0;
     for (int i = 0; i < D.norigins; i++) {
         const size_t n = strlen(D.origins[i]);
         if (n && !strncmp(to, D.origins[i], n) && (to[n] == 0 || to[n] == '/' || to[n] == '?')) return 1;

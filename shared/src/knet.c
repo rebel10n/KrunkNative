@@ -321,6 +321,7 @@ static void knet_ooo_drain(KnetConn *conn, const KnetDeliverFn deliver, void *us
 
 static void knet_receive_segment(KnetConn *conn, const uint32_t offset, const uint8_t *data, const uint16_t length,
                                  const KnetDeliverFn deliver, void *user) {
+    if (length == 0) return; // empty reliable segments carry no bytes and must never enter the OOO queue
     const int32_t end = off_diff(offset + length, conn->recv_offset);
     if (end <= 0) {
         conn->stats.duplicates_received += length;
@@ -339,7 +340,7 @@ static void knet_receive_segment(KnetConn *conn, const uint32_t offset, const ui
             return;
         }
     }
-    if (conn->ooo_bytes + length > KNET_MAX_OOO) return; // the sender resends it later
+    if (conn->ooo_count >= 2048 || conn->ooo_bytes + length > KNET_MAX_OOO) return; // cap chunk count to prevent O(N^2) OOO DoS
     if (conn->ooo_count == conn->ooo_cap) {
         const size_t cap = conn->ooo_cap ? conn->ooo_cap * 2 : 32;
         KnetOooChunk *grown = realloc(conn->ooo, cap * sizeof(*grown));

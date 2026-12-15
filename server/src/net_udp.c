@@ -82,7 +82,7 @@ static UdpPeer *udp_peer_by_fd(const int fd) {
 static UdpPeer *udp_peer_by_addr(const struct sockaddr_in *addr) {
     for (int i = 0; i < g_udp.active_count; i++) {
         UdpPeer *peer = g_udp.peers[g_udp.active_slots[i]];
-        if (peer && peer->addr.sin_addr.s_addr == addr->sin_addr.s_addr && peer->addr.sin_port == addr->sin_port) return peer;
+        if (peer && peer->state != PEER_DEAD && peer->addr.sin_addr.s_addr == addr->sin_addr.s_addr && peer->addr.sin_port == addr->sin_port) return peer;
     }
     return NULL;
 }

@@ -510,11 +510,13 @@ EM_JS(void, web_take_look, (double *dx, double *dy), {
             look.y += look.ly || 0;
         };
         if (canvas) canvas.addEventListener('mousemove', function (e) {
-            if (document.pointerLockElement !== canvas || (rawOk && Module.knMouse && Module.knMouse.raw)) return;
+            var lockEl = document.pointerLockElement || document.webkitPointerLockElement;
+            if (lockEl !== canvas || (rawOk && Module.knMouse && Module.knMouse.raw)) return;
             add(e);
         });
         if (canvas && rawOk) canvas.addEventListener('pointerrawupdate', function (e) {
-            if (document.pointerLockElement !== canvas || !(Module.knMouse && Module.knMouse.raw)) return;
+            var lockEl = document.pointerLockElement || document.webkitPointerLockElement;
+            if (lockEl !== canvas || !(Module.knMouse && Module.knMouse.raw)) return;
             var list = e.getCoalescedEvents();
             for (var i = 0; i < list.length; i++) if (list[i].isTrusted) add(list[i]);
         });
@@ -538,7 +540,7 @@ static void web_look_note(const Client *client, const double dx, const double dy
     g_web_look.moved += px;
     if (allowed) g_web_look.applied += px;
     else if (px > 0.0 && client->in_game && client->me && client->me->active && !html_ui_is_menu_open() &&
-             EM_ASM_INT({ return document.pointerLockElement ? 1 : 0; })) {
+             EM_ASM_INT({ return (document.pointerLockElement || document.webkitPointerLockElement) ? 1 : 0; })) {
         g_web_look.frozen += px;
         g_web_look.frozen_frames++;
     }

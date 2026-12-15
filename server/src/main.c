@@ -614,7 +614,7 @@ static void server_run_tick_loop(void) {
     double stats_window_start = last_tick;
     unsigned int stats_ticks = 0;
     float stats_max_ms = 0.0f;
-    float now = 0;
+    double now_d = 0.0;
 
     while (!g_server->should_quit) {
         server_poll_signals();
@@ -624,9 +624,11 @@ static void server_run_tick_loop(void) {
         clock_gettime(CLOCK_MONOTONIC, &tick_ts);
 
         const double tick_start = timespec_seconds(&tick_ts);
-        const float delta = (float) (tick_start - last_tick);
+        const double delta_d = tick_start - last_tick;
+        const float delta = (float) delta_d;
 
-        now += delta;
+        now_d += delta_d;
+        const float now = (float) now_d;
         last_tick = tick_start;
 
         pthread_mutex_lock(&g_server->lock);

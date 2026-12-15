@@ -133,13 +133,27 @@ static int map_spatial_object_span(const Object *object, ObjCellSpan *span) {
     const float ez = bl + game_constants.player_scale + 0.1f;
     const float ey = half_h + game_constants.player_height + 0.1f;
     const float border = object->is_border ? game_constants.border_height : 0.0f;
+    const float f_min_cx = floorf((bx - ex) / MAP_SPATIAL_QUAD_SIZE);
+    const float f_max_cx = floorf((bx + ex) / MAP_SPATIAL_QUAD_SIZE);
+    const float f_min_cy = floorf((centre_y - ey) / MAP_SPATIAL_QUAD_SIZE);
+    const float f_max_cy = floorf((centre_y + ey + border) / MAP_SPATIAL_QUAD_SIZE);
+    const float f_min_cz = floorf((bz - ez) / MAP_SPATIAL_QUAD_SIZE);
+    const float f_max_cz = floorf((bz + ez) / MAP_SPATIAL_QUAD_SIZE);
+    if (fabsf(f_min_cx) > 1e7f || fabsf(f_max_cx) > 1e7f || fabsf(f_min_cy) > 1e7f ||
+        fabsf(f_max_cy) > 1e7f || fabsf(f_min_cz) > 1e7f || fabsf(f_max_cz) > 1e7f) {
+        // Route extreme coordinates into large_items instead of overflowing int32_t.
+        span->min_cx = 0; span->max_cx = 1000;
+        span->min_cy = 0; span->max_cy = 1000;
+        span->min_cz = 0; span->max_cz = 1000;
+        return 1;
+    }
 
-    span->min_cx = (int32_t) floorf((bx - ex) / MAP_SPATIAL_QUAD_SIZE);
-    span->max_cx = (int32_t) floorf((bx + ex) / MAP_SPATIAL_QUAD_SIZE);
-    span->min_cy = (int32_t) floorf((centre_y - ey) / MAP_SPATIAL_QUAD_SIZE);
-    span->max_cy = (int32_t) floorf((centre_y + ey + border) / MAP_SPATIAL_QUAD_SIZE);
-    span->min_cz = (int32_t) floorf((bz - ez) / MAP_SPATIAL_QUAD_SIZE);
-    span->max_cz = (int32_t) floorf((bz + ez) / MAP_SPATIAL_QUAD_SIZE);
+    span->min_cx = (int32_t) f_min_cx;
+    span->max_cx = (int32_t) f_max_cx;
+    span->min_cy = (int32_t) f_min_cy;
+    span->max_cy = (int32_t) f_max_cy;
+    span->min_cz = (int32_t) f_min_cz;
+    span->max_cz = (int32_t) f_max_cz;
     return span->max_cx >= span->min_cx && span->max_cy >= span->min_cy && span->max_cz >= span->min_cz;
 }
 
@@ -223,13 +237,15 @@ static int map_spatial_rebuild(Map *map, MapSpatial *sp) {
                 shoot_cap = next;
             }
             const vec3 size = object_box_size(object);
-            const float hx = size.x * 0.5f;
-            const float hz = size.z * 0.5f;
+            const float hx = fabsf(size.x) * 0.5f;
+            const float hz = fabsf(size.z) * 0.5f;
+            const float y0 = object->position.y;
+            const float y1 = object->position.y + size.y;
             MapShootableBox *box = &sp->shootables[sp->shootable_count++];
             box->min_x = object->position.x - hx;
             box->max_x = object->position.x + hx;
-            box->min_y = object->position.y;
-            box->max_y = object->position.y + size.y;
+            box->min_y = fminf(y0, y1);
+            box->max_y = fmaxf(y0, y1);
             box->min_z = object->position.z - hz;
             box->max_z = object->position.z + hz;
             box->object_index = (int32_t) i;

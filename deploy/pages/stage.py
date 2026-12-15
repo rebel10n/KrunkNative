@@ -210,7 +210,9 @@ def minify_css(src):
 
     def flush_css(chunk):
         chunk = re.sub(r"\s+", " ", chunk)
-        chunk = re.sub(r"\s*([{}:;,>~])\s*", r"\1", chunk)
+        chunk = re.sub(r"\s*([{};,>~])\s*", r"\1", chunk)
+        # Strip whitespace after ":" only so descendant pseudo-selectors like ".logs ::selection" stay intact.
+        chunk = re.sub(r":\s+", ":", chunk)
         chunk = chunk.replace(";}", "}")
         return chunk
 
@@ -372,37 +374,40 @@ def minify_html(src):
     def repl_pre(m):
         return hold(m.group(0))
 
+    # Strip HTML comments first so literal "<script>" inside comments (e.g. strike/index.html)
+    # cannot swallow real tags or leave an unclosed "<!--" that deletes subsequent boot scripts.
+    src = re.sub(r"<!--(?!\[if).*?-->", "", src, flags=re.S)
     src = re.sub(r"<script([^>]*)>(.*?)</script>", repl_script, src, flags=re.I | re.S)
     src = re.sub(r"<style([^>]*)>(.*?)</style>", repl_style, src, flags=re.I | re.S)
     src = re.sub(r"<(pre|textarea)\b[^>]*>.*?</\1>", repl_pre, src, flags=re.I | re.S)
-    src = re.sub(r"<!--(?!\[if).*?-->", "", src, flags=re.S)
-    src = re.sub(r">\s+<", "><", src)
+    # Collapse inter-tag newlines/indentation while keeping intentional single-line spaces between inline tags.
+    src = re.sub(r">[ \t]*[\r\n]+\s*<", "><", src)
     src = re.sub(r"[ \t\r\n]+", " ", src).strip()
     for key, val in placeholders:
         src = src.replace(key, val)
     return src
 
 
-def minify_public_assets(root):
+def minify_public_assets(root, include_html=True, html_only=False):
     for d, _ds, fs in os.walk(root):
         for name in fs:
             path = os.path.join(d, name)
             low = name.lower()
-            if low.endswith(".css"):
+            if not html_only and low.endswith(".css"):
                 with open(path, encoding="utf-8", errors="surrogateescape") as f:
                     src = f.read()
                 out = minify_css(src)
                 if out != src:
                     with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
                         f.write(out)
-            elif low.endswith(".js"):
+            elif not html_only and low.endswith(".js"):
                 with open(path, encoding="utf-8", errors="surrogateescape") as f:
                     src = f.read()
                 out = minify_js(src)
                 if out != src:
                     with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
                         f.write(out)
-            elif low.endswith(".html"):
+            elif include_html and low.endswith(".html"):
                 with open(path, encoding="utf-8", errors="surrogateescape") as f:
                     src = f.read()
                 out = minify_html(src)
@@ -443,7 +448,7 @@ def main():
         shutil.rmtree(args.out)
     shutil.copytree(dist, args.out, symlinks=False,
                     ignore=lambda d, names: ["assets"] if os.path.samefile(d, dist) and "assets" in names else [])
-    minify_public_assets(args.out)
+    minify_public_assets(args.out, include_html=False)
 
     digest = hashlib.sha256()
     for name in CLIENT_FILES:
@@ -466,16 +471,7 @@ def main():
             f.write(page)
         pages += 1
     ga.inject_dir(args.out, ga_id)
-    for d, _ds, fs in os.walk(args.out):
-        for name in fs:
-            if name.lower().endswith(".html"):
-                p = os.path.join(d, name)
-                with open(p, encoding="utf-8", errors="surrogateescape") as f:
-                    s = f.read()
-                m = minify_html(s)
-                if m != s:
-                    with open(p, "w", encoding="utf-8", errors="surrogateescape") as f:
-                        f.write(m)
+    minify_public_assets(args.out, include_html=True, html_only=True)
 
     if config:
         with open(os.path.join(args.out, CONFIG_FILE), "w") as f:

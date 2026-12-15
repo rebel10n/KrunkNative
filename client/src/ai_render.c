@@ -284,12 +284,14 @@ static void air_build(Client *client, AIMesh *slot, const GameAI *ai) {
     memset(&slot->pivot, 0, sizeof(slot->pivot));
     slot->pivot.parent = &slot->container;
     const float scale = ai->scale;
-    slot->pivot.position = (vec3) {0.0f, (asset ? 0.0f : scale) + d->m_y_off - center_y * scale, 0.0f};
+    const int dynamic_recenter = asset && slot->mesh != NULL;
+    slot->pivot.position = (vec3) {0.0f, (asset ? 0.0f : scale) + d->m_y_off - (dynamic_recenter ? 0.0f : center_y * scale), 0.0f};
     slot->pivot.rotation.y = d->m_r_off * (float) M_PI / 180.0f;
     slot->pivot.scale = (vec3) {scale, scale, scale};
     if (slot->mesh) {
         slot->mesh->transform.parent = &slot->pivot;
         slot->mesh->transform.scale = (vec3) {1.0f, 1.0f, 1.0f};
+        slot->mesh->recenter_y = dynamic_recenter ? 1 : 0;
         slot->mesh->visible = 0;
         scene_add_mesh(client->scene, slot->mesh);
     } else if (slot->gltf) {

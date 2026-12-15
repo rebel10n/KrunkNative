@@ -1030,7 +1030,14 @@ static void player_weapon_models_update(const PlayerMesh *player_mesh, const int
 // A melee texture the official assets lack (the Redux, Galaxys, Mysterious Orb and Neon Redux textures 404 on
 // the official host) gets the checker, which is what load_texture gives any missing texture, without its log.
 static unsigned int skin_texture_or_checker(const char *key) {
+#ifdef __EMSCRIPTEN__
+    // On the web, load_texture() returns a tracked placeholder while downloading and swaps
+    // it to texture_checker() on 404; skin_texture_exists() would prematurely lock missing
+    // in-flight fetches to the static checker forever.
+    return skin_texture(key);
+#else
     return skin_texture_exists(key) ? skin_texture(key) : texture_checker();
+#endif
 }
 
 // ---------------------------------------------------------------- cosmetics (v7.1.4 players.js generateMeshes)
