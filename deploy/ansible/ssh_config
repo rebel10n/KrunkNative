@@ -25,7 +25,7 @@ Host kru
 # Ashburn/Manassas, US: CT 203 "kn" on divide (VM 123 on meal until 2026-11-16). LAN address only,
 # reached through divide (inventory group divide).
 Host kn-mnz
-  HostName 172.16.5.94
+  HostName 172.16.5.10
   User root
-  # CT 203 trusts divide's admin keys (divide.desktop), not the id_ed25519 of the wisp kn VMs
+  # CT 201 (edge) trusts divide's admin keys (divide.desktop), not the id_ed25519 of the wisp kn VMs
   IdentityFile ~/.ssh/desktop_ed25519

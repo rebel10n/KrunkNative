@@ -54,7 +54,7 @@ HOSTS = {
 }
 # inventory/hosts.yml kn_public_ip, and kn_listen_ip where the host is behind NAT (kn-mnz: CT 203 on divide)
 PUBLIC = {"kn-mnz": "91.199.82.174"}
-NAT_LISTEN = {"kn-mnz": "172.16.5.94"}
+NAT_LISTEN = {"kn-mnz": "172.16.5.10"}
 # inventory/hosts.yml kn_gameserver_dns_count where it is below the instance count (none since Spaceship got
 # ashburn-4..9, 2026-11-19): instance n above it advertises <edge>-<((n-1) % it) + 1>, the same address.
 DNS_COUNT = {}
@@ -287,10 +287,10 @@ def main():
                   all(f"{a}:21015-21026" in targets and f"{a}:21115-21118" in targets and f"{a}:21015-21026" in rtc for a in ips)
                   and not any(t.startswith("5.188.124.94:") for t in targets + rtc), (targets, rtc))
         nft = read(os.path.join(out, "kru-rtc.nft"))
-        check("kru-rtc.nft: ICE DNAT to 91.199.82.174, hairpin of kn-mnz's forwarded ports to 172.16.5.94",
+        check("kru-rtc.nft: ICE DNAT to 91.199.82.174, hairpin of kn-mnz's forwarded ports to 172.16.5.10",
               'iifname "eth0" udp dport 21100 dnat to 91.199.82.174' in nft
-              and f"ip daddr 91.199.82.174 meta l4proto {{ tcp, udp }} th dport {{ {MNZ_FORWARDED} }} dnat to 172.16.5.94" in nft
-              and 'oifname "eth0" ip daddr 172.16.5.94 masquerade' in nft and "delete table ip krurtc" in nft, nft)
+              and f"ip daddr 91.199.82.174 meta l4proto {{ tcp, udp }} th dport {{ {MNZ_FORWARDED} }} dnat to 172.16.5.10" in nft
+              and 'oifname "eth0" ip daddr 172.16.5.10 masquerade' in nft and "delete table ip krurtc" in nft, nft)
         unit = read(os.path.join(out, "kru-public-ip.service"))
         check("kru-public-ip.service: 91.199.82.174/32 on lo, then the NAT table, before kn-rtc",
               "ip addr replace 91.199.82.174/32 dev lo; nft -f /etc/nftables.d/kru-rtc.nft" in unit and "Before=kn-rtc.service" in unit, unit)
