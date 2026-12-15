@@ -174,6 +174,156 @@ def keep_previous(out, build, live):
         print("stage.py: --keep-from %s: %s (not kept)" % (live, e))
 
 
+_JS_REGEX_PREV = set("([{:;,=!?&|+-*~%^<>")
+_JS_REGEX_KW = frozenset(("return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "else", "do", "yield", "await"))
+
+
+def strip_css_comments(src):
+    out, i, n = [], 0, len(src)
+    while i < n:
+        c = src[i]
+        if c in ('"', "'"):
+            q = c
+            out.append(c)
+            i += 1
+            while i < n:
+                ch = src[i]
+                out.append(ch)
+                i += 1
+                if ch == "\\" and i < n:
+                    out.append(src[i])
+                    i += 1
+                elif ch == q:
+                    break
+        elif c == "/" and i + 1 < n and src[i + 1] == "*":
+            end = src.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        else:
+            out.append(c)
+            i += 1
+    return re.sub(r"\n[ \t]*\n+", "\n", "".join(out))
+
+
+def strip_js_comments(src):
+    out, i, n = [], 0, len(src)
+    prev_tok = ""
+    while i < n:
+        c = src[i]
+        if c in ('"', "'"):
+            q = c
+            out.append(c)
+            i += 1
+            while i < n:
+                ch = src[i]
+                out.append(ch)
+                i += 1
+                if ch == "\\" and i < n:
+                    out.append(src[i])
+                    i += 1
+                elif ch == q:
+                    break
+            prev_tok = "str"
+        elif c == "`":
+            out.append(c)
+            i += 1
+            while i < n:
+                ch = src[i]
+                out.append(ch)
+                i += 1
+                if ch == "\\" and i < n:
+                    out.append(src[i])
+                    i += 1
+                elif ch == "`":
+                    break
+            prev_tok = "str"
+        elif c == "/" and i + 1 < n and src[i + 1] == "/":
+            end = src.find("\n", i + 2)
+            i = n if end < 0 else end
+        elif c == "/" and i + 1 < n and src[i + 1] == "*":
+            end = src.find("*/", i + 2)
+            chunk = src[i:n if end < 0 else end + 2]
+            out.append("\n" if "\n" in chunk else " ")
+            i = n if end < 0 else end + 2
+        elif c == "/" and (not prev_tok or prev_tok in _JS_REGEX_PREV or prev_tok in _JS_REGEX_KW):
+            out.append(c)
+            i += 1
+            in_cls = False
+            while i < n:
+                ch = src[i]
+                out.append(ch)
+                i += 1
+                if ch == "\\" and i < n:
+                    out.append(src[i])
+                    i += 1
+                elif ch == "[":
+                    in_cls = True
+                elif ch == "]":
+                    in_cls = False
+                elif ch == "/" and not in_cls:
+                    break
+            prev_tok = "re"
+        elif c.isalpha() or c in ("_", "$"):
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] in ("_", "$")):
+                j += 1
+            tok = src[i:j]
+            out.append(tok)
+            prev_tok = tok
+            i = j
+        elif c.isspace():
+            out.append(c)
+            i += 1
+        else:
+            out.append(c)
+            prev_tok = c
+            i += 1
+    return re.sub(r"[ \t]+\n", "\n", re.sub(r"\n[ \t]*\n+", "\n", "".join(out)))
+
+
+def strip_html_comments(src):
+    def repl_script(m):
+        attrs = m.group(1)
+        if re.search(r"\bsrc\s*=", attrs, re.I) or re.search(r'type\s*=\s*["\']?application/(ld\+)?json', attrs, re.I):
+            return m.group(0)
+        return "<script" + attrs + ">" + strip_js_comments(m.group(2)) + "</script>"
+
+    def repl_style(m):
+        return "<style" + m.group(1) + ">" + strip_css_comments(m.group(2)) + "</style>"
+
+    src = re.sub(r"<script([^>]*)>(.*?)</script>", repl_script, src, flags=re.I | re.S)
+    src = re.sub(r"<style([^>]*)>(.*?)</style>", repl_style, src, flags=re.I | re.S)
+    src = re.sub(r"<!--(?!\[if).*?-->", "", src, flags=re.S)
+    return re.sub(r"\n[ \t]*\n+", "\n", src)
+
+
+def strip_public_comments(root):
+    for d, _ds, fs in os.walk(root):
+        for name in fs:
+            path = os.path.join(d, name)
+            low = name.lower()
+            if low.endswith(".css"):
+                with open(path, encoding="utf-8", errors="surrogateescape") as f:
+                    src = f.read()
+                stripped = strip_css_comments(src)
+                if stripped != src:
+                    with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
+                        f.write(stripped)
+            elif low.endswith(".js"):
+                with open(path, encoding="utf-8", errors="surrogateescape") as f:
+                    src = f.read()
+                stripped = strip_js_comments(src)
+                if stripped != src:
+                    with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
+                        f.write(stripped)
+            elif low.endswith(".html"):
+                with open(path, encoding="utf-8", errors="surrogateescape") as f:
+                    src = f.read()
+                stripped = strip_html_comments(src)
+                if stripped != src:
+                    with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
+                        f.write(stripped)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dist")
@@ -206,6 +356,7 @@ def main():
         shutil.rmtree(args.out)
     shutil.copytree(dist, args.out, symlinks=False,
                     ignore=lambda d, names: ["assets"] if os.path.samefile(d, dist) and "assets" in names else [])
+    strip_public_comments(args.out)
 
     digest = hashlib.sha256()
     for name in CLIENT_FILES:
