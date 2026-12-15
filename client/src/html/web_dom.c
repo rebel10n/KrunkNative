@@ -674,7 +674,16 @@ EM_JS(int, kn_js_channel_open, (const char *name), {
         if (all[n]) return 1;
         if (typeof BroadcastChannel === "undefined") return 0;
         var c = {bc: new BroadcastChannel(n), q: []};
-        c.bc.onmessage = function (e) { if (typeof e.data === "string" && c.q.length < 1024) c.q.push(e.data); };
+        c.bc.onmessage = function (e) {
+            if (c.q.length >= 1024) return;
+            var d = e.data;
+            if (typeof KNWire !== "undefined" && KNWire && KNWire.isFrame(d)) {
+                var f = KNWire.decodeFrame(d);
+                if (f && f.opcode === KNWire.OP.CHANNEL_MSG && typeof f.value === "string") c.q.push(f.value);
+            } else if (typeof d === "string") {
+                c.q.push(d);
+            }
+        };
         all[n] = c;
         return 1;
     } catch (e) { return 0; }
@@ -683,7 +692,13 @@ EM_JS(int, kn_js_channel_open, (const char *name), {
 EM_JS(void, kn_js_channel_post, (const char *name, const char *text), {
     try {
         var c = (Module.knChannels || {})[UTF8ToString(name)];
-        if (c) c.bc.postMessage(UTF8ToString(text));
+        if (!c) return;
+        var msg = UTF8ToString(text);
+        if (typeof KNWire !== "undefined" && KNWire && KNWire.post) {
+            KNWire.post(c.bc, KNWire.OP.CHANNEL_MSG, msg);
+        } else {
+            c.bc.postMessage(msg);
+        }
     } catch (e) {}
 });
 
@@ -1680,6 +1695,18 @@ EM_JS(void, kn_js_push_listen, (const char *key, void *fn, void *user), {
         st.installed = true;
         navigator.serviceWorker.addEventListener('message', function (e) {
             var d = e && e.data;
+            if (typeof KNWire !== 'undefined' && KNWire && KNWire.isFrame(d)) {
+                var f = KNWire.decodeFrame(d);
+                if (!f) return;
+                if (f.opcode === KNWire.OP.PUSH_SUB_LOST) emit('lost', null);
+                else if (f.opcode === KNWire.OP.PUSH_REQ_VAPID) {
+                    if (e.source) KNWire.post(e.source, KNWire.OP.PUSH_VAPID_RESP, st.key);
+                } else if (f.opcode === KNWire.OP.PUSH_SUB_CHANGED) {
+                    var bc = f.value || {};
+                    emit('changed', { old_subscription: bc.old_subscription, new_subscription: bc.new_subscription });
+                }
+                return;
+            }
             var type = d && d.type;
             if (type === 'WEBPUSH_SUBSCRIPTION_LOST') emit('lost', null);
             else if (type === 'WEBPUSH_REQUEST_VAPID_KEY') {

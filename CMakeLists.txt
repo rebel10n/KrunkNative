@@ -703,6 +703,11 @@ else ()
     # knet UDP transport (shared/src/knet.c only: no game code, no sockets)
     add_executable(knet_test shared/include/knet.h shared/src/knet.c shared/tests/knet_test.c)
 
+    # KNW1 worker binary wire protocol (shared/src/kn_wire.c: LZ4-block + typed TLV framing)
+    add_executable(kn_wire_test shared/include/kn_wire.h shared/src/kn_wire.c shared/tests/kn_wire_test.c)
+    target_include_directories(kn_wire_test PRIVATE shared/include)
+    add_test(NAME kn_wire_test COMMAND kn_wire_test)
+
     # game ids and their short ?game= link form (shared/src/server_names.c: brain + client)
     add_executable(server_names_test shared/include/server_names.h shared/src/server_names.c shared/tests/server_names_test.c)
     add_test(NAME server_names_test COMMAND server_names_test)

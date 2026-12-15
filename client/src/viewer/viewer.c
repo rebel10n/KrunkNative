@@ -968,9 +968,18 @@ EMSCRIPTEN_KEEPALIVE void kn_viewer_embed_captured(unsigned char *png, const int
 EM_JS(void, kn_viewer_listen_js, (void), {
     window.addEventListener('message', function (e) {
         var d = e.data;
-        if (!d || (d.type !== 'attachChanged' && d.type !== 'charmChanged' && d.type !== 'previewCaptured')) return;
         var frame = document.getElementById('knSmPreview'); // the Skin Manager's showcase iframe only (:124734-124735)
         if (!frame || e.source !== frame.contentWindow) return;
+        if (typeof KNWire !== 'undefined' && KNWire && KNWire.isFrame(d)) {
+            var f = KNWire.decodeFrame(d, { raw: true });
+            if (f && f.opcode === KNWire.OP.VIEWER_CAPTURE_RESP && f.payload && f.payload.length) {
+                var p = _malloc(f.payload.length);
+                HEAPU8.set(f.payload, p);
+                _kn_viewer_embed_captured(p, f.payload.length);
+            }
+            return;
+        }
+        if (!d || (d.type !== 'attachChanged' && d.type !== 'charmChanged' && d.type !== 'previewCaptured')) return;
         if (d.type === 'previewCaptured') { // {dataURL} (:124764): "data:<type>;base64,<bytes>"
             if (!d.dataURL) return;
             var bin;
@@ -1000,18 +1009,26 @@ EM_JS(void, kn_viewer_post_js, (const char *type, const char *json), {
     window.parent.postMessage(m, '*');
 });
 
-// the page asks its preview iframe for the capture (capturePreview {size}, :124565-124568); 0 without the iframe
+// the page asks its preview iframe for the capture (KNW1 binary or legacy capturePreview {size}); 0 without the iframe
 EM_JS(int, kn_viewer_request_capture_js, (int size), {
     var frame = document.getElementById('knSmPreview');
     if (!frame || !frame.contentWindow) return 0;
-    frame.contentWindow.postMessage({type: 'capturePreview', size: size}, '*');
+    if (typeof KNWire !== 'undefined' && KNWire && KNWire.post) {
+        KNWire.post(frame.contentWindow, KNWire.OP.VIEWER_CAPTURE_REQ, size, { targetOrigin: '*', compress: false });
+    } else {
+        frame.contentWindow.postMessage({type: 'capturePreview', size: size}, '*');
+    }
     return 1;
 });
 
-// this page as the iframe: its capture back to the page as a PNG data URL (previewCaptured {dataURL}, :124764)
+// this page as the iframe: its capture back to the page as zero-copy KNW1 PNG bytes (no base64/JSON)
 EM_JS(void, kn_viewer_post_capture_js, (const unsigned char *png, int n), {
     if (!window.parent || window.parent === window) return;
     var bytes = HEAPU8.subarray(png, png + n);
+    if (typeof KNWire !== 'undefined' && KNWire && KNWire.post) {
+        KNWire.post(window.parent, KNWire.OP.VIEWER_CAPTURE_RESP, bytes, { raw: true, compress: false, targetOrigin: '*' });
+        return;
+    }
     var s = '';
     for (var i = 0; i < n; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(n, i + 0x8000)));
     window.parent.postMessage({type: 'previewCaptured', dataURL: 'data:image/png;base64,' + btoa(s)}, '*');
@@ -1032,8 +1049,14 @@ EMSCRIPTEN_KEEPALIVE void kn_viewer_capture_preview(const int size) {
 
 EM_JS(void, kn_viewer_frame_listen_js, (void), {
     window.addEventListener('message', function (e) {
+        if (!window.parent || window.parent === window || e.source !== window.parent) return;
         var d = e.data;
-        if (!d || d.type !== 'capturePreview' || !window.parent || window.parent === window || e.source !== window.parent) return;
+        if (typeof KNWire !== 'undefined' && KNWire && KNWire.isFrame(d)) {
+            var f = KNWire.decodeFrame(d);
+            if (f && f.opcode === KNWire.OP.VIEWER_CAPTURE_REQ) _kn_viewer_capture_preview((f.value | 0) || 256);
+            return;
+        }
+        if (!d || d.type !== 'capturePreview') return;
         _kn_viewer_capture_preview((d.size | 0) || 256);
     });
 });

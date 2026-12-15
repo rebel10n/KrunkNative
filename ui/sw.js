@@ -36,6 +36,17 @@ self.addEventListener('notificationclick', function (event) {
     }));
 });
 
+// KNW1 binary worker wire protocol (zero-JSON, transferable ArrayBuffer + LZ4-block compression).
+try { if (typeof importScripts === 'function') importScripts('/js/kn-wire.js'); } catch (e) {}
+
+function swPost(target, op, payload, legacyObj) {
+    if (typeof KNWire !== 'undefined' && KNWire && KNWire.post) {
+        KNWire.post(target, op, payload);
+    } else {
+        target.postMessage(legacyObj);
+    }
+}
+
 // The browser replaced or dropped the subscription (pushsubscriptionchange). Krunker v10.0.7's page takes three
 // messages from its worker (deob-10.0.7.js:148986-149003): WEBPUSH_REQUEST_VAPID_KEY (it answers
 // WEBPUSH_VAPID_KEY_RESPONSE {vapidKey}), WEBPUSH_SUBSCRIPTION_CHANGED {data: {old_subscription, new_subscription}}
@@ -46,10 +57,18 @@ var vapidWaiters = [];
 
 self.addEventListener('message', function (event) {
     var d = event.data;
-    if (!d || d.type !== 'WEBPUSH_VAPID_KEY_RESPONSE') return;
+    var key = undefined;
+    if (typeof KNWire !== 'undefined' && KNWire && KNWire.isFrame(d)) {
+        var f = KNWire.decodeFrame(d);
+        if (!f || f.opcode !== KNWire.OP.PUSH_VAPID_RESP) return;
+        key = typeof f.value === 'string' ? f.value : null;
+    } else {
+        if (!d || d.type !== 'WEBPUSH_VAPID_KEY_RESPONSE') return;
+        key = typeof d.vapidKey === 'string' ? d.vapidKey : null;
+    }
     var waiting = vapidWaiters;
     vapidWaiters = [];
-    for (var i = 0; i < waiting.length; i++) waiting[i](typeof d.vapidKey === 'string' ? d.vapidKey : null);
+    for (var i = 0; i < waiting.length; i++) waiting[i](key);
 });
 
 function windows() {
@@ -63,7 +82,7 @@ function vapidFromPage() {
         return new Promise(function (resolve) {
             vapidWaiters.push(resolve);
             setTimeout(function () { resolve(null); }, 5000);
-            list[0].postMessage({ type: 'WEBPUSH_REQUEST_VAPID_KEY' });
+            swPost(list[0], 0x10, null, { type: 'WEBPUSH_REQUEST_VAPID_KEY' });
         });
     });
 }
@@ -106,11 +125,11 @@ self.addEventListener('pushsubscriptionchange', function (event) {
         var change = { old_subscription: old ? old.toJSON() : null, new_subscription: sub.toJSON() };
         return windows().then(function (list) {
             if (!list.length) return queueChange(change);
-            for (var i = 0; i < list.length; i++) list[i].postMessage({ type: 'WEBPUSH_SUBSCRIPTION_CHANGED', data: change });
+            for (var i = 0; i < list.length; i++) swPost(list[i], 0x12, change, { type: 'WEBPUSH_SUBSCRIPTION_CHANGED', data: change });
         });
     }).catch(function () {
         return windows().then(function (list) {
-            for (var i = 0; i < list.length; i++) list[i].postMessage({ type: 'WEBPUSH_SUBSCRIPTION_LOST' });
+            for (var i = 0; i < list.length; i++) swPost(list[i], 0x13, null, { type: 'WEBPUSH_SUBSCRIPTION_LOST' });
         });
     }));
 });
