@@ -74,6 +74,7 @@ jobs:
           mkdir -p out-wasm
           cp build-sdk-wasm/client.js out-wasm/client.js
           cp build-sdk-wasm/client.wasm out-wasm/client.wasm
+          grep -q 'Module\["HEAPU8"\]' out-wasm/client.js || { echo "ERROR: Module.HEAPU8 not exported in client.js"; exit 1; }
           gzip -9 -c out-wasm/client.wasm > out-wasm/client.wasm.gz
           node -e 'const fs=require("fs"),z=require("zlib");fs.writeFileSync("out-wasm/client.wasm.br",z.brotliCompressSync(fs.readFileSync("out-wasm/client.wasm"),{params:{[z.constants.BROTLI_PARAM_QUALITY]:11}}));'
       - uses: actions/upload-artifact@v4
