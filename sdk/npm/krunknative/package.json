@@ -1,0 +1,26 @@
+{
+  "name": "krunknative",
+  "version": "0.1.0",
+  "description": "KrunkNative embeddable game server SDK, WebGL2/WASM client runtime, and KNW1 binary wire helpers",
+  "license": "UNLICENSED",
+  "exports": {
+    "./server": {
+      "types": "./server.d.ts"
+    },
+    "./client": {
+      "types": "./client.d.ts",
+      "default": "./client.js"
+    },
+    "./wire": {
+      "types": "./wire.d.ts",
+      "default": "./wire.js"
+    }
+  },
+  "files": [
+    "server.d.ts",
+    "client.d.ts",
+    "client.js",
+    "wire.d.ts",
+    "wire.js"
+  ]
+}

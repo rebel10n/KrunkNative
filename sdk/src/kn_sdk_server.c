@@ -1,0 +1,655 @@
+#include <kn_sdk.h>
+
+#include <ai.h>
+#include <bot_chat.h>
+#include <bots.h>
+#include <cJSON.h>
+#include <game_config.h>
+#include <knet.h>
+#include <ks.h>
+#include <ks_server.h>
+#include <modes.h>
+#include <object_manager.h>
+#include <server.h>
+#include <server_accounts.h>
+#include <server_config.h>
+#include <server_demo.h>
+#include <server_log.h>
+
+#include <arpa/inet.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define KN_SDK_FD_BASE (NET_LOOPBACK_FD_BASE + 1024)
+#define KN_SDK_QUEUE_MAX (16u * 1024u * 1024u)
+#define KN_SDK_CUSTOM_WEAPONS_MAX 32
+
+typedef struct {
+    uint8_t *data;
+    size_t len, cap;
+} SdkQueue;
+
+typedef struct {
+    unsigned char used:1;
+    unsigned char added:1;
+    unsigned char server_closed:1;
+    unsigned char client_closed:1;
+    int fd;
+    SdkQueue rx; // client -> server
+    SdkQueue tx; // server -> client
+} SdkLink;
+
+struct KnSdkServer {
+    Server server;
+    cJSON *map_doc;
+    double clock_s;
+    double started_at;
+    int tick_rate;
+
+    KnSdkEventFn event_cb;
+    void *event_user;
+    KnSdkDamageFilterFn damage_filter;
+    void *damage_user;
+
+    SdkLink links[KN_SDK_MAX_CLIENTS];
+
+    // Custom weapon storage owned by this server instance
+    Weapon custom_weapons[KN_SDK_CUSTOM_WEAPONS_MAX];
+    char custom_weapon_names[KN_SDK_CUSTOM_WEAPONS_MAX][64];
+    int custom_weapon_count;
+
+    // Optional standalone KrunkScript runtime attached via kn_sdk_ks_eval()
+    KsProgram *ks_prog;
+    KsScript *ks;
+};
+
+static KnSdkServer *g_sdk;
+
+// ------------------------------------------------------------------ queues
+
+static int q_push(SdkQueue *q, const uint8_t *data, size_t len) {
+    if (!len) return 1;
+    if (len > KN_SDK_QUEUE_MAX || q->len > KN_SDK_QUEUE_MAX - len) return 0;
+    if (q->len + len > q->cap) {
+        size_t cap = q->cap ? q->cap * 2 : 4096;
+        while (cap < q->len + len) cap *= 2;
+        uint8_t *grown = realloc(q->data, cap);
+        if (!grown) return 0;
+        q->data = grown;
+        q->cap = cap;
+    }
+    memcpy(q->data + q->len, data, len);
+    q->len += len;
+    return 1;
+}
+
+static size_t q_pop(SdkQueue *q, uint8_t *out, size_t cap) {
+    const size_t n = q->len < cap ? q->len : cap;
+    if (!n) return 0;
+    memcpy(out, q->data, n);
+    q->len -= n;
+    if (q->len) memmove(q->data, q->data + n, q->len);
+    return n;
+}
+
+static void q_free(SdkQueue *q) {
+    free(q->data);
+    *q = (SdkQueue) {0};
+}
+
+static SdkLink *link_for_fd(KnSdkServer *s, int fd) {
+    if (!s || fd < KN_SDK_FD_BASE) return NULL;
+    const int idx = fd - KN_SDK_FD_BASE;
+    if (idx < 0 || idx >= KN_SDK_MAX_CLIENTS) return NULL;
+    return s->links[idx].used ? &s->links[idx] : NULL;
+}
+
+// ------------------------------------------------------------------ event helpers
+
+static void sdk_emit(KnSdkServer *s, const KnSdkEvent *ev) {
+    if (s && s->event_cb && ev) s->event_cb(s->event_user, ev);
+}
+
+static int hook_allow_damage(const Game *game, const Player *attacker, const Player *victim, int weapon_id) {
+    (void) game;
+    if (!g_sdk || !g_sdk->damage_filter) return 1;
+    return g_sdk->damage_filter(g_sdk->damage_user, attacker ? attacker->uid : -1, victim ? victim->uid : -1, weapon_id);
+}
+
+static void hook_on_damage(const Game *game, const Player *attacker, const Player *victim,
+                           int weapon_id, float damage, int crit, float remaining_hp) {
+    (void) game;
+    if (!g_sdk) return;
+    KnSdkEvent ev = {.type = KN_EV_PLAYER_DAMAGE};
+    ev.data.damage.attacker_uid = attacker ? attacker->uid : -1;
+    ev.data.damage.victim_uid = victim ? victim->uid : -1;
+    ev.data.damage.weapon_id = weapon_id;
+    ev.data.damage.damage = damage;
+    ev.data.damage.headshot = crit ? 1 : 0;
+    ev.data.damage.remaining_hp = remaining_hp;
+    sdk_emit(g_sdk, &ev);
+}
+
+static void hook_on_kill(const Game *game, const Player *killer, const Player *victim, int weapon_id, int headshot) {
+    (void) game;
+    if (!g_sdk) return;
+    KnSdkEvent ev = {.type = KN_EV_PLAYER_KILL};
+    ev.data.kill.killer_uid = killer ? killer->uid : -1;
+    ev.data.kill.victim_uid = victim ? victim->uid : -1;
+    ev.data.kill.weapon_id = weapon_id;
+    ev.data.kill.headshot = headshot ? 1 : 0;
+    sdk_emit(g_sdk, &ev);
+}
+
+static void hook_on_trigger(const Game *game, const Player *player, int kind,
+                            int object_index, int trigger_id, const char *tag) {
+    (void) game;
+    if (!g_sdk) return;
+    KnSdkEvent ev = {.type = kind == 0 ? KN_EV_TRIGGER_ENTER : kind == 1 ? KN_EV_TRIGGER_EXIT : KN_EV_INTERACT};
+    ev.data.trigger.uid = player ? player->uid : -1;
+    ev.data.trigger.object_index = object_index;
+    ev.data.trigger.trigger_id = trigger_id;
+    if (tag) snprintf(ev.data.trigger.tag, sizeof(ev.data.trigger.tag), "%s", tag);
+    sdk_emit(g_sdk, &ev);
+}
+
+// ------------------------------------------------------------------ ServerTransport
+
+static double sdk_clock(void) {
+    return g_sdk ? g_sdk->clock_s : 0.0;
+}
+
+static void sdk_log_sink(void *user, const char *line, int is_error) {
+    (void) user;
+    (void) line;
+    (void) is_error;
+}
+
+static int sdk_transport_poll(ClientConnection *client) {
+    if (!g_sdk) return 0;
+    SdkLink *link = link_for_fd(g_sdk, client->fd);
+    if (!link || link->client_closed) {
+        if (link) link->added = 0;
+        KnSdkEvent ev = {.type = KN_EV_PLAYER_LEAVE};
+        ev.data.player.uid = client->player ? client->player->uid : -1;
+        ev.data.player.client_fd = client->fd;
+        if (client->player) snprintf(ev.data.player.name, sizeof(ev.data.player.name), "%s", client->player->name);
+        sdk_emit(g_sdk, &ev);
+        net_remove_client(client);
+        return 0;
+    }
+
+    // Drain framed packets: [type u8][len_hi u8][len_lo u8][payload...]
+    while (link->rx.len >= 3) {
+        const uint8_t type = link->rx.data[0];
+        const uint16_t plen = (uint16_t) (((uint16_t) link->rx.data[1] << 8) | link->rx.data[2]);
+        const size_t total = 3u + (size_t) plen;
+        if (link->rx.len < total) break;
+
+        NetPacket pkt;
+        pkt.type = type;
+        pkt.length = plen;
+        if (plen > 0 && plen <= NET_MAX_PAYLOAD) {
+            memcpy(pkt.payload, link->rx.data + 3, plen);
+        }
+        link->rx.len -= total;
+        if (link->rx.len) memmove(link->rx.data, link->rx.data + total, link->rx.len);
+
+        if (plen > NET_MAX_PAYLOAD) continue;
+        const int alive = net_handle_packet(client, &pkt);
+        if (!alive) return 0;
+    }
+    return 1;
+}
+
+static void sdk_transport_send(int fd, const uint8_t *frames, size_t length) {
+    if (!g_sdk) return;
+    SdkLink *link = link_for_fd(g_sdk, fd);
+    if (!link || link->client_closed || link->server_closed) return;
+    q_push(&link->tx, frames, length);
+}
+
+static void sdk_transport_close(int fd) {
+    if (!g_sdk) return;
+    SdkLink *link = link_for_fd(g_sdk, fd);
+    if (!link) return;
+    link->server_closed = 1;
+    link->added = 0;
+}
+
+static double sdk_transport_rx_at(int fd) {
+    (void) fd;
+    return g_sdk ? g_sdk->clock_s : 0.0;
+}
+
+static const ServerTransport g_sdk_transport = {
+    .name = "kn_sdk",
+    .poll = sdk_transport_poll,
+    .send_frames = sdk_transport_send,
+    .close = sdk_transport_close,
+    .pong_received_at = sdk_transport_rx_at,
+    .input_received_at = sdk_transport_rx_at,
+    .flush = NULL,
+};
+
+static int sdk_loopback_send(int fd, uint8_t type, const void *payload, uint16_t length) {
+    uint8_t hdr[3] = {type, (uint8_t) (length >> 8), (uint8_t) (length & 0xff)};
+    sdk_transport_send(fd, hdr, sizeof(hdr));
+    if (length > 0 && payload) sdk_transport_send(fd, (const uint8_t *) payload, length);
+    return (int) (3u + length);
+}
+
+// ------------------------------------------------------------------ lifecycle
+
+KnSdkServer *kn_sdk_server_create(const KnSdkServerConfig *cfg) {
+    if (!cfg || !cfg->map_json || g_sdk) return NULL;
+    const size_t mlen = cfg->map_json_len ? cfg->map_json_len : strlen(cfg->map_json);
+    cJSON *map_doc = cJSON_ParseWithLength(cfg->map_json, mlen);
+    if (!map_doc) return NULL;
+
+    KnSdkServer *s = calloc(1, sizeof(*s));
+    if (!s) {
+        cJSON_Delete(map_doc);
+        return NULL;
+    }
+    s->map_doc = map_doc;
+    s->tick_rate = cfg->tick_rate > 0 ? cfg->tick_rate : 60;
+    s->clock_s = 1.0;
+    s->started_at = s->clock_s;
+
+    g_sdk = s;
+    g_server = &s->server;
+    g_server->config.max_players = (uint16_t) (cfg->max_players > 0 && cfg->max_players <= 64 ? cfg->max_players : 16);
+    g_server->config.idle_timeout = 0.0f;
+    g_server->config.idle_menu_timeout = 0.0f;
+    g_server->config.idle_move_threshold = 0.0f;
+    g_server->config.perms = 0;
+    g_server->config.cheats_open = 0;
+    g_server->game.lag_comp = 1;
+    g_server->game.is_sandbox = 0;
+    g_server->next_client_id = 0;
+    pthread_mutex_init(&g_server->lock, NULL);
+
+    const cJSON **maps = malloc(sizeof(*maps));
+    int *modes = malloc(sizeof(*modes));
+    if (!maps || !modes) {
+        free(maps);
+        free(modes);
+        pthread_mutex_destroy(&g_server->lock);
+        g_server = NULL;
+        g_sdk = NULL;
+        cJSON_Delete(map_doc);
+        free(s);
+        return NULL;
+    }
+    maps[0] = map_doc;
+    modes[0] = cfg->mode_id >= 0 && mode_config(cfg->mode_id) ? cfg->mode_id : MODE_ID_FFA;
+
+    server_set_clock(sdk_clock);
+    net_set_loopback_send(sdk_loopback_send);
+    server_log_set_writer(sdk_log_sink, NULL);
+
+    g_server->game.server = g_server;
+    game_configure(&g_server->game, NULL, maps, 1, modes, 1, NULL, 0, NULL, 0);
+    game_init(&g_server->game, 0, 0, 0);
+
+    pthread_mutex_lock(&g_server->lock);
+    net_install_game_hooks();
+    g_server->game.hooks.sdk_allow_damage = hook_allow_damage;
+    g_server->game.hooks.sdk_on_damage = hook_on_damage;
+    g_server->game.hooks.sdk_on_kill = hook_on_kill;
+    g_server->game.hooks.sdk_on_trigger = hook_on_trigger;
+    if (g_server->game.bots && !cfg->enable_bots) g_server->game.bots->quota = 0;
+    ks_server_round_init();
+    accounts_init();
+    pthread_mutex_unlock(&g_server->lock);
+
+    if (!g_server->game.ready) {
+        kn_sdk_server_destroy(s);
+        return NULL;
+    }
+    return s;
+}
+
+static void sdk_free_player(Player *p) {
+    if (!p) return;
+    free(p->loadout);
+    free(p->ammo);
+    free(p->reloads);
+    free(p->input_queue);
+    free(p);
+}
+
+void kn_sdk_server_destroy(KnSdkServer *s) {
+    if (!s || s != g_sdk) return;
+
+    pthread_mutex_lock(&g_server->lock);
+    accounts_shutdown();
+    demo_rec_stop();
+    while (g_server->client_count) net_remove_client(&g_server->clients[0]);
+    ks_server_shutdown();
+    pthread_mutex_unlock(&g_server->lock);
+
+    if (s->ks) {
+        ks_script_free(s->ks);
+        s->ks = NULL;
+    }
+    if (s->ks_prog) {
+        ks_program_free(s->ks_prog);
+        s->ks_prog = NULL;
+    }
+
+    Game *game = &g_server->game;
+    for (size_t i = 0; i < game->player_count; i++) sdk_free_player(game->players[i]);
+    free(game->players);
+    game->players = NULL;
+    game->player_count = 0;
+    game_bots_free(game);
+    bot_chat_free(game);
+    game_ai_free(game);
+    object_manager_restore_map(game);
+    if (game->map) map_fini(game->map);
+    if (game->mode) mode_fini(game->mode);
+    free(game->vote_kick);
+    free((void *) game->maps);
+    free(game->modes);
+    game_config_free(game);
+    free(game->weapons);
+    free(game->classes);
+
+    pthread_mutex_destroy(&g_server->lock);
+    for (int i = 0; i < KN_SDK_MAX_CLIENTS; i++) {
+        q_free(&s->links[i].rx);
+        q_free(&s->links[i].tx);
+    }
+    cJSON_Delete(s->map_doc);
+    server_log_set_writer(NULL, NULL);
+    net_set_loopback_send(NULL);
+    server_set_clock(NULL);
+    g_server = NULL;
+    g_sdk = NULL;
+    free(s);
+}
+
+void kn_sdk_server_set_event_cb(KnSdkServer *s, KnSdkEventFn fn, void *user) {
+    if (!s) return;
+    s->event_cb = fn;
+    s->event_user = user;
+}
+
+void kn_sdk_server_set_damage_filter(KnSdkServer *s, KnSdkDamageFilterFn fn, void *user) {
+    if (!s) return;
+    s->damage_filter = fn;
+    s->damage_user = user;
+}
+
+void kn_sdk_server_step(KnSdkServer *s, double dt_s) {
+    if (!s || s != g_sdk || dt_s <= 0.0) return;
+    if (dt_s > 0.25) dt_s = 0.25;
+    s->clock_s += dt_s;
+    const float now = (float) (s->clock_s - s->started_at);
+
+    pthread_mutex_lock(&g_server->lock);
+    net_poll_clients();
+    server_core_tick(now, (float) dt_s, s->clock_s);
+    pthread_mutex_unlock(&g_server->lock);
+}
+
+// ------------------------------------------------------------------ virtual clients
+
+int kn_sdk_server_client_connect(KnSdkServer *s, const char *remote_ip) {
+    if (!s || s != g_sdk) return -1;
+    for (int i = 0; i < KN_SDK_MAX_CLIENTS; i++) {
+        SdkLink *link = &s->links[i];
+        if (link->used) continue;
+        memset(link, 0, sizeof(*link));
+        link->used = 1;
+        link->fd = KN_SDK_FD_BASE + i;
+
+        ClientConnection conn = {0};
+        conn.fd = link->fd;
+        conn.addr.sin_family = AF_INET;
+        if (!remote_ip || inet_pton(AF_INET, remote_ip, &conn.addr.sin_addr) != 1) {
+            conn.addr.sin_addr.s_addr = htonl(0x7f000001);
+        }
+        conn.transport = &g_sdk_transport;
+
+        pthread_mutex_lock(&g_server->lock);
+        link->added = 1;
+        net_add_client(&conn);
+        const int joined_uid = g_server->client_count > 0 && g_server->clients[g_server->client_count - 1].player
+                                   ? g_server->clients[g_server->client_count - 1].player->uid : -1;
+        pthread_mutex_unlock(&g_server->lock);
+
+        KnSdkEvent ev = {.type = KN_EV_PLAYER_JOIN};
+        ev.data.player.uid = joined_uid;
+        ev.data.player.client_fd = link->fd;
+        sdk_emit(s, &ev);
+        return link->fd;
+    }
+    return -1;
+}
+
+void kn_sdk_server_client_disconnect(KnSdkServer *s, int fd) {
+    SdkLink *link = link_for_fd(s, fd);
+    if (!link) return;
+    link->client_closed = 1;
+    if (!link->added) {
+        q_free(&link->rx);
+        q_free(&link->tx);
+        link->used = 0;
+    }
+}
+
+int kn_sdk_server_client_push_rx(KnSdkServer *s, int fd, const uint8_t *data, size_t len) {
+    SdkLink *link = link_for_fd(s, fd);
+    if (!link || link->client_closed || link->server_closed) return 0;
+    return q_push(&link->rx, data, len);
+}
+
+int kn_sdk_server_client_pop_tx(KnSdkServer *s, int fd, uint8_t *out, size_t cap) {
+    SdkLink *link = link_for_fd(s, fd);
+    if (!link) return -1;
+    if (link->tx.len > 0) return (int) q_pop(&link->tx, out, cap);
+    if (link->server_closed) {
+        q_free(&link->rx);
+        q_free(&link->tx);
+        link->used = 0;
+        return -1;
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------ host controls
+
+int kn_sdk_teleport_player(KnSdkServer *s, int uid, float x, float y, float z, float yaw, float pitch) {
+    if (!s || s != g_sdk) return 0;
+    pthread_mutex_lock(&g_server->lock);
+    Player *p = game_find_player(&g_server->game, uid);
+    if (p) {
+        p->position = (vec3) {x, y, z};
+        p->velocity = (vec3) {0.0f, 0.0f, 0.0f};
+        p->direction = (vec2) {player_clamp_pitch(pitch), player_wrap_yaw(yaw)};
+    }
+    pthread_mutex_unlock(&g_server->lock);
+    return p != NULL;
+}
+
+int kn_sdk_set_player_flags(KnSdkServer *s, int uid, uint32_t flags) {
+    if (!s || s != g_sdk) return 0;
+    pthread_mutex_lock(&g_server->lock);
+    Player *p = game_find_player(&g_server->game, uid);
+    if (p) {
+        p->noclip = (unsigned char) ((flags & KN_PFLAG_NOCLIP) != 0);
+        p->frozen = (unsigned char) ((flags & KN_PFLAG_FROZEN) != 0);
+        p->lock_shooting = (unsigned char) ((flags & KN_PFLAG_LOCK_SHOOTING) != 0);
+        p->lock_melee = (unsigned char) ((flags & KN_PFLAG_LOCK_MELEE) != 0);
+    }
+    pthread_mutex_unlock(&g_server->lock);
+    return p != NULL;
+}
+
+int kn_sdk_register_weapon(KnSdkServer *s, const KnSdkWeaponDef *def) {
+    if (!s || s != g_sdk || !def || def->id < 0) return 0;
+    if (s->custom_weapon_count >= KN_SDK_CUSTOM_WEAPONS_MAX) return 0;
+
+    pthread_mutex_lock(&g_server->lock);
+    Game *game = &g_server->game;
+    const size_t target = (size_t) def->id;
+    if (target >= game->weapon_count) {
+        const size_t next = target + 1;
+        Weapon **grown = realloc(game->weapons, next * sizeof(*grown));
+        if (!grown) {
+            pthread_mutex_unlock(&g_server->lock);
+            return 0;
+        }
+        for (size_t i = game->weapon_count; i < next; i++) grown[i] = NULL;
+        game->weapons = grown;
+        game->weapon_count = next;
+    }
+
+    const int slot = s->custom_weapon_count++;
+    Weapon *w = &s->custom_weapons[slot];
+    if (game->weapons[target]) *w = *game->weapons[target];
+    else *w = g_pistol;
+
+    snprintf(s->custom_weapon_names[slot], sizeof(s->custom_weapon_names[slot]), "%s", def->name ? def->name : "Custom");
+    w->name = s->custom_weapon_names[slot];
+    w->melee = (unsigned char) (def->kind == KN_WEP_MELEE);
+    w->type = (unsigned char) (def->kind == KN_WEP_MELEE ? 2 : 0);
+    w->damage = def->damage;
+    w->headshot_mlt = def->head_multiplier > 0.0f ? def->head_multiplier : 1.5f;
+    w->shots = (unsigned int) (def->pellets > 0 ? def->pellets : 1);
+    w->spread = def->spread_rad;
+    w->ammo = (unsigned int) (def->magazine_rounds > 0 ? def->magazine_rounds : 0);
+    w->reload_time = def->reload_ms > 0.0f ? def->reload_ms / 1000.0f : 1.0f;
+    w->rate = def->cooldown_ms > 0.0f ? def->cooldown_ms / 1000.0f : 0.15f;
+    w->range = def->range > 0.0f ? def->range : 500.0f;
+    w->damage_drop = def->damage_drop;
+    game->weapons[target] = w;
+    pthread_mutex_unlock(&g_server->lock);
+    return 1;
+}
+
+void kn_sdk_emit_host_event(KnSdkServer *s, int uid, const char *channel, const uint8_t *payload, size_t len) {
+    if (!s) return;
+    KnSdkEvent ev = {.type = KN_EV_KS_HOST_EVENT};
+    ev.data.ks_event.uid = uid;
+    if (channel) snprintf(ev.data.ks_event.channel, sizeof(ev.data.ks_event.channel), "%s", channel);
+    ev.data.ks_event.payload = payload;
+    ev.data.ks_event.payload_len = len;
+    sdk_emit(s, &ev);
+}
+
+// ------------------------------------------------------------------ KrunkScript bridge
+
+static double sdk_ks_now_ms(void *user) {
+    const KnSdkServer *s = (const KnSdkServer *) user;
+    return s ? s->clock_s * 1000.0 : 0.0;
+}
+
+static void sdk_ks_log(void *user, int is_error, const char *line) {
+    KnSdkServer *s = (KnSdkServer *) user;
+    if (!s || !line) return;
+    kn_sdk_emit_host_event(s, -1, is_error ? "ks.error" : "ks.log",
+                           (const uint8_t *) line, strlen(line));
+}
+
+int kn_sdk_ks_eval(KnSdkServer *s, const char *source, char *err_buf, size_t err_cap) {
+    if (!s || !source) return 0;
+    if (s->ks) {
+        ks_script_free(s->ks);
+        s->ks = NULL;
+    }
+    if (s->ks_prog) {
+        ks_program_free(s->ks_prog);
+        s->ks_prog = NULL;
+    }
+    KsDiag diag = {0};
+    s->ks_prog = ks_compile(source, strlen(source), KS_SIDE_SERVER, &diag, NULL, 0, NULL);
+    if (!s->ks_prog) {
+        if (err_buf && err_cap) ks_diag_format(&diag, err_buf, err_cap);
+        return 0;
+    }
+    static const KsHost host = {
+        .side = KS_SIDE_SERVER,
+        .log = sdk_ks_log,
+        .now_ms = sdk_ks_now_ms,
+        .api = NULL,
+    };
+    s->ks = ks_script_new(s->ks_prog, &host, s);
+    if (!s->ks || ks_script_failed(s->ks)) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "ks_script_new failed");
+        if (s->ks) ks_script_free(s->ks);
+        s->ks = NULL;
+        ks_program_free(s->ks_prog);
+        s->ks_prog = NULL;
+        return 0;
+    }
+    if (ks_script_has_hook(s->ks, "start")) ks_script_call_hook(s->ks, "start", NULL, 0);
+    return 1;
+}
+
+int kn_sdk_ks_call(KnSdkServer *s, const char *fn_name, const char *payload_json) {
+    if (!s || !s->ks || !fn_name || !ks_script_has_hook(s->ks, fn_name)) return 0;
+    if (payload_json) {
+        KsValue arg = ks_str(s->ks, payload_json, strlen(payload_json));
+        return ks_script_call_hook(s->ks, fn_name, &arg, 1) == 0;
+    }
+    return ks_script_call_hook(s->ks, fn_name, NULL, 0) == 0;
+}
+
+// ------------------------------------------------------------------ snapshot & queries
+
+size_t kn_sdk_server_snapshot_json(KnSdkServer *s, char *out, size_t cap) {
+    if (!s || s != g_sdk || !out || cap < 2) return 0;
+    pthread_mutex_lock(&g_server->lock);
+    const Game *game = &g_server->game;
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "now", game->now);
+    cJSON_AddNumberToObject(root, "clients", (double) g_server->client_count);
+    cJSON *players = cJSON_AddArrayToObject(root, "players");
+    for (size_t i = 0; i < game->player_count; i++) {
+        const Player *p = game->players[i];
+        if (!p) continue;
+        cJSON *po = cJSON_CreateObject();
+        cJSON_AddNumberToObject(po, "uid", p->uid);
+        cJSON_AddStringToObject(po, "name", p->name);
+        cJSON_AddBoolToObject(po, "active", p->active != 0);
+        cJSON_AddNumberToObject(po, "hp", p->health);
+        cJSON *pos = cJSON_AddArrayToObject(po, "pos");
+        cJSON_AddItemToArray(pos, cJSON_CreateNumber(p->position.x));
+        cJSON_AddItemToArray(pos, cJSON_CreateNumber(p->position.y));
+        cJSON_AddItemToArray(pos, cJSON_CreateNumber(p->position.z));
+        cJSON *dir = cJSON_AddArrayToObject(po, "dir");
+        cJSON_AddItemToArray(dir, cJSON_CreateNumber(p->direction.x));
+        cJSON_AddItemToArray(dir, cJSON_CreateNumber(p->direction.y));
+        cJSON_AddItemToArray(players, po);
+    }
+    pthread_mutex_unlock(&g_server->lock);
+
+    char *printed = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!printed) return 0;
+    const size_t n = strlen(printed);
+    if (n >= cap) {
+        free(printed);
+        return 0;
+    }
+    memcpy(out, printed, n + 1);
+    free(printed);
+    return n;
+}
+
+int kn_sdk_server_player_count(const KnSdkServer *s) {
+    if (!s || s != g_sdk) return 0;
+    return (int) g_server->game.player_count;
+}
+
+int kn_sdk_server_client_count(const KnSdkServer *s) {
+    if (!s || s != g_sdk) return 0;
+    return (int) g_server->client_count;
+}

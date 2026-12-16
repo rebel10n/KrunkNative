@@ -708,6 +708,27 @@ else ()
     target_include_directories(kn_wire_test PRIVATE shared/include)
     add_test(NAME kn_wire_test COMMAND kn_wire_test)
 
+    # Embeddable KrunkNative Server SDK static library (zero sockets, zero GL) + unit test
+    add_library(kn_sdk_server STATIC
+        sdk/include/kn_sdk.h
+        sdk/src/kn_sdk_server.c
+        ${SHARED_SOURCES}
+        ${SERVER_CORE_SOURCES}
+        ${SERVER_CORE_STANDALONE_SOURCES})
+    target_include_directories(kn_sdk_server PUBLIC
+        ${CMAKE_SOURCE_DIR}/sdk/include
+        PRIVATE
+        ${CMAKE_SOURCE_DIR}/shared/include
+        ${CMAKE_SOURCE_DIR}/server/include)
+    target_link_libraries(kn_sdk_server PUBLIC kn_build_info m)
+    if (NOT WIN32)
+        target_link_libraries(kn_sdk_server PUBLIC pthread)
+    endif ()
+
+    add_executable(kn_sdk_test sdk/tests/kn_sdk_test.c)
+    target_link_libraries(kn_sdk_test PRIVATE kn_sdk_server)
+    add_test(NAME kn_sdk_test COMMAND kn_sdk_test)
+
     # game ids and their short ?game= link form (shared/src/server_names.c: brain + client)
     add_executable(server_names_test shared/include/server_names.h shared/src/server_names.c shared/tests/server_names_test.c)
     add_test(NAME server_names_test COMMAND server_names_test)

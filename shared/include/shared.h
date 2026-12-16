@@ -2098,6 +2098,11 @@ typedef struct {
     // (its forceVideoAd, deob-10.0.4.js:226675-226692; KrunkNative plays the placeholder ad, client/include/kn_ad.h).
     // The client answers with CUSTOM_VIDEO_AD states; 3 / -1 fire KrunkScript's onAdFinished. NULL = nothing sent.
     void (*video_ad)(struct Game_t*, Player *player);
+    // Optional SDK host hooks (sdk/include/kn_sdk.h). All NULL in standalone KrunkNative.
+    int (*sdk_allow_damage)(const struct Game_t*, const Player *attacker, const Player *victim, int weapon_id);
+    void (*sdk_on_damage)(const struct Game_t*, const Player *attacker, const Player *victim, int weapon_id, float damage, int crit, float remaining_hp);
+    void (*sdk_on_kill)(const struct Game_t*, const Player *killer, const Player *victim, int weapon_id, int headshot);
+    void (*sdk_on_trigger)(const struct Game_t*, const Player *player, int kind, int object_index, int trigger_id, const char *tag);
 } GameHooks;
 
 // Server projectiles (Krunker v3.1.1 src/data/projectile.js). Units per second

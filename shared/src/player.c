@@ -3551,6 +3551,8 @@ int player_change_health(Player *victim, Player *dealer, float damage, const int
     if (!game_is_authority(game) || !victim->active) return 0;
     if (damage < 0.0f && victim->health == (float) victim->max_health) return 0;
     if (dealer && damage > 0.0f && dealer != victim && !combat_can_damage(dealer, victim)) return 0;
+    if (dealer && damage > 0.0f && dealer != victim && game->hooks.sdk_allow_damage &&
+        !game->hooks.sdk_allow_damage(game, dealer, victim, dealer->weapon ? combat_weapon_index(dealer) : -1)) return 0;
     if (dealer && damage > 0.0f && dealer->dmg_mlt > 0.0f) damage *= dealer->dmg_mlt; // v7.1.4 bots: player.dmgMlt
     if (dealer && dealer->smite && damage > 0.0f) damage = 10000.0f; // /smite: weapon/melee/explosion dmg = 10000
 
@@ -3587,6 +3589,9 @@ int player_change_health(Player *victim, Player *dealer, float damage, const int
     }
 
     combat_send_health(game, victim, dealer);
+    if (damage > 0.0f && game->hooks.sdk_on_damage) {
+        game->hooks.sdk_on_damage(game, dealer, victim, dealer && dealer->weapon ? combat_weapon_index(dealer) : -1, damage, crit, victim->health);
+    }
     // KrunkScript onPlayerDamage: damage > 0 that leaves the victim alive (PLS:4295-4299)
     if (damage > 0.0f && victim->health > 0.0f) {
         trigger_player_event(game, TRIGGER_EVENT_ON_PLAYER_DAMAGE, victim); // playerTrigger("onPlayerDamage", victim) (WP-C)
@@ -3799,6 +3804,9 @@ void player_kill(Player *player, Player *killer, PlayerKillInfo *kill_info, cons
     trigger_player_event(game, TRIGGER_EVENT_ON_PLAYER_DIE, player);
     if (killer && killer != player) trigger_player_event(game, TRIGGER_EVENT_ON_PLAYER_KILL, killer);
     ks_game_on_player_death(game, player, killer); // KrunkScript onPlayerDeath(id, killerID) (PLS:4889-4891)
+    if (game->hooks.sdk_on_kill) {
+        game->hooks.sdk_on_kill(game, killer, player, weapon_index, kill_info && kill_info->headshot);
+    }
 }
 
 void player_melee(Player *player) {
