@@ -1178,7 +1178,9 @@ int main(int argc, char **argv) {
     // Krunker v10.0.3 is the only version (shared/include/ruleset.h): the version toggle's saved
     // choice (storage "knRuleset") means nothing any more and is removed
     if (html_storage_get("knRuleset", NULL, 0) >= 0) html_storage_set("knRuleset", NULL);
+#ifndef KN_SDK_EMBED
     printf("[client] Krunker v%s\n", ruleset_current()->version);
+#endif
 
     // HTML/CSS menu (doc/html-ui-engine.md). ui/ sits next to assets/; natively the
     // in-house engine (client/src/html/engine) renders it over the scene, on the web

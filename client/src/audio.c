@@ -1103,6 +1103,12 @@ int audio_apply_setting(const char *key, const char *value) {
 
 void audio_preload(const char *name) {
     if (!g_audio.ready) return;
+#if defined(KN_SDK_EMBED) && defined(__EMSCRIPTEN__)
+    const int has_asset_base = EM_ASM_INT({
+        return (typeof Module !== "undefined" && Module && typeof Module.knSdkAssetBase === "string" && Module.knSdkAssetBase.length > 0) ? 1 : 0;
+    });
+    if (!has_asset_base) return;
+#endif
     char key[AUDIO_NAME_MAX];
     const int clip = clip_find(sound_key(name, key, sizeof(key)), 1);
     if (clip >= 0 && g_audio.clips[clip].state == CLIP_UNLOADED) g_audio.clips[clip].state = CLIP_QUEUED;

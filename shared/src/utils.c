@@ -343,6 +343,15 @@ int asset_prefetch(const char *path) {
     char redirected[1024];
     path = file_redirect(path, redirected, sizeof(redirected)); // a resource pack's file (mod_pack.c)
     if (web_asset_known_missing(path)) return -1;
+#ifdef KN_SDK_EMBED
+    const int has_asset_base = EM_ASM_INT({
+        return (typeof Module !== "undefined" && Module && typeof Module.knSdkAssetBase === "string" && Module.knSdkAssetBase.length > 0) ? 1 : 0;
+    });
+    if (!has_asset_base) {
+        web_asset_mark_missing(path);
+        return -1;
+    }
+#endif
     char *mirror = web_user_asset_url(path);
     const int state = web_asset_prefetch(path, mirror);
     free(mirror);

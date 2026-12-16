@@ -273,8 +273,19 @@ static bool net_web_on_close(int event_type, const EmscriptenWebSocketCloseEvent
 int net_web_connect(Client *client) {
     if (krunker_net_active()) return 1; // an official krunker.io game owns the connection (krunker_net.c)
     if (g_web_socket) return 1; // already connecting/connected
-    if (net_wt_connect(client)) return 1; // UDP-style transport first: knet over WebTransport (net_wt.c)
+    if (net_wt_connect(client)) return 1; // UDP-style transport first: knet over WebTransport / SDK transport (net_wt.c)
 
+#ifdef KN_SDK_EMBED
+    // Embed SDK mode: never auto-connect to wss://<host>/native. Only open a raw WebSocket
+    // if the host explicitly supplied Module.knSdkServerUrl (otherwise wait for Module.knSdkTransport).
+    char *sdk_url = (char *) EM_ASM_PTR({
+        var u = (typeof Module !== "undefined" && Module && typeof Module.knSdkServerUrl === "string")
+            ? Module.knSdkServerUrl : "";
+        return u.length > 0 ? stringToNewUTF8(u) : 0;
+    });
+    if (!sdk_url) return 0;
+    char *url = sdk_url;
+#else
     if (!emscripten_websocket_is_supported()) {
         client->net_hold_retry = 1; // no WebSocket will ever open here: final, the disconnected screen
         on_client_socket_failed(client, "WebSockets are not supported by this browser");
@@ -283,6 +294,7 @@ int net_web_connect(Client *client) {
 
     char *url = net_web_resolve_url(client);
     if (!url) return 0;
+#endif
 
     strncpy(g_web_url, url, sizeof(g_web_url) - 1);
     g_web_url[sizeof(g_web_url) - 1] = 0;

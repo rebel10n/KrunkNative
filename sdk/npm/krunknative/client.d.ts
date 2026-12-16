@@ -41,6 +41,7 @@ export interface KnModelRegistrationOpts {
 export interface KnMountOptions {
   wasmUrl?: string;
   jsUrl?: string;
+  serverUrl?: string;
   assetBase?: string;
   showBanner?: boolean;
   brandName?: string;

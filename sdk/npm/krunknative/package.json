@@ -1,6 +1,6 @@
 {
   "name": "krunknative",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "KrunkNative embeddable game server SDK, WebGL2/WASM client runtime, worker_threads map manager, KNBC KrunkScript bytecode compiler, and KNW1 binary wire helpers",
   "license": "MIT",
