@@ -1,0 +1,161 @@
+name: Publish SDK (npm)
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  push:
+    tags:
+      - 'sdk-v*'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'npm dist-tag channel'
+        required: true
+        default: 'nightly'
+        type: choice
+        options:
+          - nightly
+          - latest
+      version:
+        description: 'Optional explicit semver override (e.g. 0.1.0)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  EM_VERSION: 6.0.12
+  EM_CACHE_FOLDER: emsdk-cache
+
+jobs:
+  prebuild-linux:
+    name: Prebuild linux-x64 N-API
+    runs-on: ${{ fromJSON(vars.KN_LINUX_RUNNER || '["self-hosted", "kn-ci"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build kn_sdk_server (PIC) and kn_sdk_addon.node
+        run: |
+          cmake -S . -B build-sdk-pic -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+          cmake --build build-sdk-pic --target kn_sdk_server -j$(nproc)
+          cmake -S sdk/npm/krunknative/native -B sdk/npm/krunknative/native/build \
+            -DCMAKE_BUILD_TYPE=Release -DKN_BUILD_DIR="$(pwd)/build-sdk-pic"
+          cmake --build sdk/npm/krunknative/native/build -j$(nproc)
+          mkdir -p out-prebuild/linux-x64
+          cp sdk/npm/krunknative/native/build/kn_sdk_addon.node out-prebuild/linux-x64/kn_sdk_addon.node
+          strip --strip-unneeded out-prebuild/linux-x64/kn_sdk_addon.node
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prebuild-linux-x64
+          path: out-prebuild/linux-x64/kn_sdk_addon.node
+
+  prebuild-wasm:
+    name: Prebuild Emscripten WASM embed
+    runs-on: ${{ fromJSON(vars.KN_LINUX_RUNNER || '["self-hosted", "kn-ci"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache emsdk
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.EM_CACHE_FOLDER }}
+          key: emsdk-${{ env.EM_VERSION }}-${{ runner.os }}
+      - name: Setup Emscripten
+        uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: ${{ env.EM_VERSION }}
+          actions-cache-folder: ${{ env.EM_CACHE_FOLDER }}
+      - name: Build KN_SDK_EMBED=ON client.js and client.wasm
+        run: |
+          emcmake cmake -S . -B build-sdk-wasm -DCMAKE_BUILD_TYPE=Release -DKN_SDK_EMBED=ON
+          cmake --build build-sdk-wasm --target client -j$(nproc)
+          mkdir -p out-wasm
+          cp build-sdk-wasm/client.js out-wasm/client.js
+          cp build-sdk-wasm/client.wasm out-wasm/client.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prebuild-wasm
+          path: out-wasm/
+
+  publish:
+    name: Verify and Publish krunknative
+    needs: [prebuild-linux, prebuild-wasm]
+    runs-on: ${{ fromJSON(vars.KN_LINUX_RUNNER || '["self-hosted", "kn-ci"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org'
+      - uses: actions/download-artifact@v4
+        with:
+          name: prebuild-linux-x64
+          path: sdk/npm/krunknative/prebuilds/linux-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: prebuild-wasm
+          path: sdk/npm/krunknative/dist
+      - name: Compute version and dist-tag
+        id: ver
+        run: |
+          BASE_VER=$(node -p "require('./sdk/npm/krunknative/package.json').version.split('-')[0]")
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          DATE_UTC=$(date -u +%Y%m%d)
+          if [[ "${{ github.ref_type }}" == "tag" && "${{ github.ref_name }}" == sdk-v* ]]; then
+            PUB_VER="${GITHUB_REF_NAME#sdk-v}"
+            DIST_TAG="latest"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            PUB_VER="${{ inputs.version }}"
+            DIST_TAG="${{ inputs.channel || 'latest' }}"
+          elif [[ "${{ inputs.channel }}" == "latest" ]]; then
+            PUB_VER="${BASE_VER}"
+            DIST_TAG="latest"
+          else
+            PUB_VER="${BASE_VER}-nightly.${DATE_UTC}.${SHORT_SHA}"
+            DIST_TAG="nightly"
+          fi
+          echo "version=${PUB_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${DIST_TAG}" >> "$GITHUB_OUTPUT"
+          cd sdk/npm/krunknative
+          npm version "${PUB_VER}" --no-git-tag-version --allow-same-version
+      - name: Standalone tarball smoke test
+        run: |
+          cd sdk/npm/krunknative
+          TARBALL=$(npm pack --silent)
+          TMPDIR=$(mktemp -d)
+          cd "$TMPDIR"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$GITHUB_WORKSPACE/sdk/npm/krunknative/$TARBALL" >/dev/null
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { createServer } from "krunknative/server";
+            import { compileBytecode, verifyBytecode, loadBytecode } from "krunknative/ks";
+            import { encodeFrame, decodeFrame, OP } from "krunknative/wire";
+            import { ACCESSORY_SLOTS } from "krunknative/client";
+            assert.equal(ACCESSORY_SLOTS.head, 0);
+            const f = encodeFrame(OP.PING, { ok: 1 });
+            assert.equal(decodeFrame(f).opcode, OP.PING);
+            const key = Buffer.from("ci-smoke-key");
+            const bc = compileBytecode("public action start() { GAME.HOST.emit(\"ci\", \"ok\"); }", { side: "server", hmacKey: key, scrambleSeed: 42 });
+            assert.equal(verifyBytecode(bc, key).ok, true);
+            const srv = createServer({ mapJson: JSON.stringify({ name: "ci", spawns: [[0,10,0]], objects: [] }), maxPlayers: 4 });
+            loadBytecode(srv, bc, key);
+            const evs = srv.drainEvents();
+            assert.ok(evs.some(e => e.type === "ks_host_event" && e.channel === "ci"));
+            srv.destroy();
+            console.log("standalone tarball smoke test passed");
+          '
+          rm -rf "$TMPDIR" "$GITHUB_WORKSPACE/sdk/npm/krunknative/$TARBALL"
+      - name: Publish to npm
+        working-directory: sdk/npm/krunknative
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
+            echo "NPM_TOKEN secret is not configured; skipping publish step"
+            exit 1
+          fi
+          npm publish --access public --tag "${{ steps.ver.outputs.tag }}"

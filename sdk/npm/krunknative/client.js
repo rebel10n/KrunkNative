@@ -366,10 +366,28 @@ function mount(canvas, opts) {
     window.Module = window.Module || {};
   }
   const mod = getMod();
-  if (mod) wireModuleHooks(mod);
+  if (mod) {
+    if (opts.wasmUrl && typeof mod.locateFile !== 'function') {
+      mod.locateFile = (path) => (path.endsWith('.wasm') ? opts.wasmUrl : path);
+    }
+    wireModuleHooks(mod);
+  }
 
-  if (opts.jsUrl && !opts.module && typeof document !== 'undefined') {
-    return loadScript(opts.jsUrl).then(() => {
+  let jsUrl = opts.jsUrl;
+  if (!jsUrl && !opts.module && typeof document !== 'undefined') {
+    try {
+      jsUrl = new URL('./dist/client.js', import.meta.url).href;
+      if (mod && !opts.wasmUrl && typeof mod.locateFile !== 'function') {
+        const defaultWasmUrl = new URL('./dist/client.wasm', import.meta.url).href;
+        mod.locateFile = (path) => (path.endsWith('.wasm') ? defaultWasmUrl : path);
+      }
+    } catch {
+      jsUrl = '';
+    }
+  }
+
+  if (jsUrl && !opts.module && typeof document !== 'undefined') {
+    return loadScript(jsUrl).then(() => {
       wireModuleHooks(getMod());
       return handle;
     });
@@ -377,4 +395,5 @@ function mount(canvas, opts) {
   return Promise.resolve(handle);
 }
 
-module.exports = { mount, ACCESSORY_SLOTS };
+export { mount, ACCESSORY_SLOTS };
+export default { mount, ACCESSORY_SLOTS };

@@ -80,3 +80,5 @@ cmake-build-*/
 build-sdk-pic/
 sdk/npm/krunknative/native/build/
 sdk/npm/krunknative/prebuilds/
+build-sdk-wasm/
+sdk/npm/krunknative/dist/
