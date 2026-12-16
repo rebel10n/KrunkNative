@@ -1746,7 +1746,7 @@ void player_generate_meshes(Player *player, const int render_you) {
                 const int upgraded = i < 8 && (player->upgraded_slots >> i & 1);
 
                 // MELEE MESH (the meleeIndex store item, else melee_0)
-                if (weapon->melee) {
+                if (weapon->melee && !kn_sdk_client_hide_default_weapon()) {
                     // the stalker: no melee skin (noCosmetics) and texSrc "melee/melee_0_5" (deob-10.0.3.js:194611)
                     const ViewerSkin *skin = stalker || upgraded ? NULL : player_slot_skin(player, i, weapon);
                     char model[64], texture[192];
@@ -1884,7 +1884,7 @@ void player_generate_meshes(Player *player, const int render_you) {
                         if (j) arms->weapon_left = weapon_mesh;
                         else arms->weapon_right = weapon_mesh;
                     }
-                } else if (weapon->src && !kn_kind) {
+                } else if (!kn_sdk_client_hide_default_weapon() && weapon->src && !kn_kind) {
                     // player.skins[slot]: remodel / texture, yOff / zOff, mScl and the glow (ai); without one (or
                     // upgraded) the weapon's altSkin remodel (the Nova Pump / Semi / Uzi / Alien, the Cupids Blaster)
                     const ViewerAltSkin *alt;

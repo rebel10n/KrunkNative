@@ -336,9 +336,12 @@ KN_SDK_EXPORT void kn_sdk_client_reset(void) {
 }
 
 #ifdef KRUNKNATIVE_CLIENT
+static void sdk_apply_settings_to_engine(const KnSdkClientSettings *s);
+
 void kn_sdk_client_bind(void *client) {
     sdk_init_defaults();
     g_sdk.client = (Client *) client;
+    sdk_apply_settings_to_engine(&g_sdk.settings);
 }
 #endif
 
@@ -645,12 +648,14 @@ KN_SDK_EXPORT int kn_sdk_client_apply_settings_json(const char *json) {
         s->show_viewmodel = cJSON_IsTrue(it) ? 1 : 0;
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "leftHanded")) && cJSON_IsBool(it))
         s->left_handed = cJSON_IsTrue(it) ? 1 : 0;
+    const int prev_hide_default_weapon = s->hide_default_weapon;
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "hideDefaultHud")) && cJSON_IsBool(it))
         s->hide_default_hud = cJSON_IsTrue(it) ? 1 : 0;
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "hideCrosshair")) && cJSON_IsBool(it))
         s->hide_crosshair = cJSON_IsTrue(it) ? 1 : 0;
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "hideDefaultWeapon")) && cJSON_IsBool(it))
         s->hide_default_weapon = cJSON_IsTrue(it) ? 1 : 0;
+    if (s->hide_default_weapon != prev_hide_default_weapon) sdk_next_gen();
 
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "crosshair")) && cJSON_IsObject(it)) {
         char *printed = cJSON_PrintUnformatted(it);
@@ -868,6 +873,16 @@ KN_SDK_EXPORT int kn_sdk_client_receive_knw_frame(const uint8_t *frame, size_t f
     return 1;
 }
 
+static int sdk_stricmp(const char *a, const char *b) {
+    if (!a || !b) return (a != b);
+    while (*a && *b) {
+        const int ca = tolower((unsigned char) *a++);
+        const int cb = tolower((unsigned char) *b++);
+        if (ca != cb) return ca - cb;
+    }
+    return tolower((unsigned char) *a) - tolower((unsigned char) *b);
+}
+
 static int register_model_in_table(SdkModelEntry *table, int cap, const char *key,
                                    const uint8_t *data, size_t len, int format_glb,
                                    float scale, float y_offset,
@@ -878,7 +893,7 @@ static int register_model_in_table(SdkModelEntry *table, int cap, const char *ke
     // Passing NULL/0 removes the entry if present.
     if (!data || len == 0) {
         for (int i = 0; i < cap; i++) {
-            if (table[i].used && !strcmp(table[i].info.key, key)) {
+            if (table[i].used && !sdk_stricmp(table[i].info.key, key)) {
                 free_model_entry(&table[i]);
                 sdk_next_gen();
                 return 1;
@@ -896,7 +911,7 @@ static int register_model_in_table(SdkModelEntry *table, int cap, const char *ke
 
     int slot = -1;
     for (int i = 0; i < cap; i++) {
-        if (table[i].used && !strcmp(table[i].info.key, key)) {
+        if (table[i].used && !sdk_stricmp(table[i].info.key, key)) {
             slot = i;
             break;
         }
@@ -1015,7 +1030,7 @@ static int find_model_in_table(const SdkModelEntry *table, int cap, const char *
     sdk_init_defaults();
     if (!key || !*key) return 0;
     for (int i = 0; i < cap; i++) {
-        if (table[i].used && !strcmp(table[i].info.key, key)) {
+        if (table[i].used && !sdk_stricmp(table[i].info.key, key)) {
             if (out_info) *out_info = table[i].info;
             if (out_bytes) *out_bytes = table[i].bytes;
             if (out_len) *out_len = table[i].info.byte_len;

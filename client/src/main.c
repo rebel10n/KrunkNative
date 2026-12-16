@@ -1317,6 +1317,7 @@ int main(int argc, char **argv) {
         if (!SCENARIO_ACTIVE()) {
             ui_settings_load();
             ui_settings_push_saved();
+            kn_sdk_client_bind(&INSTANCE);
         }
 #else
         if (html_ui_available() && !html_ui_init(&INSTANCE, ui_dir, fb_width, fb_height)) {
@@ -2952,11 +2953,20 @@ static void client_tick_game(Client *client, const float now, const float frame_
         // Menu closed: the game owns the mouse (client_pointer_update above), unless the end title
         // runs free or a KrunkScript INPUTS.unlockMouse freed it until lockMouse / a click.
     } else {
-        client->mouse_state.locked = glfwGetInputMode(client->window, GLFW_CURSOR) == GLFW_CURSOR_DISABLED;
+        const int prev_locked = client->mouse_state.locked;
+        const int glfw_locked = glfwGetInputMode(client->window, GLFW_CURSOR) == GLFW_CURSOR_DISABLED;
+        const int sdk_locked = kn_sdk_client_get_input_focus() && kn_sdk_client_get_pointer_lock();
+        client->mouse_state.locked = glfw_locked || sdk_locked;
+        if (client->mouse_state.locked && !prev_locked) {
+            client->mouse_state.last_pos.x = (float) x;
+            client->mouse_state.last_pos.y = (float) y;
+            g_flick.fix_x = g_flick.fix_y = 0.0; // no camera snap on lock transition
+        }
 
         if (client->mouse_state.locked && glfwGetKey(client->window, GLFW_KEY_ESCAPE)) {
             glfwSetInputMode(client->window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
             client->mouse_state.locked = 0;
+            kn_sdk_client_set_pointer_lock(0);
         } else if (!client->mouse_state.locked && kn_sdk_client_get_input_focus() && glfwGetMouseButton(client->window, GLFW_MOUSE_BUTTON_LEFT)) {
             glfwSetInputMode(client->window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
 
