@@ -1703,18 +1703,11 @@ static void kn_hw_destroy(void *state) {
 static const hw_app_module g_kn_hw_module = {
     .abi_version = HW_APP_ABI_VERSION,
     .name = "krunknative",
-    .default_mounts = {
-        "/_kn/",
-        "/beta/",
-        "/auth",
-        "/sketchVersion",
-        "/sketch.user.js",
-        "/game",
-        "/source",
-        "/loader/",
-        "/cc"
-    },
-    .default_mount_count = 9,
+    /* Leave default_mount_count = 0 so holyWisp forwards all paths to kn_hw_on_http,
+     * which checks exact/prefix krunkbox routes (including /game.min.js, /game.deob.js,
+     * /source.js, /beta/*, /_kn/*) and returns 0 immediately for unrelated paths. */
+    .default_mounts = { NULL },
+    .default_mount_count = 0,
     .init = kn_hw_init,
     .on_http = kn_hw_on_http,
     .on_ws = NULL,

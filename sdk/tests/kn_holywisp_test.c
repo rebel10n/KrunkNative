@@ -364,9 +364,8 @@ int main(void) {
     CHECK(mod != NULL, "hw_app_module_v1 returned non-NULL");
     CHECK(mod->abi_version == HW_APP_ABI_VERSION, "module abi_version == 1");
     CHECK(mod->name && strcmp(mod->name, "krunknative") == 0, "module name == krunknative");
-    CHECK(mod->default_mount_count == 9 && mod->default_mounts[0] && strcmp(mod->default_mounts[0], "/_kn/") == 0 &&
-          mod->default_mounts[1] && strcmp(mod->default_mounts[1], "/beta/") == 0,
-          "default mounts include /_kn/ and krunkbox routes");
+    CHECK(mod->default_mount_count == 0,
+          "default_mount_count == 0 so root-level /game.min.js and /source.js reach kn_hw_on_http");
     CHECK(mod->on_reload != NULL, "module exports on_reload hook");
 
     /* Prepare temp krunkbox bin_dir fixture */
