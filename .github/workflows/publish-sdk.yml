@@ -32,7 +32,8 @@ jobs:
           node-version: 22
       - name: Build kn_sdk_server (PIC) and kn_sdk_addon.node
         run: |
-          cmake -S . -B build-sdk-pic -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+          cmake -S . -B build-sdk-pic -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DGLFW_BUILD_WAYLAND=OFF -DGLFW_BUILD_X11=OFF -DKN_BUILD_CLIENT=OFF
           cmake --build build-sdk-pic --target kn_sdk_server -j$(nproc)
           cmake -S sdk/npm/krunknative/native -B sdk/npm/krunknative/native/build \
             -DCMAKE_BUILD_TYPE=Release -DKN_BUILD_DIR="$(pwd)/build-sdk-pic"
