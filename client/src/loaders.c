@@ -700,6 +700,174 @@ Geometry *load_obj_model(char *path, const int transform_y) {
     return geometry;
 }
 
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    size_t pos;
+} ObjMemReader;
+
+static void *obj_mem_open(const char *path, void *user) {
+    (void) path;
+    ObjMemReader *src = (ObjMemReader *) user;
+    if (!src) return NULL;
+    ObjMemReader *clone = malloc(sizeof(ObjMemReader));
+    if (!clone) return NULL;
+    clone->data = src->data;
+    clone->len = src->len;
+    clone->pos = 0;
+    return clone;
+}
+
+static void obj_mem_close(void *file, void *user) {
+    (void) user;
+    free(file);
+}
+
+static size_t obj_mem_read(void *file, void *dst, size_t bytes, void *user) {
+    (void) user;
+    ObjMemReader *r = (ObjMemReader *) file;
+    if (!r || r->pos >= r->len) return 0;
+    size_t avail = r->len - r->pos;
+    if (bytes > avail) bytes = avail;
+    memcpy(dst, r->data + r->pos, bytes);
+    r->pos += bytes;
+    return bytes;
+}
+
+static unsigned long obj_mem_size(void *file, void *user) {
+    (void) user;
+    ObjMemReader *r = (ObjMemReader *) file;
+    return r ? (unsigned long) r->len : 0;
+}
+
+Geometry *load_obj_model_memory(const char *cache_key, const uint8_t *data, const size_t len, float *out_recenter_y) {
+    if (!cache_key || !*cache_key || !data || len == 0) return NULL;
+
+    geometry_cache_map_itr cached = vt_get(&g_geometry_cache, (char *) cache_key);
+    if (!vt_is_end(cached)) {
+        Geometry *g = cached.data->val;
+        if (out_recenter_y && g) *out_recenter_y = -g->bound_center[1];
+        return g;
+    }
+
+    ObjMemReader reader = {.data = data, .len = len, .pos = 0};
+    fastObjCallbacks cbs = {
+        .file_open = obj_mem_open,
+        .file_close = obj_mem_close,
+        .file_read = obj_mem_read,
+        .file_size = obj_mem_size,
+    };
+    fastObjMesh *mesh = fast_obj_read_with_callbacks(cache_key, &cbs, &reader);
+    if (!mesh) return NULL;
+
+    size_t vertex_count = 0;
+    size_t index_count = 0;
+    for (size_t f = 0; f < mesh->face_count; f++) {
+        const unsigned int fv = mesh->face_vertices[f];
+        if (fv < 3) continue;
+        vertex_count += fv;
+        index_count += 3 * (fv - 2);
+    }
+    if (vertex_count == 0 || index_count == 0) {
+        fast_obj_destroy(mesh);
+        return NULL;
+    }
+
+    Geometry *geometry = calloc(1, sizeof(Geometry));
+    vertex *vertices = malloc(vertex_count * sizeof(vertex));
+    unsigned int *indices = malloc(index_count * sizeof(unsigned int));
+    unsigned int *corner_normal = calloc(vertex_count, sizeof(unsigned int));
+    if (!geometry || !vertices || !indices || !corner_normal) {
+        free(geometry);
+        free(vertices);
+        free(indices);
+        free(corner_normal);
+        fast_obj_destroy(mesh);
+        return NULL;
+    }
+
+    size_t idx = 0;
+    size_t alloc_vertex_count = 0;
+    size_t alloc_index_count = 0;
+    for (size_t f = 0; f < mesh->face_count; f++) {
+        const unsigned int fv = mesh->face_vertices[f];
+        if (fv < 3) {
+            idx += fv;
+            continue;
+        }
+        const fastObjIndex anchor = mesh->indices[idx++];
+        const size_t anchor_idx = alloc_vertex_count++;
+        const fastObjIndex prev = mesh->indices[idx++];
+        size_t prev_idx = alloc_vertex_count++;
+
+        vertices[anchor_idx] = (vertex) {
+            {mesh->positions[anchor.p * 3], mesh->positions[anchor.p * 3 + 1], mesh->positions[anchor.p * 3 + 2]},
+            {mesh->texcoords[anchor.t * 2], mesh->texcoords[anchor.t * 2 + 1]},
+        };
+        vertices[prev_idx] = (vertex) {
+            {mesh->positions[prev.p * 3], mesh->positions[prev.p * 3 + 1], mesh->positions[prev.p * 3 + 2]},
+            {mesh->texcoords[prev.t * 2], mesh->texcoords[prev.t * 2 + 1]},
+        };
+        corner_normal[anchor_idx] = anchor.n;
+        corner_normal[prev_idx] = prev.n;
+
+        for (size_t v = 2; v < fv; v++) {
+            const fastObjIndex current = mesh->indices[idx++];
+            const size_t current_idx = alloc_vertex_count++;
+            vertices[current_idx] = (vertex) {
+                {mesh->positions[current.p * 3], mesh->positions[current.p * 3 + 1], mesh->positions[current.p * 3 + 2]},
+                {mesh->texcoords[current.t * 2], mesh->texcoords[current.t * 2 + 1]},
+            };
+            corner_normal[current_idx] = current.n;
+            indices[alloc_index_count++] = (unsigned int) anchor_idx;
+            indices[alloc_index_count++] = (unsigned int) prev_idx;
+            indices[alloc_index_count++] = (unsigned int) current_idx;
+            prev_idx = current_idx;
+        }
+    }
+
+    unsigned int vbo;
+    glGenVertexArrays(1, &geometry->vao);
+    glGenBuffers(1, &geometry->ebo);
+    glGenBuffers(1, &vbo);
+    glBindVertexArray(geometry->vao);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) (alloc_vertex_count * sizeof(vertex)), vertices, GL_STATIC_DRAW);
+    geometry_set_bounds(geometry, vertices, alloc_vertex_count);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, geometry->ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr) (alloc_index_count * sizeof(unsigned int)), indices, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), NULL);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void *) (3 * sizeof(float)));
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+
+    float *normals = malloc(alloc_vertex_count * 3 * sizeof(float));
+    if (normals) {
+        geometry_compute_normals(vertices, alloc_vertex_count, indices, alloc_index_count, normals);
+        for (size_t i = 0; i < alloc_vertex_count; i++) {
+            const unsigned int n = corner_normal[i];
+            if (!n || n >= mesh->normal_count) continue;
+            memcpy(&normals[i * 3], &mesh->normals[n * 3], 3 * sizeof(float));
+        }
+        geometry_bind_normals(normals, alloc_vertex_count);
+        free(normals);
+    }
+    glBindVertexArray(0);
+
+    geometry->index_count = (int) alloc_index_count;
+    geometry_set_triangles(geometry, (const float *) vertices, (int) alloc_vertex_count, 5, indices, (int) alloc_index_count);
+    if (out_recenter_y) *out_recenter_y = -geometry->bound_center[1];
+
+    free(vertices);
+    free(indices);
+    free(corner_normal);
+    fast_obj_destroy(mesh);
+
+    char *key_copy = strdup(cache_key);
+    if (key_copy) vt_insert(&g_geometry_cache, key_copy, geometry);
+    return geometry;
+}
+
 static const vertex cube_vertices[] = {
     // FRONT
     {-0.5f, 0.0f, 0.5f, 0.0f, 0.0f},

@@ -36,6 +36,7 @@ typedef struct PlayerClassModel {
     GltfInstance *gltf;           // mdl 2: the GLTF / GLB model (loadAnimMesh); its root is meshRef.children[0]
     vec3 last_position;           // oldX / oldY / oldZ of players.update's Move / Idle pick
     char clip[24];                // the clip the GLTF shows: the last playClip that took ("" none; the `models` probe)
+    unsigned sdk_gen;             // kn_sdk_client registry generation when built from runtime memory (0 = asset file)
 } PlayerClassModel;
 
 // generateMeshes' branch for this player. render_you: the local first-person model; third_person: the model is seen

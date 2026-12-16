@@ -1,0 +1,809 @@
+#include <kn_sdk_client.h>
+#include <kn_wire.h>
+#include <cJSON.h>
+
+#include <ctype.h>
+#include <float.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#define KN_SDK_EXPORT EMSCRIPTEN_KEEPALIVE
+
+EM_JS(void, kn_sdk_js_on_pointer_lock, (int locked), {
+    if (typeof Module !== 'undefined' && typeof Module.knSdkOnPointerLock === 'function') {
+        Module.knSdkOnPointerLock(!!locked);
+    }
+});
+
+EM_JS(void, kn_sdk_js_set_pointer_lock, (int want), {
+    if (typeof document === 'undefined') return;
+    var canvas = (typeof Module !== 'undefined' && Module.canvas) ? Module.canvas : document.querySelector('canvas');
+    if (want) {
+        if (canvas && canvas.requestPointerLock) {
+            try { canvas.requestPointerLock(); } catch (e) {}
+        }
+    } else {
+        if ((document.pointerLockElement || document.webkitPointerLockElement) && document.exitPointerLock) {
+            try { document.exitPointerLock(); } catch (e) {}
+        }
+    }
+});
+
+EM_JS(void, kn_sdk_js_on_custom_event, (const uint8_t *frame, int flen, const char *channel, const uint8_t *payload, int plen), {
+    if (typeof Module === 'undefined') return;
+    if (typeof Module.knSdkOnCustomEventFrame === 'function') {
+        var fcopy = new Uint8Array(HEAPU8.subarray(frame, frame + flen));
+        Module.knSdkOnCustomEventFrame(fcopy);
+    }
+    if (typeof Module.knSdkOnCustomEvent === 'function') {
+        var ch = UTF8ToString(channel);
+        var pcopy = plen > 0 ? new Uint8Array(HEAPU8.subarray(payload, payload + plen)) : new Uint8Array(0);
+        Module.knSdkOnCustomEvent(ch, pcopy);
+    }
+});
+#else
+#define KN_SDK_EXPORT
+#endif
+
+#ifdef KRUNKNATIVE_CLIENT
+#include <client.h>
+#include <ui_logic.h>
+#endif
+
+#define KN_SDK_MAX_CLASS_MODELS 64
+#define KN_SDK_MAX_VIEWMODELS   64
+#define KN_SDK_MAX_ACC_PLAYERS  64
+
+typedef struct {
+    int used;
+    KnSdkModelInfo info;
+    uint8_t *bytes;
+} SdkModelEntry;
+
+typedef struct {
+    int used;
+    int player_uid;
+    KnSdkAccessoryInfo slots[KN_ACC_SLOT_COUNT];
+    uint8_t *bytes[KN_ACC_SLOT_COUNT];
+} SdkPlayerAccEntry;
+
+static struct {
+    int initialized;
+    int input_focus;      // 1 = canvas gameplay input active, 0 = host UI modal active
+    int pointer_locked;   // current pointer lock state
+    unsigned registry_gen;
+
+    KnSdkClientSettings settings;
+
+    KnSdkPointerLockCb pointer_lock_cb;
+    void *pointer_lock_user;
+
+    KnSdkCustomEventCb custom_event_cb;
+    void *custom_event_user;
+
+    KnSdkKnwFrameCb knw_tx_cb;
+    void *knw_tx_user;
+
+    SdkModelEntry class_models[KN_SDK_MAX_CLASS_MODELS];
+    SdkModelEntry viewmodels[KN_SDK_MAX_VIEWMODELS];
+    SdkPlayerAccEntry player_accs[KN_SDK_MAX_ACC_PLAYERS];
+
+#ifdef KRUNKNATIVE_CLIENT
+    Client *client;
+#endif
+} g_sdk;
+
+static void sdk_init_defaults(void) {
+    if (g_sdk.initialized) return;
+    g_sdk.initialized = 1;
+    g_sdk.input_focus = 1;
+    g_sdk.pointer_locked = 0;
+    if (g_sdk.registry_gen == 0) g_sdk.registry_gen = 1;
+
+    KnSdkClientSettings *s = &g_sdk.settings;
+    s->fov = 90.0f;
+    s->weapon_fov = 70.0f;
+    s->sensitivity_x = 1.0f;
+    s->sensitivity_y = 1.0f;
+    s->aim_sensitivity = 1.0f;
+    s->invert_y = 0;
+    s->render_scale = 1.0f;
+    snprintf(s->preset, sizeof(s->preset), "high");
+    s->shadows = 1;
+    s->antialias = 1;
+    s->master_volume = 0.7f;
+    s->sfx_volume = 1.0f;
+    s->show_viewmodel = 1;
+    s->left_handed = 0;
+    snprintf(s->crosshair_json, sizeof(s->crosshair_json), "{}");
+    snprintf(s->keybinds_json, sizeof(s->keybinds_json), "{}");
+}
+
+static uint32_t read_le32(const uint8_t *p) {
+    return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+}
+
+// Parse OBJ text buffer on CPU to validate and compute vertical bounds + recenter_y.
+static int parse_obj_bounds(const uint8_t *data, const size_t len,
+                            float *out_min_y, float *out_max_y, float *out_recenter_y,
+                            size_t *out_verts, size_t *out_faces) {
+    if (!data || len == 0) return 0;
+    float min_y = FLT_MAX;
+    float max_y = -FLT_MAX;
+    size_t verts = 0;
+    size_t faces = 0;
+
+    size_t pos = 0;
+    while (pos < len) {
+        size_t line_start = pos;
+        while (pos < len && data[pos] != '\n' && data[pos] != '\r') pos++;
+        size_t line_len = pos - line_start;
+        while (pos < len && (data[pos] == '\n' || data[pos] == '\r')) pos++;
+
+        // Trim leading whitespace
+        size_t i = 0;
+        while (i < line_len && (data[line_start + i] == ' ' || data[line_start + i] == '\t')) i++;
+        if (i >= line_len || data[line_start + i] == '#') continue;
+
+        if (i + 2 <= line_len && data[line_start + i] == 'v' &&
+            (data[line_start + i + 1] == ' ' || data[line_start + i + 1] == '\t')) {
+            char buf[256];
+            size_t copy_len = line_len - (i + 1);
+            if (copy_len >= sizeof(buf)) copy_len = sizeof(buf) - 1;
+            memcpy(buf, data + line_start + i + 1, copy_len);
+            buf[copy_len] = '\0';
+            float x = 0.0f, y = 0.0f, z = 0.0f;
+            if (sscanf(buf, "%f %f %f", &x, &y, &z) >= 3) {
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+                verts++;
+            }
+        } else if (i + 2 <= line_len && data[line_start + i] == 'f' &&
+                   (data[line_start + i + 1] == ' ' || data[line_start + i + 1] == '\t')) {
+            faces++;
+        }
+    }
+
+    if (verts == 0) return 0;
+    if (out_min_y) *out_min_y = min_y;
+    if (out_max_y) *out_max_y = max_y;
+    if (out_recenter_y) *out_recenter_y = -0.5f * (min_y + max_y);
+    if (out_verts) *out_verts = verts;
+    if (out_faces) *out_faces = faces;
+    return 1;
+}
+
+// Validate a GLB 2.0 binary container and extract vertical bounds from POSITION accessors if present.
+static int parse_glb_bounds(const uint8_t *data, const size_t len,
+                            float *out_min_y, float *out_max_y, float *out_recenter_y,
+                            size_t *out_verts, size_t *out_faces) {
+    if (!data || len < 20) return 0;
+    const uint32_t magic = read_le32(data);
+    const uint32_t version = read_le32(data + 4);
+    const uint32_t total_len = read_le32(data + 8);
+    if (magic != 0x46546C67u || version != 2u || total_len < 20u || total_len > len) return 0;
+
+    const uint32_t chunk0_len = read_le32(data + 12);
+    const uint32_t chunk0_type = read_le32(data + 16);
+    if (chunk0_type != 0x4E4F534Au || 20u + chunk0_len > total_len) return 0;
+
+    float min_y = FLT_MAX;
+    float max_y = -FLT_MAX;
+    size_t verts = 0;
+    size_t faces = 0;
+
+    char *json_str = malloc((size_t) chunk0_len + 1);
+    if (json_str) {
+        memcpy(json_str, data + 20, chunk0_len);
+        json_str[chunk0_len] = '\0';
+        cJSON *root = cJSON_Parse(json_str);
+        if (root) {
+            const cJSON *accessors = cJSON_GetObjectItemCaseSensitive(root, "accessors");
+            if (cJSON_IsArray(accessors)) {
+                const cJSON *acc = NULL;
+                cJSON_ArrayForEach(acc, accessors) {
+                    const cJSON *type = cJSON_GetObjectItemCaseSensitive(acc, "type");
+                    const cJSON *count = cJSON_GetObjectItemCaseSensitive(acc, "count");
+                    const cJSON *mn = cJSON_GetObjectItemCaseSensitive(acc, "min");
+                    const cJSON *mx = cJSON_GetObjectItemCaseSensitive(acc, "max");
+                    if (cJSON_IsString(type) && !strcmp(type->valuestring, "VEC3") &&
+                        cJSON_IsArray(mn) && cJSON_GetArraySize(mn) >= 3 &&
+                        cJSON_IsArray(mx) && cJSON_GetArraySize(mx) >= 3) {
+                        const float y0 = (float) cJSON_GetArrayItem(mn, 1)->valuedouble;
+                        const float y1 = (float) cJSON_GetArrayItem(mx, 1)->valuedouble;
+                        if (y0 < min_y) min_y = y0;
+                        if (y1 > max_y) max_y = y1;
+                        if (cJSON_IsNumber(count) && count->valuedouble > 0) verts += (size_t) count->valuedouble;
+                    }
+                }
+            }
+            cJSON_Delete(root);
+        }
+        free(json_str);
+    }
+
+    if (min_y > max_y) {
+        min_y = 0.0f;
+        max_y = 0.0f;
+    }
+    if (out_min_y) *out_min_y = min_y;
+    if (out_max_y) *out_max_y = max_y;
+    if (out_recenter_y) *out_recenter_y = -0.5f * (min_y + max_y);
+    if (out_verts) *out_verts = verts;
+    if (out_faces) *out_faces = faces;
+    return 1;
+}
+
+static void free_model_entry(SdkModelEntry *e) {
+    if (!e) return;
+    free(e->bytes);
+    memset(e, 0, sizeof(*e));
+}
+
+KN_SDK_EXPORT void kn_sdk_client_reset(void) {
+    for (int i = 0; i < KN_SDK_MAX_CLASS_MODELS; i++) free_model_entry(&g_sdk.class_models[i]);
+    for (int i = 0; i < KN_SDK_MAX_VIEWMODELS; i++) free_model_entry(&g_sdk.viewmodels[i]);
+    for (int i = 0; i < KN_SDK_MAX_ACC_PLAYERS; i++) {
+        for (int s = 0; s < KN_ACC_SLOT_COUNT; s++) {
+            free(g_sdk.player_accs[i].bytes[s]);
+        }
+        memset(&g_sdk.player_accs[i], 0, sizeof(g_sdk.player_accs[i]));
+    }
+    g_sdk.pointer_lock_cb = NULL;
+    g_sdk.pointer_lock_user = NULL;
+    g_sdk.custom_event_cb = NULL;
+    g_sdk.custom_event_user = NULL;
+    g_sdk.knw_tx_cb = NULL;
+    g_sdk.knw_tx_user = NULL;
+    g_sdk.initialized = 0;
+    g_sdk.registry_gen++;
+    if (g_sdk.registry_gen == 0) g_sdk.registry_gen = 1;
+    sdk_init_defaults();
+}
+
+#ifdef KRUNKNATIVE_CLIENT
+void kn_sdk_client_bind(void *client) {
+    sdk_init_defaults();
+    g_sdk.client = (Client *) client;
+}
+#endif
+
+KN_SDK_EXPORT void kn_sdk_client_set_input_focus(int canvas_focused) {
+    sdk_init_defaults();
+    const int focused = canvas_focused ? 1 : 0;
+    g_sdk.input_focus = focused;
+    if (!focused) {
+        kn_sdk_client_set_pointer_lock(0);
+#ifdef KRUNKNATIVE_CLIENT
+        ui_controls_reset_keys();
+#endif
+    }
+}
+
+KN_SDK_EXPORT int kn_sdk_client_get_input_focus(void) {
+    sdk_init_defaults();
+    return g_sdk.input_focus;
+}
+
+KN_SDK_EXPORT void kn_sdk_client_notify_pointer_lock(int locked) {
+    sdk_init_defaults();
+    const int next = locked ? 1 : 0;
+    if (g_sdk.pointer_locked == next) return;
+    g_sdk.pointer_locked = next;
+    if (g_sdk.pointer_lock_cb) {
+        g_sdk.pointer_lock_cb(next, g_sdk.pointer_lock_user);
+    }
+#ifdef __EMSCRIPTEN__
+    kn_sdk_js_on_pointer_lock(next);
+#endif
+}
+
+KN_SDK_EXPORT void kn_sdk_client_set_pointer_lock(int locked) {
+    sdk_init_defaults();
+    const int want = (locked && g_sdk.input_focus) ? 1 : 0;
+#ifdef __EMSCRIPTEN__
+    kn_sdk_js_set_pointer_lock(want);
+#elif defined(KRUNKNATIVE_CLIENT)
+    if (g_sdk.client && g_sdk.client->window) {
+        glfwSetInputMode(g_sdk.client->window, GLFW_CURSOR, want ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+        g_sdk.client->mouse_state.locked = want;
+        if (!want) ui_controls_reset_keys();
+    }
+#endif
+    kn_sdk_client_notify_pointer_lock(want);
+}
+
+KN_SDK_EXPORT int kn_sdk_client_get_pointer_lock(void) {
+    sdk_init_defaults();
+    return g_sdk.pointer_locked;
+}
+
+void kn_sdk_client_set_pointer_lock_cb(KnSdkPointerLockCb cb, void *user) {
+    sdk_init_defaults();
+    g_sdk.pointer_lock_cb = cb;
+    g_sdk.pointer_lock_user = user;
+}
+
+#ifdef KRUNKNATIVE_CLIENT
+static void sdk_push_setting_float(const char *key, float val) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%.4g", (double) val);
+    ui_settings_set_string(key, buf);
+}
+
+static void sdk_push_setting_bool(const char *key, int val) {
+    ui_settings_set_string(key, val ? "true" : "false");
+}
+
+static void sdk_apply_settings_to_engine(const KnSdkClientSettings *s) {
+    if (!ui_settings_loaded()) ui_settings_load();
+    sdk_push_setting_float("fov", s->fov);
+    sdk_push_setting_float("fpsFOV", s->weapon_fov);
+    sdk_push_setting_float("sensitivityX", s->sensitivity_x);
+    sdk_push_setting_float("sensitivityY", s->sensitivity_y);
+    sdk_push_setting_float("aimSensitivityX", s->aim_sensitivity);
+    sdk_push_setting_float("aimSensitivityY", s->aim_sensitivity);
+    sdk_push_setting_bool("invertY", s->invert_y);
+    sdk_push_setting_float("resolution", s->render_scale);
+    sdk_push_setting_bool("shadows", s->shadows);
+    sdk_push_setting_bool("antiAlias", s->antialias);
+    sdk_push_setting_float("sound", s->master_volume);
+    sdk_push_setting_float("assetVolume", s->sfx_volume);
+    sdk_push_setting_bool("showWeapon", s->show_viewmodel);
+    sdk_push_setting_bool("showWeaponSec", s->show_viewmodel);
+    sdk_push_setting_bool("showWeaponMel", s->show_viewmodel);
+    sdk_push_setting_bool("leftHand", s->left_handed);
+
+    // Forward recognized crosshair sub-keys if crosshair_json is a JSON object.
+    cJSON *ch = cJSON_Parse(s->crosshair_json);
+    if (cJSON_IsObject(ch)) {
+        const cJSON *item = NULL;
+        if ((item = cJSON_GetObjectItemCaseSensitive(ch, "type")) && cJSON_IsNumber(item))
+            sdk_push_setting_float("crosshairSho", (float) item->valuedouble);
+        if ((item = cJSON_GetObjectItemCaseSensitive(ch, "color")) && cJSON_IsString(item))
+            ui_settings_set_string("crosshairColor", item->valuestring);
+        if ((item = cJSON_GetObjectItemCaseSensitive(ch, "shadow")) && cJSON_IsString(item))
+            ui_settings_set_string("crosshairShadow", item->valuestring);
+        if ((item = cJSON_GetObjectItemCaseSensitive(ch, "image")) && cJSON_IsString(item))
+            ui_settings_set_string("crosshairImage", item->valuestring);
+        if ((item = cJSON_GetObjectItemCaseSensitive(ch, "always")) && cJSON_IsBool(item))
+            sdk_push_setting_bool("crosshairAlways", cJSON_IsTrue(item));
+    }
+    if (ch) cJSON_Delete(ch);
+}
+#endif
+
+static float clampf(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static void apply_preset_defaults(KnSdkClientSettings *s, const char *preset) {
+    if (!preset) return;
+    if (!strcmp(preset, "low")) {
+        snprintf(s->preset, sizeof(s->preset), "low");
+        s->render_scale = 0.6f;
+        s->shadows = 0;
+        s->antialias = 0;
+    } else if (!strcmp(preset, "medium")) {
+        snprintf(s->preset, sizeof(s->preset), "medium");
+        s->render_scale = 0.85f;
+        s->shadows = 0;
+        s->antialias = 1;
+    } else if (!strcmp(preset, "ultra")) {
+        snprintf(s->preset, sizeof(s->preset), "ultra");
+        s->render_scale = 1.0f;
+        s->shadows = 1;
+        s->antialias = 1;
+    } else {
+        snprintf(s->preset, sizeof(s->preset), "high");
+        s->render_scale = 1.0f;
+        s->shadows = 1;
+        s->antialias = 1;
+    }
+}
+
+KN_SDK_EXPORT int kn_sdk_client_apply_settings_json(const char *json) {
+    sdk_init_defaults();
+    if (!json || !*json) return 0;
+
+    cJSON *root = cJSON_Parse(json);
+    if (!cJSON_IsObject(root)) {
+        if (root) cJSON_Delete(root);
+        return 0;
+    }
+
+    KnSdkClientSettings *s = &g_sdk.settings;
+    const cJSON *it = NULL;
+
+    // Apply preset first so explicit overrides in the same JSON object take precedence.
+    it = cJSON_GetObjectItemCaseSensitive(root, "preset");
+    if (!cJSON_IsString(it)) it = cJSON_GetObjectItemCaseSensitive(root, "graphicsPreset");
+    if (cJSON_IsString(it) && it->valuestring) apply_preset_defaults(s, it->valuestring);
+
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "fov")) && cJSON_IsNumber(it))
+        s->fov = clampf((float) it->valuedouble, 50.0f, 150.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "weaponFov")) && cJSON_IsNumber(it))
+        s->weapon_fov = clampf((float) it->valuedouble, 40.0f, 140.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "sensitivityX")) && cJSON_IsNumber(it))
+        s->sensitivity_x = clampf((float) it->valuedouble, 0.05f, 20.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "sensitivityY")) && cJSON_IsNumber(it))
+        s->sensitivity_y = clampf((float) it->valuedouble, 0.05f, 20.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "aimSensitivity")) && cJSON_IsNumber(it))
+        s->aim_sensitivity = clampf((float) it->valuedouble, 0.05f, 20.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "invertY")) && cJSON_IsBool(it))
+        s->invert_y = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "renderScale")) && cJSON_IsNumber(it))
+        s->render_scale = clampf((float) it->valuedouble, 0.25f, 2.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "shadows")) && cJSON_IsBool(it))
+        s->shadows = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "antialias")) && cJSON_IsBool(it))
+        s->antialias = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "masterVolume")) && cJSON_IsNumber(it))
+        s->master_volume = clampf((float) it->valuedouble, 0.0f, 1.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "sfxVolume")) && cJSON_IsNumber(it))
+        s->sfx_volume = clampf((float) it->valuedouble, 0.0f, 1.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "showViewmodel")) && cJSON_IsBool(it))
+        s->show_viewmodel = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "leftHanded")) && cJSON_IsBool(it))
+        s->left_handed = cJSON_IsTrue(it) ? 1 : 0;
+
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "crosshair")) && cJSON_IsObject(it)) {
+        char *printed = cJSON_PrintUnformatted(it);
+        if (printed) {
+            snprintf(s->crosshair_json, sizeof(s->crosshair_json), "%s", printed);
+            cJSON_free(printed);
+        }
+    }
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "keybinds")) && cJSON_IsObject(it)) {
+        char *printed = cJSON_PrintUnformatted(it);
+        if (printed) {
+            snprintf(s->keybinds_json, sizeof(s->keybinds_json), "%s", printed);
+            cJSON_free(printed);
+        }
+    }
+
+    cJSON_Delete(root);
+#ifdef KRUNKNATIVE_CLIENT
+    sdk_apply_settings_to_engine(s);
+#endif
+    return 1;
+}
+
+KN_SDK_EXPORT size_t kn_sdk_client_get_settings_json(char *out, size_t cap) {
+    sdk_init_defaults();
+    const KnSdkClientSettings *s = &g_sdk.settings;
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return 0;
+
+    cJSON_AddNumberToObject(root, "fov", s->fov);
+    cJSON_AddNumberToObject(root, "weaponFov", s->weapon_fov);
+    cJSON_AddNumberToObject(root, "sensitivityX", s->sensitivity_x);
+    cJSON_AddNumberToObject(root, "sensitivityY", s->sensitivity_y);
+    cJSON_AddNumberToObject(root, "aimSensitivity", s->aim_sensitivity);
+    cJSON_AddBoolToObject(root, "invertY", s->invert_y);
+    cJSON_AddNumberToObject(root, "renderScale", s->render_scale);
+    cJSON_AddStringToObject(root, "preset", s->preset);
+    cJSON_AddStringToObject(root, "graphicsPreset", s->preset);
+    cJSON_AddBoolToObject(root, "shadows", s->shadows);
+    cJSON_AddBoolToObject(root, "antialias", s->antialias);
+    cJSON_AddNumberToObject(root, "masterVolume", s->master_volume);
+    cJSON_AddNumberToObject(root, "sfxVolume", s->sfx_volume);
+    cJSON_AddBoolToObject(root, "showViewmodel", s->show_viewmodel);
+    cJSON_AddBoolToObject(root, "leftHanded", s->left_handed);
+
+    cJSON *ch = cJSON_Parse(s->crosshair_json);
+    cJSON_AddItemToObject(root, "crosshair", cJSON_IsObject(ch) ? ch : cJSON_CreateObject());
+    cJSON *kb = cJSON_Parse(s->keybinds_json);
+    cJSON_AddItemToObject(root, "keybinds", cJSON_IsObject(kb) ? kb : cJSON_CreateObject());
+
+    char *printed = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!printed) return 0;
+
+    const size_t len = strlen(printed);
+    if (out && cap > 0) {
+        const size_t copy_len = len < cap - 1 ? len : cap - 1;
+        memcpy(out, printed, copy_len);
+        out[copy_len] = '\0';
+    }
+    cJSON_free(printed);
+    return len;
+}
+
+#ifdef __EMSCRIPTEN__
+KN_SDK_EXPORT char *kn_sdk_client_get_settings_json_alloc(void) {
+    const size_t need = kn_sdk_client_get_settings_json(NULL, 0);
+    char *buf = malloc(need + 1);
+    if (!buf) return NULL;
+    kn_sdk_client_get_settings_json(buf, need + 1);
+    return buf;
+}
+#endif
+
+void kn_sdk_client_get_settings(KnSdkClientSettings *out) {
+    sdk_init_defaults();
+    if (out) *out = g_sdk.settings;
+}
+
+void kn_sdk_client_set_custom_event_cb(KnSdkCustomEventCb cb, void *user) {
+    sdk_init_defaults();
+    g_sdk.custom_event_cb = cb;
+    g_sdk.custom_event_user = user;
+}
+
+void kn_sdk_client_set_knw_tx_cb(KnSdkKnwFrameCb cb, void *user) {
+    sdk_init_defaults();
+    g_sdk.knw_tx_cb = cb;
+    g_sdk.knw_tx_user = user;
+}
+
+KN_SDK_EXPORT int kn_sdk_client_send_custom_event(const char *channel, const uint8_t *payload, size_t len) {
+    sdk_init_defaults();
+    if (!channel || !*channel) return 0;
+    if (len > 0 && !payload) return 0;
+
+    KnwWriter w;
+    knw_writer_init(&w, 32 + strlen(channel) + len);
+    knw_val_array(&w, 2);
+    knw_val_cstr(&w, channel);
+    knw_val_bytes(&w, payload ? payload : (const uint8_t *) "", len);
+    if (w.err) {
+        knw_writer_free(&w);
+        return 0;
+    }
+
+    size_t frame_len = 0;
+    uint8_t *frame = knw_encode_frame(KN_SDK_KNW_OP_CUSTOM_EVENT, 0, 0, w.data, w.len, &frame_len);
+    knw_writer_free(&w);
+    if (!frame) return 0;
+
+    if (g_sdk.knw_tx_cb) {
+        g_sdk.knw_tx_cb(frame, frame_len, g_sdk.knw_tx_user);
+    }
+
+#ifdef __EMSCRIPTEN__
+    kn_sdk_js_on_custom_event(frame, (int) frame_len, channel, payload, (int) len);
+#endif
+
+    free(frame);
+    return 1;
+}
+
+KN_SDK_EXPORT int kn_sdk_client_receive_knw_frame(const uint8_t *frame, size_t frame_len) {
+    sdk_init_defaults();
+    if (!frame || frame_len == 0) return 0;
+
+    KnwFrame f;
+    if (!knw_decode_frame(frame, frame_len, &f)) return 0;
+    if (f.opcode != KN_SDK_KNW_OP_CUSTOM_EVENT) {
+        knw_frame_free(&f);
+        return 0;
+    }
+
+    KnwReader r;
+    knw_reader_init(&r, f.payload, f.payload_len);
+    const uint8_t arr_tag = knw_read_u8(&r);
+    const uint64_t arr_cnt = knw_read_varuint(&r);
+    const uint8_t ch_tag = knw_read_u8(&r);
+    const uint64_t ch_len = knw_read_varuint(&r);
+    const uint8_t *ch_bytes = knw_read_bytes(&r, (size_t) ch_len);
+    const uint8_t pay_tag = knw_read_u8(&r);
+    const uint64_t pay_len = knw_read_varuint(&r);
+    const uint8_t *pay_bytes = knw_read_bytes(&r, (size_t) pay_len);
+
+    if (r.err || arr_tag != KNW_VAL_ARRAY || arr_cnt < 2 ||
+        ch_tag != KNW_VAL_STRING || !ch_bytes || ch_len == 0 || ch_len >= 128 ||
+        pay_tag != KNW_VAL_BYTES || (!pay_bytes && pay_len > 0)) {
+        knw_frame_free(&f);
+        return 0;
+    }
+
+    char channel[128];
+    memcpy(channel, ch_bytes, (size_t) ch_len);
+    channel[ch_len] = '\0';
+
+    if (g_sdk.custom_event_cb) {
+        g_sdk.custom_event_cb(channel, pay_bytes, (size_t) pay_len, g_sdk.custom_event_user);
+    }
+
+    knw_frame_free(&f);
+    return 1;
+}
+
+static int register_model_in_table(SdkModelEntry *table, int cap, const char *key,
+                                   const uint8_t *data, size_t len, int format_glb,
+                                   float scale, float y_offset,
+                                   float off_x, float off_y, float off_z) {
+    sdk_init_defaults();
+    if (!key || !*key) return 0;
+
+    // Passing NULL/0 removes the entry if present.
+    if (!data || len == 0) {
+        for (int i = 0; i < cap; i++) {
+            if (table[i].used && !strcmp(table[i].info.key, key)) {
+                free_model_entry(&table[i]);
+                g_sdk.registry_gen++;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    float min_y = 0.0f, max_y = 0.0f, recenter_y = 0.0f;
+    size_t verts = 0, faces = 0;
+    const int ok = format_glb
+        ? parse_glb_bounds(data, len, &min_y, &max_y, &recenter_y, &verts, &faces)
+        : parse_obj_bounds(data, len, &min_y, &max_y, &recenter_y, &verts, &faces);
+    if (!ok) return 0;
+
+    int slot = -1;
+    for (int i = 0; i < cap; i++) {
+        if (table[i].used && !strcmp(table[i].info.key, key)) {
+            slot = i;
+            break;
+        }
+        if (!table[i].used && slot < 0) slot = i;
+    }
+    if (slot < 0) return 0;
+
+    uint8_t *copy = malloc(len);
+    if (!copy) return 0;
+    memcpy(copy, data, len);
+
+    free_model_entry(&table[slot]);
+    table[slot].used = 1;
+    table[slot].bytes = copy;
+    KnSdkModelInfo *info = &table[slot].info;
+    snprintf(info->key, sizeof(info->key), "%s", key);
+    info->format_glb = format_glb ? 1 : 0;
+    info->scale = scale != 0.0f ? scale : 1.0f;
+    info->y_offset = y_offset;
+    info->off_x = off_x;
+    info->off_y = off_y;
+    info->off_z = off_z;
+    info->recenter_y = recenter_y;
+    info->min_y = min_y;
+    info->max_y = max_y;
+    info->vertex_count = verts;
+    info->face_count = faces;
+    info->byte_len = len;
+    info->generation = ++g_sdk.registry_gen;
+    return 1;
+}
+
+KN_SDK_EXPORT int kn_sdk_register_class_model(const char *key, const uint8_t *data, size_t len,
+                                              int format_glb, float scale, float y_offset) {
+    return register_model_in_table(g_sdk.class_models, KN_SDK_MAX_CLASS_MODELS,
+                                   key, data, len, format_glb, scale, y_offset,
+                                   0.0f, 0.0f, 0.0f);
+}
+
+KN_SDK_EXPORT int kn_sdk_register_viewmodel(const char *weapon_key, const uint8_t *data, size_t len,
+                                            int format_glb, float scale,
+                                            float off_x, float off_y, float off_z) {
+    return register_model_in_table(g_sdk.viewmodels, KN_SDK_MAX_VIEWMODELS,
+                                   weapon_key, data, len, format_glb, scale, 0.0f,
+                                   off_x, off_y, off_z);
+}
+
+KN_SDK_EXPORT int kn_sdk_set_player_accessory(int player_uid, int slot, const uint8_t *data, size_t len,
+                                              int format_glb, float scale) {
+    sdk_init_defaults();
+    if (slot < 0 || slot >= KN_ACC_SLOT_COUNT) return 0;
+
+    int idx = -1;
+    for (int i = 0; i < KN_SDK_MAX_ACC_PLAYERS; i++) {
+        if (g_sdk.player_accs[i].used && g_sdk.player_accs[i].player_uid == player_uid) {
+            idx = i;
+            break;
+        }
+        if (!g_sdk.player_accs[i].used && idx < 0) idx = i;
+    }
+    if (idx < 0) return 0;
+
+    SdkPlayerAccEntry *entry = &g_sdk.player_accs[idx];
+
+    // Clear slot when data is NULL or empty.
+    if (!data || len == 0) {
+        if (!entry->used) return 1;
+        free(entry->bytes[slot]);
+        entry->bytes[slot] = NULL;
+        memset(&entry->slots[slot], 0, sizeof(entry->slots[slot]));
+        entry->slots[slot].player_uid = player_uid;
+        entry->slots[slot].slot = slot;
+        entry->slots[slot].generation = ++g_sdk.registry_gen;
+
+        int any_active = 0;
+        for (int s = 0; s < KN_ACC_SLOT_COUNT; s++) {
+            if (entry->slots[s].active) { any_active = 1; break; }
+        }
+        if (!any_active) entry->used = 0;
+        return 1;
+    }
+
+    float min_y = 0.0f, max_y = 0.0f, recenter_y = 0.0f;
+    size_t verts = 0, faces = 0;
+    const int ok = format_glb
+        ? parse_glb_bounds(data, len, &min_y, &max_y, &recenter_y, &verts, &faces)
+        : parse_obj_bounds(data, len, &min_y, &max_y, &recenter_y, &verts, &faces);
+    if (!ok) return 0;
+
+    uint8_t *copy = malloc(len);
+    if (!copy) return 0;
+    memcpy(copy, data, len);
+
+    entry->used = 1;
+    entry->player_uid = player_uid;
+    free(entry->bytes[slot]);
+    entry->bytes[slot] = copy;
+
+    KnSdkAccessoryInfo *info = &entry->slots[slot];
+    memset(info, 0, sizeof(*info));
+    info->player_uid = player_uid;
+    info->slot = slot;
+    info->active = 1;
+    info->format_glb = format_glb ? 1 : 0;
+    info->scale = scale != 0.0f ? scale : 1.0f;
+    info->recenter_y = recenter_y;
+    info->vertex_count = verts;
+    info->face_count = faces;
+    info->byte_len = len;
+    info->generation = ++g_sdk.registry_gen;
+    return 1;
+}
+
+static int find_model_in_table(const SdkModelEntry *table, int cap, const char *key,
+                               KnSdkModelInfo *out_info, const uint8_t **out_bytes, size_t *out_len) {
+    sdk_init_defaults();
+    if (!key || !*key) return 0;
+    for (int i = 0; i < cap; i++) {
+        if (table[i].used && !strcmp(table[i].info.key, key)) {
+            if (out_info) *out_info = table[i].info;
+            if (out_bytes) *out_bytes = table[i].bytes;
+            if (out_len) *out_len = table[i].info.byte_len;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int kn_sdk_find_class_model(const char *key, KnSdkModelInfo *out_info,
+                            const uint8_t **out_bytes, size_t *out_len) {
+    return find_model_in_table(g_sdk.class_models, KN_SDK_MAX_CLASS_MODELS,
+                               key, out_info, out_bytes, out_len);
+}
+
+int kn_sdk_find_viewmodel(const char *weapon_key, KnSdkModelInfo *out_info,
+                          const uint8_t **out_bytes, size_t *out_len) {
+    return find_model_in_table(g_sdk.viewmodels, KN_SDK_MAX_VIEWMODELS,
+                               weapon_key, out_info, out_bytes, out_len);
+}
+
+int kn_sdk_get_player_accessory(int player_uid, int slot, KnSdkAccessoryInfo *out_info,
+                                const uint8_t **out_bytes, size_t *out_len) {
+    sdk_init_defaults();
+    if (slot < 0 || slot >= KN_ACC_SLOT_COUNT) return 0;
+    for (int i = 0; i < KN_SDK_MAX_ACC_PLAYERS; i++) {
+        if (g_sdk.player_accs[i].used && g_sdk.player_accs[i].player_uid == player_uid) {
+            const KnSdkAccessoryInfo *info = &g_sdk.player_accs[i].slots[slot];
+            if (!info->active) return 0;
+            if (out_info) *out_info = *info;
+            if (out_bytes) *out_bytes = g_sdk.player_accs[i].bytes[slot];
+            if (out_len) *out_len = info->byte_len;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+unsigned kn_sdk_registry_generation(void) {
+    sdk_init_defaults();
+    return g_sdk.registry_gen;
+}

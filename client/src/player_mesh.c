@@ -19,6 +19,7 @@
 #include <stalker_client.h> // the Stalker's opacity
 #include <pets.h>
 #include <player_class_model.h> // v10.0.3 class models (config.mdl)
+#include <kn_sdk_client.h>      // runtime SDK viewmodels and modular accessories
 #include <ruleset.h> // game_constants_of: the flavor's constants (Krunker Strike crouch lean)
 #include <vfx.h>
 #include <player_pose_render.h> // v10.0.3 player.pose on the model
@@ -908,6 +909,10 @@ int player_weapon_skin_ready(const Player *player) {
     if (!player_mesh || !player->game) return 0;
     const int class_stale = player_class_model_stale(player, player_mesh->class_model);
     if (class_stale == 1) return 1;
+    if (player_mesh->sdk_registry_gen != kn_sdk_registry_generation()) {
+        player_class_model_keep(player);
+        return 1;
+    }
     if (class_stale == 2 || player_weapon_skin_files_ready(player)) {
         player_class_model_keep(player);
         return 1;
@@ -1459,6 +1464,88 @@ static float player_head_mlt(const Player *player) {
     return mlt > 1.0f ? mlt : 1.0f;
 }
 
+// Lookup a runtime SDK custom viewmodel for this weapon by name, src, "weapon_<id>", or "<id>".
+static int player_find_sdk_viewmodel(const Weapon *weapon, const int weapon_id,
+                                     KnSdkModelInfo *out_info, const uint8_t **out_bytes, size_t *out_len) {
+    if (weapon && weapon->name && weapon->name[0] &&
+        kn_sdk_find_viewmodel(weapon->name, out_info, out_bytes, out_len)) return 1;
+    if (weapon && weapon->src && weapon->src[0] &&
+        kn_sdk_find_viewmodel(weapon->src, out_info, out_bytes, out_len)) return 1;
+    char key_buf[32];
+    snprintf(key_buf, sizeof(key_buf), "weapon_%d", weapon_id);
+    if (kn_sdk_find_viewmodel(key_buf, out_info, out_bytes, out_len)) return 1;
+    snprintf(key_buf, sizeof(key_buf), "%d", weapon_id);
+    if (kn_sdk_find_viewmodel(key_buf, out_info, out_bytes, out_len)) return 1;
+    return 0;
+}
+
+// Attach runtime SDK modular accessories (KN_ACC_HEAD..KN_ACC_AURA) to the player rig.
+static void player_build_sdk_accessories(const Player *player, PlayerMesh *player_mesh, const int third_person) {
+    player_mesh->sdk_registry_gen = kn_sdk_registry_generation();
+    if (!third_person) return;
+    for (int slot = 0; slot < KN_ACC_SLOT_COUNT; slot++) {
+        KnSdkAccessoryInfo info;
+        const uint8_t *bytes = NULL;
+        size_t len = 0;
+        if (!kn_sdk_get_player_accessory(player->uid, slot, &info, &bytes, &len)) continue;
+
+        MeshTransform *holder = &player_mesh->sdk_accessory_holders[slot];
+        memset(holder, 0, sizeof(*holder));
+        const float s = info.scale != 0.0f ? info.scale : 1.0f;
+        holder->scale = (vec3) {s, s, s};
+
+        switch (slot) {
+            case KN_ACC_HEAD:
+                holder->parent = player_mesh->body_anchor;
+                holder->position = (vec3) {0.0f, 6.2f, 0.0f};
+                break;
+            case KN_ACC_BACK:
+                holder->parent = player_mesh->upper_body_anchor;
+                holder->position = (vec3) {0.0f, 2.5f, -1.6f};
+                break;
+            case KN_ACC_FACE:
+                holder->parent = player_mesh->body_anchor;
+                holder->position = (vec3) {0.0f, 4.8f, 1.3f};
+                break;
+            case KN_ACC_HANDS:
+                holder->parent = &player_mesh->hands_anchor;
+                holder->position = (vec3) {0.0f, 0.0f, 0.0f};
+                break;
+            case KN_ACC_AURA:
+            default:
+                holder->parent = player_mesh->anchor;
+                holder->position = (vec3) {0.0f, 0.0f, 0.0f};
+                break;
+        }
+
+        char cache_key[96];
+        snprintf(cache_key, sizeof(cache_key), "sdk_acc_%d_%d_%u", player->uid, slot, info.generation);
+        if (info.format_glb) {
+            GltfModel *gm = gltf_model_load_memory(cache_key, bytes, len);
+            if (!gm) continue;
+            GltfInstance *inst = gltf_instance_create(gm, 1.0f);
+            if (!inst) continue;
+            inst->root.parent = holder;
+            player_mesh->sdk_accessory_models[slot] = inst;
+        } else {
+            float recenter_y = info.recenter_y;
+            Geometry *geo = load_obj_model_memory(cache_key, bytes, len, &recenter_y);
+            if (!geo) continue;
+            BasicMaterial *mat = basic_material_init();
+            if (!mat) continue;
+            Mesh *mesh = mesh_init(geo, (Material *) mat);
+            if (!mesh) {
+                material_fini((Material *) mat);
+                continue;
+            }
+            mesh->transform.parent = holder;
+            mesh->transform.position.y = recenter_y;
+            mesh->recenter_y = 1;
+            player_mesh->sdk_accessories[slot] = mesh;
+        }
+    }
+}
+
 void player_generate_meshes(Player *player, const int render_you) {
     if (player->mesh) return;
     player->render_you = render_you;
@@ -1553,6 +1640,7 @@ void player_generate_meshes(Player *player, const int render_you) {
         // UTILS.randInt(0, 1) for a randomLeg shoe, per player so it is stable across regenerations
         const int random_leg = (int) (((unsigned) player->uid * 2246822519u) >> 31);
 
+        player_build_sdk_accessories(player, player_mesh, third_person);
         if (third_person) {
             player_mesh->body = generate_body(colors[1], waist_color, no_body);
             player_mesh->head = !no_head ? generate_head(colors[0], colors[4], no_hair) : NULL;
@@ -1734,10 +1822,61 @@ void player_generate_meshes(Player *player, const int render_you) {
                     }
                 }
 
+                // Runtime SDK custom viewmodel override (in-memory GLB/OBJ, no hardcoded skin tables).
+                KnSdkModelInfo sdk_vm;
+                const uint8_t *sdk_vm_bytes = NULL;
+                size_t sdk_vm_len = 0;
+                const int has_sdk_vm = player_find_sdk_viewmodel(weapon, player->loadout[i], &sdk_vm, &sdk_vm_bytes, &sdk_vm_len);
+
                 // Nettspend (nettspend.h): the Drank's cup and the Money Spread's cash stack are procedural
                 // whatever the table's src / stream say (below, next to the hose)
                 const NettspendWeapon kn_kind = nettspend_weapon_kind(player->loadout[i]);
-                if (weapon->src && !kn_kind) {
+                if (has_sdk_vm) {
+                    char vm_key[128];
+                    snprintf(vm_key, sizeof(vm_key), "sdk_vm_%s_%u", sdk_vm.key, sdk_vm.generation);
+                    for (int j = 0; j < 2; j++) {
+                        Mesh *weapon_mesh = NULL;
+                        GltfInstance *weapon_model = NULL;
+                        if (sdk_vm.format_glb) {
+                            GltfModel *gm = gltf_model_load_memory(vm_key, sdk_vm_bytes, sdk_vm_len);
+                            if (!gm) continue;
+                            weapon_model = gltf_instance_create(gm, 1.0f);
+                            if (!weapon_model) continue;
+                            BasicMaterial *carrier_mat = basic_material_init();
+                            weapon_mesh = carrier_mat ? mesh_init(gltf_empty_geometry(), (Material *) carrier_mat) : NULL;
+                            if (!weapon_mesh) {
+                                if (carrier_mat) material_fini((Material *) carrier_mat);
+                                gltf_instance_fini(weapon_model);
+                                continue;
+                            }
+                            weapon_model->root.parent = &weapon_mesh->transform;
+                        } else {
+                            float recenter_y = sdk_vm.recenter_y;
+                            Geometry *geo = load_obj_model_memory(vm_key, sdk_vm_bytes, sdk_vm_len, &recenter_y);
+                            if (!geo) continue;
+                            BasicMaterial *weapon_mat = basic_material_init();
+                            if (!weapon_mat) continue;
+                            weapon_mesh = mesh_init(geo, (Material *) weapon_mat);
+                            if (!weapon_mesh) {
+                                material_fini((Material *) weapon_mat);
+                                continue;
+                            }
+                            weapon_mesh->recenter_y = 1;
+                        }
+                        arms->weapon_models[j] = weapon_model;
+                        weapon_mesh->transform.position.x = (j ? weapon->offset.x * -2.0f : 0.0f) + sdk_vm.off_x;
+                        weapon_mesh->transform.position.y = sdk_vm.off_y;
+                        weapon_mesh->transform.position.z = sdk_vm.off_z;
+                        const float vm_scale = sdk_vm.scale != 0.0f ? sdk_vm.scale : 1.0f;
+                        weapon_mesh->transform.scale = (vec3) {vm_scale, vm_scale, vm_scale};
+                        if (weapon->has_rotation) weapon_mesh->transform.rotation = weapon->rotation;
+                        else weapon_mesh->transform.rotation.y = (float) M_PI * 0.5f;
+                        weapon_mesh->transform.parent = &arms->anchor;
+                        if (j) arms->weapon_left = weapon_mesh;
+                        else arms->weapon_right = weapon_mesh;
+                        if (!weapon->akimbo) break;
+                    }
+                } else if (weapon->src && !kn_kind) {
                     // player.skins[slot]: remodel / texture, yOff / zOff, mScl and the glow (ai); without one (or
                     // upgraded) the weapon's altSkin remodel (the Nova Pump / Semi / Uzi / Alien, the Cupids Blaster)
                     const ViewerAltSkin *alt;
@@ -1998,6 +2137,7 @@ void player_update_meshes(Player *player, const int is_preview) {
 
     // v7 animated cosmetics: RENDER's mixers advance with the frame clock
     for (int i = 0; i < PLAYER_COSMETIC_SLOTS; i++) gltf_instance_update(player_mesh->cosmetic_models[i], gltf_clock());
+    for (int i = 0; i < KN_ACC_SLOT_COUNT; i++) gltf_instance_update(player_mesh->sdk_accessory_models[i], gltf_clock());
 
     player_update_pet_and_effects(player, player_mesh);
 
@@ -2432,6 +2572,10 @@ void player_meshes_fini(Player *player) {
     for (int i = 0; i < PLAYER_COSMETIC_SLOTS; i++) {
         fx_mesh_fini(player_mesh->cosmetics[i]);
         fx_gltf_fini(player_mesh->cosmetic_models[i]);
+    }
+    for (int i = 0; i < KN_ACC_SLOT_COUNT; i++) {
+        fx_mesh_fini(player_mesh->sdk_accessories[i]);
+        fx_gltf_fini(player_mesh->sdk_accessory_models[i]);
     }
 
     if (player_mesh->prop) fx_mesh_fini(player_mesh->prop);

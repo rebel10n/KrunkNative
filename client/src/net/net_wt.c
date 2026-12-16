@@ -38,9 +38,85 @@ static int g_wt_quick_drops;         // consecutive knet sessions lost within WT
 
 enum { WT_IDLE, WT_OPENING, WT_HANDSHAKE, WT_UP, WT_RECONNECTING, WT_MIGRATING };
 
-// Single unified transport backend: holyWisp 0-byte raw UDP (/knet/) over WebTransport QUIC DATAGRAM
-// with automatic Safari/firewall WebSocket binary fallback (client/src/net/net_wisp.c).
-static const NetDgramBackend *const g_backends[] = {&net_wisp_backend};
+// Pluggable host datagram transport (Module.knSdkTransport) for embedded WASM builds.
+// When Module.knSdkTransport is provided, knet datagrams route directly through the host's
+// open/send/close callbacks with zero dependency on play.krunk.io.
+EM_JS(int, kn_sdk_dg_wanted, (void), {
+    if (typeof Module === 'undefined' || !Module.knSdkTransport) return 0;
+    const t = Module.knSdkTransport;
+    return (typeof t.open === 'function' && typeof t.send === 'function') ? 1 : 0;
+});
+
+EM_JS(void, kn_sdk_dg_open, (const char *target_c, int gen), {
+    if (typeof Module === 'undefined' || !Module.knSdkTransport) {
+        _kn_dg_on_fail(gen, stringToNewUTF8('no Module.knSdkTransport configured'));
+        return;
+    }
+    const t = Module.knSdkTransport;
+    const target = UTF8ToString(target_c) || (Module.knSdkTarget || '');
+    Module.knSdkTransportGen = gen;
+    try {
+        t.open(target, {
+            onOpen: () => {
+                if (Module.knSdkTransportGen === gen) _kn_dg_on_open(gen);
+            },
+            onDatagram: (data) => {
+                if (Module.knSdkTransportGen !== gen || !data) return;
+                const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+                if (u8.byteLength <= 0) return;
+                const ptr = _malloc(u8.byteLength);
+                if (!ptr) return;
+                HEAPU8.set(u8, ptr);
+                _kn_dg_on_datagram(gen, ptr, u8.byteLength);
+                _free(ptr);
+            },
+            onClose: () => {
+                if (Module.knSdkTransportGen === gen) _kn_dg_on_close(gen);
+            },
+            onFail: (reason) => {
+                if (Module.knSdkTransportGen === gen) {
+                    _kn_dg_on_fail(gen, stringToNewUTF8(String(reason || 'transport failed')));
+                }
+            }
+        });
+    } catch (e) {
+        _kn_dg_on_fail(gen, stringToNewUTF8(String(e && e.message ? e.message : e)));
+    }
+});
+
+EM_JS(void, kn_sdk_dg_send, (const uint8_t *data, int length), {
+    if (typeof Module === 'undefined' || !Module.knSdkTransport || length <= 0) return;
+    try {
+        const copy = new Uint8Array(HEAPU8.subarray(data, data + length));
+        Module.knSdkTransport.send(copy);
+    } catch (e) {}
+});
+
+EM_JS(void, kn_sdk_dg_close, (void), {
+    if (typeof Module === 'undefined' || !Module.knSdkTransport) return;
+    Module.knSdkTransportGen = 0;
+    try {
+        if (typeof Module.knSdkTransport.close === 'function') Module.knSdkTransport.close();
+    } catch (e) {}
+});
+
+static const NetDgramBackend net_sdk_transport_backend = {
+    .name = "sdk-transport",
+    .wanted = kn_sdk_dg_wanted,
+    .open = kn_sdk_dg_open,
+    .send = kn_sdk_dg_send,
+    .close = kn_sdk_dg_close,
+    .abort = kn_sdk_dg_close,
+    .describe = NULL,
+};
+
+#ifdef KN_SDK_EMBED
+// Lean embed builds use only the host-provided transport (zero dependency on play.krunk.io).
+static const NetDgramBackend *const g_backends[] = {&net_sdk_transport_backend};
+#else
+// Prefer host-injected SDK transport when present; otherwise use holyWisp 0-byte raw UDP (/knet/).
+static const NetDgramBackend *const g_backends[] = {&net_sdk_transport_backend, &net_wisp_backend};
+#endif
 #define WT_BACKEND_COUNT ((int) (sizeof(g_backends) / sizeof(g_backends[0])))
 
 static struct {
@@ -97,6 +173,7 @@ static void wt_emit(void *user, const uint8_t *data, const size_t length) {
 static const char *wt_name(void) { return g_wt.backend ? g_wt.backend->name : "datagram transport"; }
 
 static const char *wt_label_of(const NetDgramBackend *backend) {
+    if (backend == &net_sdk_transport_backend) return "SDK transport";
     return backend == &net_wisp_backend ? "holyWisp" : "datagram transport";
 }
 
@@ -682,6 +759,15 @@ void net_wt_info(char *out, const size_t size) {
                                    g_wt.health[i].failures, now - g_wt.health[i].failed_at, g_wt.health[i].reason,
                                    now < g_wt.health[i].retry_at ? ", skipped for now" : ", tried on the next connect");
         else n += (size_t) snprintf(out + n, size - n, "%s: ok\n", g_backends[i]->name);
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE void kn_sdk_transport_connect(void) {
+    memset(g_wt.health, 0, sizeof(g_wt.health));
+    if (g_wt.state != WT_IDLE) {
+        net_wt_close(1);
+    } else if (g_wt.client) {
+        net_web_connect(g_wt.client);
     }
 }
 #endif

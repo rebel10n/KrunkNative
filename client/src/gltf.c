@@ -742,6 +742,80 @@ GltfModel *gltf_model_load(const char *path) {
     return model;
 }
 
+GltfModel *gltf_model_load_memory(const char *cache_key, const uint8_t *bytes, const size_t len) {
+    if (!cache_key || !*cache_key || !bytes || len == 0) return NULL;
+    for (GltfModel *m = g_gltf_models; m; m = m->next)
+        if (!m->shadowed && !strcmp(m->path, cache_key)) return m->data ? m : NULL;
+
+    GltfModel *model = calloc(1, sizeof(GltfModel));
+    if (!model) return NULL;
+    const size_t key_len = strlen(cache_key);
+    model->path = malloc(key_len + 1);
+    if (!model->path) {
+        free(model);
+        return NULL;
+    }
+    memcpy(model->path, cache_key, key_len + 1);
+    model->next = g_gltf_models;
+    g_gltf_models = model;
+
+    cgltf_options options = {0};
+    cgltf_data *data = NULL;
+    if (cgltf_parse(&options, bytes, len, &data) != cgltf_result_success) return NULL;
+    for (size_t i = 0; i < data->extensions_required_count; i++) {
+        if (!extension_supported(data->extensions_required[i])) {
+            cgltf_free(data);
+            return NULL;
+        }
+    }
+    if (cgltf_load_buffers(&options, data, "") != cgltf_result_success) {
+        cgltf_free(data);
+        return NULL;
+    }
+    char meshopt_error[128];
+    if (!gltf_meshopt_decode(data, meshopt_error, sizeof(meshopt_error))) {
+        cgltf_free(data);
+        return NULL;
+    }
+    model->data = data;
+    model->textures = calloc(data->images_count ? data->images_count : 1, sizeof(unsigned int));
+    model->texture_tried = calloc(data->images_count ? data->images_count : 1, 1);
+    model->in_scene = calloc(data->nodes_count ? data->nodes_count : 1, 1);
+    model->inverse_bind = calloc(data->skins_count ? data->skins_count : 1, sizeof(float *));
+    load_materials(model);
+
+    for (size_t s = 0; s < data->skins_count; s++) {
+        const cgltf_skin *skin = &data->skins[s];
+        float *m = calloc(skin->joints_count ? skin->joints_count * 16 : 1, sizeof(float));
+        model->inverse_bind[s] = m;
+        for (size_t j = 0; m && j < skin->joints_count; j++) {
+            float cm[16];
+            if (!skin->inverse_bind_matrices || !cgltf_accessor_read_float(skin->inverse_bind_matrices, j, cm, 16)) {
+                m4_identity(&m[j * 16]);
+                continue;
+            }
+            for (int r = 0; r < 4; r++)
+                for (int c = 0; c < 4; c++) m[j * 16 + r * 4 + c] = cm[c * 4 + r];
+        }
+    }
+
+    size_t capacity = 0;
+    for (size_t n = 0; n < data->nodes_count; n++) {
+        model->in_scene[n] = (unsigned char) node_in_scene(data, &data->nodes[n]);
+        if (data->nodes[n].mesh && model->in_scene[n]) capacity += data->nodes[n].mesh->primitives_count;
+    }
+    model->primitives = calloc(capacity ? capacity : 1, sizeof(GltfPrimitive));
+    for (size_t n = 0; model->primitives && n < data->nodes_count; n++) {
+        const cgltf_node *node = &data->nodes[n];
+        if (!node->mesh || !model->in_scene[n]) continue;
+        for (size_t p = 0; p < node->mesh->primitives_count; p++)
+            if (load_primitive(model, node, &node->mesh->primitives[p], &model->primitives[model->primitive_count]))
+                model->primitive_count++;
+    }
+    glBindVertexArray(0);
+    return model;
+}
+
 int gltf_model_override(const char *path, const char *source) {
     if (!path || !source) return 0;
     // a fresh parse of `source` (a cached copy of it would be the model of an earlier import)

@@ -1,0 +1,127 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Modular player accessory slots for runtime custom attachments.
+typedef enum KnSdkAccessorySlot {
+    KN_ACC_HEAD  = 0,
+    KN_ACC_BACK  = 1,
+    KN_ACC_FACE  = 2,
+    KN_ACC_HANDS = 3,
+    KN_ACC_AURA  = 4,
+    KN_ACC_SLOT_COUNT = 5
+} KnSdkAccessorySlot;
+
+// KNW1 custom event opcode used for host <-> client binary event framing.
+#define KN_SDK_KNW_OP_CUSTOM_EVENT 0x80u
+
+// Runtime client settings mirror (applied to the engine when running inside client_bin).
+typedef struct KnSdkClientSettings {
+    float fov;
+    float weapon_fov;
+    float sensitivity_x;
+    float sensitivity_y;
+    float aim_sensitivity;
+    int invert_y;
+    float render_scale;
+    char preset[16];          // "low", "medium", "high", "ultra"
+    int shadows;
+    int antialias;
+    float master_volume;
+    float sfx_volume;
+    int show_viewmodel;
+    int left_handed;
+    char crosshair_json[512]; // raw JSON object string, e.g. "{}"
+    char keybinds_json[1024]; // raw JSON object string, e.g. "{}"
+} KnSdkClientSettings;
+
+// Metadata for a runtime-registered class model or viewmodel.
+typedef struct KnSdkModelInfo {
+    char key[64];
+    int format_glb;
+    float scale;
+    float y_offset;
+    float off_x;
+    float off_y;
+    float off_z;
+    float recenter_y;
+    float min_y;
+    float max_y;
+    size_t vertex_count;
+    size_t face_count;
+    size_t byte_len;
+    unsigned generation;
+} KnSdkModelInfo;
+
+// Metadata for a per-player runtime accessory slot.
+typedef struct KnSdkAccessoryInfo {
+    int player_uid;
+    int slot;
+    int active;
+    int format_glb;
+    float scale;
+    float recenter_y;
+    size_t vertex_count;
+    size_t face_count;
+    size_t byte_len;
+    unsigned generation;
+} KnSdkAccessoryInfo;
+
+// Callbacks for host integrations (native C or JS/WASM bridge).
+typedef void (*KnSdkPointerLockCb)(int locked, void *user);
+typedef void (*KnSdkCustomEventCb)(const char *channel, const uint8_t *payload, size_t len, void *user);
+typedef void (*KnSdkKnwFrameCb)(const uint8_t *frame, size_t frame_len, void *user);
+
+// Lifecycle / reset (primarily for tests and clean unmount).
+void kn_sdk_client_reset(void);
+
+// Input focus gating: 1 = canvas owns keyboard/mouse gameplay input, 0 = host UI modal owns input.
+void kn_sdk_client_set_input_focus(int canvas_focused);
+int  kn_sdk_client_get_input_focus(void);
+
+// Pointer lock control and state observation.
+void kn_sdk_client_set_pointer_lock(int locked);
+int  kn_sdk_client_get_pointer_lock(void);
+void kn_sdk_client_notify_pointer_lock(int locked);
+void kn_sdk_client_set_pointer_lock_cb(KnSdkPointerLockCb cb, void *user);
+
+// Settings JSON bridge (returns 1 on success, 0 on error for apply; returns written length for get).
+int    kn_sdk_client_apply_settings_json(const char *json);
+size_t kn_sdk_client_get_settings_json(char *out, size_t cap);
+void   kn_sdk_client_get_settings(KnSdkClientSettings *out);
+
+// Custom events over KNW1 binary framing.
+void kn_sdk_client_set_custom_event_cb(KnSdkCustomEventCb cb, void *user);
+void kn_sdk_client_set_knw_tx_cb(KnSdkKnwFrameCb cb, void *user);
+int  kn_sdk_client_send_custom_event(const char *channel, const uint8_t *payload, size_t len);
+int  kn_sdk_client_receive_knw_frame(const uint8_t *frame, size_t frame_len);
+
+// Runtime custom player models, viewmodels, and modular accessories (in-memory GLB or OBJ).
+int kn_sdk_register_class_model(const char *key, const uint8_t *data, size_t len,
+                                int format_glb, float scale, float y_offset);
+int kn_sdk_register_viewmodel(const char *weapon_key, const uint8_t *data, size_t len,
+                              int format_glb, float scale, float off_x, float off_y, float off_z);
+int kn_sdk_set_player_accessory(int player_uid, int slot, const uint8_t *data, size_t len,
+                                int format_glb, float scale);
+
+// Registry inspection helpers (used by client renderer and unit tests).
+int kn_sdk_find_class_model(const char *key, KnSdkModelInfo *out_info,
+                            const uint8_t **out_bytes, size_t *out_len);
+int kn_sdk_find_viewmodel(const char *weapon_key, KnSdkModelInfo *out_info,
+                          const uint8_t **out_bytes, size_t *out_len);
+int kn_sdk_get_player_accessory(int player_uid, int slot, KnSdkAccessoryInfo *out_info,
+                                const uint8_t **out_bytes, size_t *out_len);
+unsigned kn_sdk_registry_generation(void);
+
+#ifdef KRUNKNATIVE_CLIENT
+void kn_sdk_client_bind(void *client);
+#endif
+
+#ifdef __cplusplus
+}
+#endif

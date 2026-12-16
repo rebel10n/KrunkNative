@@ -42,6 +42,7 @@
 #include <user_asset.h>
 #include <pets.h>         // g_pet_world_scene: the world scene
 #include <net_ext.h>      // NET_PLAYER_ASSET_TEXT
+#include <kn_sdk_client.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -289,9 +290,84 @@ static int class_take_keep(const Player *player, char *asset, const size_t n, un
     return 0;
 }
 
+static int class_find_sdk_model(const Player *player, const ClassOverrides *o,
+                                KnSdkModelInfo *out_info, const uint8_t **out_bytes, size_t *out_len) {
+    if (!player) return 0;
+    if (player->asset_txt[0] && kn_sdk_find_class_model(player->asset_txt, out_info, out_bytes, out_len)) return 1;
+    if (o && o->asset_id[0] && kn_sdk_find_class_model(o->asset_id, out_info, out_bytes, out_len)) return 1;
+    const Game *game = player->game;
+    if (game && game->classes && player->class_index >= 0 && (size_t) player->class_index < game->class_count) {
+        const char *cname = game->classes[player->class_index].name;
+        if (cname && cname[0] && kn_sdk_find_class_model(cname, out_info, out_bytes, out_len)) return 1;
+    }
+    char key_buf[32];
+    snprintf(key_buf, sizeof(key_buf), "class_%d", player->class_index);
+    if (kn_sdk_find_class_model(key_buf, out_info, out_bytes, out_len)) return 1;
+    snprintf(key_buf, sizeof(key_buf), "%d", player->class_index);
+    if (kn_sdk_find_class_model(key_buf, out_info, out_bytes, out_len)) return 1;
+    return 0;
+}
+
+static int class_build_sdk_model(PlayerClassModel *m, const KnSdkModelInfo *info,
+                                 const uint8_t *bytes, const size_t len) {
+    char cache_key[128];
+    snprintf(cache_key, sizeof(cache_key), "sdk_class_%s_%u", info->key, info->generation);
+    const float scale = info->scale != 0.0f ? info->scale : 1.0f;
+    m->holder.position = (vec3) {0.0f, info->y_offset + (info->format_glb ? 0.0f : CLASS_OBJ_Y), 0.0f};
+    m->holder.rotation = (vec3) {0.0f, 0.0f, 0.0f};
+    m->holder.scale = (vec3) {scale, scale, scale};
+    m->sdk_gen = info->generation;
+
+    if (info->format_glb) {
+        GltfModel *gm = gltf_model_load_memory(cache_key, bytes, len);
+        if (!gm) return 0;
+        m->gltf = gltf_instance_create(gm, 1.0f);
+        if (!m->gltf) return 0;
+        m->gltf->root.parent = &m->holder;
+        m->has_anims = (unsigned char) gltf_model_animated(gm);
+        gltf_instance_stop_clips(m->gltf);
+        class_play(m, "Idle", 0);
+        return 1;
+    }
+
+    float recenter_y = info->recenter_y;
+    Geometry *geo = load_obj_model_memory(cache_key, bytes, len, &recenter_y);
+    if (!geo) return 0;
+    BasicMaterial *mat = basic_material_init();
+    if (!mat) return 0;
+    m->mesh = mesh_init(geo, (Material *) mat);
+    if (!m->mesh) {
+        material_fini((Material *) mat);
+        return 0;
+    }
+    m->mesh->transform.parent = &m->holder;
+    m->mesh->transform.position.y = recenter_y;
+    m->mesh->recenter_y = 1;
+    return 1;
+}
+
 PlayerClassModel *player_class_model_create(Player *player, const int render_you, const int third_person) {
     if (!player || !player->game) return NULL;
     const ClassOverrides *o = class_of(player);
+
+    // Runtime SDK custom class model registry (in-memory GLB/OBJ, no hardcoded skin tables required).
+    KnSdkModelInfo sdk_info;
+    const uint8_t *sdk_bytes = NULL;
+    size_t sdk_len = 0;
+    if ((!render_you || third_person) && class_find_sdk_model(player, o, &sdk_info, &sdk_bytes, &sdk_len)) {
+        PlayerClassModel *sm = calloc(1, sizeof(PlayerClassModel));
+        if (sm) {
+            sm->holder.scale = (vec3) {1.0f, 1.0f, 1.0f};
+            sm->mdl = 2;
+            sm->class_mdl = o->model;
+            sm->serial = ++g_serial;
+            snprintf(sm->asset, sizeof(sm->asset), "%s", sdk_info.key);
+            if (class_build_sdk_model(sm, &sdk_info, sdk_bytes, sdk_len)) {
+                return sm;
+            }
+            player_class_model_free(sm);
+        }
+    }
     // KrunkNative's own rebuild (player_class_model_keep): the asset and handle the model had
     char kept[32] = "";
     unsigned char kept_swap = 0;
@@ -490,6 +566,12 @@ int player_class_model_set_asset(Player *player, const char *asset_txt) {
 int player_class_model_stale(const Player *player, const PlayerClassModel *m) {
     if (!player || !player->mesh) return 0;
     const ClassOverrides *o = class_of(player);
+    // Runtime SDK class model registered, updated, or removed since this mesh was built.
+    KnSdkModelInfo sdk_info;
+    const int has_sdk = class_find_sdk_model(player, o, &sdk_info, NULL, NULL);
+    if (has_sdk && (!m || m->sdk_gen != sdk_info.generation)) return 1;
+    if (!has_sdk && m && m->sdk_gen != 0) return 1;
+    if (has_sdk && m && m->sdk_gen == sdk_info.generation) return 0;
     // an assetTxt set with no regenMeshes after it yet (a client script's player.assetID: ks_client_host.c rebuilds at
     // once, this catches any other way): the generateMeshes that takes it
     if (player->active && o->model && player->asset_txt[0] && (!m || m->mdl)) return 1;

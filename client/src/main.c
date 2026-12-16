@@ -58,6 +58,7 @@
 #include <stb_image.h>
 #include <audio.h>
 #include <gltf.h>     // gltf_model_forget (mod_pack.c hooks)
+#include <kn_sdk_client.h>
 #include <mod_shader.h>
 #include <mod_pack.h> // map resource packs (mod_pack.c)
 #include <live_events_client.h> // v10.0.3 live events: the EVENT prefab's meshes (event_objects.c)
@@ -1156,7 +1157,19 @@ int main(int argc, char **argv) {
         glfwGetFramebufferSize(INSTANCE.window, &fb_width, &fb_height);
 
         client_menu_bind(&INSTANCE);
+        kn_sdk_client_bind(&INSTANCE);
 
+#ifdef KN_SDK_EMBED
+        // Embed SDK mode: suppress Krunker built-in menu, matchmaker, server browser, and social overlays.
+        (void) ui_dir;
+        (void) fb_width;
+        (void) fb_height;
+        free(ui_dir);
+        if (!SCENARIO_ACTIVE()) {
+            ui_settings_load();
+            ui_settings_push_saved();
+        }
+#else
         if (html_ui_available() && !html_ui_init(&INSTANCE, ui_dir, fb_width, fb_height)) {
             fprintf(stderr, "HTML UI unavailable, falling back to the built-in menu\n");
         }
@@ -1176,6 +1189,7 @@ int main(int argc, char **argv) {
             ui_settings_push_saved();
             mods_ui_autoload_last(); // autoLoadLast: the last loaded mod again
         }
+#endif
     }
 
     size_t startup_map_count = 0;
@@ -1203,7 +1217,11 @@ int main(int argc, char **argv) {
     // brain backend (backend_ui.h): with a brain URL the matchmaker picks the game
     // server (servers_ui.c starts the transport); offline / --connect / no brain: as before
     // an official krunker.io start skips the brain's matchmaking like an offline one
+#ifdef KN_SDK_EMBED
+    const int brain_mode = 0;
+#else
     const int brain_mode = backend_startup(&INSTANCE, offline || g_krunker_start || g_demo_file[0], SCENARIO_ACTIVE());
+#endif
 
     if (g_demo_file[0]) {
         (void) net_args;
@@ -2247,6 +2265,7 @@ static int captcha_inline_button(const int glfw_button) {
 }
 
 static void cursor_pos_callback(GLFWwindow *window, double x, double y) {
+    if (!kn_sdk_client_get_input_focus()) return;
     ks_client_cursor(glfwGetWindowUserPointer(window), x, y); // KrunkScript INPUTS.mousePos / mouseMovement
     mouse_flick_event(x, y);
     // KRUNKNATIVE_MOBILE: a drag of the mouse touch (ui_mobile.c). Krunker Strike has its own
@@ -2275,6 +2294,7 @@ static void cursor_pos_callback(GLFWwindow *window, double x, double y) {
 }
 
 static void mouse_button_callback(GLFWwindow *window, const int button, const int action, const int mods) {
+    if (!kn_sdk_client_get_input_focus()) return;
     Client *client = glfwGetWindowUserPointer(window);
     if (ks_client_mouse_button(client, button, action)) return; // KrunkScript onMouseClick / onMouseUp, re-lock after unlockMouse
     if (!html_pointer_input() && strike_touch_layer()) {
@@ -2335,6 +2355,7 @@ static void mouse_button_callback(GLFWwindow *window, const int button, const in
 }
 
 void scroll_callback(GLFWwindow *window, const double xoffset, const double yoffset) {
+    if (!kn_sdk_client_get_input_focus()) return;
     Client *client = glfwGetWindowUserPointer(window);
     if (html_pointer_input()) {
         if (ui_controls_scroll_event(client, yoffset, 0)) return; // the wheel bound as SCROLL
@@ -2394,6 +2415,7 @@ static void window_focus_callback(GLFWwindow *window, const int focused) {
 }
 
 static void key_callback(GLFWwindow *window, const int key, const int scancode, const int action, const int mods) {
+    if (!kn_sdk_client_get_input_focus()) return;
     Client *client = glfwGetWindowUserPointer(window);
 
 #ifndef __EMSCRIPTEN__ // the browser owns fullscreen on the web (and emscripten's GLFW has no monitors)
@@ -2586,10 +2608,14 @@ void client_enter_game(Client *client) {
 static void client_tick_game(Client*, float, float);
 
 void client_tick(Client *client, const float now, const float delta) {
+#ifndef KN_SDK_EMBED
     html_ui_update(); // pumps the HTML engine and runs the bridge handlers (menu/play/...)
+#endif
     rt_prewarm_tick(); // rtMode > 0: the ray tracing shaders compile on the driver's threads before the first match (rt.h)
+#ifndef KN_SDK_EMBED
     backend_frame(client); // brain HTTP / social socket delivery, account header, matchmaker (backend_startup.c)
     if (app_mode_frame(client, now, delta)) return; // hub/editor/viewer page: the game is frozen behind it (app_mode.c)
+#endif
 
     // renderer.setClearColor(map.sky): the clear colour is GL state that other passes
     // overwrite (the HTML engine leaves it at transparent black), so set it every frame
@@ -2615,6 +2641,7 @@ void client_tick(Client *client, const float now, const float delta) {
     sound_events_tick(client, now, delta); // after the game tick: diffs player state into sounds
     voice_update(client);                  // voice chat: push-to-talk clips out, received clips played
 
+#ifndef KN_SDK_EMBED
     client_menu_tick(client);
     hud_spectate_tick(client); // #spectateUI while spectating (after hud_ui.c's pass in client_menu_tick)
     hud_replay_tick(client);   // a K.P.D replay's #replayControls (client/src/ui/hud_replay.c)
@@ -2650,6 +2677,7 @@ void client_tick(Client *client, const float now, const float delta) {
         spin_wheel_render_confetti(client);  // canvas-confetti draws above the page
         html_ui_render_top(client->ui);      // last: the developer console (the top layer) over all of it
     }
+#endif
     gpu_timer_mark(GPU_PASS_PAGE);
     input_script_frame_presented(client); // `frames`: every finished frame (input_script.c)
     debug_capture_frame_end(client); // KRUNKNATIVE_SCREENSHOT: reads the finished frame
@@ -2720,7 +2748,11 @@ static void client_tick_game(Client *client, const float now, const float frame_
     // deltaMs *= endAnimationTimeLeft / config.endAnim: the round-end slow motion (menu_view.c)
     const float delta = menu_view_world_delta(client, frame_delta);
     input_script_tick(client); // KRUNKNATIVE_INPUT_SCRIPT: due scripted keys/mouse/pose (no-op otherwise)
+#ifdef KN_SDK_EMBED
+    const int html_menu = 0;
+#else
     const int html_menu = html_ui_available();
+#endif
     // Scenario mode draws no world and no legacy HUD/overlay (only the background
     // under the page); the first-person weapon only with state.preview.
     const int scenario = SCENARIO_ACTIVE();
@@ -2738,7 +2770,8 @@ static void client_tick_game(Client *client, const float now, const float frame_
     // world, other players, effects and our own player (procInputs with the keys reset)
     // keep updating; only local input is cut off. Cameras per state: menu_view.c.
     // The end screen's results disable the controls too (endGame -> CONTROLS.disable()).
-    const int menu_open = html_menu && (html_ui_is_menu_open() || hud_ui_end_screen_interactive() || krunker_captcha_needs_player());
+    const int sdk_ui_focus = !kn_sdk_client_get_input_focus();
+    const int menu_open = sdk_ui_focus || (html_menu && (html_ui_is_menu_open() || hud_ui_end_screen_interactive() || krunker_captcha_needs_player()));
     if (menu_open) {
         // Menu owns the input: no hotkeys, no look/move sampling.
         ui_controls_reset_keys(); // CONTROLS.resetKeys() when the pointer lock is lost
@@ -2764,7 +2797,7 @@ static void client_tick_game(Client *client, const float now, const float frame_
         if (client->mouse_state.locked && glfwGetKey(client->window, GLFW_KEY_ESCAPE)) {
             glfwSetInputMode(client->window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
             client->mouse_state.locked = 0;
-        } else if (!client->mouse_state.locked && glfwGetMouseButton(client->window, GLFW_MOUSE_BUTTON_LEFT)) {
+        } else if (!client->mouse_state.locked && kn_sdk_client_get_input_focus() && glfwGetMouseButton(client->window, GLFW_MOUSE_BUTTON_LEFT)) {
             glfwSetInputMode(client->window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
 
             client->mouse_state.locked = 1;
@@ -2773,6 +2806,7 @@ static void client_tick_game(Client *client, const float now, const float frame_
             g_flick.fix_x = g_flick.fix_y = 0.0; // the travel before the lock never turns the camera
         }
     }
+    kn_sdk_client_notify_pointer_lock(client->mouse_state.locked);
 
     // Dead: v3.1.1 only respawns from the menu cE() reopens after config.deathDelay
     // (enterGame runs on pointer lock, never per frame), so no ENT while that is pending;

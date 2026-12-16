@@ -1,11 +1,64 @@
 'use strict';
 
 // Browser embed runtime wrapper for KrunkNative WASM (KN_SDK_EMBED=1).
-// Coordinates host-owned <canvas>, pointer lock, input focus handoff, settings,
-// custom transport injection, and custom model/event registration.
+// Coordinates host-owned <canvas>, pointer lock, input focus handoff, settings JSON,
+// custom transport injection, runtime models/viewmodels/accessories, and KNW1 custom events.
+
+const ACCESSORY_SLOTS = {
+  head: 0,
+  back: 1,
+  face: 2,
+  hands: 3,
+  aura: 4
+};
+
+function resolveSlot(slot) {
+  if (typeof slot === 'number' && slot >= 0 && slot <= 4) return slot | 0;
+  if (typeof slot === 'string' && Object.prototype.hasOwnProperty.call(ACCESSORY_SLOTS, slot)) {
+    return ACCESSORY_SLOTS[slot];
+  }
+  return -1;
+}
+
+function toUint8Array(data) {
+  if (!data) return null;
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return null;
+}
+
+function allocUtf8(mod, str) {
+  if (!mod || typeof mod.stringToNewUTF8 !== 'function') return 0;
+  return mod.stringToNewUTF8(String(str));
+}
+
+function allocBytes(mod, u8) {
+  if (!mod || !u8 || u8.byteLength === 0 || typeof mod._malloc !== 'function' || !mod.HEAPU8) return 0;
+  const ptr = mod._malloc(u8.byteLength);
+  if (ptr) mod.HEAPU8.set(u8, ptr);
+  return ptr;
+}
+
+function loadScript(url) {
+  return new Promise((resolve, reject) => {
+    if (typeof document === 'undefined') {
+      resolve();
+      return;
+    }
+    const s = document.createElement('script');
+    s.src = url;
+    s.async = true;
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error('krunknative/client: failed to load ' + url));
+    document.head.appendChild(s);
+  });
+}
 
 function mount(canvas, opts) {
   if (!canvas) return Promise.reject(new Error('krunknative/client: canvas is required'));
+  opts = opts || {};
+
   const settings = Object.assign({
     fov: 90,
     weaponFov: 70,
@@ -14,96 +67,314 @@ function mount(canvas, opts) {
     aimSensitivity: 1,
     invertY: false,
     renderScale: 1,
+    preset: 'high',
     graphicsPreset: 'high',
     shadows: true,
     antialias: true,
     masterVolume: 0.7,
     sfxVolume: 1,
     showViewmodel: true,
-    leftHanded: false
-  }, (opts && opts.settings) || {});
+    leftHanded: false,
+    crosshair: {},
+    keybinds: {}
+  }, opts.settings || {});
 
   let focusMode = 'canvas';
-  let activeTransport = (opts && opts.transport) || null;
+  let activeTransport = opts.transport || null;
   const plListeners = new Set();
   const evListeners = new Set();
+  const frameListeners = new Set();
   const models = new Map();
   const viewmodels = new Map();
 
-  const onPlChange = () => {
-    const locked = (document.pointerLockElement || document.webkitPointerLockElement) === canvas;
-    for (const fn of plListeners) fn(locked);
+  const getMod = () => {
+    if (opts.module) return opts.module;
+    if (typeof window !== 'undefined' && window.Module) return window.Module;
+    return null;
   };
-  document.addEventListener('pointerlockchange', onPlChange);
-  document.addEventListener('webkitpointerlockchange', onPlChange);
+
+  const applySettingsToWasm = (mod, obj) => {
+    if (!mod || typeof mod._kn_sdk_client_apply_settings_json !== 'function') return;
+    const ptr = allocUtf8(mod, JSON.stringify(obj));
+    if (!ptr) return;
+    try {
+      mod._kn_sdk_client_apply_settings_json(ptr);
+    } finally {
+      if (typeof mod._free === 'function') mod._free(ptr);
+    }
+  };
+
+  const pushClassModelToWasm = (mod, key, bytes, modelOpts) => {
+    if (!mod || typeof mod._kn_sdk_register_class_model !== 'function') return false;
+    const u8 = toUint8Array(bytes);
+    const keyPtr = allocUtf8(mod, key);
+    const dataPtr = u8 ? allocBytes(mod, u8) : 0;
+    const fmtGlb = (modelOpts && (modelOpts.format === 'glb' || modelOpts.format === 'gltf')) ? 1 : 0;
+    const scale = (modelOpts && typeof modelOpts.scale === 'number') ? modelOpts.scale : 1.0;
+    const yOff = (modelOpts && typeof modelOpts.yOffset === 'number') ? modelOpts.yOffset : 0.0;
+    try {
+      return !!mod._kn_sdk_register_class_model(keyPtr, dataPtr, u8 ? u8.byteLength : 0, fmtGlb, scale, yOff);
+    } finally {
+      if (typeof mod._free === 'function') {
+        if (keyPtr) mod._free(keyPtr);
+        if (dataPtr) mod._free(dataPtr);
+      }
+    }
+  };
+
+  const pushViewmodelToWasm = (mod, weaponKey, bytes, modelOpts) => {
+    if (!mod || typeof mod._kn_sdk_register_viewmodel !== 'function') return false;
+    const u8 = toUint8Array(bytes);
+    const keyPtr = allocUtf8(mod, weaponKey);
+    const dataPtr = u8 ? allocBytes(mod, u8) : 0;
+    const fmtGlb = (modelOpts && (modelOpts.format === 'glb' || modelOpts.format === 'gltf')) ? 1 : 0;
+    const scale = (modelOpts && typeof modelOpts.scale === 'number') ? modelOpts.scale : 1.0;
+    const offX = (modelOpts && typeof modelOpts.offX === 'number') ? modelOpts.offX : 0.0;
+    const offY = (modelOpts && typeof modelOpts.offY === 'number') ? modelOpts.offY : 0.0;
+    const offZ = (modelOpts && typeof modelOpts.offZ === 'number') ? modelOpts.offZ : 0.0;
+    try {
+      return !!mod._kn_sdk_register_viewmodel(keyPtr, dataPtr, u8 ? u8.byteLength : 0, fmtGlb, scale, offX, offY, offZ);
+    } finally {
+      if (typeof mod._free === 'function') {
+        if (keyPtr) mod._free(keyPtr);
+        if (dataPtr) mod._free(dataPtr);
+      }
+    }
+  };
+
+  const pushAccessoryToWasm = (mod, playerUid, slotIdx, bytes, modelOpts) => {
+    if (!mod || typeof mod._kn_sdk_set_player_accessory !== 'function') return false;
+    const u8 = toUint8Array(bytes);
+    const dataPtr = u8 ? allocBytes(mod, u8) : 0;
+    const fmtGlb = (modelOpts && (modelOpts.format === 'glb' || modelOpts.format === 'gltf')) ? 1 : 0;
+    const scale = (modelOpts && typeof modelOpts.scale === 'number') ? modelOpts.scale : 1.0;
+    try {
+      return !!mod._kn_sdk_set_player_accessory(playerUid | 0, slotIdx | 0, dataPtr, u8 ? u8.byteLength : 0, fmtGlb, scale);
+    } finally {
+      if (dataPtr && typeof mod._free === 'function') mod._free(dataPtr);
+    }
+  };
+
+  const wireModuleHooks = (mod) => {
+    if (!mod) return;
+    mod.canvas = canvas;
+    if (opts.wasmUrl && !mod.locateFile) {
+      mod.locateFile = (path) => (path.endsWith('.wasm') ? opts.wasmUrl : (opts.assetBase ? opts.assetBase + path : path));
+    }
+    if (activeTransport) mod.knSdkTransport = activeTransport;
+    mod.knSdkFocus = focusMode;
+    mod.knSdkSettings = Object.assign({}, settings);
+    mod.knSdkOnPointerLock = (locked) => {
+      for (const fn of plListeners) fn(!!locked);
+    };
+    mod.knSdkOnCustomEvent = (channel, payload) => {
+      for (const fn of evListeners) fn(channel, payload);
+    };
+    mod.knSdkOnCustomEventFrame = (frameBytes) => {
+      for (const fn of frameListeners) fn(frameBytes);
+    };
+    applySettingsToWasm(mod, settings);
+  };
+
+  const onPlChange = () => {
+    if (typeof document === 'undefined') return;
+    const locked = (document.pointerLockElement || document.webkitPointerLockElement) === canvas;
+    const mod = getMod();
+    if (mod && typeof mod._kn_sdk_client_notify_pointer_lock === 'function') {
+      mod._kn_sdk_client_notify_pointer_lock(locked ? 1 : 0);
+    } else {
+      for (const fn of plListeners) fn(locked);
+    }
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('pointerlockchange', onPlChange);
+    document.addEventListener('webkitpointerlockchange', onPlChange);
+  }
 
   const handle = {
     unmount() {
-      document.removeEventListener('pointerlockchange', onPlChange);
-      document.removeEventListener('webkitpointerlockchange', onPlChange);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('pointerlockchange', onPlChange);
+        document.removeEventListener('webkitpointerlockchange', onPlChange);
+      }
       if (activeTransport && typeof activeTransport.close === 'function') activeTransport.close();
+      const mod = getMod();
+      if (mod && typeof mod._kn_sdk_client_reset === 'function') {
+        mod._kn_sdk_client_reset();
+      }
       plListeners.clear();
       evListeners.clear();
+      frameListeners.clear();
     },
+
     setInputFocus(mode) {
-      focusMode = mode === 'ui' ? 'ui' : 'canvas';
-      if (focusMode === 'ui' && (document.pointerLockElement || document.webkitPointerLockElement) === canvas) {
+      focusMode = mode === 'ui' || mode === false || mode === 0 ? 'ui' : 'canvas';
+      const focused = focusMode === 'canvas' ? 1 : 0;
+      if (!focused && typeof document !== 'undefined' &&
+          (document.pointerLockElement || document.webkitPointerLockElement) === canvas) {
         if (document.exitPointerLock) document.exitPointerLock();
       }
-      if (typeof window !== 'undefined' && window.Module) {
-        window.Module.knSdkFocus = focusMode;
+      const mod = getMod();
+      if (mod) {
+        mod.knSdkFocus = focusMode;
+        if (typeof mod._kn_sdk_client_set_input_focus === 'function') {
+          mod._kn_sdk_client_set_input_focus(focused);
+        }
       }
     },
+
     setPointerLock(locked) {
-      if (locked) {
+      const want = !!locked;
+      const mod = getMod();
+      if (mod && typeof mod._kn_sdk_client_set_pointer_lock === 'function') {
+        mod._kn_sdk_client_set_pointer_lock(want ? 1 : 0);
+        return;
+      }
+      if (typeof document === 'undefined') return;
+      if (want) {
         if (canvas.requestPointerLock) canvas.requestPointerLock();
       } else if ((document.pointerLockElement || document.webkitPointerLockElement) === canvas) {
         if (document.exitPointerLock) document.exitPointerLock();
       }
     },
+
     onPointerLockChange(cb) {
       plListeners.add(cb);
       return () => plListeners.delete(cb);
     },
+
     setSettings(partial) {
-      Object.assign(settings, partial || {});
-      if (typeof window !== 'undefined' && window.Module) {
-        window.Module.knSdkSettings = Object.assign({}, settings);
+      if (!partial || typeof partial !== 'object') return;
+      Object.assign(settings, partial);
+      if (partial.preset && !partial.graphicsPreset) settings.graphicsPreset = partial.preset;
+      if (partial.graphicsPreset && !partial.preset) settings.preset = partial.graphicsPreset;
+      const mod = getMod();
+      if (mod) {
+        mod.knSdkSettings = Object.assign({}, settings);
+        applySettingsToWasm(mod, partial);
       }
     },
+
     getSettings() {
+      const mod = getMod();
+      if (mod && typeof mod._kn_sdk_client_get_settings_json_alloc === 'function' &&
+          typeof mod.UTF8ToString === 'function') {
+        const ptr = mod._kn_sdk_client_get_settings_json_alloc();
+        if (ptr) {
+          try {
+            const parsed = JSON.parse(mod.UTF8ToString(ptr));
+            Object.assign(settings, parsed);
+            return parsed;
+          } finally {
+            if (typeof mod._free === 'function') mod._free(ptr);
+          }
+        }
+      }
       return Object.assign({}, settings);
     },
+
     connect(transport, target) {
       if (activeTransport && typeof activeTransport.close === 'function') activeTransport.close();
       activeTransport = transport;
-      if (typeof window !== 'undefined' && window.Module) {
-        window.Module.knSdkTransport = transport;
-        window.Module.knSdkTarget = target || '';
+      const mod = getMod();
+      if (mod) {
+        mod.knSdkTransport = transport;
+        mod.knSdkTarget = target || '';
+        if (typeof mod._kn_sdk_transport_connect === 'function') {
+          mod._kn_sdk_transport_connect();
+        }
       }
     },
+
     registerClassModel(key, bytes, modelOpts) {
       models.set(key, { bytes, opts: modelOpts || {} });
-      if (typeof window !== 'undefined' && window.Module) {
-        window.Module.knSdkClassModels = models;
+      const mod = getMod();
+      if (mod) {
+        mod.knSdkClassModels = models;
+        return pushClassModelToWasm(mod, key, bytes, modelOpts);
       }
+      return true;
     },
+
     registerViewmodel(weaponKey, bytes, modelOpts) {
       viewmodels.set(weaponKey, { bytes, opts: modelOpts || {} });
-      if (typeof window !== 'undefined' && window.Module) {
-        window.Module.knSdkViewmodels = viewmodels;
+      const mod = getMod();
+      if (mod) {
+        mod.knSdkViewmodels = viewmodels;
+        return pushViewmodelToWasm(mod, weaponKey, bytes, modelOpts);
       }
+      return true;
     },
+
+    setPlayerAccessory(playerUid, slot, bytes, modelOpts) {
+      const slotIdx = resolveSlot(slot);
+      if (slotIdx < 0) return false;
+      const mod = getMod();
+      if (mod) {
+        return pushAccessoryToWasm(mod, playerUid, slotIdx, bytes, modelOpts);
+      }
+      return true;
+    },
+
     onCustomEvent(cb) {
       evListeners.add(cb);
       return () => evListeners.delete(cb);
     },
-    sendCustomEvent(opcode, payload) {
-      for (const fn of evListeners) fn(opcode, payload);
+
+    onCustomEventFrame(cb) {
+      frameListeners.add(cb);
+      return () => frameListeners.delete(cb);
+    },
+
+    sendCustomEvent(channel, payload) {
+      const u8 = toUint8Array(payload) || new Uint8Array(0);
+      const ch = String(channel);
+      const mod = getMod();
+      if (mod && typeof mod._kn_sdk_client_send_custom_event === 'function') {
+        const chPtr = allocUtf8(mod, ch);
+        const payPtr = allocBytes(mod, u8);
+        try {
+          return !!mod._kn_sdk_client_send_custom_event(chPtr, payPtr, u8.byteLength);
+        } finally {
+          if (typeof mod._free === 'function') {
+            if (chPtr) mod._free(chPtr);
+            if (payPtr) mod._free(payPtr);
+          }
+        }
+      }
+      for (const fn of evListeners) fn(ch, u8);
+      return true;
+    },
+
+    receiveCustomEventFrame(frameBytes) {
+      const u8 = toUint8Array(frameBytes);
+      if (!u8 || u8.byteLength === 0) return false;
+      const mod = getMod();
+      if (mod && typeof mod._kn_sdk_client_receive_knw_frame === 'function') {
+        const ptr = allocBytes(mod, u8);
+        try {
+          return !!mod._kn_sdk_client_receive_knw_frame(ptr, u8.byteLength);
+        } finally {
+          if (ptr && typeof mod._free === 'function') mod._free(ptr);
+        }
+      }
+      return false;
     }
   };
 
+  if (typeof window !== 'undefined' && !opts.module) {
+    window.Module = window.Module || {};
+  }
+  const mod = getMod();
+  if (mod) wireModuleHooks(mod);
+
+  if (opts.jsUrl && !opts.module && typeof document !== 'undefined') {
+    return loadScript(opts.jsUrl).then(() => {
+      wireModuleHooks(getMod());
+      return handle;
+    });
+  }
   return Promise.resolve(handle);
 }
 
-module.exports = { mount };
+module.exports = { mount, ACCESSORY_SLOTS };

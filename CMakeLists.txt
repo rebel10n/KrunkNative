@@ -103,6 +103,7 @@ target_include_directories(kn_build_info PRIVATE "${CMAKE_BINARY_DIR}/generated"
 add_dependencies(kn_build_info kn_version)
 
 set(CLIENT_BINARY client_bin)
+option(KN_SDK_EMBED "Build lean canvas-only client embed runtime (suppresses built-in Krunker menu and social overlays)" OFF)
 file(GLOB_RECURSE CLIENT_SOURCES CONFIGURE_DEPENDS client/src/*.c)
 file(GLOB_RECURSE CLIENT_HEADERS CONFIGURE_DEPENDS client/include/*.h)
 
@@ -291,10 +292,14 @@ if (EMSCRIPTEN)
     endif()
 
     add_executable(client ${CLIENT_HEADERS} ${CLIENT_SOURCES} ${SHARED_HEADERS} ${SHARED_SOURCES}
+        sdk/include/kn_sdk_client.h sdk/src/kn_sdk_client.c
         client/lib/ufbx/ufbx.c # FBX class models (client/src/fbx_gltf.c)
         ${SERVER_CORE_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES}) # the offline sandbox server (server_sandbox.h)
     target_compile_definitions(client PRIVATE KRUNKNATIVE_CLIENT)
-    target_include_directories(client PRIVATE client/include server/include)
+    if (KN_SDK_EMBED)
+        target_compile_definitions(client PRIVATE KN_SDK_EMBED=1)
+    endif ()
+    target_include_directories(client PRIVATE client/include server/include sdk/include)
     target_link_libraries(client PRIVATE freetype cJSON pcg_basic kn_build_info m)
     krunknative_add_opus()
     target_link_libraries(client PRIVATE opus) # voice chat: Opus decode of every clip (voice.c)
@@ -517,8 +522,12 @@ else ()
 
     # CLIENT
     add_executable(${CLIENT_BINARY} ${CLIENT_HEADERS} ${CLIENT_SOURCES} ${SHARED_HEADERS} ${SHARED_SOURCES}
+                   sdk/include/kn_sdk_client.h sdk/src/kn_sdk_client.c
                    client/lib/ufbx/ufbx.c) # FBX class models (client/src/fbx_gltf.c; ufbx lives in client/lib)
     target_compile_definitions(${CLIENT_BINARY} PRIVATE KRUNKNATIVE_CLIENT)
+    if (KN_SDK_EMBED)
+        target_compile_definitions(${CLIENT_BINARY} PRIVATE KN_SDK_EMBED=1)
+    endif ()
     target_link_libraries(${CLIENT_BINARY} PRIVATE glfw freetype kn_build_info Threads::Threads m)
     # the offline sandbox server (server_sandbox.h): the server core + its no-network backend
     target_sources(${CLIENT_BINARY} PRIVATE ${SERVER_CORE_STANDALONE_SOURCES})
@@ -559,7 +568,7 @@ else ()
     target_link_libraries(${CLIENT_BINARY} PRIVATE opus)
     target_compile_definitions(${CLIENT_BINARY} PRIVATE KRUNKNATIVE_HAVE_OPUS=1)
     krunknative_link_headless(${CLIENT_BINARY})
-    target_include_directories(${CLIENT_BINARY} PRIVATE client/include)
+    target_include_directories(${CLIENT_BINARY} PRIVATE client/include sdk/include)
     # the map editor AI panel's tools (tools/editor-mcp, in-process: client/src/editor/editor_ai_tools.c);
     # POSIX only like kn_editor_mcp (a Windows client offers the AI chat without the editor tools)
     if (NOT WIN32)
@@ -728,6 +737,14 @@ else ()
     add_executable(kn_sdk_test sdk/tests/kn_sdk_test.c)
     target_link_libraries(kn_sdk_test PRIVATE kn_sdk_server)
     add_test(NAME kn_sdk_test COMMAND kn_sdk_test)
+
+    add_executable(kn_sdk_client_test
+        sdk/tests/kn_sdk_client_test.c
+        sdk/src/kn_sdk_client.c
+        shared/src/kn_wire.c)
+    target_include_directories(kn_sdk_client_test PRIVATE sdk/include shared/include shared/lib/cJSON)
+    target_link_libraries(kn_sdk_client_test PRIVATE cJSON m)
+    add_test(NAME kn_sdk_client_test COMMAND kn_sdk_client_test)
 
     # game ids and their short ?game= link form (shared/src/server_names.c: brain + client)
     add_executable(server_names_test shared/include/server_names.h shared/src/server_names.c shared/tests/server_names_test.c)

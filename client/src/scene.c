@@ -23,6 +23,10 @@ void scene_add_player_mesh(Scene *scene, const PlayerMesh *player_mesh, const si
     // v10.0.3 class model (player_class_model.h): generateMeshes builds it instead of the body, arms and weapons
     if (player_mesh->class_model && player_class_model_replaces_body(player_mesh->class_model)) {
         scene_add_class_model(scene, player_mesh->class_model, scene->lasting && player_mesh->render_you);
+        for (int i = 0; i < 5; i++) {
+            if (player_mesh->sdk_accessories[i]) scene_add_mesh(scene, player_mesh->sdk_accessories[i]);
+            scene_add_gltf(scene, player_mesh->sdk_accessory_models[i]);
+        }
         return;
     }
     if (player_mesh->prop) { // Prop Hunt: the prop is the whole body; the body, arms and cosmetics stay out of the scene
@@ -32,6 +36,10 @@ void scene_add_player_mesh(Scene *scene, const PlayerMesh *player_mesh, const si
     for (int i = 0; i < PLAYER_COSMETIC_SLOTS; i++) {
         if (player_mesh->cosmetics[i]) scene_add_mesh(scene, player_mesh->cosmetics[i]);
         scene_add_gltf(scene, player_mesh->cosmetic_models[i]);
+    }
+    for (int i = 0; i < 5; i++) {
+        if (player_mesh->sdk_accessories[i]) scene_add_mesh(scene, player_mesh->sdk_accessories[i]);
+        scene_add_gltf(scene, player_mesh->sdk_accessory_models[i]);
     }
 
     if (player_mesh->body) {
@@ -109,6 +117,10 @@ void scene_remove_player_mesh(Scene *scene, const PlayerMesh *player_mesh, const
     for (int i = 0; i < PLAYER_COSMETIC_SLOTS; i++) {
         if (player_mesh->cosmetics[i]) scene_remove_mesh(scene, player_mesh->cosmetics[i]);
         scene_remove_gltf(scene, player_mesh->cosmetic_models[i]);
+    }
+    for (int i = 0; i < 5; i++) {
+        if (player_mesh->sdk_accessories[i]) scene_remove_mesh(scene, player_mesh->sdk_accessories[i]);
+        scene_remove_gltf(scene, player_mesh->sdk_accessory_models[i]);
     }
 
     if (player_mesh->body) {

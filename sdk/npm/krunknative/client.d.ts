@@ -1,4 +1,5 @@
 export type GraphicsPreset = 'low' | 'medium' | 'high' | 'ultra';
+export type AccessorySlot = 'head' | 'back' | 'face' | 'hands' | 'aura' | 0 | 1 | 2 | 3 | 4;
 
 export interface KnClientSettings {
   fov?: number;
@@ -8,6 +9,7 @@ export interface KnClientSettings {
   aimSensitivity?: number;
   invertY?: boolean;
   renderScale?: number;
+  preset?: GraphicsPreset;
   graphicsPreset?: GraphicsPreset;
   shadows?: boolean;
   antialias?: boolean;
@@ -29,13 +31,18 @@ export interface KnModelRegistrationOpts {
   format?: 'glb' | 'gltf' | 'obj';
   textureUrl?: string;
   scale?: number;
+  yOffset?: number;
+  offX?: number;
+  offY?: number;
+  offZ?: number;
   attachPoint?: 'head' | 'back' | 'face' | 'hands' | 'aura';
 }
 
 export interface KnMountOptions {
-  wasmUrl: string;
-  jsUrl: string;
+  wasmUrl?: string;
+  jsUrl?: string;
   assetBase?: string;
+  module?: Record<string, unknown>;
   settings?: KnClientSettings;
   transport?: KnClientTransport;
 }
@@ -48,10 +55,21 @@ export interface KnClientHandle {
   setSettings(partial: Partial<KnClientSettings>): void;
   getSettings(): KnClientSettings;
   connect(transport: KnClientTransport, target?: string): void;
-  registerClassModel(key: string, bytes: Uint8Array, opts?: KnModelRegistrationOpts): void;
-  registerViewmodel(weaponKey: string, bytes: Uint8Array, opts?: KnModelRegistrationOpts): void;
-  onCustomEvent(cb: (opcode: number, payload: Uint8Array) => void): () => void;
-  sendCustomEvent(opcode: number, payload: Uint8Array): void;
+  registerClassModel(key: string, bytes: Uint8Array | null, opts?: KnModelRegistrationOpts): boolean;
+  registerViewmodel(weaponKey: string, bytes: Uint8Array | null, opts?: KnModelRegistrationOpts): boolean;
+  setPlayerAccessory(playerUid: number, slot: AccessorySlot, bytes: Uint8Array | null, opts?: KnModelRegistrationOpts): boolean;
+  onCustomEvent(cb: (channel: string, payload: Uint8Array) => void): () => void;
+  onCustomEventFrame(cb: (frame: Uint8Array) => void): () => void;
+  sendCustomEvent(channel: string, payload: Uint8Array): boolean;
+  receiveCustomEventFrame(frame: Uint8Array): boolean;
 }
 
-export declare function mount(canvas: HTMLCanvasElement, opts: KnMountOptions): Promise<KnClientHandle>;
+export declare const ACCESSORY_SLOTS: {
+  readonly head: 0;
+  readonly back: 1;
+  readonly face: 2;
+  readonly hands: 3;
+  readonly aura: 4;
+};
+
+export declare function mount(canvas: HTMLCanvasElement, opts?: KnMountOptions): Promise<KnClientHandle>;

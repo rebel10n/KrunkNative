@@ -61,6 +61,7 @@ typedef struct GltfInstance {
 // Loads (or returns the cached) model at `path` (a full path, e.g. under assets_path()).
 // NULL when the file is missing or cannot be used. Models stay cached for the process.
 GltfModel *gltf_model_load(const char *path);
+GltfModel *gltf_model_load_memory(const char *cache_key, const uint8_t *bytes, size_t len);
 int gltf_model_animated(const GltfModel*); // has animations (clips)
 // The triangles of the model's scene (the meshes an instance draws) at the rest pose, in model space (each node's
 // world transform; skins and morphs not applied), 9 floats each, malloc'd into *out; the count (0: none, *out NULL).

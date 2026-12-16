@@ -667,6 +667,12 @@ typedef struct {
     // a weapon skin's model was not on disk when this was built (the plain weapon shows meanwhile):
     // player_weapon_skin_ready() says when to rebuild the player's meshes (client_refresh_weapon_skins)
     int weapon_skin_pending;
+    // Runtime SDK modular accessories (kn_sdk_client.h: KN_ACC_HEAD..KN_ACC_AURA)
+    Mesh *sdk_accessories[5];
+    struct GltfInstance *sdk_accessory_models[5];
+    MeshTransform sdk_accessory_holders[5];
+    unsigned sdk_registry_gen;
+
     // built with v10's Stalker look (modelOverrides.Stalker: black, opacity 0.1, the melee_0_5 knife):
     // stalker_render.c rebuilds the model when the player's isStalker no longer matches it
     unsigned char stalker;
@@ -1229,6 +1235,7 @@ unsigned int texture_checker(void);
 int texture_placeholders_check(void);
 GlyphCacheEntry *load_glyph(char);
 Geometry *load_obj_model(char*, int);
+Geometry *load_obj_model_memory(const char *cache_key, const uint8_t *data, size_t len, float *out_recenter_y);
 // The file behind a cached texture / OBJ model changed (a resource pack came or went,
 // mod_pack.c): read it again (through file_redirect) into the same GL texture / Geometry, so
 // every material and mesh holding it follows. 0 when `path` is not cached or cannot be read.
