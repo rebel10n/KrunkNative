@@ -123,6 +123,21 @@ if (EMSCRIPTEN)
     list(FILTER CLIENT_SOURCES EXCLUDE REGEX "/client/src/net/krunker_cheat_qjs\\.c$")
 endif ()
 
+if (KN_SDK_EMBED)
+    # Lean SDK embed: strip Krunker skin tables, standalone viewer, map editor,
+    # FBX loader, alt vault, official krunker.io protocol, and built-in Krunker/Strike/v10
+    # menu/social/market/store UIs. Core 3D rendering, PBR/RT/bloom/sky/shadow,
+    # GLB/OBJ loaders, audio, voice, net_web/net_wt, KrunkScript client runtime,
+    # and sdk/src/kn_sdk_client.c stay intact.
+    list(FILTER CLIENT_SOURCES EXCLUDE REGEX "/client/src/viewer/")
+    list(FILTER CLIENT_SOURCES EXCLUDE REGEX "/client/src/fbx_gltf\\.c$")
+    list(FILTER CLIENT_SOURCES EXCLUDE REGEX "/client/src/editor/")
+    list(FILTER CLIENT_SOURCES EXCLUDE REGEX "/client/src/alt/")
+    list(FILTER CLIENT_SOURCES EXCLUDE REGEX "/client/src/net/krunker_.*\\.c$")
+    list(FILTER CLIENT_SOURCES EXCLUDE REGEX "/client/src/net/(kn_captcha|kn_captcha_game|strike_director|video_ad)\\.c$")
+    list(FILTER CLIENT_SOURCES EXCLUDE REGEX "/client/src/ui/(social_ui|social_list|v10_.*|strike_.*|store_ui|account_ui|servers_ui|rent_servers_ui|dedicated_server_ui|host_flow_ui|ui_host_config|menu_ui|clan_ui|clan_discord|turf_ui|ranked_ui|comp_ui|ui_loadout|mods_ui|ui_mods|ui_scenario|shader_graph_ui|object_manager_ui|om_build|ui_console|trade_ui|market_bulk|market_trade_list|kio_.*|economy_.*|junk_shop_ui|shop_counts|spin_wheel|bundle_offers|double_xp_offer|community_maps|community_maps_core|creation_vote|download_ui|update_ui|match_history|paint_picker|style_picker|skin_paint|class_preview|kn_ad|kn_ad_flow|kn_webview|krunker_.*|qr_code|build_ui|end_share|end_share_html|hud_ui|hud_endscreen_v10|hud_map|hud_modes|hud_objectives|hud_popups|hud_replay|hud_social|hud_spectate|hud_stalker|hud_v10|hud_v7modes|hud_votekick|hud_zombies|ui_mobile|ui_handlers|ui_dialog|ui_notify|ui_tooltip|ui_vgrid|ui_windows|ui_interact|ui_bhop|ui_mod_keys|remote_images|seek_.*|quick_play_retry|s2c_ui|overlay|end_cells|vic_title|web_push|disconnect_report|join_errors|streamer|kid_settings|chat_filter|image_collection|cpu_canvas|win_geom)\\.c$")
+endif ()
+
 # Native captcha webview (client/include/kn_webview.h, client/src/ui/kn_webview.c): krunker.io's
 # Cloudflare Turnstile shown in the game UI (or a window) for the player to solve (doc/v10/official-captcha.md).
 # KN_WEBVIEW = AUTO (default: on when the platform's backend is there), ON (required) or OFF. Linux: WebKitGTK
@@ -293,11 +308,26 @@ if (EMSCRIPTEN)
 
     add_executable(client ${CLIENT_HEADERS} ${CLIENT_SOURCES} ${SHARED_HEADERS} ${SHARED_SOURCES}
         sdk/include/kn_sdk_client.h sdk/src/kn_sdk_client.c
-        client/lib/ufbx/ufbx.c # FBX class models (client/src/fbx_gltf.c)
         ${SERVER_CORE_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES}) # the offline sandbox server (server_sandbox.h)
     target_compile_definitions(client PRIVATE KRUNKNATIVE_CLIENT)
     if (KN_SDK_EMBED)
         target_compile_definitions(client PRIVATE KN_SDK_EMBED=1)
+        target_sources(client PRIVATE sdk/src/kn_sdk_embed_stubs.c)
+        set(KN_EMBED_SHADERS_C "${CMAKE_CURRENT_BINARY_DIR}/kn_embed_shaders.c")
+        file(GLOB_RECURSE KN_EMBED_SHADER_DEPS CONFIGURE_DEPENDS
+            "${CMAKE_SOURCE_DIR}/assets/shaders/*.vert"
+            "${CMAKE_SOURCE_DIR}/assets/shaders/*.frag"
+            "${CMAKE_SOURCE_DIR}/assets/shaders/*.glsl")
+        add_custom_command(
+            OUTPUT "${KN_EMBED_SHADERS_C}"
+            COMMAND python3 "${CMAKE_SOURCE_DIR}/tools/gen_embed_shaders.py"
+                    "${CMAKE_SOURCE_DIR}/assets/shaders" "${KN_EMBED_SHADERS_C}"
+            DEPENDS "${CMAKE_SOURCE_DIR}/tools/gen_embed_shaders.py" ${KN_EMBED_SHADER_DEPS}
+            COMMENT "Generating embedded GLSL shader table"
+            VERBATIM)
+        target_sources(client PRIVATE "${KN_EMBED_SHADERS_C}")
+    else ()
+        target_sources(client PRIVATE client/lib/ufbx/ufbx.c) # FBX class models (client/src/fbx_gltf.c)
     endif ()
     target_include_directories(client PRIVATE client/include server/include sdk/include)
     target_link_libraries(client PRIVATE freetype cJSON pcg_basic kn_build_info m)
@@ -305,8 +335,10 @@ if (EMSCRIPTEN)
     target_link_libraries(client PRIVATE opus) # voice chat: Opus decode of every clip (voice.c)
     target_compile_definitions(client PRIVATE KRUNKNATIVE_HAVE_OPUS=1)
     # the map editor AI panel's tools (tools/editor-mcp, in-process: client/src/editor/editor_ai_tools.c)
-    include(tools/editor-mcp/core.cmake)
-    kn_editor_mcp_embed(client)
+    if (NOT KN_SDK_EMBED)
+        include(tools/editor-mcp/core.cmake)
+        kn_editor_mcp_embed(client)
+    endif ()
 
     # HTML UI on the web: the browser page is the UI. The C UI logic drives the page's
     # DOM through web_dom.c (html_dom.h) and ui/js/kn-shim.js; the engine itself is not
@@ -531,11 +563,13 @@ else ()
 
     # CLIENT
     add_executable(${CLIENT_BINARY} ${CLIENT_HEADERS} ${CLIENT_SOURCES} ${SHARED_HEADERS} ${SHARED_SOURCES}
-                   sdk/include/kn_sdk_client.h sdk/src/kn_sdk_client.c
-                   client/lib/ufbx/ufbx.c) # FBX class models (client/src/fbx_gltf.c; ufbx lives in client/lib)
+                   sdk/include/kn_sdk_client.h sdk/src/kn_sdk_client.c)
     target_compile_definitions(${CLIENT_BINARY} PRIVATE KRUNKNATIVE_CLIENT)
     if (KN_SDK_EMBED)
         target_compile_definitions(${CLIENT_BINARY} PRIVATE KN_SDK_EMBED=1)
+        target_sources(${CLIENT_BINARY} PRIVATE sdk/src/kn_sdk_embed_stubs.c)
+    else ()
+        target_sources(${CLIENT_BINARY} PRIVATE client/lib/ufbx/ufbx.c) # FBX class models (client/src/fbx_gltf.c; ufbx lives in client/lib)
     endif ()
     target_link_libraries(${CLIENT_BINARY} PRIVATE glfw freetype kn_build_info Threads::Threads m)
     # the offline sandbox server (server_sandbox.h): the server core + its no-network backend
@@ -580,7 +614,7 @@ else ()
     target_include_directories(${CLIENT_BINARY} PRIVATE client/include sdk/include)
     # the map editor AI panel's tools (tools/editor-mcp, in-process: client/src/editor/editor_ai_tools.c);
     # POSIX only like kn_editor_mcp (a Windows client offers the AI chat without the editor tools)
-    if (NOT WIN32)
+    if (NOT WIN32 AND NOT KN_SDK_EMBED)
         include(tools/editor-mcp/core.cmake)
         kn_editor_mcp_embed(${CLIENT_BINARY})
     endif ()

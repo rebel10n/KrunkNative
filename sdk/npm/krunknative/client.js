@@ -40,6 +40,38 @@ function allocBytes(mod, u8) {
   return ptr;
 }
 
+function normalizeAssetPath(p) {
+  let s = String(p || '').trim();
+  while (s.startsWith('/')) s = s.slice(1);
+  if (s.startsWith('assets/')) s = s.slice(7);
+  return s;
+}
+
+function normalizeAssetManifest(manifest) {
+  if (!manifest) return null;
+  const out = Object.create(null);
+  const add = (rawPath, val) => {
+    const rel = normalizeAssetPath(rawPath);
+    if (!rel) return;
+    if (val === false || val === 0 || val === null || val === undefined || val === '') return;
+    const normalizedVal = typeof val === 'string' ? val : true;
+    out[rel] = normalizedVal;
+    out['assets/' + rel] = normalizedVal;
+  };
+  if (Array.isArray(manifest)) {
+    for (let i = 0; i < manifest.length; i++) {
+      if (typeof manifest[i] === 'string') add(manifest[i], true);
+    }
+  } else if (typeof manifest === 'object') {
+    for (const [k, v] of Object.entries(manifest)) {
+      add(k, v);
+    }
+  } else {
+    return null;
+  }
+  return out;
+}
+
 function loadScript(url) {
   return new Promise((resolve, reject) => {
     if (typeof document === 'undefined') {
@@ -487,6 +519,10 @@ function mount(canvas, opts) {
     if (typeof opts.assetBase === 'string') {
       mod.knSdkAssetBase = opts.assetBase;
       if (opts.assetBase.length > 0) mod.krunkNativeAssetBase = opts.assetBase;
+    }
+    if (opts.assetManifest !== undefined && opts.assetManifest !== null) {
+      const normalizedManifest = normalizeAssetManifest(opts.assetManifest);
+      if (normalizedManifest) mod.knSdkAssetManifest = normalizedManifest;
     }
     if (opts.showBanner === true) mod.knSdkBanner = true;
     if (typeof opts.brandName === 'string') mod.knSdkBrandName = opts.brandName;

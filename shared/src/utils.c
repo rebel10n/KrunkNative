@@ -124,14 +124,55 @@ static void web_asset_mark_missing(const char *path) {
 // origin a failed download is retried on (loader.js, kn-config.json "asset_fallback", kru's
 // dl.krunk.io with the whole tree; deploy/pages/README.md "Asset origins"); NULL when there is none.
 // Returned string is malloc'd and owned by the caller.
+// Checks Module.knSdkAssetManifest (when set) and Module.knSdkAssetBase (when require_base != 0).
+// Returns 1 if the path may be fetched over HTTP, 0 if it must be rejected immediately.
+EM_JS(int, web_asset_manifest_allowed, (const char *path_ptr, int require_base), {
+    var mod = typeof Module !== 'undefined' ? Module : null;
+    var hasBase = !!(mod && typeof mod.knSdkAssetBase === 'string' && mod.knSdkAssetBase.length > 0);
+    var manifest = mod && mod.knSdkAssetManifest && typeof mod.knSdkAssetManifest === 'object' ? mod.knSdkAssetManifest : null;
+    if (!manifest) return require_base ? (hasBase ? 1 : 0) : 1;
+    var path = UTF8ToString(path_ptr);
+    var p = path;
+    while (p.charAt(0) === '/') p = p.substring(1);
+    var noAssets = p.lastIndexOf('assets/', 0) === 0 ? p.substring(7) : p;
+    var withAssets = 'assets/' + noAssets;
+    var has = Object.prototype.hasOwnProperty;
+    var val = has.call(manifest, noAssets) ? manifest[noAssets]
+            : has.call(manifest, withAssets) ? manifest[withAssets]
+            : has.call(manifest, '/' + withAssets) ? manifest['/' + withAssets]
+            : has.call(manifest, path) ? manifest[path]
+            : undefined;
+    if (typeof val === 'string' && val.length > 0) return 1;
+    if (val === true || val === 1) return require_base ? (hasBase ? 1 : 0) : 1;
+    return 0;
+});
+
 EM_JS(char *, web_asset_url_at, (const char *path_ptr, int fallback), {
     var path = UTF8ToString(path_ptr);
-    var rel = path.charAt(0) === '/' ? path.substring(1) : path;
-    if (rel.lastIndexOf('assets/', 0) === 0) rel = rel.substring(7);
+    var rel = path;
+    while (rel.charAt(0) === '/') rel = rel.substring(1);
+    var noAssets = rel.lastIndexOf('assets/', 0) === 0 ? rel.substring(7) : rel;
+    var withAssets = 'assets/' + noAssets;
+    var manifest = (typeof Module !== 'undefined' && Module && Module.knSdkAssetManifest && typeof Module.knSdkAssetManifest === 'object')
+                 ? Module.knSdkAssetManifest : null;
+    if (manifest) {
+        var has = Object.prototype.hasOwnProperty;
+        var val = has.call(manifest, noAssets) ? manifest[noAssets]
+                : has.call(manifest, withAssets) ? manifest[withAssets]
+                : has.call(manifest, '/' + withAssets) ? manifest['/' + withAssets]
+                : has.call(manifest, path) ? manifest[path]
+                : undefined;
+        if (typeof val === 'string' && val.length > 0) {
+            if (fallback) return 0;
+            return stringToNewUTF8(val);
+        }
+        if (val !== true && val !== 1) return 0;
+    }
     var base = fallback ? Module.krunkNativeAssetFallback
-                        : Module.krunkNativeAssetBaseFor ? Module.krunkNativeAssetBaseFor(rel) : Module.krunkNativeAssetBase;
+                        : Module.krunkNativeAssetBaseFor ? Module.krunkNativeAssetBaseFor(noAssets)
+                        : (Module.krunkNativeAssetBase || Module.knSdkAssetBase);
     if (fallback && !base) return 0;
-    var url = (base || '') + (path.charAt(0) === '/' ? path.substring(1) : path);
+    var url = (base || '') + rel;
     if (Module.krunkNativeAssetVersion) url += '?v=' + encodeURIComponent(Module.krunkNativeAssetVersion);
     return stringToNewUTF8(url);
 });
@@ -198,15 +239,14 @@ int ensure_asset_file(const char *path) {
     if (!access(path, F_OK)) return 1;
     if (web_asset_known_missing(path)) return 0;
 #ifdef KN_SDK_EMBED
-    // In embed mode, skip blocking HTTP asset fetches unless the host configured Module.knSdkAssetBase.
-    const int has_asset_base = EM_ASM_INT({
-        return (typeof Module !== "undefined" && Module && typeof Module.knSdkAssetBase === "string" && Module.knSdkAssetBase.length > 0) ? 1 : 0;
-    });
-    if (!has_asset_base) {
+    const int require_base = 1;
+#else
+    const int require_base = 0;
+#endif
+    if (!web_asset_manifest_allowed(path, require_base)) {
         web_asset_mark_missing(path);
         return 0;
     }
-#endif
 
     void *data = NULL;
     int size = 0;
@@ -216,6 +256,10 @@ int ensure_asset_file(const char *path) {
     if (!web_hot_map_take(path, &data, &size)) {
         if (g_asset_yield_hook) g_asset_yield_hook(path);
         url = web_asset_url(path);
+        if (!url) {
+            web_asset_mark_missing(path);
+            return 0;
+        }
         emscripten_wget_data(url, &data, &size, &error);
 
         char *fallback = error || !data ? web_asset_url_at(path, 1) : NULL;
@@ -280,22 +324,45 @@ EM_JS(int, web_asset_prefetch, (const char *path_ptr, const char *mirror_ptr), {
     var state = Module.knPrefetch || (Module.knPrefetch = {pending: {}, failed: {}});
     if (state.failed[path]) return -1;
     if (state.pending[path]) return 0;
-    state.pending[path] = 1;
-    var rel = path.charAt(0) === '/' ? path.substring(1) : path;
-    var query = Module.krunkNativeAssetVersion ? '?v=' + encodeURIComponent(Module.krunkNativeAssetVersion) : '';
+    var rel = path;
+    while (rel.charAt(0) === '/') rel = rel.substring(1);
     var below = rel.lastIndexOf('assets/', 0) === 0 ? rel.substring(7) : rel;
+    var withAssets = 'assets/' + below;
+    var directUrl = '';
+    var manifest = (typeof Module !== 'undefined' && Module && Module.knSdkAssetManifest && typeof Module.knSdkAssetManifest === 'object')
+                 ? Module.knSdkAssetManifest : null;
+    if (manifest) {
+        var has = Object.prototype.hasOwnProperty;
+        var val = has.call(manifest, below) ? manifest[below]
+                : has.call(manifest, withAssets) ? manifest[withAssets]
+                : has.call(manifest, '/' + withAssets) ? manifest['/' + withAssets]
+                : has.call(manifest, path) ? manifest[path]
+                : undefined;
+        if (typeof val === 'string' && val.length > 0) {
+            directUrl = val;
+        } else if (val !== true && val !== 1) {
+            state.failed[path] = 1;
+            return -1;
+        }
+    }
+    state.pending[path] = 1;
+    var query = Module.krunkNativeAssetVersion ? '?v=' + encodeURIComponent(Module.krunkNativeAssetVersion) : '';
     var primary = Module.krunkNativeAssetBaseFor ? Module.krunkNativeAssetBaseFor(below)
-                                                 : Module.krunkNativeAssetBase; // its shard (web_asset_url_at)
-    function get(base) {
-        return fetch((base || '') + rel + query).then(function (r) {
+                                                 : (Module.krunkNativeAssetBase || Module.knSdkAssetBase); // its shard (web_asset_url_at)
+    function getUrl(u) {
+        return fetch(u).then(function (r) {
             if (!r.ok) throw new Error('HTTP ' + r.status);
             return r.arrayBuffer();
         });
     }
+    function get(base) {
+        return getUrl((base || '') + rel + query);
+    }
     // the second asset origin when the first fails (web_asset_url_at)
-    var mirror = mirror_ptr ? UTF8ToString(mirror_ptr) : '';
-    get(primary).catch(function (e) {
-        if (!Module.krunkNativeAssetFallback) throw e;
+    var mirror = directUrl ? '' : (mirror_ptr ? UTF8ToString(mirror_ptr) : '');
+    var first = directUrl ? getUrl(directUrl) : get(primary);
+    first.catch(function (e) {
+        if (directUrl || !Module.krunkNativeAssetFallback) throw e;
         return get(Module.krunkNativeAssetFallback);
     }).catch(function (e) {
         if (!mirror) throw e;
@@ -344,14 +411,14 @@ int asset_prefetch(const char *path) {
     path = file_redirect(path, redirected, sizeof(redirected)); // a resource pack's file (mod_pack.c)
     if (web_asset_known_missing(path)) return -1;
 #ifdef KN_SDK_EMBED
-    const int has_asset_base = EM_ASM_INT({
-        return (typeof Module !== "undefined" && Module && typeof Module.knSdkAssetBase === "string" && Module.knSdkAssetBase.length > 0) ? 1 : 0;
-    });
-    if (!has_asset_base) {
+    const int require_base = 1;
+#else
+    const int require_base = 0;
+#endif
+    if (!web_asset_manifest_allowed(path, require_base)) {
         web_asset_mark_missing(path);
         return -1;
     }
-#endif
     char *mirror = web_user_asset_url(path);
     const int state = web_asset_prefetch(path, mirror);
     free(mirror);

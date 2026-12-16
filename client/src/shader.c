@@ -40,6 +40,27 @@ static unsigned char *shader_source_for_webgl(unsigned char *source) {
 }
 #endif
 
+#ifdef KN_SDK_EMBED
+extern const char *kn_embed_shader_lookup(const char *path, size_t *out_len);
+#endif
+
+static int shader_read_source(const char *path, unsigned char **buf, size_t *length) {
+#ifdef KN_SDK_EMBED
+    size_t embed_len = 0;
+    const char *embed = kn_embed_shader_lookup(path, &embed_len);
+    if (embed) {
+        unsigned char *copy = malloc(embed_len + 1);
+        if (!copy) return -1;
+        memcpy(copy, embed, embed_len);
+        copy[embed_len] = 0;
+        *buf = copy;
+        *length = embed_len;
+        return 0;
+    }
+#endif
+    return read_file(path, buf, length);
+}
+
 // `#include "name.glsl"` at the start of a line pulls in assets/shaders/name.glsl (the shader's own
 // directory, one level, no nesting: an included file's includes are left as they are and fail to
 // compile, which is the signal). The ray tracer's rt_*.frag share their traversal through
@@ -73,7 +94,7 @@ static unsigned char *shader_resolve_includes(unsigned char *source, const char 
         path[dir_length + (size_t) (name_end - name)] = 0;
         unsigned char *included = NULL;
         size_t included_length = 0;
-        if (read_file(path, &included, &included_length)) printf("shader include not found: %s (in %s)\n", path, shader_path);
+        if (shader_read_source(path, &included, &included_length)) printf("shader include not found: %s (in %s)\n", path, shader_path);
         free(path);
 
         const size_t before = (size_t) (at - cursor);
@@ -104,7 +125,7 @@ static unsigned char *shader_resolve_includes(unsigned char *source, const char 
     return out;
 }
 
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) && !defined(KN_SDK_EMBED)
 // The renderer's shaders are compiled one by one at startup; on the web download the whole
 // set in one parallel batch first instead of one blocking round trip per file.
 static void shader_prefetch_all(void) {
@@ -202,7 +223,7 @@ static ShaderJob g_async[SHADER_ASYNC_MAX]; // started by shader_compile_async, 
 // Reads, rewrites and hands both stages and the link to GL, without asking for any status (a parallel-compile
 // driver returns at once). 0 when a source cannot be read.
 static int shader_compile_start(ShaderJob *job, const char *vertex_shader_path, const char *fragment_shader_path, const char *defines) {
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) && !defined(KN_SDK_EMBED)
     shader_prefetch_all();
 #endif
     memset(job, 0, sizeof(*job));
@@ -212,8 +233,8 @@ static int shader_compile_start(ShaderJob *job, const char *vertex_shader_path, 
     size_t fragment_shader_length;
     unsigned char *fragment_shader;
 
-    if (read_file(vertex_shader_path, &vertex_shader, &vertex_shader_length)) return 0;
-    if (read_file(fragment_shader_path, &fragment_shader, &fragment_shader_length)) {
+    if (shader_read_source(vertex_shader_path, &vertex_shader, &vertex_shader_length)) return 0;
+    if (shader_read_source(fragment_shader_path, &fragment_shader, &fragment_shader_length)) {
         free(vertex_shader);
         return 0;
     }

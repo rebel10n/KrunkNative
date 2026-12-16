@@ -68,6 +68,7 @@ export interface KnMountOptions {
   jsUrl?: string;
   serverUrl?: string;
   assetBase?: string;
+  assetManifest?: string[] | Record<string, string | boolean>;
   showBanner?: boolean;
   brandName?: string;
   scriptBrandName?: string;
