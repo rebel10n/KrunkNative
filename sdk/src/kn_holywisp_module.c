@@ -1542,6 +1542,30 @@ static int kn_hw_rpc_dispatch(const char *op, const uint8_t *arg, size_t arg_len
  * holyWisp App Module callbacks
  * ------------------------------------------------------------------------- */
 
+static pthread_mutex_t g_kn_hw_states_mu = PTHREAD_MUTEX_INITIALIZER;
+static KnHwState *g_kn_hw_states[32];
+static size_t g_kn_hw_state_count = 0;
+
+static void kn_hw_state_register(KnHwState *st) {
+    pthread_mutex_lock(&g_kn_hw_states_mu);
+    if (g_kn_hw_state_count < sizeof(g_kn_hw_states) / sizeof(g_kn_hw_states[0])) {
+        g_kn_hw_states[g_kn_hw_state_count++] = st;
+    }
+    pthread_mutex_unlock(&g_kn_hw_states_mu);
+}
+
+static void kn_hw_state_unregister(KnHwState *st) {
+    pthread_mutex_lock(&g_kn_hw_states_mu);
+    for (size_t i = 0; i < g_kn_hw_state_count; i++) {
+        if (g_kn_hw_states[i] == st) {
+            g_kn_hw_states[i] = g_kn_hw_states[g_kn_hw_state_count - 1];
+            g_kn_hw_state_count--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_kn_hw_states_mu);
+}
+
 static void *resolve_sym(const char *name) {
     return dlsym(RTLD_DEFAULT, name);
 }
@@ -1601,6 +1625,7 @@ static void *kn_hw_init(const hw_app_host_ctx *host, char *err, size_t err_cap) 
         return NULL;
     }
 
+    kn_hw_state_register(st);
     return st;
 }
 
@@ -1671,6 +1696,8 @@ static void kn_hw_destroy(void *state) {
     KnHwState *st = (KnHwState *) state;
     if (!st) return;
 
+    kn_hw_state_unregister(st);
+
     if (st->rpc_registered && st->host_unregister) {
         for (size_t i = 0; i < KN_HW_RPC_PREFIX_COUNT; i++) {
             st->host_unregister(k_rpc_prefixes[i], kn_hw_rpc_dispatch);
@@ -1715,6 +1742,24 @@ static const hw_app_module g_kn_hw_module = {
     .on_reload = kn_hw_on_reload,
     .destroy = kn_hw_destroy,
 };
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("default")))
+#endif
+int hw_krunk_host_call(const char *op, const uint8_t *arg, size_t arg_len, uint8_t *out, size_t out_cap,
+                       size_t *out_len, char *err, size_t err_cap) {
+    KnHwState *st = NULL;
+    pthread_mutex_lock(&g_kn_hw_states_mu);
+    if (g_kn_hw_state_count > 0) {
+        st = g_kn_hw_states[g_kn_hw_state_count - 1];
+    }
+    pthread_mutex_unlock(&g_kn_hw_states_mu);
+    if (!st) {
+        if (err && err_cap) snprintf(err, err_cap, "krunknative module not initialized");
+        return -1;
+    }
+    return kn_hw_rpc_dispatch(op, arg, arg_len, out, out_cap, out_len, err, err_cap, st);
+}
 
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((visibility("default")))

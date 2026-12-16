@@ -926,6 +926,26 @@ int main(void) {
         resp_free(&kresp);
     }
 
+    /* 8i. Direct exported hw_krunk_host_call symbol for sibling RTLD_LOCAL modules (e.g. libhw_kewl.so) */
+    {
+        typedef int (*fn_direct_call)(const char *op, const uint8_t *arg, size_t arg_len, uint8_t *out, size_t out_cap,
+                                      size_t *out_len, char *err, size_t err_cap);
+        fn_direct_call direct_call = NULL;
+        *(void **) (&direct_call) = dlsym(handle, "hw_krunk_host_call");
+        CHECK(direct_call != NULL, "dlsym hw_krunk_host_call succeeded");
+        if (direct_call) {
+            uint8_t d_out[4096];
+            size_t d_out_len = 0;
+            char d_err[256] = { 0 };
+            const char *arg = "{}";
+            int rc = direct_call("lobby.list", (const uint8_t *) arg, strlen(arg), d_out, sizeof(d_out) - 1, &d_out_len,
+                                 d_err, sizeof(d_err));
+            d_out[d_out_len] = '\0';
+            CHECK(rc == 0 && strstr((const char *) d_out, "\"lobbies\"") != NULL,
+                  "direct hw_krunk_host_call(lobby.list) succeeded");
+        }
+    }
+
     /* 9. Destroy lobby-b explicitly, then destroy module cleanly */
     CHECK(call_rpc("lobby.destroy", "{\"id\":\"lobby-b\"}", out, sizeof(out), err, sizeof(err)) == 0,
           "lobby.destroy lobby-b succeeded");
