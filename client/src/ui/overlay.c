@@ -1,6 +1,7 @@
 #include <gl.h>
 #include <client.h>
 #include <html_ui.h>
+#include <kn_sdk_client.h>
 
 static unsigned int ammo_icon;
 static unsigned int timer_icon;
@@ -14,16 +15,20 @@ void overlay_render(Client *client, const float delta) {
     // backend / KRUNKNATIVE_HTML_ENGINE=OFF) this native overlay is the HUD.
     if (html_ui_available()) return;
 
+    const int hide_hud = kn_sdk_client_hide_default_hud();
+    const int hide_crosshair = kn_sdk_client_hide_crosshair();
+    if (hide_hud && hide_crosshair) return;
+
     const vec4 white = {1.0f, 1.0f, 1.0f, 1.0f};
     const vec4 background_color = {0.0f, 0.0f, 0.0f, 0.4f};
 
-    { // xp bar
+    if (!hide_hud) { // xp bar
         const vec2 anchor = {20.0f * client->ui->scale, client->ui->height - 22.0f * client->ui->scale};
 
         ui_round_rect(client->ui, background_color, anchor.x, anchor.y, client->ui->width - 35.0f * client->ui->scale, 12.0f * client->ui->scale, 4.0f * client->ui->scale);
     }
 
-    { // bottom left HUD
+    if (!hide_hud) { // bottom left HUD
         const ClassConfig *class = &client->game.classes[client->me->class_index];
         const vec4 max_health_color = {1.0f, 1.0f, 1.0f, 0.8f};
 
@@ -113,14 +118,14 @@ void overlay_render(Client *client, const float delta) {
         free(max_health_str);
     }
 
-    { // test crosshair
+    if (!hide_crosshair) { // test crosshair
         const vec4 color = {1.0f, 1.0f, 0.0f, 1.0f};
 
         ui_fill_rect(client->ui, color, client->ui->width * 0.5f - 1.0f * client->ui->scale, client->ui->height * 0.5f - 5.0f * client->ui->scale, 2.0f * client->ui->scale, 10.0f * client->ui->scale);
         ui_fill_rect(client->ui, color, client->ui->width * 0.5f - 5.0f * client->ui->scale, client->ui->height * 0.5f - 1.0f * client->ui->scale, 10.0f * client->ui->scale, 2.0f * client->ui->scale);
     }
 
-    { // bottom right HUD
+    if (!hide_hud) { // bottom right HUD
         const vec4 max_ammo_color = {1.0f, 1.0f, 1.0f, 0.7f};
         const vec2 anchor = {client->ui->width - 20.0f * client->ui->scale, client->ui->height - 35.0f * client->ui->scale};
 
@@ -218,7 +223,7 @@ void overlay_render(Client *client, const float delta) {
         }
     }
 
-    { // top left HUD
+    if (!hide_hud) { // top left HUD
         const vec2 anchor = {20.0f * client->ui->scale, 20.0f * client->ui->scale};
 
         if (!timer_icon) {

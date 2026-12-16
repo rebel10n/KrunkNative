@@ -34,6 +34,7 @@ void shadow_player_casters_describe(char *out, size_t size);
 // Renders the shadow map if it is out of date (every frame with shadowsDynamic). Restores framebuffer, viewport,
 // program, VAO, cull/depth/blend state.
 void shadow_update(void);
+void shadow_mark_dirty(void);
 // Brackets the world scene draw: only meshes drawn in between receive shadows
 // (the first-person scene and the menu class preview do not).
 void shadow_begin_world(void);

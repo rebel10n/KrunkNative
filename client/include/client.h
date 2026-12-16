@@ -1212,6 +1212,7 @@ void client_load_map(Client*);
 void client_unload_map(Client*);
 void client_add_player_mesh(Client*, Player*, int render_you);
 void client_drop_player_mesh(Client*, Player*);
+int player_has_sdk_viewmodel(const Player *player);
 void client_player_spawned(Client*, Player*, int is_you); // meshes + (is_you) in-game state after a spawn
 void client_force_player_positions(Client*); // players.js forcePos(): every remote player's next STATE snaps
 void client_players_hide_all(Client*);       // NET_EXT_PLAYER_SYNC: players.hideAll(), settling the sync before it (main.c)

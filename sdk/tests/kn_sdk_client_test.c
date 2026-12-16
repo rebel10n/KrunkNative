@@ -49,6 +49,9 @@ static int nearf(float a, float b) {
 
 static void test_settings_json_roundtrip(void) {
     kn_sdk_client_reset();
+    assert(kn_sdk_client_hide_default_hud() == 0);
+    assert(kn_sdk_client_hide_crosshair() == 0);
+    assert(kn_sdk_client_hide_default_weapon() == 0);
 
     const char *in_json =
         "{"
@@ -66,6 +69,9 @@ static void test_settings_json_roundtrip(void) {
         "\"sfxVolume\":0.8,"
         "\"showViewmodel\":false,"
         "\"leftHanded\":true,"
+        "\"hideDefaultHud\":true,"
+        "\"hideCrosshair\":true,"
+        "\"hideDefaultWeapon\":true,"
         "\"crosshair\":{\"type\":2,\"color\":\"#00ff88\",\"always\":true},"
         "\"keybinds\":{\"jump\":\"Space\",\"crouch\":\"ShiftLeft\"}"
         "}";
@@ -93,6 +99,12 @@ static void test_settings_json_roundtrip(void) {
     assert(nearf((float) cJSON_GetObjectItemCaseSensitive(root, "sfxVolume")->valuedouble, 0.8f));
     assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(root, "showViewmodel")));
     assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "leftHanded")));
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "hideDefaultHud")));
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "hideCrosshair")));
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "hideDefaultWeapon")));
+    assert(kn_sdk_client_hide_default_hud() == 1);
+    assert(kn_sdk_client_hide_crosshair() == 1);
+    assert(kn_sdk_client_hide_default_weapon() == 1);
 
     cJSON *ch = cJSON_GetObjectItemCaseSensitive(root, "crosshair");
     assert(cJSON_IsObject(ch));
@@ -282,12 +294,114 @@ static void test_model_and_accessory_registries(void) {
     printf("  [ok] in-memory OBJ/GLB model registry and modular accessory slots\n");
 }
 
+static uint8_t *make_minimal_glb(const char *json, size_t *out_len) {
+    const size_t jlen = strlen(json);
+    const size_t total = 20 + jlen;
+    uint8_t *buf = calloc(1, total);
+    assert(buf != NULL);
+    buf[0] = 'g'; buf[1] = 'l'; buf[2] = 'T'; buf[3] = 'F';
+    buf[4] = 2;
+    buf[8] = (uint8_t) (total & 0xFFu);
+    buf[9] = (uint8_t) ((total >> 8) & 0xFFu);
+    buf[10] = (uint8_t) ((total >> 16) & 0xFFu);
+    buf[11] = (uint8_t) ((total >> 24) & 0xFFu);
+    buf[12] = (uint8_t) (jlen & 0xFFu);
+    buf[13] = (uint8_t) ((jlen >> 8) & 0xFFu);
+    buf[14] = (uint8_t) ((jlen >> 16) & 0xFFu);
+    buf[15] = (uint8_t) ((jlen >> 24) & 0xFFu);
+    buf[16] = 'J'; buf[17] = 'S'; buf[18] = 'O'; buf[19] = 'N';
+    memcpy(buf + 20, json, jlen);
+    *out_len = total;
+    return buf;
+}
+
+static void test_world_mesh_registry(void) {
+    kn_sdk_client_reset();
+    assert(kn_sdk_world_mesh_count() == 0);
+    const unsigned gen0 = kn_sdk_world_mesh_generation();
+
+    size_t len1 = 0, len2 = 0;
+    uint8_t *glb1 = make_minimal_glb("{\"asset\":{\"version\":\"2.0\"}}", &len1);
+    uint8_t *glb2 = make_minimal_glb("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[]}", &len2);
+
+    // Bad arguments rejected cleanly.
+    const uint8_t bad_glb[16] = {0};
+    char long_id[70];
+    memset(long_id, 'a', sizeof(long_id) - 1);
+    long_id[sizeof(long_id) - 1] = '\0';
+    assert(kn_sdk_register_world_mesh(NULL, glb1, len1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1) == 0);
+    assert(kn_sdk_register_world_mesh("", glb1, len1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1) == 0);
+    assert(kn_sdk_register_world_mesh(long_id, glb1, len1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1) == 0);
+    assert(kn_sdk_register_world_mesh("map_a", NULL, len1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1) == 0);
+    assert(kn_sdk_register_world_mesh("map_a", glb1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1) == 0);
+    assert(kn_sdk_register_world_mesh("map_a", glb1, (64u * 1024u * 1024u) + 1u, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1) == 0);
+    assert(kn_sdk_register_world_mesh("map_a", bad_glb, sizeof(bad_glb), 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1) == 0);
+    assert(kn_sdk_world_mesh_count() == 0);
+    assert(kn_sdk_world_mesh_generation() == gen0);
+
+    // Register first world mesh.
+    assert(kn_sdk_register_world_mesh("arena", glb1, len1, 10.0f, 2.5f, -4.0f, 0.0f, 1.57f, 0.0f, 2.0f, 2.0f, 2.0f, 1, 0) == 1);
+    const unsigned gen1 = kn_sdk_world_mesh_generation();
+    assert(gen1 > gen0);
+    assert(kn_sdk_world_mesh_count() == 1);
+
+    KnSdkWorldMeshInfo info;
+    const uint8_t *bytes = NULL;
+    size_t blen = 0;
+    assert(kn_sdk_world_mesh_at(0, &info, &bytes, &blen) == 1);
+    assert(strcmp(info.id, "arena") == 0);
+    assert(nearf(info.px, 10.0f) && nearf(info.py, 2.5f) && nearf(info.pz, -4.0f));
+    assert(nearf(info.ry, 1.57f));
+    assert(nearf(info.sx, 2.0f) && nearf(info.sy, 2.0f) && nearf(info.sz, 2.0f));
+    assert(info.cast_shadow == 1 && info.receive_shadow == 0);
+    assert(info.generation == gen1);
+    assert(bytes != NULL && blen == len1 && memcmp(bytes, glb1, len1) == 0);
+    assert(kn_sdk_world_mesh_at(1, &info, NULL, NULL) == 0);
+    assert(kn_sdk_world_mesh_at(-1, &info, NULL, NULL) == 0);
+
+    // Overwrite in-place with same id and non-finite / zero scale sanitization.
+    assert(kn_sdk_register_world_mesh("arena", glb2, len2, NAN, INFINITY, -1.0f, NAN, 0.5f, -INFINITY, 0.0f, NAN, 3.0f, 0, 1) == 1);
+    const unsigned gen2 = kn_sdk_world_mesh_generation();
+    assert(gen2 > gen1);
+    assert(kn_sdk_world_mesh_count() == 1);
+    assert(kn_sdk_world_mesh_at(0, &info, &bytes, &blen) == 1);
+    assert(nearf(info.px, 0.0f) && nearf(info.py, 0.0f) && nearf(info.pz, -1.0f));
+    assert(nearf(info.rx, 0.0f) && nearf(info.ry, 0.5f) && nearf(info.rz, 0.0f));
+    assert(nearf(info.sx, 1.0f) && nearf(info.sy, 1.0f) && nearf(info.sz, 3.0f));
+    assert(info.cast_shadow == 0 && info.receive_shadow == 1);
+    assert(blen == len2 && memcmp(bytes, glb2, len2) == 0);
+
+    // Add second mesh and remove the first.
+    assert(kn_sdk_register_world_mesh("props", glb1, len1, 1.0f, 2.0f, 3.0f, 0, 0, 0, 1, 1, 1, 1, 1) == 1);
+    assert(kn_sdk_world_mesh_count() == 2);
+    assert(kn_sdk_remove_world_mesh("missing") == 0);
+    assert(kn_sdk_remove_world_mesh("arena") == 1);
+    const unsigned gen3 = kn_sdk_world_mesh_generation();
+    assert(gen3 > gen2);
+    assert(kn_sdk_world_mesh_count() == 1);
+    assert(kn_sdk_world_mesh_at(0, &info, NULL, NULL) == 1);
+    assert(strcmp(info.id, "props") == 0);
+
+    // Clear all meshes and verify idempotent second clear.
+    kn_sdk_clear_world_meshes();
+    const unsigned gen4 = kn_sdk_world_mesh_generation();
+    assert(gen4 > gen3);
+    assert(kn_sdk_world_mesh_count() == 0);
+    kn_sdk_clear_world_meshes();
+    assert(kn_sdk_world_mesh_generation() == gen4);
+
+    free(glb1);
+    free(glb2);
+    printf("  [ok] static world mesh GLB registry (create, overwrite, remove, clear, sanitize)\n");
+}
+
 int main(void) {
     printf("kn_sdk_client_test:\n");
     test_settings_json_roundtrip();
     test_input_focus_and_pointer_lock();
     test_custom_event_knw1_framing();
     test_model_and_accessory_registries();
+    test_world_mesh_registry();
     printf("all kn_sdk_client_test checks passed.\n");
     return 0;
 }

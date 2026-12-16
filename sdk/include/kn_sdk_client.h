@@ -49,6 +49,9 @@ typedef struct KnSdkClientSettings {
     float sfx_volume;
     int show_viewmodel;
     int left_handed;
+    int hide_default_hud;
+    int hide_crosshair;
+    int hide_default_weapon;
     char crosshair_json[512]; // raw JSON object string, e.g. "{}"
     char keybinds_json[1024]; // raw JSON object string, e.g. "{}"
 } KnSdkClientSettings;
@@ -85,6 +88,21 @@ typedef struct KnSdkAccessoryInfo {
     unsigned generation;
 } KnSdkAccessoryInfo;
 
+// Maximum number of runtime-registered static world/scene GLB meshes.
+#define KN_SDK_MAX_WORLD_MESHES 64
+
+// Metadata for a runtime-registered static world/scene GLB mesh.
+typedef struct KnSdkWorldMeshInfo {
+    char id[64];
+    float px, py, pz;
+    float rx, ry, rz;
+    float sx, sy, sz;
+    int cast_shadow;
+    int receive_shadow;
+    size_t byte_len;
+    unsigned generation;
+} KnSdkWorldMeshInfo;
+
 // Callbacks for host integrations (native C or JS/WASM bridge).
 typedef void (*KnSdkPointerLockCb)(int locked, void *user);
 typedef void (*KnSdkCustomEventCb)(const char *channel, const uint8_t *payload, size_t len, void *user);
@@ -107,6 +125,9 @@ void kn_sdk_client_set_pointer_lock_cb(KnSdkPointerLockCb cb, void *user);
 int    kn_sdk_client_apply_settings_json(const char *json);
 size_t kn_sdk_client_get_settings_json(char *out, size_t cap);
 void   kn_sdk_client_get_settings(KnSdkClientSettings *out);
+int    kn_sdk_client_hide_default_hud(void);
+int    kn_sdk_client_hide_crosshair(void);
+int    kn_sdk_client_hide_default_weapon(void);
 
 // Custom events over KNW1 binary framing.
 void kn_sdk_client_set_custom_event_cb(KnSdkCustomEventCb cb, void *user);
@@ -130,6 +151,19 @@ int kn_sdk_find_viewmodel(const char *weapon_key, KnSdkModelInfo *out_info,
 int kn_sdk_get_player_accessory(int player_uid, int slot, KnSdkAccessoryInfo *out_info,
                                 const uint8_t **out_bytes, size_t *out_len);
 unsigned kn_sdk_registry_generation(void);
+
+// Runtime static world/scene GLB mesh mounting (up to KN_SDK_MAX_WORLD_MESHES).
+int kn_sdk_register_world_mesh(const char *id, const uint8_t *data, size_t len,
+                               float px, float py, float pz,
+                               float rx, float ry, float rz,
+                               float sx, float sy, float sz,
+                               int cast_shadow, int receive_shadow);
+int kn_sdk_remove_world_mesh(const char *id);
+void kn_sdk_clear_world_meshes(void);
+unsigned kn_sdk_world_mesh_generation(void);
+int kn_sdk_world_mesh_count(void);
+int kn_sdk_world_mesh_at(int idx, KnSdkWorldMeshInfo *out_info,
+                         const uint8_t **out_bytes, size_t *out_len);
 
 // Rebrandable scripting language name (defaults to "KrunkScript").
 void        kn_sdk_client_set_script_brand(const char *name);

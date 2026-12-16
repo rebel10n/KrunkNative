@@ -32,6 +32,9 @@ export interface KnClientSettings {
   crosshair?: Record<string, unknown>;
   showViewmodel?: boolean;
   leftHanded?: boolean;
+  hideDefaultHud?: boolean;
+  hideCrosshair?: boolean;
+  hideDefaultWeapon?: boolean;
 }
 
 export interface KnClientTransport {
@@ -49,6 +52,14 @@ export interface KnModelRegistrationOpts {
   offY?: number;
   offZ?: number;
   attachPoint?: 'head' | 'back' | 'face' | 'hands' | 'aura';
+}
+
+export interface KnWorldMeshOpts {
+  pos?: [number, number, number];
+  rot?: [number, number, number];
+  scale?: number | [number, number, number];
+  castShadow?: boolean;
+  receiveShadow?: boolean;
 }
 
 export interface KnEditorTheme {
@@ -74,6 +85,9 @@ export interface KnMountOptions {
   scriptBrandName?: string;
   fontUrl?: string;
   editorTheme?: KnEditorTheme;
+  hideDefaultHud?: boolean;
+  hideCrosshair?: boolean;
+  hideDefaultWeapon?: boolean;
   module?: Record<string, unknown>;
   settings?: KnClientSettings;
   transport?: KnClientTransport;
@@ -90,6 +104,9 @@ export interface KnClientHandle {
   registerClassModel(key: string, bytes: Uint8Array | null, opts?: KnModelRegistrationOpts): boolean;
   registerViewmodel(weaponKey: string, bytes: Uint8Array | null, opts?: KnModelRegistrationOpts): boolean;
   setPlayerAccessory(playerUid: number, slot: AccessorySlot, bytes: Uint8Array | null, opts?: KnModelRegistrationOpts): boolean;
+  registerWorldMesh(id: string, bytes: Uint8Array | ArrayBuffer, opts?: KnWorldMeshOpts): boolean;
+  removeWorldMesh(id: string): boolean;
+  clearWorldMeshes(): void;
   onCustomEvent(cb: (channel: string, payload: Uint8Array) => void): () => void;
   onCustomEventFrame(cb: (frame: Uint8Array) => void): () => void;
   sendCustomEvent(channel: string, payload: Uint8Array): boolean;

@@ -120,9 +120,15 @@ function mount(canvas, opts) {
     sfxVolume: 1,
     showViewmodel: true,
     leftHanded: false,
+    hideDefaultHud: false,
+    hideCrosshair: false,
+    hideDefaultWeapon: false,
     crosshair: {},
     keybinds: {}
   }, opts.settings || {});
+  if (typeof opts.hideDefaultHud === 'boolean') settings.hideDefaultHud = opts.hideDefaultHud;
+  if (typeof opts.hideCrosshair === 'boolean') settings.hideCrosshair = opts.hideCrosshair;
+  if (typeof opts.hideDefaultWeapon === 'boolean') settings.hideDefaultWeapon = opts.hideDefaultWeapon;
 
   let focusMode = 'canvas';
   let activeTransport = opts.transport || null;
@@ -131,6 +137,7 @@ function mount(canvas, opts) {
   const frameListeners = new Set();
   const models = new Map();
   const viewmodels = new Map();
+  const worldMeshes = new Map();
 
   const getMod = () => {
     if (opts.module) return opts.module;
@@ -234,6 +241,49 @@ function mount(canvas, opts) {
     }
   };
 
+  const pushWorldMeshToWasm = (mod, id, bytes, wmOpts) => {
+    if (!mod || typeof mod._kn_sdk_register_world_mesh !== 'function') return false;
+    const u8 = toUint8Array(bytes);
+    if (!u8 || u8.byteLength === 0) return false;
+    const idPtr = allocUtf8(mod, id);
+    const dataPtr = allocBytes(mod, u8);
+    if (!idPtr || !dataPtr) {
+      if (typeof mod._free === 'function') {
+        if (idPtr) mod._free(idPtr);
+        if (dataPtr) mod._free(dataPtr);
+      }
+      return false;
+    }
+    const pos = wmOpts && Array.isArray(wmOpts.pos) ? wmOpts.pos : null;
+    const rot = wmOpts && Array.isArray(wmOpts.rot) ? wmOpts.rot : null;
+    const px = pos && typeof pos[0] === 'number' ? pos[0] : 0.0;
+    const py = pos && typeof pos[1] === 'number' ? pos[1] : 0.0;
+    const pz = pos && typeof pos[2] === 'number' ? pos[2] : 0.0;
+    const rx = rot && typeof rot[0] === 'number' ? rot[0] : 0.0;
+    const ry = rot && typeof rot[1] === 'number' ? rot[1] : 0.0;
+    const rz = rot && typeof rot[2] === 'number' ? rot[2] : 0.0;
+    let sx = 1.0;
+    let sy = 1.0;
+    let sz = 1.0;
+    if (wmOpts && typeof wmOpts.scale === 'number') {
+      sx = sy = sz = wmOpts.scale;
+    } else if (wmOpts && Array.isArray(wmOpts.scale)) {
+      if (typeof wmOpts.scale[0] === 'number') sx = wmOpts.scale[0];
+      if (typeof wmOpts.scale[1] === 'number') sy = wmOpts.scale[1];
+      if (typeof wmOpts.scale[2] === 'number') sz = wmOpts.scale[2];
+    }
+    const castShadow = (!wmOpts || wmOpts.castShadow !== false) ? 1 : 0;
+    const receiveShadow = (!wmOpts || wmOpts.receiveShadow !== false) ? 1 : 0;
+    try {
+      return !!mod._kn_sdk_register_world_mesh(idPtr, dataPtr, u8.byteLength, px, py, pz, rx, ry, rz, sx, sy, sz, castShadow, receiveShadow);
+    } finally {
+      if (typeof mod._free === 'function') {
+        mod._free(idPtr);
+        mod._free(dataPtr);
+      }
+    }
+  };
+
   const wireModuleHooks = (mod) => {
     if (!mod) return;
     mod.canvas = canvas;
@@ -261,6 +311,9 @@ function mount(canvas, opts) {
     }
     if (typeof mod._kn_sdk_register_viewmodel === 'function') {
       for (const [k, entry] of viewmodels.entries()) pushViewmodelToWasm(mod, k, entry.bytes, entry.opts);
+    }
+    if (typeof mod._kn_sdk_register_world_mesh === 'function') {
+      for (const [id, entry] of worldMeshes.entries()) pushWorldMeshToWasm(mod, id, entry.bytes, entry.opts);
     }
   };
 
@@ -306,6 +359,7 @@ function mount(canvas, opts) {
       frameListeners.clear();
       models.clear();
       viewmodels.clear();
+      worldMeshes.clear();
     },
 
     setInputFocus(mode) {
@@ -427,6 +481,41 @@ function mount(canvas, opts) {
         return pushAccessoryToWasm(mod, playerUid, slotIdx, bytes, modelOpts);
       }
       return true;
+    },
+
+    registerWorldMesh(id, bytes, wmOpts) {
+      const u8 = toUint8Array(bytes);
+      if (typeof id !== 'string' || !id || !u8 || u8.byteLength === 0) return false;
+      worldMeshes.set(id, { bytes: u8, opts: wmOpts || {} });
+      const mod = getMod();
+      if (mod && typeof mod._kn_sdk_register_world_mesh === 'function') {
+        return pushWorldMeshToWasm(mod, id, u8, wmOpts);
+      }
+      return true;
+    },
+
+    removeWorldMesh(id) {
+      if (typeof id !== 'string' || !id) return false;
+      const existed = worldMeshes.delete(id);
+      const mod = getMod();
+      if (mod && typeof mod._kn_sdk_remove_world_mesh === 'function') {
+        const idPtr = allocUtf8(mod, id);
+        if (!idPtr) return false;
+        try {
+          return !!mod._kn_sdk_remove_world_mesh(idPtr);
+        } finally {
+          if (typeof mod._free === 'function') mod._free(idPtr);
+        }
+      }
+      return existed;
+    },
+
+    clearWorldMeshes() {
+      worldMeshes.clear();
+      const mod = getMod();
+      if (mod && typeof mod._kn_sdk_clear_world_meshes === 'function') {
+        mod._kn_sdk_clear_world_meshes();
+      }
     },
 
     onCustomEvent(cb) {

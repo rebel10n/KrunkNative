@@ -86,6 +86,7 @@ void hud_ui_hit(Client*, int kill);
 #include "hud_format.h" // String(n) of the HUD's numbers (GL/DOM-free, client/tests/hud_format_test.c)
 #include "chat_filter.h" // v10.0.7 profanity Filter.clean: Chat Filter / streamer mode on the chat and kill-feed names
 #include <candy_heist.h> // Candy Heist: candy_heist_is_mode / candy_heist_candy for the team slot (hud_render_team)
+#include <kn_sdk_client.h>
 #include <cJSON.h>
 #include <limits.h>
 #include <ctype.h>
@@ -1842,7 +1843,7 @@ static void hud_render_crosshair(const HudUiExtra *extra, const int reloading) {
         if (type > 1 && rs->crosshair_always) opacity = 1.0;
         if (type > 1 && rs->crosshair_use_opacity) opacity = rs->crosshair_opacity;
     }
-    const int shown = type > 0 && !extra->scoreboard && opacity > 0.0 && !ui->dead && !ui->ended; // overlay canvas hidden
+    const int shown = !kn_sdk_client_hide_crosshair() && type > 0 && !extra->scoreboard && opacity > 0.0 && !ui->dead && !ui->ended; // overlay canvas hidden
 
     char size[24];
     snprintf(size, sizeof(size), "%.1fpx", hud_cross_size(extra->spread, ui->ui_height));
@@ -4729,7 +4730,7 @@ static void hud_apply_visibility(Client *client, const int in_game, const int vi
     }
     // showUI off (UI.hideGameUI): toggleControlUI keeps #inGameUI, #customGUIHolder, #overlay
     // and #vignette hidden; #aimRecticle still follows the game. A live change re-applies.
-    const int show_ui = client_render_settings()->show_ui;
+    const int show_ui = client_render_settings()->show_ui && !kn_sdk_client_hide_default_hud();
     if (show_ui != ui->show_ui) {
         ui->show_ui = show_ui;
         ui->visible = -1;

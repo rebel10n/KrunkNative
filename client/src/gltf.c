@@ -47,6 +47,7 @@ typedef struct {
     int material;             // GltfMaterial index, -1 = default
     int skin;                 // cgltf skin index, -1 = none
     Geometry *geometry;       // static primitives: shared by every instance
+    unsigned int static_vbo;  // static primitives: vertex buffer owned by the model
     unsigned int ebo;         // dynamic primitives: shared index buffer
     unsigned int color_vbo;   // COLOR_0 (vec3, attribute 2, three.js vertexColors), 0 = none
     unsigned int normal_vbo;  // NORMAL, else computed (vec3, attribute 3: the custom skin shaders' normalLocal), 0 = none
@@ -589,6 +590,7 @@ static int load_primitive(GltfModel *model, const cgltf_node *node, const cgltf_
         glGenVertexArrays(1, &geometry->vao);
         glGenBuffers(1, &geometry->ebo);
         glGenBuffers(1, &vbo);
+        out->static_vbo = vbo;
         glBindVertexArray(geometry->vao);
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) (count * sizeof(vertex)), vertices, GL_STATIC_DRAW);
@@ -853,6 +855,61 @@ void gltf_model_forget(const char *path) {
 void gltf_model_forget_all(void) {
     for (GltfModel *m = g_gltf_models; m; m = m->next)
         if (!m->shadowed && !m->is_override) m->shadowed = 1;
+}
+
+void gltf_model_evict(const char *cache_key) {
+    if (!cache_key || !*cache_key) return;
+    GltfModel **pp = &g_gltf_models;
+    while (*pp) {
+        GltfModel *m = *pp;
+        if (!m->path || strcmp(m->path, cache_key) != 0) {
+            pp = &m->next;
+            continue;
+        }
+        *pp = m->next;
+        if (m->data) {
+            const unsigned int checker = texture_checker();
+            for (size_t i = 0; i < m->data->images_count; i++) {
+                const cgltf_image *img = &m->data->images[i];
+                const int embedded = img->buffer_view != NULL || (img->uri && !strncmp(img->uri, "data:", 5));
+                if (embedded && m->textures && m->textures[i] && m->textures[i] != checker) {
+                    gl_release_texture(m->textures[i]);
+                    glDeleteTextures(1, &m->textures[i]);
+                }
+            }
+            if (m->inverse_bind) {
+                for (size_t s = 0; s < m->data->skins_count; s++) free(m->inverse_bind[s]);
+            }
+        }
+        for (size_t p = 0; p < m->primitive_count; p++) {
+            GltfPrimitive *pr = &m->primitives[p];
+            if (pr->geometry) {
+                if (pr->geometry->vao) glDeleteVertexArrays(1, &pr->geometry->vao);
+                if (pr->geometry->ebo) glDeleteBuffers(1, &pr->geometry->ebo);
+                geometry_free_wire(pr->geometry);
+                free(pr->geometry);
+            }
+            if (pr->static_vbo) glDeleteBuffers(1, &pr->static_vbo);
+            if (pr->ebo) glDeleteBuffers(1, &pr->ebo);
+            if (pr->color_vbo) glDeleteBuffers(1, &pr->color_vbo);
+            if (pr->normal_vbo) glDeleteBuffers(1, &pr->normal_vbo);
+            free(pr->base);
+            free(pr->indices);
+            free(pr->morph);
+            free(pr->joints);
+            free(pr->weights);
+        }
+        free(m->primitives);
+        free(m->materials);
+        free(m->textures);
+        free(m->texture_tried);
+        free(m->inverse_bind);
+        free(m->in_scene);
+        if (m->data) cgltf_free(m->data);
+        free(m->path);
+        free(m);
+        return;
+    }
 }
 
 size_t gltf_model_triangles(const GltfModel *model, float **out) {

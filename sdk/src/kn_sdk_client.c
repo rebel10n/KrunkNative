@@ -67,12 +67,19 @@ extern FT_Face g_game_font;
 #define KN_SDK_MAX_CLASS_MODELS 64
 #define KN_SDK_MAX_VIEWMODELS   64
 #define KN_SDK_MAX_ACC_PLAYERS  64
+#define KN_SDK_MAX_WORLD_MESH_BYTES (64u * 1024u * 1024u)
 
 typedef struct {
     int used;
     KnSdkModelInfo info;
     uint8_t *bytes;
 } SdkModelEntry;
+
+typedef struct {
+    int used;
+    KnSdkWorldMeshInfo info;
+    uint8_t *bytes;
+} SdkWorldMeshEntry;
 
 typedef struct {
     int used;
@@ -86,6 +93,7 @@ static struct {
     int input_focus;      // 1 = canvas gameplay input active, 0 = host UI modal active
     int pointer_locked;   // current pointer lock state
     unsigned registry_gen;
+    unsigned world_mesh_gen;
 
     KnSdkClientSettings settings;
 
@@ -101,6 +109,7 @@ static struct {
     SdkModelEntry class_models[KN_SDK_MAX_CLASS_MODELS];
     SdkModelEntry viewmodels[KN_SDK_MAX_VIEWMODELS];
     SdkPlayerAccEntry player_accs[KN_SDK_MAX_ACC_PLAYERS];
+    SdkWorldMeshEntry world_meshes[KN_SDK_MAX_WORLD_MESHES];
 
     char script_brand[64];
     char editor_theme_json[1024];
@@ -118,6 +127,7 @@ static void sdk_init_defaults(void) {
     g_sdk.input_focus = 1;
     g_sdk.pointer_locked = 0;
     if (g_sdk.registry_gen == 0) g_sdk.registry_gen = 1;
+    if (g_sdk.world_mesh_gen == 0) g_sdk.world_mesh_gen = 1;
 
     KnSdkClientSettings *s = &g_sdk.settings;
     s->fov = 90.0f;
@@ -147,6 +157,9 @@ static void sdk_init_defaults(void) {
     s->sfx_volume = 1.0f;
     s->show_viewmodel = 1;
     s->left_handed = 0;
+    s->hide_default_hud = 0;
+    s->hide_crosshair = 0;
+    s->hide_default_weapon = 0;
     snprintf(s->crosshair_json, sizeof(s->crosshair_json), "{}");
     snprintf(s->keybinds_json, sizeof(s->keybinds_json), "{}");
 }
@@ -280,7 +293,19 @@ static unsigned sdk_next_gen(void) {
     return g_sdk.registry_gen;
 }
 
+static unsigned sdk_next_world_mesh_gen(void) {
+    g_sdk.world_mesh_gen++;
+    if (g_sdk.world_mesh_gen == 0) g_sdk.world_mesh_gen = 1;
+    return g_sdk.world_mesh_gen;
+}
+
 static void free_model_entry(SdkModelEntry *e) {
+    if (!e) return;
+    free(e->bytes);
+    memset(e, 0, sizeof(*e));
+}
+
+static void free_world_mesh_entry(SdkWorldMeshEntry *e) {
     if (!e) return;
     free(e->bytes);
     memset(e, 0, sizeof(*e));
@@ -289,6 +314,7 @@ static void free_model_entry(SdkModelEntry *e) {
 KN_SDK_EXPORT void kn_sdk_client_reset(void) {
     for (int i = 0; i < KN_SDK_MAX_CLASS_MODELS; i++) free_model_entry(&g_sdk.class_models[i]);
     for (int i = 0; i < KN_SDK_MAX_VIEWMODELS; i++) free_model_entry(&g_sdk.viewmodels[i]);
+    for (int i = 0; i < KN_SDK_MAX_WORLD_MESHES; i++) free_world_mesh_entry(&g_sdk.world_meshes[i]);
     for (int i = 0; i < KN_SDK_MAX_ACC_PLAYERS; i++) {
         for (int s = 0; s < KN_ACC_SLOT_COUNT; s++) {
             free(g_sdk.player_accs[i].bytes[s]);
@@ -304,6 +330,8 @@ KN_SDK_EXPORT void kn_sdk_client_reset(void) {
     g_sdk.initialized = 0;
     g_sdk.registry_gen++;
     if (g_sdk.registry_gen == 0) g_sdk.registry_gen = 1;
+    g_sdk.world_mesh_gen++;
+    if (g_sdk.world_mesh_gen == 0) g_sdk.world_mesh_gen = 1;
     sdk_init_defaults();
 }
 
@@ -446,6 +474,14 @@ static void sdk_apply_settings_to_engine(const KnSdkClientSettings *s) {
             sdk_push_setting_bool("crosshairAlways", cJSON_IsTrue(item));
     }
     if (ch) cJSON_Delete(ch);
+
+    if (s->hide_crosshair) {
+        sdk_push_setting_float("crosshairSho", 0.0f);
+        sdk_push_setting_float("crosshairShoM", 0.0f);
+    }
+    if (s->hide_default_hud) {
+        sdk_push_setting_bool("showUI", 0);
+    }
 }
 #endif
 
@@ -609,6 +645,12 @@ KN_SDK_EXPORT int kn_sdk_client_apply_settings_json(const char *json) {
         s->show_viewmodel = cJSON_IsTrue(it) ? 1 : 0;
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "leftHanded")) && cJSON_IsBool(it))
         s->left_handed = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "hideDefaultHud")) && cJSON_IsBool(it))
+        s->hide_default_hud = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "hideCrosshair")) && cJSON_IsBool(it))
+        s->hide_crosshair = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "hideDefaultWeapon")) && cJSON_IsBool(it))
+        s->hide_default_weapon = cJSON_IsTrue(it) ? 1 : 0;
 
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "crosshair")) && cJSON_IsObject(it)) {
         char *printed = cJSON_PrintUnformatted(it);
@@ -671,6 +713,9 @@ KN_SDK_EXPORT size_t kn_sdk_client_get_settings_json(char *out, size_t cap) {
     cJSON_AddNumberToObject(root, "sfxVolume", s->sfx_volume);
     cJSON_AddBoolToObject(root, "showViewmodel", s->show_viewmodel);
     cJSON_AddBoolToObject(root, "leftHanded", s->left_handed);
+    cJSON_AddBoolToObject(root, "hideDefaultHud", s->hide_default_hud);
+    cJSON_AddBoolToObject(root, "hideCrosshair", s->hide_crosshair);
+    cJSON_AddBoolToObject(root, "hideDefaultWeapon", s->hide_default_weapon);
 
     cJSON *ch = cJSON_Parse(s->crosshair_json);
     if (!cJSON_IsObject(ch)) {
@@ -712,6 +757,21 @@ KN_SDK_EXPORT char *kn_sdk_client_get_settings_json_alloc(void) {
 void kn_sdk_client_get_settings(KnSdkClientSettings *out) {
     sdk_init_defaults();
     if (out) *out = g_sdk.settings;
+}
+
+KN_SDK_EXPORT int kn_sdk_client_hide_default_hud(void) {
+    sdk_init_defaults();
+    return g_sdk.settings.hide_default_hud;
+}
+
+KN_SDK_EXPORT int kn_sdk_client_hide_crosshair(void) {
+    sdk_init_defaults();
+    return g_sdk.settings.hide_crosshair;
+}
+
+KN_SDK_EXPORT int kn_sdk_client_hide_default_weapon(void) {
+    sdk_init_defaults();
+    return g_sdk.settings.hide_default_weapon;
 }
 
 void kn_sdk_client_set_custom_event_cb(KnSdkCustomEventCb cb, void *user) {
@@ -997,6 +1057,111 @@ int kn_sdk_get_player_accessory(int player_uid, int slot, KnSdkAccessoryInfo *ou
 unsigned kn_sdk_registry_generation(void) {
     sdk_init_defaults();
     return g_sdk.registry_gen;
+}
+
+KN_SDK_EXPORT int kn_sdk_register_world_mesh(const char *id, const uint8_t *data, size_t len,
+                                             float px, float py, float pz,
+                                             float rx, float ry, float rz,
+                                             float sx, float sy, float sz,
+                                             int cast_shadow, int receive_shadow) {
+    sdk_init_defaults();
+    if (!id || !*id || strlen(id) >= sizeof(g_sdk.world_meshes[0].info.id)) return 0;
+    if (!data || len == 0 || len > KN_SDK_MAX_WORLD_MESH_BYTES) return 0;
+
+    // Validate GLB 2.0 header and JSON chunk before allocating a copy.
+    if (!parse_glb_bounds(data, len, NULL, NULL, NULL, NULL, NULL)) return 0;
+
+    int slot = -1;
+    for (int i = 0; i < KN_SDK_MAX_WORLD_MESHES; i++) {
+        if (g_sdk.world_meshes[i].used && !strcmp(g_sdk.world_meshes[i].info.id, id)) {
+            slot = i;
+            break;
+        }
+        if (!g_sdk.world_meshes[i].used && slot < 0) slot = i;
+    }
+    if (slot < 0) return 0;
+
+    uint8_t *copy = malloc(len);
+    if (!copy) return 0;
+    memcpy(copy, data, len);
+
+    free_world_mesh_entry(&g_sdk.world_meshes[slot]);
+    g_sdk.world_meshes[slot].used = 1;
+    g_sdk.world_meshes[slot].bytes = copy;
+
+    KnSdkWorldMeshInfo *info = &g_sdk.world_meshes[slot].info;
+    snprintf(info->id, sizeof(info->id), "%s", id);
+    info->px = isfinite(px) ? px : 0.0f;
+    info->py = isfinite(py) ? py : 0.0f;
+    info->pz = isfinite(pz) ? pz : 0.0f;
+    info->rx = isfinite(rx) ? rx : 0.0f;
+    info->ry = isfinite(ry) ? ry : 0.0f;
+    info->rz = isfinite(rz) ? rz : 0.0f;
+    info->sx = (isfinite(sx) && sx != 0.0f) ? sx : 1.0f;
+    info->sy = (isfinite(sy) && sy != 0.0f) ? sy : 1.0f;
+    info->sz = (isfinite(sz) && sz != 0.0f) ? sz : 1.0f;
+    info->cast_shadow = cast_shadow ? 1 : 0;
+    info->receive_shadow = receive_shadow ? 1 : 0;
+    info->byte_len = len;
+    info->generation = sdk_next_world_mesh_gen();
+    return 1;
+}
+
+KN_SDK_EXPORT int kn_sdk_remove_world_mesh(const char *id) {
+    sdk_init_defaults();
+    if (!id || !*id) return 0;
+    for (int i = 0; i < KN_SDK_MAX_WORLD_MESHES; i++) {
+        if (g_sdk.world_meshes[i].used && !strcmp(g_sdk.world_meshes[i].info.id, id)) {
+            free_world_mesh_entry(&g_sdk.world_meshes[i]);
+            sdk_next_world_mesh_gen();
+            return 1;
+        }
+    }
+    return 0;
+}
+
+KN_SDK_EXPORT void kn_sdk_clear_world_meshes(void) {
+    sdk_init_defaults();
+    int removed = 0;
+    for (int i = 0; i < KN_SDK_MAX_WORLD_MESHES; i++) {
+        if (g_sdk.world_meshes[i].used) {
+            free_world_mesh_entry(&g_sdk.world_meshes[i]);
+            removed = 1;
+        }
+    }
+    if (removed) sdk_next_world_mesh_gen();
+}
+
+KN_SDK_EXPORT unsigned kn_sdk_world_mesh_generation(void) {
+    sdk_init_defaults();
+    return g_sdk.world_mesh_gen;
+}
+
+KN_SDK_EXPORT int kn_sdk_world_mesh_count(void) {
+    sdk_init_defaults();
+    int count = 0;
+    for (int i = 0; i < KN_SDK_MAX_WORLD_MESHES; i++) {
+        if (g_sdk.world_meshes[i].used) count++;
+    }
+    return count;
+}
+
+KN_SDK_EXPORT int kn_sdk_world_mesh_at(int idx, KnSdkWorldMeshInfo *out_info,
+                                       const uint8_t **out_bytes, size_t *out_len) {
+    sdk_init_defaults();
+    if (idx < 0) return 0;
+    int seen = 0;
+    for (int i = 0; i < KN_SDK_MAX_WORLD_MESHES; i++) {
+        if (!g_sdk.world_meshes[i].used) continue;
+        if (seen == idx) {
+            if (out_info) *out_info = g_sdk.world_meshes[i].info;
+            if (out_bytes) *out_bytes = g_sdk.world_meshes[i].bytes;
+            if (out_len) *out_len = g_sdk.world_meshes[i].info.byte_len;
+            return 1;
+        }
+        seen++;
+    }
+    return 0;
 }
 
 KN_SDK_EXPORT void kn_sdk_client_set_script_brand(const char *name) {

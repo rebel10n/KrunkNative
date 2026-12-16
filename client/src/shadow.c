@@ -386,6 +386,10 @@ void shadow_set_normal_bias(const float normal_bias) {
     g_shadow_normal_bias = normal_bias;
 }
 
+void shadow_mark_dirty(void) {
+    if (shadow.enabled) shadow.dirty = 1;
+}
+
 // v7 render.js updateEnvironment: an ENVIRONMENT_ZONE re-creates the sun with its own
 // shadowR / shadowD / lightD (and direction, already in g_render_lighting) over the map's
 // shadow extents; -1 = the map's raw values.

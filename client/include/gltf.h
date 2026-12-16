@@ -71,6 +71,8 @@ size_t gltf_model_triangles(const GltfModel*, float **out);
 // gltf_model_load(path) parses it again; instances keep the model they were made from.
 void gltf_model_forget(const char *path);
 void gltf_model_forget_all(void); // F5 (game_reload.c): every file model; not the viewer's imports
+// Unlink and free a cached model (CPU + GL textures/buffers) once all its instances are destroyed.
+void gltf_model_evict(const char *cache_key);
 // The viewer's imports (v7 RENDER.updateMesh(key, data, "gltf" | "glb")): from now on
 // gltf_model_load(path) answers the model parsed from `source`; the model `path` had stays alive
 // for the instances that use it. 0 when `source` cannot be loaded (nothing changes).

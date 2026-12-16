@@ -169,6 +169,114 @@ static void key_callback(GLFWwindow*, int, int, int, int);
 static void window_focus_callback(GLFWwindow*, int);
 static void char_callback(GLFWwindow*, unsigned int);
 
+typedef struct {
+    int used;
+    char id[64];
+    char cache_key[96];
+    unsigned generation;
+    int cast_shadow;
+    GltfInstance *inst;
+} SdkMountedWorldMesh;
+
+static SdkMountedWorldMesh g_sdk_world_meshes[KN_SDK_MAX_WORLD_MESHES];
+static unsigned g_sdk_world_mesh_gen = 0;
+
+static void sdk_world_mesh_unmount(Client *client, SdkMountedWorldMesh *e) {
+    if (!e || !e->used) return;
+    if (e->inst) {
+        if (client && client->scene) scene_remove_gltf(client->scene, e->inst);
+        gltf_instance_fini(e->inst);
+    }
+    if (e->cache_key[0]) gltf_model_evict(e->cache_key);
+    memset(e, 0, sizeof(*e));
+}
+
+static void sdk_world_meshes_sync(Client *client) {
+    if (!client || !client->scene) return;
+    const unsigned gen = kn_sdk_world_mesh_generation();
+    if (gen != g_sdk_world_mesh_gen) {
+        g_sdk_world_mesh_gen = gen;
+        const int count = kn_sdk_world_mesh_count();
+
+        // Remove entries that were deleted or replaced with a newer generation.
+        for (int i = 0; i < KN_SDK_MAX_WORLD_MESHES; i++) {
+            SdkMountedWorldMesh *m = &g_sdk_world_meshes[i];
+            if (!m->used) continue;
+            int keep = 0;
+            for (int j = 0; j < count; j++) {
+                KnSdkWorldMeshInfo info;
+                if (kn_sdk_world_mesh_at(j, &info, NULL, NULL) &&
+                    !strcmp(info.id, m->id) && info.generation == m->generation) {
+                    keep = 1;
+                    break;
+                }
+            }
+            if (!keep) sdk_world_mesh_unmount(client, m);
+        }
+
+        // Mount any new or updated world meshes into client->scene.
+        for (int j = 0; j < count; j++) {
+            KnSdkWorldMeshInfo info;
+            const uint8_t *bytes = NULL;
+            size_t len = 0;
+            if (!kn_sdk_world_mesh_at(j, &info, &bytes, &len) || !bytes || len == 0) continue;
+
+            int already = 0;
+            int free_slot = -1;
+            for (int i = 0; i < KN_SDK_MAX_WORLD_MESHES; i++) {
+                if (g_sdk_world_meshes[i].used) {
+                    if (!strcmp(g_sdk_world_meshes[i].id, info.id) &&
+                        g_sdk_world_meshes[i].generation == info.generation) {
+                        already = 1;
+                        break;
+                    }
+                } else if (free_slot < 0) {
+                    free_slot = i;
+                }
+            }
+            if (already || free_slot < 0) continue;
+
+            char cache_key[96];
+            snprintf(cache_key, sizeof(cache_key), "sdk_wm_%s_%u", info.id, info.generation);
+            GltfModel *gm = gltf_model_load_memory(cache_key, bytes, len);
+            if (!gm) continue;
+            GltfInstance *inst = gltf_instance_create(gm, 1.0f);
+            if (!inst) {
+                gltf_model_evict(cache_key);
+                continue;
+            }
+            inst->root.position = (vec3) {info.px, info.py, info.pz};
+            inst->root.rotation = (vec3) {info.rx, info.ry, info.rz};
+            inst->root.scale = (vec3) {info.sx, info.sy, info.sz};
+            for (size_t k = 0; k < inst->mesh_count; k++) {
+                if (inst->meshes[k]) inst->meshes[k]->no_shadow_receive = !info.receive_shadow;
+            }
+            scene_add_gltf(client->scene, inst);
+
+            SdkMountedWorldMesh *dst = &g_sdk_world_meshes[free_slot];
+            dst->used = 1;
+            snprintf(dst->id, sizeof(dst->id), "%s", info.id);
+            snprintf(dst->cache_key, sizeof(dst->cache_key), "%s", cache_key);
+            dst->generation = info.generation;
+            dst->cast_shadow = info.cast_shadow;
+            dst->inst = inst;
+        }
+        shadow_mark_dirty();
+    }
+
+    const double now_s = gltf_clock();
+    for (int i = 0; i < KN_SDK_MAX_WORLD_MESHES; i++) {
+        SdkMountedWorldMesh *m = &g_sdk_world_meshes[i];
+        if (!m->used || !m->inst) continue;
+        gltf_instance_update(m->inst, now_s);
+        if (m->cast_shadow) {
+            for (size_t k = 0; k < m->inst->mesh_count; k++) {
+                if (m->inst->meshes[k]) shadow_dynamic_caster(m->inst->meshes[k]);
+            }
+        }
+    }
+}
+
 static vec4 json_color_or(const cJSON *json, const vec4 fallback) {
     if (cJSON_IsNumber(json)) return hex_to_vec((int) cJSON_GetNumberValue(json));
 
@@ -3123,6 +3231,7 @@ static void client_tick_game(Client *client, const float now, const float frame_
         zombies_render_frame(client, delta * 1000.0f); // WP-H: mystery box / krum weapons, beams, airdrops (zombies_render.c)
         prize_wheel_render_frame(client); // map prize wheels: a new updateSpinners paint (prize_wheel_render.c)
         wars_banners_frame(client);       // Turf Wars banners: (re)built after a warsClan, the clan logo (wars_banners.c)
+        sdk_world_meshes_sync(client);    // SDK static world/scene GLB meshes (kn_sdk_client.h)
         shadow_player_casters(client); // shadowsDynamic: the players' head / body / legs cast (shadow.c)
         shadow_update(); // sun shadow map, re-rendered after a map load or every frame with shadowsDynamic (shadow.c)
         ocean_update(client->scene, &client->camera, delta * 1000.0f); // v7 ocean: time + mirror reflection pass (ocean.c)
@@ -3184,7 +3293,8 @@ static void client_tick_game(Client *client, const float now, const float frame_
         // KrunkNative third person (third_person.h): the local model went into the world pass (or is
         // hidden, camera pulled into the head); never a viewmodel. So is the class camera's third-person
         // model (thirdPerson, a camera offset, a camType but FPS: layer 0, generateMeshes deob-10.0.3.js:194102).
-        const int viewmodel = ui_controls_weapon_visible(client) && !client_render_hide_weapon_ads(client) && !third_person_view(client) &&
+        const int sdk_hide_default_weapon = kn_sdk_client_hide_default_weapon() && !player_has_sdk_viewmodel(client->me);
+        const int viewmodel = !sdk_hide_default_weapon && ui_controls_weapon_visible(client) && !client_render_hide_weapon_ads(client) && !third_person_view(client) &&
                               !class_camera_draws_own_model(client);
         third_person_note_frame(tp_own_model, viewmodel);
         if (viewmodel) {
@@ -3217,7 +3327,7 @@ static void client_tick_game(Client *client, const float now, const float frame_
     ui_update(client->ui);
 
     if (!was_locked) {
-        if (!html_menu && !scenario) hud_render(client, now); // the HTML page is the menu otherwise
+        if (!html_menu && !scenario && !kn_sdk_client_hide_default_hud()) hud_render(client, now); // the HTML page is the menu otherwise
     } else if (!scenario) {
         overlay_render(client, delta);
     }
@@ -3230,7 +3340,7 @@ static void client_tick_game(Client *client, const float now, const float frame_
         camera_update_world_inverse_matrix(&client->camera);
     }
     if (!scenario || SCENARIO_NAMETAGS()) nametags_tick(client); // overlay-canvas nametags + mode markers (page elements)
-    if (!scenario) hud_objectives_render(client);     // v7 flag pings, Hardpoint / Domination markers (game-overlay canvas)
+    if (!scenario && !kn_sdk_client_hide_default_hud()) hud_objectives_render(client);     // v7 flag pings, Hardpoint / Domination markers (game-overlay canvas)
     if (!scenario || build_ui_scenario_active()) build_ui_render(client); // v7 charge bar (interactMProg) and build wheel (game-overlay canvas)
     if (!scenario) sprays_wheel_render(client, delta); // WP-E: v7 spray wheel (game-overlay canvas)
     if (!scenario) {

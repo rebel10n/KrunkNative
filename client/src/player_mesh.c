@@ -1479,6 +1479,13 @@ static int player_find_sdk_viewmodel(const Weapon *weapon, const int weapon_id,
     return 0;
 }
 
+int player_has_sdk_viewmodel(const Player *player) {
+    if (!player || !player->weapon) return 0;
+    const int weapon_id = (player->loadout_index < player->loadout_size)
+        ? player->loadout[player->loadout_index] : 0;
+    return player_find_sdk_viewmodel(player->weapon, weapon_id, NULL, NULL, NULL);
+}
+
 // Attach runtime SDK modular accessories (KN_ACC_HEAD..KN_ACC_AURA) to the player rig.
 static void player_build_sdk_accessories(const Player *player, PlayerMesh *player_mesh, const int third_person) {
     player_mesh->sdk_registry_gen = kn_sdk_registry_generation();
