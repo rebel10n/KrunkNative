@@ -130,6 +130,19 @@ static void sdk_init_defaults(void) {
     snprintf(s->preset, sizeof(s->preset), "high");
     s->shadows = 1;
     s->antialias = 1;
+    s->lighting = 2;
+    s->pbr = 1;
+    s->bloom = 1;
+    s->taa = 1;
+    s->physical_sky = 1;
+    s->volumetric_shafts = 0;
+    s->local_light_shadows = 1;
+    s->sharpen = 1;
+    s->rt_mode = 1;
+    s->rt_preset = 0;
+    s->rt_scale = 0.5f;
+    s->rt_samples = 1;
+    s->rt_denoise = 1;
     s->master_volume = 0.7f;
     s->sfx_volume = 1.0f;
     s->show_viewmodel = 1;
@@ -396,6 +409,20 @@ static void sdk_apply_settings_to_engine(const KnSdkClientSettings *s) {
     sdk_push_setting_float("resolution", s->render_scale);
     sdk_push_setting_bool("shadows", s->shadows);
     sdk_push_setting_bool("antiAlias", s->antialias);
+    sdk_push_setting_float("lighting", (float) s->lighting);
+    sdk_push_setting_bool("weaponShine", s->pbr);
+    const int eff_rt_mode = (s->rt_mode > 0) ? s->rt_mode : (s->pbr ? 1 : 0);
+    sdk_push_setting_float("rtMode", (float) eff_rt_mode);
+    sdk_push_setting_float("rtPreset", (float) s->rt_preset);
+    sdk_push_setting_bool("rtBloom", s->bloom);
+    sdk_push_setting_bool("rtTaa", s->taa);
+    sdk_push_setting_bool("rtSky", s->physical_sky);
+    sdk_push_setting_bool("rtShafts", s->volumetric_shafts);
+    sdk_push_setting_bool("rtLocalLights", s->local_light_shadows);
+    sdk_push_setting_float("rtSharpen", (float) s->sharpen);
+    sdk_push_setting_float("rtScale", s->rt_scale);
+    sdk_push_setting_float("rtSamples", (float) s->rt_samples);
+    sdk_push_setting_bool("rtDenoise", s->rt_denoise);
     sdk_push_setting_float("sound", s->master_volume);
     sdk_push_setting_float("assetVolume", s->sfx_volume);
     sdk_push_setting_bool("showWeapon", s->show_viewmodel);
@@ -435,21 +462,80 @@ static void apply_preset_defaults(KnSdkClientSettings *s, const char *preset) {
         s->render_scale = 0.6f;
         s->shadows = 0;
         s->antialias = 0;
+        s->lighting = 0;
+        s->pbr = 0;
+        s->bloom = 0;
+        s->taa = 0;
+        s->physical_sky = 0;
+        s->volumetric_shafts = 0;
+        s->local_light_shadows = 0;
+        s->sharpen = 0;
+        s->rt_mode = 0;
+        s->rt_preset = 0;
     } else if (!strcmp(preset, "medium")) {
         snprintf(s->preset, sizeof(s->preset), "medium");
         s->render_scale = 0.85f;
         s->shadows = 0;
         s->antialias = 1;
+        s->lighting = 1;
+        s->pbr = 0;
+        s->bloom = 0;
+        s->taa = 0;
+        s->physical_sky = 0;
+        s->volumetric_shafts = 0;
+        s->local_light_shadows = 0;
+        s->sharpen = 0;
+        s->rt_mode = 0;
+        s->rt_preset = 0;
+    } else if (!strcmp(preset, "cinematic")) {
+        snprintf(s->preset, sizeof(s->preset), "cinematic");
+        s->render_scale = 1.0f;
+        s->shadows = 1;
+        s->antialias = 1;
+        s->lighting = 2;
+        s->pbr = 1;
+        s->bloom = 1;
+        s->taa = 1;
+        s->physical_sky = 1;
+        s->volumetric_shafts = 1;
+        s->local_light_shadows = 1;
+        s->sharpen = 1;
+        s->rt_mode = 3;
+        s->rt_preset = 1;
+        s->rt_samples = 2;
+        s->rt_denoise = 1;
     } else if (!strcmp(preset, "ultra")) {
         snprintf(s->preset, sizeof(s->preset), "ultra");
         s->render_scale = 1.0f;
         s->shadows = 1;
         s->antialias = 1;
+        s->lighting = 2;
+        s->pbr = 1;
+        s->bloom = 1;
+        s->taa = 1;
+        s->physical_sky = 1;
+        s->volumetric_shafts = 1;
+        s->local_light_shadows = 1;
+        s->sharpen = 2;
+        s->rt_mode = 3;
+        s->rt_preset = 0;
+        s->rt_samples = 2;
+        s->rt_denoise = 1;
     } else {
         snprintf(s->preset, sizeof(s->preset), "high");
         s->render_scale = 1.0f;
         s->shadows = 1;
         s->antialias = 1;
+        s->lighting = 2;
+        s->pbr = 1;
+        s->bloom = 1;
+        s->taa = 1;
+        s->physical_sky = 1;
+        s->volumetric_shafts = 0;
+        s->local_light_shadows = 1;
+        s->sharpen = 1;
+        s->rt_mode = 1;
+        s->rt_preset = 0;
     }
 }
 
@@ -489,6 +575,32 @@ KN_SDK_EXPORT int kn_sdk_client_apply_settings_json(const char *json) {
         s->shadows = cJSON_IsTrue(it) ? 1 : 0;
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "antialias")) && cJSON_IsBool(it))
         s->antialias = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "lighting")) && cJSON_IsNumber(it))
+        s->lighting = (int) clampf((float) it->valuedouble, 0.0f, 2.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "pbr")) && cJSON_IsBool(it))
+        s->pbr = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "bloom")) && cJSON_IsBool(it))
+        s->bloom = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "taa")) && cJSON_IsBool(it))
+        s->taa = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "physicalSky")) && cJSON_IsBool(it))
+        s->physical_sky = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "volumetricShafts")) && cJSON_IsBool(it))
+        s->volumetric_shafts = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "localLightShadows")) && cJSON_IsBool(it))
+        s->local_light_shadows = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "sharpen")) && cJSON_IsNumber(it))
+        s->sharpen = (int) clampf((float) it->valuedouble, 0.0f, 3.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "rtMode")) && cJSON_IsNumber(it))
+        s->rt_mode = (int) clampf((float) it->valuedouble, 0.0f, 3.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "rtPreset")) && cJSON_IsNumber(it))
+        s->rt_preset = (int) clampf((float) it->valuedouble, 0.0f, 1.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "rtScale")) && cJSON_IsNumber(it))
+        s->rt_scale = clampf((float) it->valuedouble, 0.25f, 1.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "rtSamples")) && cJSON_IsNumber(it))
+        s->rt_samples = (int) clampf((float) it->valuedouble, 1.0f, 8.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "rtDenoise")) && cJSON_IsBool(it))
+        s->rt_denoise = cJSON_IsTrue(it) ? 1 : 0;
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "masterVolume")) && cJSON_IsNumber(it))
         s->master_volume = clampf((float) it->valuedouble, 0.0f, 1.0f);
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "sfxVolume")) && cJSON_IsNumber(it))
@@ -542,6 +654,19 @@ KN_SDK_EXPORT size_t kn_sdk_client_get_settings_json(char *out, size_t cap) {
     cJSON_AddStringToObject(root, "graphicsPreset", s->preset);
     cJSON_AddBoolToObject(root, "shadows", s->shadows);
     cJSON_AddBoolToObject(root, "antialias", s->antialias);
+    cJSON_AddNumberToObject(root, "lighting", s->lighting);
+    cJSON_AddBoolToObject(root, "pbr", s->pbr);
+    cJSON_AddBoolToObject(root, "bloom", s->bloom);
+    cJSON_AddBoolToObject(root, "taa", s->taa);
+    cJSON_AddBoolToObject(root, "physicalSky", s->physical_sky);
+    cJSON_AddBoolToObject(root, "volumetricShafts", s->volumetric_shafts);
+    cJSON_AddBoolToObject(root, "localLightShadows", s->local_light_shadows);
+    cJSON_AddNumberToObject(root, "sharpen", s->sharpen);
+    cJSON_AddNumberToObject(root, "rtMode", s->rt_mode);
+    cJSON_AddNumberToObject(root, "rtPreset", s->rt_preset);
+    cJSON_AddNumberToObject(root, "rtScale", s->rt_scale);
+    cJSON_AddNumberToObject(root, "rtSamples", s->rt_samples);
+    cJSON_AddBoolToObject(root, "rtDenoise", s->rt_denoise);
     cJSON_AddNumberToObject(root, "masterVolume", s->master_volume);
     cJSON_AddNumberToObject(root, "sfxVolume", s->sfx_volume);
     cJSON_AddBoolToObject(root, "showViewmodel", s->show_viewmodel);

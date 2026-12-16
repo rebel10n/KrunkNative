@@ -29,9 +29,22 @@ typedef struct KnSdkClientSettings {
     float aim_sensitivity;
     int invert_y;
     float render_scale;
-    char preset[16];          // "low", "medium", "high", "ultra"
+    char preset[16];          // "low", "medium", "high", "ultra", "cinematic"
     int shadows;
     int antialias;
+    int lighting;             // 0 = low, 1 = normal, 2 = high (Phong/PBR)
+    int pbr;                  // 1 = enable GGX PBR materials + weapon shine
+    int bloom;                // 1 = HDR bloom (rtBloom)
+    int taa;                  // 1 = temporal anti-aliasing (rtTaa)
+    int physical_sky;         // 1 = physical atmosphere sky dome (rtSky)
+    int volumetric_shafts;    // 1 = volumetric sun shafts (rtShafts)
+    int local_light_shadows;  // 1 = point/spot light shadows (rtLocalLights)
+    int sharpen;              // 0..3 contrast-adaptive sharpening (rtSharpen)
+    int rt_mode;              // 0 = off, 1 = shadows+PBR, 2 = AO+GI, 3 = reflections
+    int rt_preset;            // 0 = custom, 1 = cinematic filmic ACES tone-mapping + grading
+    float rt_scale;           // 0.25..1.0
+    int rt_samples;           // 1..8
+    int rt_denoise;           // 0/1
     float master_volume;
     float sfx_volume;
     int show_viewmodel;

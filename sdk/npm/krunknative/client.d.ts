@@ -1,4 +1,4 @@
-export type GraphicsPreset = 'low' | 'medium' | 'high' | 'ultra';
+export type GraphicsPreset = 'low' | 'medium' | 'high' | 'ultra' | 'cinematic';
 export type AccessorySlot = 'head' | 'back' | 'face' | 'hands' | 'aura' | 0 | 1 | 2 | 3 | 4;
 
 export interface KnClientSettings {
@@ -13,6 +13,19 @@ export interface KnClientSettings {
   graphicsPreset?: GraphicsPreset;
   shadows?: boolean;
   antialias?: boolean;
+  lighting?: 0 | 1 | 2;
+  pbr?: boolean;
+  bloom?: boolean;
+  taa?: boolean;
+  physicalSky?: boolean;
+  volumetricShafts?: boolean;
+  localLightShadows?: boolean;
+  sharpen?: 0 | 1 | 2 | 3;
+  rtMode?: 0 | 1 | 2 | 3;
+  rtPreset?: 0 | 1;
+  rtScale?: number;
+  rtSamples?: number;
+  rtDenoise?: boolean;
   masterVolume?: number;
   sfxVolume?: number;
   keybinds?: Record<string, string>;
