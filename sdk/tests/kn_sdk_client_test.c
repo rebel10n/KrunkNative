@@ -125,9 +125,12 @@ static void test_input_focus_and_pointer_lock(void) {
     assert(kn_sdk_client_get_pointer_lock() == 0);
     assert(g_pl_calls == 2 && g_pl_last == 0);
 
-    // While UI modal has focus, pointer lock request stays gated off.
+    // While UI modal has focus, pointer lock request and late notify stay gated off.
     kn_sdk_client_set_pointer_lock(1);
     assert(kn_sdk_client_get_pointer_lock() == 0);
+    kn_sdk_client_notify_pointer_lock(1);
+    assert(kn_sdk_client_get_pointer_lock() == 0);
+    assert(g_pl_calls == 2 && g_pl_last == 0);
 
     // Returning focus to canvas allows pointer lock again.
     kn_sdk_client_set_input_focus(1);
@@ -156,6 +159,16 @@ static void test_custom_event_knw1_framing(void) {
     assert(strcmp(g_ev_channel, "shop:buy") == 0);
     assert(g_ev_payload_len == sizeof(payload));
     assert(memcmp(g_ev_payload, payload, sizeof(payload)) == 0);
+
+    // Oversized channel (>= 128 bytes) must be rejected cleanly.
+    char big_channel[140];
+    memset(big_channel, 'c', sizeof(big_channel) - 1);
+    big_channel[sizeof(big_channel) - 1] = '\0';
+    assert(kn_sdk_client_send_custom_event(big_channel, payload, sizeof(payload)) == 0);
+
+    // Truncated KNW1 frame must be rejected without firing callback.
+    assert(kn_sdk_client_receive_knw_frame(g_last_frame, g_last_frame_len - 2) == 0);
+    assert(g_ev_calls == 1);
     printf("  [ok] KNW1 custom event framing and callback\n");
 }
 
@@ -214,6 +227,58 @@ static void test_model_and_accessory_registries(void) {
     assert(kn_sdk_set_player_accessory(42, KN_ACC_HEAD, NULL, 0, 0, 0.0f) == 1);
     assert(kn_sdk_get_player_accessory(42, KN_ACC_HEAD, &acc, NULL, NULL) == 0);
     assert(kn_sdk_get_player_accessory(42, KN_ACC_AURA, &acc, NULL, NULL) == 1);
+
+    // Reject oversized key (>= 64 bytes) so keys are never silently truncated.
+    char long_key[80];
+    memset(long_key, 'k', sizeof(long_key) - 1);
+    long_key[sizeof(long_key) - 1] = '\0';
+    assert(kn_sdk_register_class_model(long_key, (const uint8_t *) obj_src, strlen(obj_src), 0, 1.0f, 0.0f) == 0);
+
+    // Sanitize non-positive / NaN scale to 1.0f and verify unregistration.
+    assert(kn_sdk_register_class_model("neg_scale", (const uint8_t *) obj_src, strlen(obj_src), 0, -2.5f, 0.0f) == 1);
+    assert(kn_sdk_find_class_model("neg_scale", &info, NULL, NULL) == 1);
+    assert(nearf(info.scale, 1.0f));
+    assert(kn_sdk_register_class_model("neg_scale", NULL, 0, 0, 0.0f, 0.0f) == 1);
+    assert(kn_sdk_find_class_model("neg_scale", &info, NULL, NULL) == 0);
+
+    // Reject GLB with uint32 chunk0_len overflow (20u + 0xFFFFFFF0u wraps in 32-bit math).
+    uint8_t overflow_glb[32] = {0};
+    overflow_glb[0] = 'g'; overflow_glb[1] = 'l'; overflow_glb[2] = 'T'; overflow_glb[3] = 'F';
+    overflow_glb[4] = 2;   // version 2
+    overflow_glb[8] = 32;  // total_len = 32
+    overflow_glb[12] = 0xF0; overflow_glb[13] = 0xFF; overflow_glb[14] = 0xFF; overflow_glb[15] = 0xFF;
+    overflow_glb[16] = 'J'; overflow_glb[17] = 'S'; overflow_glb[18] = 'O'; overflow_glb[19] = 'N';
+    assert(kn_sdk_register_class_model("overflow_glb", overflow_glb, sizeof(overflow_glb), 1, 1.0f, 0.0f) == 0);
+
+    // Reject GLB with corrupt JSON chunk.
+    uint8_t corrupt_json_glb[28] = {0};
+    corrupt_json_glb[0] = 'g'; corrupt_json_glb[1] = 'l'; corrupt_json_glb[2] = 'T'; corrupt_json_glb[3] = 'F';
+    corrupt_json_glb[4] = 2;
+    corrupt_json_glb[8] = 28;
+    corrupt_json_glb[12] = 8;
+    corrupt_json_glb[16] = 'J'; corrupt_json_glb[17] = 'S'; corrupt_json_glb[18] = 'O'; corrupt_json_glb[19] = 'N';
+    memcpy(corrupt_json_glb + 20, "{notjson", 8);
+    assert(kn_sdk_register_class_model("corrupt_glb", corrupt_json_glb, sizeof(corrupt_json_glb), 1, 1.0f, 0.0f) == 0);
+
+    // Accept valid minimal GLB and extract VEC3 Y bounds.
+    const char *glb_json = "{\"accessors\":[{\"type\":\"VEC3\",\"count\":4,\"min\":[-1,1,-1],\"max\":[1,5,1]}]}";
+    const size_t jlen = strlen(glb_json);
+    const size_t total = 20 + jlen;
+    uint8_t *valid_glb = calloc(1, total);
+    assert(valid_glb != NULL);
+    valid_glb[0] = 'g'; valid_glb[1] = 'l'; valid_glb[2] = 'T'; valid_glb[3] = 'F';
+    valid_glb[4] = 2;
+    valid_glb[8] = (uint8_t) (total & 0xFFu);
+    valid_glb[9] = (uint8_t) ((total >> 8) & 0xFFu);
+    valid_glb[12] = (uint8_t) (jlen & 0xFFu);
+    valid_glb[13] = (uint8_t) ((jlen >> 8) & 0xFFu);
+    valid_glb[16] = 'J'; valid_glb[17] = 'S'; valid_glb[18] = 'O'; valid_glb[19] = 'N';
+    memcpy(valid_glb + 20, glb_json, jlen);
+    assert(kn_sdk_register_class_model("valid_glb", valid_glb, total, 1, 1.5f, 0.25f) == 1);
+    free(valid_glb);
+    assert(kn_sdk_find_class_model("valid_glb", &info, NULL, NULL) == 1);
+    assert(info.format_glb == 1 && info.vertex_count == 4);
+    assert(nearf(info.min_y, 1.0f) && nearf(info.max_y, 5.0f) && nearf(info.recenter_y, -3.0f));
     printf("  [ok] in-memory OBJ/GLB model registry and modular accessory slots\n");
 }
 

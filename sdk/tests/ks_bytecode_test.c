@@ -503,10 +503,309 @@ static void run_vm_benchmark(void)
     ks_program_free(prog);
 }
 
+static void wr_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+// Builds a minimal unsigned, unscrambled KNBC v1 container from raw sections for negative/fuzz testing.
+typedef struct {
+    const char *name;
+    uint32_t code;
+    uint16_t params;
+    uint16_t locals;
+    uint8_t is_public;
+} RawAction;
+
+static uint8_t *build_raw_knbc(uint16_t init_locals, uint32_t init_code,
+                               const char **strs, uint32_t str_count,
+                               const RawAction *acts, uint32_t act_count,
+                               const uint8_t *code, uint32_t code_len,
+                               size_t *out_len)
+{
+    size_t payload_len = 28u;
+    for (uint32_t i = 0; i < str_count; i++) payload_len += 4u + strlen(strs[i]);
+    for (uint32_t i = 0; i < act_count; i++) payload_len += 4u + strlen(acts[i].name) + 9u;
+    payload_len += code_len;
+
+    size_t total = 48u + payload_len;
+    uint8_t *buf = calloc(1, total);
+    buf[0] = 'K'; buf[1] = 'N'; buf[2] = 'B'; buf[3] = 'C';
+    wr_le16(buf + 4, 1u);
+    wr_le16(buf + 6, 0u);
+    wr_le32(buf + 8, 0u);
+    wr_le32(buf + 12, (uint32_t)payload_len);
+
+    uint8_t *p = buf + 48;
+    p[0] = (uint8_t)KS_SIDE_CLIENT;
+    p[1] = 0;
+    wr_le16(p + 2, init_locals);
+    wr_le32(p + 4, init_code);
+    wr_le32(p + 8, 0u);
+    wr_le32(p + 12, 0u);
+    wr_le32(p + 16, str_count);
+    wr_le32(p + 20, act_count);
+    wr_le32(p + 24, code_len);
+    p += 28;
+
+    for (uint32_t i = 0; i < str_count; i++) {
+        uint32_t n = (uint32_t)strlen(strs[i]);
+        wr_le32(p, n); p += 4;
+        if (n) { memcpy(p, strs[i], n); p += n; }
+    }
+    for (uint32_t i = 0; i < act_count; i++) {
+        uint32_t n = (uint32_t)strlen(acts[i].name);
+        wr_le32(p, n); p += 4;
+        if (n) { memcpy(p, acts[i].name, n); p += n; }
+        wr_le32(p, acts[i].code);
+        wr_le16(p + 4, acts[i].params);
+        wr_le16(p + 6, acts[i].locals);
+        p[8] = acts[i].is_public;
+        p += 9;
+    }
+    memcpy(p, code, code_len);
+    *out_len = total;
+    return buf;
+}
+
+static void test_audit_regressions(void)
+{
+    KsDiag err;
+
+    // 1. Cross-function jump must be rejected (prevents bypassing fn_locals checks).
+    // init (locals=0) at 0: JMP +0 (target 5, inside action 0 which has locals=10)
+    // action 0 (locals=10) at 5: GET_LOCAL 9, RETURN
+    {
+        const uint8_t code[] = {
+            26, 0, 0, 0, 0,       // offset 0: KS_OPC_JMP rel=0 -> target 5
+            9, 9, 0,              // offset 5: KS_OPC_GET_LOCAL slot=9
+            68                    // offset 8: KS_OPC_RETURN
+        };
+        RawAction acts[] = { { "start", 5u, 0u, 10u, 1u } };
+        size_t len = 0;
+        uint8_t *buf = build_raw_knbc(0u, 0u, NULL, 0u, acts, 1u, code, (uint32_t)sizeof code, &len);
+        KsProgram *p = ks_program_verify_and_load(buf, len, NULL, 0, &err);
+        CHECK(p == NULL, "cross-function jump rejected");
+        if (p) ks_program_free(p);
+        free(buf);
+    }
+
+    // 2. Inter-function fallthrough must be rejected.
+    // init (locals=0) at 0: UNDEF (no terminator, falls into action 0 at offset 1)
+    // action 0 (locals=10) at 1: GET_LOCAL 9, RETURN
+    {
+        const uint8_t code[] = {
+            0,                    // offset 0: KS_OPC_UNDEF (falls through!)
+            9, 9, 0,              // offset 1: KS_OPC_GET_LOCAL slot=9
+            68                    // offset 4: KS_OPC_RETURN
+        };
+        RawAction acts[] = { { "start", 1u, 0u, 10u, 1u } };
+        size_t len = 0;
+        uint8_t *buf = build_raw_knbc(0u, 0u, NULL, 0u, acts, 1u, code, (uint32_t)sizeof code, &len);
+        KsProgram *p = ks_program_verify_and_load(buf, len, NULL, 0, &err);
+        CHECK(p == NULL, "inter-function fallthrough rejected");
+        if (p) ks_program_free(p);
+        free(buf);
+    }
+
+    // 3. Invalid scramble flag / seed combinations, non-zero unsigned tag, NULL key with non-zero len,
+    //    and embedded NUL in action name.
+    {
+        const uint8_t code[] = { 69 }; // KS_OPC_RETURN_UNDEF
+        size_t len = 0;
+        uint8_t *buf = build_raw_knbc(0u, 0u, NULL, 0u, NULL, 0u, code, (uint32_t)sizeof code, &len);
+
+        // Baseline valid
+        KsProgram *ok = ks_program_verify_and_load(buf, len, NULL, 0, &err);
+        CHECK(ok != NULL, "minimal raw KNBC valid");
+        if (ok) {
+            CHECK(ks_program_serialize(ok, NULL, 16, 0, NULL, 0) == 0,
+                  "serialize rejects NULL hmac_key with non-zero key_len");
+            ks_program_free(ok);
+        }
+
+        // NULL hmac_key with non-zero key_len on load
+        KsProgram *p = ks_program_verify_and_load(buf, len, NULL, 16, &err);
+        CHECK(p == NULL, "load rejects NULL hmac_key with non-zero key_len");
+        if (p) ks_program_free(p);
+
+        // FLAG_SCRAMBLED set with scramble_seed == 0
+        uint8_t *tmp = malloc(len);
+        memcpy(tmp, buf, len);
+        wr_le16(tmp + 6, 0x0001u);
+        p = ks_program_verify_and_load(tmp, len, NULL, 0, &err);
+        CHECK(p == NULL, "FLAG_SCRAMBLED with seed 0 rejected");
+        if (p) ks_program_free(p);
+
+        // FLAG_SCRAMBLED clear with scramble_seed != 0
+        memcpy(tmp, buf, len);
+        wr_le32(tmp + 8, 0x1234u);
+        p = ks_program_verify_and_load(tmp, len, NULL, 0, &err);
+        CHECK(p == NULL, "non-zero scramble_seed without FLAG_SCRAMBLED rejected");
+        if (p) ks_program_free(p);
+
+        // Unsigned container with non-zero HMAC tag
+        memcpy(tmp, buf, len);
+        tmp[20] = 0xAAu;
+        p = ks_program_verify_and_load(tmp, len, NULL, 0, &err);
+        CHECK(p == NULL, "unsigned KNBC with non-zero HMAC tag rejected");
+        if (p) ks_program_free(p);
+
+        free(tmp);
+        free(buf);
+    }
+
+    // 4. Embedded NUL byte in action name rejected
+    {
+        const uint8_t code[] = { 69, 69 }; // init: RETURN_UNDEF, act0: RETURN_UNDEF
+        RawAction acts[] = { { "abcd", 1u, 0u, 0u, 1u } };
+        size_t len = 0;
+        uint8_t *buf = build_raw_knbc(0u, 0u, NULL, 0u, acts, 1u, code, (uint32_t)sizeof code, &len);
+        // Action name starts at 48 + 28 + 4 = 80
+        buf[81] = '\0';
+        KsProgram *p = ks_program_verify_and_load(buf, len, NULL, 0, &err);
+        CHECK(p == NULL, "embedded NUL in action name rejected");
+        if (p) ks_program_free(p);
+        free(buf);
+    }
+
+    // 5. SET_INDEX bounds check when RHS shrinks array between CHECK_INDEX and SET_INDEX
+    {
+        const char *src =
+            "num[] a = num[10, 20, 30];\n"
+            "num action shrink() {\n"
+            "    remove a[0];\n"
+            "    remove a[0];\n"
+            "    remove a[0];\n"
+            "    return 99;\n"
+            "}\n"
+            "public action start() {\n"
+            "    a[2] = shrink();\n"
+            "}\n";
+        KsProgram *prog = ks_compile(src, strlen(src), KS_SIDE_CLIENT, &err, NULL, 0, NULL);
+        CHECK(prog != NULL, "compile SET_INDEX shrink script");
+        if (prog) {
+            LogCapture cap;
+            int rc = run_program_and_capture(prog, &cap);
+            CHECK(rc != 0, "SET_INDEX after RHS shrinks array fails cleanly");
+            CHECK(strstr(cap.buf, "Index out of range.") != NULL, "SET_INDEX shrink reports Index out of range");
+            ks_program_free(prog);
+        }
+    }
+
+    // 6. VM stack underflow guard on inline fast paths (ADD, NEW_ARRAY)
+    {
+        const uint8_t code[] = {
+            69,             // offset 0: init RETURN_UNDEF
+            31, 69          // offset 1: start ADD (empty stack!), RETURN_UNDEF
+        };
+        RawAction acts[] = { { "start", 1u, 0u, 0u, 1u } };
+        size_t len = 0;
+        uint8_t *buf = build_raw_knbc(0u, 0u, NULL, 0u, acts, 1u, code, (uint32_t)sizeof code, &len);
+        KsProgram *prog = ks_program_verify_and_load(buf, len, NULL, 0, &err);
+        CHECK(prog != NULL, "load stack-underflow bytecode");
+        if (prog) {
+            LogCapture cap;
+            int rc = run_program_and_capture(prog, &cap);
+            CHECK(rc != 0, "ADD on empty stack fails cleanly");
+            CHECK(strstr(cap.buf, "Stack underflow.") != NULL, "ADD underflow reports Stack underflow");
+            ks_program_free(prog);
+        }
+        free(buf);
+    }
+
+    // 7. VM stack overflow guard on unbounded push loop (UNDEF; JMP -6)
+    {
+        const uint8_t code[] = {
+            69,                                   // offset 0: init RETURN_UNDEF
+            0,                                    // offset 1: UNDEF
+            26, 0xFAu, 0xFFu, 0xFFu, 0xFFu        // offset 2: JMP -6 -> offset 1
+        };
+        RawAction acts[] = { { "start", 1u, 0u, 0u, 1u } };
+        size_t len = 0;
+        uint8_t *buf = build_raw_knbc(0u, 0u, NULL, 0u, acts, 1u, code, (uint32_t)sizeof code, &len);
+        KsProgram *prog = ks_program_verify_and_load(buf, len, NULL, 0, &err);
+        CHECK(prog != NULL, "load stack-overflow bytecode");
+        if (prog) {
+            LogCapture cap;
+            int rc = run_program_and_capture(prog, &cap);
+            CHECK(rc != 0, "unbounded push loop fails cleanly");
+            CHECK(strstr(cap.buf, "Maximum call stack size exceeded") != NULL,
+                  "unbounded push loop reports Maximum call stack size exceeded");
+            ks_program_free(prog);
+        }
+        free(buf);
+    }
+
+    // 8. INIT_PROP and FOREACH type safety on crafted bytecode
+    {
+        const char *strs[] = { "k" };
+        // init: RETURN_UNDEF; start: UNDEF, UNDEF, INIT_PROP 0, RETURN_UNDEF
+        const uint8_t code[] = { 69, 0, 0, 65, 0, 0, 0, 0, 69 };
+        RawAction acts[] = { { "start", 1u, 0u, 0u, 1u } };
+        size_t len = 0;
+        uint8_t *buf = build_raw_knbc(0u, 0u, strs, 1u, acts, 1u, code, (uint32_t)sizeof code, &len);
+        KsProgram *prog = ks_program_verify_and_load(buf, len, NULL, 0, &err);
+        CHECK(prog != NULL, "load INIT_PROP type-mismatch bytecode");
+        if (prog) {
+            LogCapture cap;
+            int rc = run_program_and_capture(prog, &cap);
+            CHECK(rc != 0, "INIT_PROP on non-object fails cleanly");
+            CHECK(strstr(cap.buf, "Invalid bytecode.") != NULL, "INIT_PROP non-object reports Invalid bytecode");
+            ks_program_free(prog);
+        }
+        free(buf);
+    }
+    {
+        // init: RETURN_UNDEF; start(locals=3): FOREACH(0, 1, 2, exit=0), RETURN_UNDEF
+        const uint8_t code[] = { 69, 67, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 69 };
+        RawAction acts[] = { { "start", 1u, 0u, 3u, 1u } };
+        size_t len = 0;
+        uint8_t *buf = build_raw_knbc(0u, 0u, NULL, 0u, acts, 1u, code, (uint32_t)sizeof code, &len);
+        KsProgram *prog = ks_program_verify_and_load(buf, len, NULL, 0, &err);
+        CHECK(prog != NULL, "load FOREACH type-mismatch bytecode");
+        if (prog) {
+            LogCapture cap;
+            int rc = run_program_and_capture(prog, &cap);
+            CHECK(rc != 0, "FOREACH on non-array fails cleanly");
+            CHECK(strstr(cap.buf, "Invalid bytecode.") != NULL, "FOREACH non-array reports Invalid bytecode");
+            ks_program_free(prog);
+        }
+        free(buf);
+    }
+
+    // 9. JS/KrunkScript numeric edge-case semantics (div by zero, -0.0, NaN, comparisons)
+    {
+        const char *src =
+            "public action start() {\n"
+            "    num inf = 1 / 0;\n"
+            "    num ninf = -1 / 0;\n"
+            "    num nz = -0;\n"
+            "    num ninf2 = 1 / nz;\n"
+            "    num nanv = 0 / 0;\n"
+            "    GAME.log(inf > 1000, ninf < -1000, ninf2 < -1000,\n"
+            "             nanv < 0, nanv <= 0, nanv > 0, nanv >= 0, nanv == nanv,\n"
+            "             nz == 0, nz < 0, nz <= 0);\n"
+            "}\n";
+        KsProgram *prog = ks_compile(src, strlen(src), KS_SIDE_CLIENT, &err, NULL, 0, NULL);
+        CHECK(prog != NULL, "compile numeric edge-case script");
+        if (prog) {
+            LogCapture cap;
+            int rc = run_program_and_capture(prog, &cap);
+            CHECK(rc == 0 && cap.errors == 0, "numeric edge-case script ran without errors");
+            CHECK(strcmp(cap.buf, "true true true false false false false false true false true\n") == 0,
+                  "numeric edge-case output matches JS semantics");
+            ks_program_free(prog);
+        }
+    }
+}
+
 int main(void)
 {
     test_roundtrip();
     test_security_rejections();
+    test_audit_regressions();
     run_vm_benchmark();
     printf("ks_bytecode_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

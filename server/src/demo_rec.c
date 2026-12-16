@@ -46,7 +46,7 @@ typedef struct {
     char token[16]; // the call token (Krunker's ct)
 } RecCall;
 
-static struct {
+static KN_SERVER_TLS struct {
     int started;
     int recorder_id;
     int capture_keyframe; // net_send_demo_keyframe is running: the frames go to `keyframe`

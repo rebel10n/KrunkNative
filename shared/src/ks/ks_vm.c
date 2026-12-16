@@ -358,6 +358,7 @@ static uint32_t enter_action(KsScript *s, uint32_t action, int argc, uint32_t en
     f->ret_ip = ret_ip;
     f->base = base;
     f->entry_sp = entry_sp;
+    f->min_sp = s->sp;
     return a->code;
 }
 
@@ -398,12 +399,25 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
     uint32_t sp = s->sp;
     uint32_t stack_cap = s->stack_cap;
     uint32_t base = s->frames[s->depth - 1].base;
+    uint32_t min_sp = s->frames[s->depth - 1].min_sp;
     long budget = s->budget;
 
 #define SYNC_STATE() do { s->sp = sp; s->budget = budget; } while (0)
 #define RELOAD_STATE() do { sp = s->sp; stack = s->stack; stack_cap = s->stack_cap; budget = s->budget; } while (0)
+#define VM_REQUIRE(n) do { \
+    if (KS_UNLIKELY(sp - min_sp < (uint32_t)(n))) { \
+        SYNC_STATE(); \
+        ks_raise_fatal(s, "Stack underflow."); \
+        goto error; \
+    } \
+} while (0)
 #define VM_PUSH(v) do { \
     if (KS_UNLIKELY(sp == stack_cap)) { \
+        if (KS_UNLIKELY(sp >= KS_MAX_STACK)) { \
+            SYNC_STATE(); \
+            ks_raise_fatal(s, "Maximum call stack size exceeded"); \
+            goto error; \
+        } \
         s->sp = sp; \
         stack_reserve(s, 1); \
         stack = s->stack; \
@@ -459,24 +473,27 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
         VM_CASE(FALSE) VM_PUSH(ks_bool(0)); VM_NEXT();
         VM_CASE(NUM)   VM_PUSH(ks_num(nums[rd32(code + ip)])); ip += 4; VM_NEXT();
         VM_CASE(STR)   VM_PUSH(ks_str_value(strs[rd32(code + ip)])); ip += 4; VM_NEXT();
-        VM_CASE(POP)   sp--; VM_NEXT();
+        VM_CASE(POP)   VM_REQUIRE(1); sp--; VM_NEXT();
         VM_CASE(DUP) {
+            VM_REQUIRE(1);
             KsValue v = VM_TOP(0);
             VM_PUSH(v);
             VM_NEXT();
         }
         VM_CASE(DUP2) {
+            VM_REQUIRE(2);
             KsValue a = VM_TOP(1), b = VM_TOP(0);
             VM_PUSH(a);
             VM_PUSH(b);
             VM_NEXT();
         }
         VM_CASE(GET_LOCAL)  VM_PUSH(VM_LOCAL(rd16(code + ip))); ip += 2; VM_NEXT();
-        VM_CASE(SET_LOCAL)  VM_LOCAL(rd16(code + ip)) = VM_POP(); ip += 2; VM_NEXT();
+        VM_CASE(SET_LOCAL)  VM_REQUIRE(1); VM_LOCAL(rd16(code + ip)) = VM_POP(); ip += 2; VM_NEXT();
         VM_CASE(GET_GLOBAL) VM_PUSH(globals[rd32(code + ip)]); ip += 4; VM_NEXT();
-        VM_CASE(SET_GLOBAL) globals[rd32(code + ip)] = VM_POP(); ip += 4; VM_NEXT();
+        VM_CASE(SET_GLOBAL) VM_REQUIRE(1); globals[rd32(code + ip)] = VM_POP(); ip += 4; VM_NEXT();
 
         VM_CASE(GET_MEMBER) {
+            VM_REQUIRE(1);
             KsStr *name = strs[rd32(code + ip)];
             ip += 4;
             KsValue o = VM_TOP(0), v = ks_undef();
@@ -493,16 +510,19 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
             VM_NEXT();
         }
         VM_CASE(SET_MEMBER) {
+            VM_REQUIRE(2);
             KsStr *name = strs[rd32(code + ip)];
             ip += 4;
-            KsValue v = VM_POP(), o = VM_POP();
+            KsValue v = VM_TOP(0), o = VM_TOP(1);
             SYNC_STATE();
             ks_set_prop(s, o, name, v);
             RELOAD_STATE();
             CHECK();
+            sp -= 2;
             VM_NEXT();
         }
         VM_CASE(GET_INDEX) {
+            VM_REQUIRE(2);
             int line = (int)rd32(code + ip), col = (int)rd32(code + ip + 4);
             ip += 8;
             KsValue i = VM_POP(), a = VM_TOP(0);
@@ -516,31 +536,43 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
             }
             double n;
             if (!bounds_check(s, a, i, line, col, &n)) goto error;
+            CHECK();
             if (a.tag == KS_ARR) {
                 VM_TOP(0) = KS_AS_ARR(a)->items[(uint32_t)n];
             } else {
                 uint16_t u = 0;
                 ks_str_unit_at(KS_AS_STR(a), (uint32_t)n, &u);
                 VM_TOP(0) = ks_str_value(chr_str(s, u));
+                CHECK();
             }
             VM_NEXT();
         }
         VM_CASE(CHECK_INDEX) {
+            VM_REQUIRE(2);
             int line = (int)rd32(code + ip), col = (int)rd32(code + ip + 4);
             ip += 8;
             double n;
             if (!bounds_check(s, VM_TOP(1), VM_TOP(0), line, col, &n)) goto error;
+            CHECK();
             VM_TOP(0) = ks_num(n);
             VM_NEXT();
         }
         VM_CASE(SET_INDEX) {
+            VM_REQUIRE(3);
             KsValue v = VM_POP(), i = VM_POP(), a = VM_POP();
             if (KS_LIKELY(a.tag == KS_ARR)) {
-                KS_AS_ARR(a)->items[(uint32_t)i.as.num] = v;
+                KsArray *arr = KS_AS_ARR(a);
+                if (KS_UNLIKELY(i.tag != KS_NUM || !(i.as.num >= 0 && i.as.num < arr->len) ||
+                                i.as.num != (double)(uint32_t)i.as.num)) {
+                    ks_raise(s, "Index out of range.");
+                    goto error;
+                }
+                arr->items[(uint32_t)i.as.num] = v;
             } else if (a.tag == KS_STR) {
+                unsigned idx = (i.tag == KS_NUM && i.as.num >= 0 && i.as.num < 4294967296.0) ? (unsigned)i.as.num : 0u;
                 char buf[96];
                 snprintf(buf, sizeof buf, "%s", KS_AS_STR(a)->data);
-                ks_raise(s, "Cannot assign to read only property '%u' of string '%s'", (unsigned)i.as.num, buf);
+                ks_raise(s, "Cannot assign to read only property '%u' of string '%s'", idx, buf);
                 goto error;
             }
             VM_NEXT();
@@ -556,13 +588,15 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
             VM_NEXT();
         }
         VM_CASE(SET_API) {
+            VM_REQUIRE(1);
             int id = rd16(code + ip);
             ip += 2;
-            KsValue v = VM_POP();
+            KsValue v = VM_TOP(0);
             SYNC_STATE();
             set_api(s, id, v);
             RELOAD_STATE();
             CHECK();
+            sp--;
             VM_NEXT();
         }
 
@@ -570,20 +604,23 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
             uint32_t action = rd32(code + ip);
             int argc = code[ip + 4];
             ip += 5;
+            VM_REQUIRE((uint32_t)argc);
             SYNC_STATE();
             ks_gc_maybe(s);
             CHECK();
             uint32_t nip = enter_action(s, action, argc, s->sp - (uint32_t)argc, ip);
-            if (KS_UNLIKELY(nip == UINT32_MAX)) goto error;
             RELOAD_STATE();
+            if (KS_UNLIKELY(nip == UINT32_MAX)) goto error;
             ip = nip;
             base = s->frames[s->depth - 1].base;
+            min_sp = s->frames[s->depth - 1].min_sp;
             VM_NEXT();
         }
         VM_CASE(CALL_VALUE) {
             int argc = code[ip];
             uint32_t text = rd32(code + ip + 1);
             ip += 5;
+            VM_REQUIRE((uint32_t)argc + 1u);
             uint32_t callee = sp - (uint32_t)argc - 1;
             KsValue f = stack[callee];
             if (KS_UNLIKELY(f.tag != KS_FN)) {
@@ -594,11 +631,12 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
             ks_gc_maybe(s);
             CHECK();
             uint32_t nip = call_fn_value(s, KS_AS_FN(f), argc, callee, ip);
-            if (KS_UNLIKELY(nip == UINT32_MAX)) goto error;
             RELOAD_STATE();
+            if (KS_UNLIKELY(nip == UINT32_MAX)) goto error;
             if (nip != KS_IP_DONE) {
                 ip = nip;
                 base = s->frames[s->depth - 1].base;
+                min_sp = s->frames[s->depth - 1].min_sp;
             }
             VM_NEXT();
         }
@@ -606,6 +644,7 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
             int id = rd16(code + ip);
             int argc = code[ip + 2];
             ip += 3;
+            VM_REQUIRE((uint32_t)argc);
             SYNC_STATE();
             KsValue r = call_api(s, id, s->stack + s->sp - argc, argc);
             RELOAD_STATE();
@@ -619,6 +658,7 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
             int argc = code[ip + 4];
             int line = (int)rd32(code + ip + 5), col = (int)rd32(code + ip + 9);
             ip += 13;
+            VM_REQUIRE((uint32_t)argc + 1u);
             uint32_t callee = sp - (uint32_t)argc - 1;
             KsValue recv = stack[callee], fv = ks_undef();
             if (recv.tag == KS_HOST) {
@@ -654,38 +694,48 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
             ks_gc_maybe(s);
             CHECK();
             uint32_t nip = call_fn_value(s, KS_AS_FN(fv), argc, callee, ip);
-            if (KS_UNLIKELY(nip == UINT32_MAX)) goto error;
             RELOAD_STATE();
+            if (KS_UNLIKELY(nip == UINT32_MAX)) goto error;
             if (nip != KS_IP_DONE) {
                 ip = nip;
                 base = s->frames[s->depth - 1].base;
+                min_sp = s->frames[s->depth - 1].min_sp;
             }
             VM_NEXT();
         }
-        VM_CASE(ACTION_REF)
-            VM_PUSH(ks_ref_value(KS_FN, ks_fn_action(s, rd32(code + ip))));
+        VM_CASE(ACTION_REF) {
+            KsFn *fn = ks_fn_action(s, rd32(code + ip));
             ip += 4;
+            CHECK();
+            VM_PUSH(ks_ref_value(KS_FN, fn));
             VM_NEXT();
-        VM_CASE(API_REF)
-            VM_PUSH(ks_ref_value(KS_FN, ks_fn_api(s, rd16(code + ip))));
+        }
+        VM_CASE(API_REF) {
+            KsFn *fn = ks_fn_api(s, rd16(code + ip));
             ip += 2;
+            CHECK();
+            VM_PUSH(ks_ref_value(KS_FN, fn));
             VM_NEXT();
+        }
 
         VM_CASE(JMP)
-            ip = (uint32_t)((int32_t)(ip + 4) + rdi32(code + ip));
+            ip = (uint32_t)((int64_t)(ip + 4) + (int64_t)rdi32(code + ip));
             VM_NEXT();
         VM_CASE(JF) {
+            VM_REQUIRE(1);
             KsValue c = VM_POP();
             int t = KS_LIKELY(c.tag == KS_BOOL) ? c.as.b : ks_truthy(c);
-            ip = t ? ip + 4 : (uint32_t)((int32_t)(ip + 4) + rdi32(code + ip));
+            ip = t ? ip + 4 : (uint32_t)((int64_t)(ip + 4) + (int64_t)rdi32(code + ip));
             VM_NEXT();
         }
         VM_CASE(JF_KEEP)
-            if (!ks_truthy(VM_TOP(0))) ip = (uint32_t)((int32_t)(ip + 4) + rdi32(code + ip));
+            VM_REQUIRE(1);
+            if (!ks_truthy(VM_TOP(0))) ip = (uint32_t)((int64_t)(ip + 4) + (int64_t)rdi32(code + ip));
             else { sp--; ip += 4; }
             VM_NEXT();
         VM_CASE(JT_KEEP)
-            if (ks_truthy(VM_TOP(0))) ip = (uint32_t)((int32_t)(ip + 4) + rdi32(code + ip));
+            VM_REQUIRE(1);
+            if (ks_truthy(VM_TOP(0))) ip = (uint32_t)((int64_t)(ip + 4) + (int64_t)rdi32(code + ip));
             else { sp--; ip += 4; }
             VM_NEXT();
         VM_CASE(LOOP)
@@ -703,6 +753,7 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
             VM_NEXT();
 
         VM_CASE(ADD) {
+            VM_REQUIRE(2);
             KsValue b = VM_POP(), a = VM_TOP(0);
             if (KS_LIKELY(a.tag == KS_NUM && b.tag == KS_NUM)) {
                 VM_TOP(0).as.num = a.as.num + b.as.num;
@@ -714,6 +765,7 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
         }
 #define FAST_ARITH_OP(NAME, C_OP)                         \
         VM_CASE(NAME) {                                   \
+            VM_REQUIRE(2);                                \
             KsValue b = VM_POP(), a = VM_TOP(0);          \
             if (KS_LIKELY(a.tag == KS_NUM && b.tag == KS_NUM)) { \
                 VM_TOP(0).as.num = a.as.num C_OP b.as.num; \
@@ -729,6 +781,7 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
 
 #define NUM_BINOP(NAME, EXPR)                                \
         VM_CASE(NAME) {                                      \
+            VM_REQUIRE(2);                                   \
             double y = num_of(VM_POP()), x = num_of(VM_TOP(0)); \
             VM_TOP(0) = ks_num(EXPR);                        \
             VM_NEXT();                                       \
@@ -744,22 +797,26 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
 #undef NUM_BINOP
 
         VM_CASE(EQ) {
+            VM_REQUIRE(2);
             KsValue b = VM_POP();
             VM_TOP(0) = ks_bool(ks_strict_equal(VM_TOP(0), b));
             VM_NEXT();
         }
         VM_CASE(NE) {
+            VM_REQUIRE(2);
             KsValue b = VM_POP();
             VM_TOP(0) = ks_bool(!ks_strict_equal(VM_TOP(0), b));
             VM_NEXT();
         }
 #define FAST_CMP_OP(NAME, C_OP, OR_EQ, SWAP)               \
         VM_CASE(NAME) {                                    \
+            VM_REQUIRE(2);                                 \
             KsValue b = VM_POP(), a = VM_TOP(0);           \
             if (KS_LIKELY(a.tag == KS_NUM && b.tag == KS_NUM)) { \
                 VM_TOP(0) = ks_bool(a.as.num C_OP b.as.num); \
             } else {                                       \
                 VM_TOP(0) = ks_bool(js_less(s, a, b, (OR_EQ), (SWAP))); \
+                CHECK();                                   \
             }                                              \
             VM_NEXT();                                     \
         }
@@ -770,23 +827,28 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
 #undef FAST_CMP_OP
 
         VM_CASE(NEG)
+            VM_REQUIRE(1);
             if (KS_LIKELY(VM_TOP(0).tag == KS_NUM)) VM_TOP(0).as.num = -VM_TOP(0).as.num;
             else VM_TOP(0) = ks_num(-num_of(VM_TOP(0)));
             VM_NEXT();
         VM_CASE(POS)
+            VM_REQUIRE(1);
             if (KS_UNLIKELY(VM_TOP(0).tag != KS_NUM)) VM_TOP(0) = ks_num(num_of(VM_TOP(0)));
             VM_NEXT();
-        VM_CASE(BNOT) VM_TOP(0) = ks_num((double)~ks_to_int32(num_of(VM_TOP(0)))); VM_NEXT();
-        VM_CASE(NOT)  VM_TOP(0) = ks_bool(!ks_truthy(VM_TOP(0))); VM_NEXT();
+        VM_CASE(BNOT) VM_REQUIRE(1); VM_TOP(0) = ks_num((double)~ks_to_int32(num_of(VM_TOP(0)))); VM_NEXT();
+        VM_CASE(NOT)  VM_REQUIRE(1); VM_TOP(0) = ks_bool(!ks_truthy(VM_TOP(0))); VM_NEXT();
         VM_CASE(INC)
+            VM_REQUIRE(1);
             if (KS_LIKELY(VM_TOP(0).tag == KS_NUM)) VM_TOP(0).as.num += 1.0;
             else VM_TOP(0) = ks_num(num_of(VM_TOP(0)) + 1.0);
             VM_NEXT();
         VM_CASE(DEC)
+            VM_REQUIRE(1);
             if (KS_LIKELY(VM_TOP(0).tag == KS_NUM)) VM_TOP(0).as.num -= 1.0;
             else VM_TOP(0) = ks_num(num_of(VM_TOP(0)) - 1.0);
             VM_NEXT();
         VM_CASE(CAST) {
+            VM_REQUIRE(1);
             uint8_t cbase = code[ip++];
             SYNC_STATE();
             KsValue r = cast_value(s, VM_TOP(0), cbase, 0);
@@ -796,10 +858,12 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
             VM_NEXT();
         }
         VM_CASE(TOSTR)
+            VM_REQUIRE(1);
             VM_TOP(0) = ks_str_value(ks_to_str(s, VM_TOP(0)));
             CHECK();
             VM_NEXT();
         VM_CASE(LENGTHOF) {
+            VM_REQUIRE(1);
             KsValue v = VM_TOP(0);
             double n = 0;
             if (KS_UNLIKELY(v.tag == KS_UNDEF || v.tag == KS_NULL)) {
@@ -812,8 +876,9 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
             VM_TOP(0) = ks_num(n);
             VM_NEXT();
         }
-        VM_CASE(NOTEMPTY) VM_TOP(0) = ks_bool(not_empty(VM_TOP(0))); VM_NEXT();
+        VM_CASE(NOTEMPTY) VM_REQUIRE(1); VM_TOP(0) = ks_bool(not_empty(VM_TOP(0))); VM_NEXT();
         VM_CASE(HASPROP) {
+            VM_REQUIRE(1);
             KsStr *name = strs[rd32(code + ip)];
             ip += 4;
             int has;
@@ -822,6 +887,7 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
             VM_NEXT();
         }
         VM_CASE(ADDTO) {
+            VM_REQUIRE(2);
             uint32_t text = rd32(code + ip);
             ip += 4;
             KsValue v = VM_POP(), a = VM_POP();
@@ -838,6 +904,7 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
             VM_NEXT();
         }
         VM_CASE(REMOVE_INDEX) {
+            VM_REQUIRE(2);
             KsValue i = VM_POP(), a = VM_POP();
             if (a.tag == KS_ARR) {
                 KsArray *arr = KS_AS_ARR(a);
@@ -850,6 +917,7 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
             VM_NEXT();
         }
         VM_CASE(REMOVE_MEMBER) {
+            VM_REQUIRE(1);
             KsStr *name = strs[rd32(code + ip)];
             ip += 4;
             KsValue o = VM_POP();
@@ -865,27 +933,40 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
         VM_CASE(NEW_ARRAY) {
             uint32_t n = rd32(code + ip);
             ip += 4;
+            VM_REQUIRE(n);
             if (KS_UNLIKELY(n > KS_MAX_ARR_LEN)) {
                 ks_raise(s, "Invalid array length");
                 goto error;
             }
             KsArray *a = ks_array_new(s, n);
+            CHECK();
             if (n) memcpy(a->items, stack + sp - n, n * sizeof(KsValue));
             a->len = n;
             sp -= n;
             VM_PUSH(ks_ref_value(KS_ARR, a));
             VM_NEXT();
         }
-        VM_CASE(NEW_OBJECT) VM_PUSH(ks_ref_value(KS_OBJ, ks_object_new(s))); VM_NEXT();
+        VM_CASE(NEW_OBJECT) {
+            KsObject *o = ks_object_new(s);
+            CHECK();
+            VM_PUSH(ks_ref_value(KS_OBJ, o));
+            VM_NEXT();
+        }
         VM_CASE(INIT_PROP) {
+            VM_REQUIRE(2);
             KsStr *name = strs[rd32(code + ip)];
             ip += 4;
             KsValue v = VM_POP();
+            if (KS_UNLIKELY(VM_TOP(0).tag != KS_OBJ)) {
+                ks_raise_fatal(s, "Invalid bytecode.");
+                goto error;
+            }
             ks_object_put(s, KS_AS_OBJ(VM_TOP(0)), name, v);
             CHECK();
             VM_NEXT();
         }
         VM_CASE(ENTRIES) {
+            VM_REQUIRE(1);
             SYNC_STATE();
             KsValue r = entries_of(s, VM_TOP(0));
             RELOAD_STATE();
@@ -897,17 +978,23 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
             uint16_t arr_slot = rd16(code + ip), idx_slot = rd16(code + ip + 2), var_slot = rd16(code + ip + 4);
             int32_t exit_rel = rdi32(code + ip + 6);
             ip += 10;
-            KsArray *arr = KS_AS_ARR(VM_LOCAL(arr_slot));
-            double i = VM_LOCAL(idx_slot).as.num;
-            if (i < arr->len) {
+            KsValue av = VM_LOCAL(arr_slot), iv = VM_LOCAL(idx_slot);
+            if (KS_UNLIKELY(av.tag != KS_ARR || iv.tag != KS_NUM)) {
+                ks_raise_fatal(s, "Invalid bytecode.");
+                goto error;
+            }
+            KsArray *arr = KS_AS_ARR(av);
+            double i = iv.as.num;
+            if (i >= 0 && i < arr->len && i == (double)(uint32_t)i) {
                 VM_LOCAL(var_slot) = arr->items[(uint32_t)i];
                 VM_LOCAL(idx_slot).as.num = i + 1.0;
             } else {
-                ip = (uint32_t)((int32_t)ip + exit_rel);
+                ip = (uint32_t)((int64_t)ip + (int64_t)exit_rel);
             }
             VM_NEXT();
         }
         VM_CASE(RETURN) {
+            VM_REQUIRE(1);
             KsValue r = VM_POP();
             KsFrame *f = &s->frames[--s->depth];
             sp = f->entry_sp;
@@ -918,6 +1005,7 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
                 return 0;
             }
             base = s->frames[s->depth - 1].base;
+            min_sp = s->frames[s->depth - 1].min_sp;
             VM_NEXT();
         }
         VM_CASE(RETURN_UNDEF) {
@@ -930,6 +1018,7 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
                 return 0;
             }
             base = s->frames[s->depth - 1].base;
+            min_sp = s->frames[s->depth - 1].min_sp;
             VM_NEXT();
         }
 #if KS_COMPUTED_GOTO
@@ -947,6 +1036,7 @@ static int vm_run(KsScript *s, uint32_t ip, uint32_t stop_depth)
 
 #undef SYNC_STATE
 #undef RELOAD_STATE
+#undef VM_REQUIRE
 #undef VM_PUSH
 #undef VM_POP
 #undef VM_TOP
@@ -1007,6 +1097,7 @@ static int vm_entry(KsScript *s, uint32_t action, const KsValue *args, int argc,
         f->base = s->sp;
         f->entry_sp = sp0;
         for (int i = 0; i < s->prog->init_locals; i++) s->stack[s->sp++] = ks_undef();
+        f->min_sp = s->sp;
         ip = s->prog->init_code;
     } else {
         ip = enter_action(s, action, argc, sp0, 0);
@@ -1059,6 +1150,10 @@ KsScript *ks_script_new(const KsProgram *prog, const KsHost *host, void *host_us
     s->globals = calloc(prog->global_count ? prog->global_count : 1, sizeof(KsValue));
     if (!s->action_fns || !s->globals) abort();
     stack_reserve(s, 256);
+    if (s->err) {
+        s->failed = 1;
+        return s;
+    }
     if (vm_entry(s, UINT32_MAX, NULL, 0, NULL) != 0) s->failed = 1;
     return s;
 }

@@ -69,21 +69,25 @@ EM_JS(int, kn_js_query_all, (int root, const char *sel, uint32_t *out, int max),
 });
 
 EM_JS(int, kn_js_parent, (int id), {
+    if (typeof knEl !== 'function' || typeof knId !== 'function') return 0;
     var el = knEl(id);
     return el && el.parentNode && el.parentNode.nodeType === 1 ? knId(el.parentNode) : 0;
 });
 
 EM_JS(int, kn_js_first_child, (int id), {
+    if (typeof knEl !== 'function' || typeof knId !== 'function') return 0;
     var el = knEl(id);
     return el && el.firstElementChild ? knId(el.firstElementChild) : 0;
 });
 
 EM_JS(int, kn_js_next, (int id), {
+    if (typeof knEl !== 'function' || typeof knId !== 'function') return 0;
     var el = knEl(id);
     return el && el.nextElementSibling ? knId(el.nextElementSibling) : 0;
 });
 
 EM_JS(int, kn_js_closest, (int id, const char *sel), {
+    if (typeof knEl !== 'function' || typeof knId !== 'function') return 0;
     var el = knEl(id);
     if (!el || !el.closest) return 0;
     var r = null;
@@ -92,16 +96,19 @@ EM_JS(int, kn_js_closest, (int id, const char *sel), {
 });
 
 EM_JS(int, kn_js_child_count, (int id), {
+    if (typeof knEl !== 'function') return 0;
     var el = knEl(id);
     return el && el.children ? el.children.length : 0;
 });
 
 EM_JS(char *, kn_js_tag, (int id), {
+    if (typeof knEl !== 'function') return stringToNewUTF8("");
     var el = knEl(id);
     return stringToNewUTF8(el && el.tagName ? el.tagName.toLowerCase() : "");
 });
 
 EM_JS(int, kn_js_create, (const char *tag, const char *id), {
+    if (typeof knId !== 'function') return 0;
     var el = document.createElement(UTF8ToString(tag));
     var s = id ? UTF8ToString(id) : "";
     if (s) el.id = s;
@@ -109,15 +116,18 @@ EM_JS(int, kn_js_create, (const char *tag, const char *id), {
 });
 
 EM_JS(int, kn_js_create_text, (const char *text), {
+    if (typeof knId !== 'function') return 0;
     return knId(document.createTextNode(UTF8ToString(text)));
 });
 
 EM_JS(void, kn_js_append, (int parent, int child), {
+    if (typeof knEl !== 'function') return;
     var p = knEl(parent), c = knEl(child);
     if (p && c) p.appendChild(c);
 });
 
 EM_JS(void, kn_js_insert_html, (int ref, int pos, const char *html), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(ref);
     if (!el || !el.insertAdjacentHTML) return;
     var where = ['beforebegin', 'afterbegin', 'beforeend', 'afterend'][pos] || 'beforeend';
@@ -126,11 +136,13 @@ EM_JS(void, kn_js_insert_html, (int ref, int pos, const char *html), {
 });
 
 EM_JS(void, kn_js_remove, (int id), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (el && el.parentNode) el.parentNode.removeChild(el);
 });
 
 EM_JS(void, kn_js_set_html, (int id, const char *html), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (!el) return;
     el.innerHTML = UTF8ToString(html);
@@ -140,6 +152,7 @@ EM_JS(void, kn_js_set_html, (int id, const char *html), {
 // Rewriting the same text still replaces the text node and dirties style/layout; the HUD
 // re-sends unchanged values, so a lone text child that already holds `text` is left alone.
 EM_JS(void, kn_js_set_text, (int id, const char *text), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (!el) return;
     var s = UTF8ToString(text);
@@ -152,6 +165,10 @@ EM_JS(void, kn_js_set_text, (int id, const char *text), {
 // collect the text nodes / attributes under root as a JSON array of [text, owner id, slot] (the
 // nodes are kept in knI18nNodes), then apply [[index, text], ...].
 EM_JS(char *, kn_js_text_collect, (int root, const char *skip), {
+    if (typeof knId !== 'function' || (root && typeof knEl !== 'function')) {
+        window.knI18nNodes = [];
+        return stringToNewUTF8("[]");
+    }
     var top = root ? knEl(root) : document.documentElement;
     var sel = skip ? UTF8ToString(skip) : "";
     var out = [], nodes = [];
@@ -207,6 +224,7 @@ EM_JS(void, kn_js_set_lang, (const char *lang), {
 });
 
 EM_JS(char *, kn_js_get_text, (int id), {
+    if (typeof knEl !== 'function') return stringToNewUTF8("");
     var el = knEl(id);
     return stringToNewUTF8(el ? (el.textContent || "") : "");
 });
@@ -214,6 +232,7 @@ EM_JS(char *, kn_js_get_text, (int id), {
 // html_dom_canvas_put: canvas.width/height = w/h (only when they differ: assigning clears the
 // bitmap) and putImageData of a copy of the C pixels.
 EM_JS(void, kn_js_canvas_put, (int id, const unsigned char *rgba, int w, int h), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (!el || !el.getContext) return;
     if (el.width !== w) el.width = w;
@@ -226,6 +245,7 @@ EM_JS(void, kn_js_canvas_put, (int id, const unsigned char *rgba, int w, int h),
 
 
 EM_JS(void, kn_js_set_attr, (int id, const char *name, const char *value), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (!el || !el.setAttribute) return;
     var attr = UTF8ToString(name);
@@ -234,33 +254,39 @@ EM_JS(void, kn_js_set_attr, (int id, const char *name, const char *value), {
 });
 
 EM_JS(void, kn_js_remove_attr, (int id, const char *name), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (el && el.removeAttribute) el.removeAttribute(UTF8ToString(name));
 });
 
 // null pointer when the attribute is absent.
 EM_JS(char *, kn_js_get_attr, (int id, const char *name), {
+    if (typeof knEl !== 'function') return 0;
     var el = knEl(id);
     if (!el || !el.hasAttribute || !el.hasAttribute(UTF8ToString(name))) return 0;
     return stringToNewUTF8(el.getAttribute(UTF8ToString(name)) || "");
 });
 
 EM_JS(void, kn_js_set_class, (int id, const char *cls, int on), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (el && el.classList) el.classList.toggle(UTF8ToString(cls), !!on);
 });
 
 EM_JS(int, kn_js_has_class, (int id, const char *cls), {
+    if (typeof knEl !== 'function') return 0;
     var el = knEl(id);
     return el && el.classList && el.classList.contains(UTF8ToString(cls)) ? 1 : 0;
 });
 
 EM_JS(void, kn_js_set_display, (int id, const char *value), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (el && el.style) el.style.display = UTF8ToString(value);
 });
 
 EM_JS(void, kn_js_set_style, (int id, const char *prop, const char *value), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (!el || !el.style) return;
     var p = UTF8ToString(prop), v = UTF8ToString(value), prio = "";
@@ -287,6 +313,7 @@ EM_JS(void, kn_js_set_style, (int id, const char *prop, const char *value), {
 });
 
 EM_JS(char *, kn_js_get_style, (int id, const char *prop), {
+    if (typeof knEl !== 'function') return 0;
     var el = knEl(id);
     if (!el || !el.style) return 0;
     var v = el.style.getPropertyValue(UTF8ToString(prop));
@@ -294,34 +321,40 @@ EM_JS(char *, kn_js_get_style, (int id, const char *prop), {
 });
 
 EM_JS(void, kn_js_set_value, (int id, const char *value), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (el && 'value' in el) el.value = UTF8ToString(value);
 });
 
 EM_JS(char *, kn_js_get_value, (int id), {
+    if (typeof knEl !== 'function') return stringToNewUTF8("");
     var el = knEl(id);
     return stringToNewUTF8(el && el.value != null ? String(el.value) : "");
 });
 
 EM_JS(void, kn_js_set_checked, (int id, int checked), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (el) el.checked = !!checked;
 });
 
 EM_JS(int, kn_js_get_checked, (int id), {
+    if (typeof knEl !== 'function') return 0;
     var el = knEl(id);
     return el && el.checked ? 1 : 0;
 });
 
-EM_JS(void, kn_js_focus, (int id), { var el = knEl(id); if (el && el.focus) el.focus(); });
-EM_JS(void, kn_js_blur, (int id), { var el = knEl(id); if (el && el.blur) el.blur(); });
+EM_JS(void, kn_js_focus, (int id), { if (typeof knEl !== 'function') return; var el = knEl(id); if (el && el.focus) el.focus(); });
+EM_JS(void, kn_js_blur, (int id), { if (typeof knEl !== 'function') return; var el = knEl(id); if (el && el.blur) el.blur(); });
 
 EM_JS(void, kn_js_scroll_to_bottom, (int id), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (el) el.scrollTop = el.scrollHeight;
 });
 
 EM_JS(int, kn_js_get_scroll, (int id, float *out), {
+    if (typeof knEl !== 'function') return 0;
     var el = knEl(id);
     if (!el) return 0;
     var cs = getComputedStyle(el);
@@ -332,6 +365,7 @@ EM_JS(int, kn_js_get_scroll, (int id, float *out), {
 });
 
 EM_JS(void, kn_js_set_scroll, (int id, float left, float top), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (el) { el.scrollLeft = left; el.scrollTop = top; }
 });
@@ -534,6 +568,7 @@ static void text_init(void) {
 }
 
 EM_JS(int, kn_js_text_selection, (int id, int *out), {
+    if (typeof knEl !== 'function') return 0;
     var el = knEl(id), T = window.__knText;
     if (!el || typeof el.selectionStart !== 'number') return 0;
     HEAP32[out >> 2] = T.u8(el.value, el.selectionStart);
@@ -542,6 +577,7 @@ EM_JS(int, kn_js_text_selection, (int id, int *out), {
 });
 
 EM_JS(void, kn_js_text_set_selection, (int id, int a, int b), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id), T = window.__knText;
     if (!el || typeof el.setSelectionRange !== 'function') return;
     el.setSelectionRange(T.u16(el.value, a), T.u16(el.value, b));
@@ -555,6 +591,7 @@ EM_JS(void, kn_js_text_set_selection, (int id, int a, int b), {
 });
 
 EM_JS(void, kn_js_text_replace, (int id, int a, int b, const char *text), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id), T = window.__knText;
     if (!el || typeof el.setSelectionRange !== 'function') return;
     var t = UTF8ToString(text), v = el.value, ia = T.u16(v, a), ib = T.u16(v, b), ok = false;
@@ -568,6 +605,7 @@ EM_JS(void, kn_js_text_replace, (int id, int a, int b, const char *text), {
 });
 
 EM_JS(int, kn_js_text_caret_rect, (int id, float *out), {
+    if (typeof knEl !== 'function') return 0;
     var el = knEl(id);
     if (!el || typeof el.selectionEnd !== 'number') return 0;
     var cs = getComputedStyle(el), st = el.__knCode;
@@ -587,6 +625,7 @@ EM_JS(int, kn_js_text_caret_rect, (int id, float *out), {
 
 EM_JS(void, kn_js_code_view, (int id, int on, int tab, int gutter, uint32_t gfg, uint32_t gbg, float pl, float pr, float minw, float extra,
                               float gap, float tpad, uint32_t active, uint32_t caret, uint32_t sel), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (!el) return;
     window.__knText.view(el, on ? { tab: tab > 0 ? tab : 4, gutter: gutter, gfg: gfg >>> 0, gbg: gbg >>> 0, pl: pl, pr: pr, minw: minw,
@@ -594,6 +633,7 @@ EM_JS(void, kn_js_code_view, (int id, int on, int tab, int gutter, uint32_t gfg,
 });
 
 EM_JS(void, kn_js_code_spans, (int id, const int *data, int n), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (!el || !el.__knCode) return;
     var o = data >> 2, spans = [];
@@ -603,6 +643,7 @@ EM_JS(void, kn_js_code_spans, (int id, const int *data, int n), {
 });
 
 EM_JS(void, kn_js_code_lines, (int id, const int *data, int n), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (!el || !el.__knCode) return;
     var o = data >> 2, marks = {};
@@ -638,6 +679,7 @@ EM_JS(int, kn_js_get_rect, (int id, float *out), {
 // html_dom_is_shown: rendered, no fully transparent ancestor, and a non-empty area of its own
 // (visibility: visible) or of a descendant (absolutely positioned HUD parts in empty holders).
 EM_JS(int, kn_js_is_shown, (int id), {
+    if (typeof knEl !== 'function') return 0;
     var el = knEl(id);
     if (!el || !el.getClientRects || el.getClientRects().length === 0) return 0;
     for (var p = el; p && p.nodeType === 1; p = p.parentElement) if (parseFloat(getComputedStyle(p).opacity) <= 0.01) return 0;
@@ -651,9 +693,9 @@ EM_JS(int, kn_js_is_shown, (int id), {
     return 0;
 });
 
-EM_JS(float, kn_js_offset_width, (int id), { var el = knEl(id); return el && el.offsetWidth != null ? el.offsetWidth : 0; });
-EM_JS(float, kn_js_offset_height, (int id), { var el = knEl(id); return el && el.offsetHeight != null ? el.offsetHeight : 0; });
-EM_JS(float, kn_js_client_height, (int id), { var el = knEl(id); return el && el.clientHeight != null ? el.clientHeight : 0; });
+EM_JS(float, kn_js_offset_width, (int id), { if (typeof knEl !== 'function') return 0; var el = knEl(id); return el && el.offsetWidth != null ? el.offsetWidth : 0; });
+EM_JS(float, kn_js_offset_height, (int id), { if (typeof knEl !== 'function') return 0; var el = knEl(id); return el && el.offsetHeight != null ? el.offsetHeight : 0; });
+EM_JS(float, kn_js_client_height, (int id), { if (typeof knEl !== 'function') return 0; var el = knEl(id); return el && el.clientHeight != null ? el.clientHeight : 0; });
 
 EM_JS(void, kn_js_viewport, (float *out), {
     var o = out >> 2;
@@ -918,17 +960,20 @@ static struct { int frames; double total_ms, max_ms; } g_gl_canvas_stats;
 
 // Marks the page's canvas with data-kn-gl=<slot>: emscripten_webgl_create_context looks it up by that selector.
 EM_JS(void, kn_js_gl_mark, (int id, int slot), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (el && el.setAttribute) el.setAttribute('data-kn-gl', String(slot));
 });
 // The element's box in the main canvas's drawing buffer, top-left origin (-1 when unknown).
 EM_JS(int, kn_js_gl_box_left, (int id), {
+    if (typeof knEl !== 'function') return -1;
     var el = knEl(id), mc = Module['canvas'];
     if (!el || !mc || !el.getBoundingClientRect) return -1;
     var r = el.getBoundingClientRect(), m = mc.getBoundingClientRect();
     return Math.round((r.left - m.left) * (mc.width / (m.width || 1)));
 });
 EM_JS(int, kn_js_gl_box_top, (int id), {
+    if (typeof knEl !== 'function') return -1;
     var el = knEl(id), mc = Module['canvas'];
     if (!el || !mc || !el.getBoundingClientRect) return -1;
     var r = el.getBoundingClientRect(), m = mc.getBoundingClientRect();
@@ -943,6 +988,7 @@ EM_JS(void, kn_js_gl_upload_main, (void), {
 });
 // The page canvas's bitmap size (assigning it clears the bitmap, so only when it changes).
 EM_JS(void, kn_js_canvas_gl_size, (int id, int w, int h), {
+    if (typeof knEl !== 'function') return;
     var el = knEl(id);
     if (!el) return;
     if (el.width !== w) el.width = w;
@@ -2113,6 +2159,7 @@ static int g_st_resize_fired;
 static void st_resize_cb(const HtmlElem e, void *user) { (void) e; g_st_resize_fired = *(int *) user; }
 
 EM_JS(void, kn_js_selftest_fire, (int holder, int input), {
+    if (typeof knEl !== 'function') return;
     var h = knEl(holder), i = knEl(input);
     if (h) h.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true, button: 0, clientX: 5, clientY: 6}));
     if (i) { i.value = 'v42'; i.dispatchEvent(new Event('input', {bubbles: true})); }

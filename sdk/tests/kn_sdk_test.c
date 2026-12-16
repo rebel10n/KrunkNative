@@ -1,6 +1,7 @@
 #include <kn_sdk.h>
 
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -115,6 +116,62 @@ static const char *k_test_map =
         "{\"id\":29,\"p\":[-80,10,0],\"s\":[20,20,20],\"te\":3,\"ta\":22,\"in\":104,\"tct\":\"round_finish\"}"
     "]"
     "}";
+
+typedef struct {
+    int id;
+    int ok;
+} WorkerTestArg;
+
+static void *tls_worker_thread(void *arg) {
+    WorkerTestArg *w = (WorkerTestArg *) arg;
+    KnSdkServerConfig cfg = {
+        .map_json = k_test_map,
+        .map_json_len = 0,
+        .mode_id = 0,
+        .max_players = 8,
+        .tick_rate = 60,
+        .enable_bots = 0,
+    };
+    KnSdkServer *s = kn_sdk_server_create(&cfg);
+    if (!s) {
+        w->ok = 0;
+        return NULL;
+    }
+    const int fd = kn_sdk_server_client_connect(s, w->id == 0 ? "127.0.0.1" : "127.0.0.2");
+    if (fd < 0) {
+        kn_sdk_server_destroy(s);
+        w->ok = 0;
+        return NULL;
+    }
+    send_ent(s, fd, 1);
+    for (int i = 0; i < 30; i++) kn_sdk_server_step(s, 1.0 / 60.0);
+
+    char ks_src[128];
+    snprintf(ks_src, sizeof(ks_src), "public action start() { GAME.HOST.emit(\"tls\", \"w%d\"); }", w->id);
+    char err[128] = "";
+    int ok = kn_sdk_ks_eval(s, ks_src, err, sizeof(err)) == 1;
+
+    KnSdkEvent evs[32];
+    int found = 0;
+    for (;;) {
+        const int n = kn_sdk_server_drain_events(s, evs, 32);
+        if (n <= 0) break;
+        for (int i = 0; i < n; i++) {
+            if (evs[i].type == KN_EV_KS_HOST_EVENT && strcmp(evs[i].data.ks_event.channel, "tls") == 0) {
+                char expected[8];
+                snprintf(expected, sizeof(expected), "w%d", w->id);
+                if (evs[i].data.ks_event.payload_len == strlen(expected) &&
+                    memcmp(evs[i].data.ks_event.payload, expected, strlen(expected)) == 0) {
+                    found = 1;
+                }
+            }
+        }
+    }
+    ok = ok && found && kn_sdk_server_client_count(s) == 1;
+    kn_sdk_server_destroy(s);
+    w->ok = ok;
+    return NULL;
+}
 
 int main(void) {
     KnSdkServerConfig cfg = {
@@ -303,7 +360,113 @@ int main(void) {
     CHECK(g_leaves == 1, "KN_EV_PLAYER_LEAVE fired on disconnect");
     CHECK(kn_sdk_server_client_count(s) == 1, "client_count == 1 after disconnect");
 
+    // 14. Regression: re-registering existing custom weapon reuses slot; bad ids rejected; projectile kind works
+    int rereg_ok = 1;
+    for (int i = 0; i < 40; i++) {
+        fists.damage = 30.0f + (float) i;
+        if (kn_sdk_register_weapon(s, &fists) != 1) {
+            rereg_ok = 0;
+            break;
+        }
+    }
+    CHECK(rereg_ok == 1, "re-registering same custom weapon id 40 times reuses slot");
+    KnSdkWeaponDef bad_wep = carbine;
+    bad_wep.id = -1;
+    CHECK(kn_sdk_register_weapon(s, &bad_wep) == 0, "register_weapon rejects negative id");
+    bad_wep.id = 999999;
+    CHECK(kn_sdk_register_weapon(s, &bad_wep) == 0, "register_weapon rejects oversized id");
+    KnSdkWeaponDef rocket = carbine;
+    rocket.id = 42;
+    rocket.name = "SDK Launcher";
+    rocket.kind = KN_WEP_PROJECTILE;
+    CHECK(kn_sdk_register_weapon(s, &rocket) == 1, "register_weapon projectile kind succeeded");
+
+    // 15. Regression: NaN/Inf guards on teleport and step
+    CHECK(kn_sdk_teleport_player(s, 1, NAN, 10.0f, 0.0f, 0.0f, 0.0f) == 0, "teleport rejects NaN");
+    CHECK(kn_sdk_teleport_player(s, 1, 0.0f, INFINITY, 0.0f, 0.0f, 0.0f) == 0, "teleport rejects Inf");
+    kn_sdk_server_step(s, NAN);
+    kn_sdk_server_step(s, INFINITY);
+    const size_t slen_nan = kn_sdk_server_snapshot_json(s, snap, sizeof(snap));
+    CHECK(slen_nan > 10 && strstr(snap, "null") == NULL, "step(NaN/Inf) did not poison server clock");
+
+    // 16. Regression: NULL payload with non-zero len does not expose stale inline_payload bytes
+    while (kn_sdk_server_drain_events(s, drained, 128) > 0) {}
+    kn_sdk_emit_host_event(s, 1, "null_test", NULL, 64);
+    const int n_null = kn_sdk_server_drain_events(s, drained, 8);
+    CHECK(n_null == 1 && drained[0].data.ks_event.payload == NULL && drained[0].data.ks_event.payload_len == 0,
+          "emit_host_event(NULL, 64) clamps payload_len to 0");
+
+    // 17. Regression: event ring buffer wrap (> 512 events keeps newest 512 in FIFO order)
+    for (int i = 0; i < 600; i++) {
+        char pbuf[16];
+        snprintf(pbuf, sizeof(pbuf), "%d", i);
+        kn_sdk_emit_host_event(s, i, "ring", (const uint8_t *) pbuf, strlen(pbuf));
+    }
+    int total_ring = 0;
+    int first_uid = -1;
+    int last_uid = -1;
+    int mono_ok = 1;
+    int prev_uid = -1;
+    for (;;) {
+        const int n = kn_sdk_server_drain_events(s, drained, 64);
+        if (n <= 0) break;
+        for (int i = 0; i < n; i++) {
+            const int u = drained[i].data.ks_event.uid;
+            if (first_uid < 0) first_uid = u;
+            if (prev_uid >= 0 && u != prev_uid + 1) mono_ok = 0;
+            prev_uid = u;
+            last_uid = u;
+            total_ring++;
+        }
+    }
+    CHECK(total_ring == 512 && first_uid == 88 && last_uid == 599 && mono_ok,
+          "event ring buffer wrap preserved newest 512 events in FIFO order");
+
+    // 18. Regression: link slot reclamation across > KN_SDK_MAX_CLIENTS (128) connect/disconnect cycles
+    int churn_ok = 1;
+    for (int i = 0; i < 150; i++) {
+        const int cfd = kn_sdk_server_client_connect(s, "127.0.0.1");
+        if (cfd < 0) {
+            churn_ok = 0;
+            break;
+        }
+        kn_sdk_server_client_disconnect(s, cfd);
+        kn_sdk_server_step(s, 1.0 / 60.0);
+    }
+    CHECK(churn_ok == 1, "client link slots reclaimed across 150 connect/disconnect cycles");
+
     kn_sdk_server_destroy(s);
+
+    // 19. Regression: max_players rejection returns -1 and does not emit bogus join event
+    KnSdkServerConfig cap_cfg = cfg;
+    cap_cfg.max_players = 2;
+    KnSdkServer *s2 = kn_sdk_server_create(&cap_cfg);
+    CHECK(s2 != NULL, "create max_players=2 server");
+    if (s2) {
+        const int c1 = kn_sdk_server_client_connect(s2, "127.0.0.1");
+        const int c2 = kn_sdk_server_client_connect(s2, "127.0.0.2");
+        const int c3 = kn_sdk_server_client_connect(s2, "127.0.0.3");
+        CHECK(c1 >= 0 && c2 >= 0 && c3 == -1, "connect beyond max_players returns -1");
+        CHECK(kn_sdk_server_client_count(s2) == 2, "client_count stays 2 after rejected connect");
+        const int n_cap = kn_sdk_server_drain_events(s2, drained, 16);
+        int cap_joins = 0;
+        for (int i = 0; i < n_cap; i++) {
+            if (drained[i].type == KN_EV_PLAYER_JOIN) cap_joins++;
+        }
+        CHECK(cap_joins == 2, "no bogus KN_EV_PLAYER_JOIN emitted on rejected connect");
+        kn_sdk_server_destroy(s2);
+    }
+
+    // 20. Regression: concurrent pthread KnSdkServer instances verify KN_SERVER_TLS isolation
+    pthread_t t0, t1;
+    WorkerTestArg a0 = {.id = 0, .ok = 0};
+    WorkerTestArg a1 = {.id = 1, .ok = 0};
+    pthread_create(&t0, NULL, tls_worker_thread, &a0);
+    pthread_create(&t1, NULL, tls_worker_thread, &a1);
+    pthread_join(t0, NULL);
+    pthread_join(t1, NULL);
+    CHECK(a0.ok == 1 && a1.ok == 1, "concurrent pthread KnSdkServer instances isolated via KN_SERVER_TLS");
+
     printf("kn_sdk_test: %d checks, %d failures\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

@@ -137,8 +137,9 @@ export function createServer(config) {
       dispatchIfListening();
     },
     ksLoadBytecode(buf, hmacKey) {
-      if (hmacKey === undefined || hmacKey === null) addon.ksLoadBytecode(handle, buf);
-      else addon.ksLoadBytecode(handle, buf, hmacKey);
+      const key = typeof hmacKey === 'string' ? Buffer.from(hmacKey, 'utf8') : hmacKey;
+      if (key === undefined || key === null) addon.ksLoadBytecode(handle, buf);
+      else addon.ksLoadBytecode(handle, buf, key);
       dispatchIfListening();
     },
     ksCall(fnName, payloadJson) {

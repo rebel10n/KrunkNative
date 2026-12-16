@@ -118,6 +118,19 @@ int kn_sdk_get_player_accessory(int player_uid, int slot, KnSdkAccessoryInfo *ou
                                 const uint8_t **out_bytes, size_t *out_len);
 unsigned kn_sdk_registry_generation(void);
 
+// Rebrandable scripting language name (defaults to "KrunkScript").
+void        kn_sdk_client_set_script_brand(const char *name);
+const char *kn_sdk_client_script_brand(void);
+
+// Custom editor theme JSON (bg, surface, accent, text, border) and in-memory TTF/OTF font loader.
+int    kn_sdk_client_set_editor_theme_json(const char *json);
+size_t kn_sdk_client_get_editor_theme_json(char *out, size_t cap);
+int    kn_sdk_client_load_font_memory(const uint8_t *bytes, size_t len);
+
+// Direct gameplay entry & spectator mode control for embedders without Krunker's built-in menu.
+int kn_sdk_client_spawn(int class_index);
+int kn_sdk_client_set_spectate(int enabled);
+
 #ifdef KRUNKNATIVE_CLIENT
 void kn_sdk_client_bind(void *client);
 #endif

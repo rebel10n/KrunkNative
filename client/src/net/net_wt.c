@@ -54,6 +54,7 @@ EM_JS(void, kn_sdk_dg_open, (const char *target_c, int gen), {
     }
     const t = Module.knSdkTransport;
     const target = UTF8ToString(target_c) || (Module.knSdkTarget || '');
+    Module._knSdkActiveTransport = t;
     Module.knSdkTransportGen = gen;
     try {
         t.open(target, {
@@ -62,7 +63,9 @@ EM_JS(void, kn_sdk_dg_open, (const char *target_c, int gen), {
             },
             onDatagram: (data) => {
                 if (Module.knSdkTransportGen !== gen || !data) return;
-                const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+                const u8 = data instanceof Uint8Array ? data
+                    : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+                    : new Uint8Array(data);
                 if (u8.byteLength <= 0) return;
                 const ptr = _malloc(u8.byteLength);
                 if (!ptr) return;
@@ -85,18 +88,23 @@ EM_JS(void, kn_sdk_dg_open, (const char *target_c, int gen), {
 });
 
 EM_JS(void, kn_sdk_dg_send, (const uint8_t *data, int length), {
-    if (typeof Module === 'undefined' || !Module.knSdkTransport || length <= 0) return;
+    if (typeof Module === 'undefined' || length <= 0) return;
+    const t = Module._knSdkActiveTransport || Module.knSdkTransport;
+    if (!t || typeof t.send !== 'function') return;
     try {
         const copy = new Uint8Array(HEAPU8.subarray(data, data + length));
-        Module.knSdkTransport.send(copy);
+        t.send(copy);
     } catch (e) {}
 });
 
 EM_JS(void, kn_sdk_dg_close, (void), {
-    if (typeof Module === 'undefined' || !Module.knSdkTransport) return;
+    if (typeof Module === 'undefined') return;
     Module.knSdkTransportGen = 0;
+    const t = Module._knSdkActiveTransport;
+    Module._knSdkActiveTransport = null;
+    if (!t) return;
     try {
-        if (typeof Module.knSdkTransport.close === 'function') Module.knSdkTransport.close();
+        if (typeof t.close === 'function') t.close();
     } catch (e) {}
 });
 
@@ -652,6 +660,7 @@ static void wt_target_from(const char *ws_url, char *out, const size_t size) {
 // 1 = a datagram session (WebRTC, else WebTransport) is being opened or is up; 0 = use the
 // WebSocket.
 int net_wt_connect(Client *client) {
+    if (client) g_wt.client = client;
     if (g_wt.state != WT_IDLE) return 1;
     const NetDgramBackend *backend = NULL;
     const double now = wt_now();
@@ -764,10 +773,19 @@ void net_wt_info(char *out, const size_t size) {
 
 EMSCRIPTEN_KEEPALIVE void kn_sdk_transport_connect(void) {
     memset(g_wt.health, 0, sizeof(g_wt.health));
-    if (g_wt.state != WT_IDLE) {
+    g_wt_quick_drops = 0;
+    if (g_wt.client) {
+        client_net_switch_server(g_wt.client);
+    } else if (g_wt.state != WT_IDLE) {
         net_wt_close(1);
-    } else if (g_wt.client) {
-        net_web_connect(g_wt.client);
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE void kn_sdk_transport_disconnect(void) {
+    if (g_wt.client) {
+        client_net_stop(g_wt.client, "Disconnected");
+    } else if (g_wt.state != WT_IDLE) {
+        net_wt_close(0);
     }
 }
 #endif

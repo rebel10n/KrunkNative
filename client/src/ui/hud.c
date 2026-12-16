@@ -2,6 +2,12 @@
 #include <math.h>
 
 void hud_render(Client *client, const float now) {
+#ifdef KN_SDK_EMBED
+    // Embed SDK mode: host owns menu and lobby UI; never draw Krunker's "CLICK TO PLAY" overlay.
+    (void) client;
+    (void) now;
+    return;
+#endif
     float progress = fmodf(now, 1.6f) / 0.8f;
     if (progress > 1) progress = 2 - progress;
 

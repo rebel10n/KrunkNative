@@ -166,7 +166,7 @@ static KnAddonServer *unwrap_server(napi_env env, napi_value val, int allow_dest
 
 static int addon_damage_filter(void *user, int attacker_uid, int victim_uid, int weapon_id) {
     KnAddonServer *wrap = (KnAddonServer *) user;
-    if (!wrap || !wrap->damage_filter_ref || !wrap->env) return 1;
+    if (!wrap || wrap->destroyed || !wrap->damage_filter_ref || !wrap->env) return 1;
 
     napi_handle_scope scope = NULL;
     if (napi_open_handle_scope(wrap->env, &scope) != napi_ok) return 1;
@@ -175,13 +175,13 @@ static int addon_damage_filter(void *user, int attacker_uid, int victim_uid, int
     napi_value fn = NULL;
     if (napi_get_reference_value(wrap->env, wrap->damage_filter_ref, &fn) == napi_ok && fn) {
         napi_value argv[3];
-        napi_create_int32(wrap->env, attacker_uid, &argv[0]);
-        napi_create_int32(wrap->env, victim_uid, &argv[1]);
-        napi_create_int32(wrap->env, weapon_id, &argv[2]);
         napi_value global = NULL;
-        napi_get_global(wrap->env, &global);
         napi_value res = NULL;
-        if (napi_call_function(wrap->env, global, fn, 3, argv, &res) == napi_ok && res) {
+        if (napi_create_int32(wrap->env, attacker_uid, &argv[0]) == napi_ok &&
+            napi_create_int32(wrap->env, victim_uid, &argv[1]) == napi_ok &&
+            napi_create_int32(wrap->env, weapon_id, &argv[2]) == napi_ok &&
+            napi_get_global(wrap->env, &global) == napi_ok &&
+            napi_call_function(wrap->env, global, fn, 3, argv, &res) == napi_ok && res) {
             bool b = true;
             napi_value bv = NULL;
             if (napi_coerce_to_bool(wrap->env, res, &bv) == napi_ok &&
@@ -517,24 +517,31 @@ static napi_value fn_set_damage_filter(napi_env env, napi_callback_info info) {
     KnAddonServer *wrap = unwrap_server(env, argv[0], 0);
     if (!wrap) return NULL;
 
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, argv[1], &t) != napi_ok ||
+        (t != napi_function && t != napi_null && t != napi_undefined)) {
+        throw_err(env, "damage filter must be a function or null");
+        return NULL;
+    }
+
+    napi_ref next_ref = NULL;
+    if (t == napi_function) {
+        if (napi_create_reference(env, argv[1], 1, &next_ref) != napi_ok) {
+            throw_err(env, "Failed to reference damage filter callback");
+            return NULL;
+        }
+    }
+
     if (wrap->damage_filter_ref) {
         napi_delete_reference(env, wrap->damage_filter_ref);
         wrap->damage_filter_ref = NULL;
     }
 
-    napi_valuetype t = napi_undefined;
-    napi_typeof(env, argv[1], &t);
-    if (t == napi_function) {
-        if (napi_create_reference(env, argv[1], 1, &wrap->damage_filter_ref) != napi_ok) {
-            throw_err(env, "Failed to reference damage filter callback");
-            return NULL;
-        }
+    if (next_ref) {
+        wrap->damage_filter_ref = next_ref;
         kn_sdk_server_set_damage_filter(wrap->server, addon_damage_filter, wrap);
-    } else if (t == napi_null || t == napi_undefined) {
-        kn_sdk_server_set_damage_filter(wrap->server, NULL, NULL);
     } else {
-        throw_err(env, "damage filter must be a function or null");
-        return NULL;
+        kn_sdk_server_set_damage_filter(wrap->server, NULL, NULL);
     }
 
     napi_value undef = NULL;

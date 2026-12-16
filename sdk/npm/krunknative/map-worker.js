@@ -9,6 +9,11 @@ const __filename = fileURLToPath(import.meta.url);
 if (!isMainThread && workerData && workerData.__knMapWorker === true) {
   let server = null;
   let lastConfig = { ...workerData.config };
+  let lastScript = {
+    ksSource: workerData.ksSource ?? null,
+    ksBytecode: workerData.ksBytecode ?? null,
+    hmacKey: workerData.hmacKey ?? null,
+  };
   const registeredWeapons = [];
 
   function bootServer(cfg, ksSource, ksBytecode, hmacKey) {
@@ -16,22 +21,31 @@ if (!isMainThread && workerData && workerData.__knMapWorker === true) {
       server.destroy();
       server = null;
     }
-    server = createServer(cfg);
-    for (const def of registeredWeapons) {
-      server.registerWeapon(def);
+    const nextServer = createServer(cfg);
+    try {
+      for (const def of registeredWeapons) {
+        nextServer.registerWeapon(def);
+      }
+      if (ksBytecode) {
+        nextServer.ksLoadBytecode(ksBytecode, hmacKey ?? null);
+      } else if (ksSource) {
+        nextServer.ksEval(ksSource);
+      }
+    } catch (err) {
+      nextServer.destroy();
+      throw err;
     }
-    if (ksBytecode) {
-      server.ksLoadBytecode(ksBytecode, hmacKey ?? null);
-    } else if (ksSource) {
-      server.ksEval(ksSource);
-    }
+    server = nextServer;
   }
 
-  bootServer(lastConfig, workerData.ksSource, workerData.ksBytecode, workerData.hmacKey);
+  bootServer(lastConfig, lastScript.ksSource, lastScript.ksBytecode, lastScript.hmacKey);
 
   parentPort.on('message', (msg) => {
     const { id, op, args } = msg;
     try {
+      if (!server && op !== 'destroy' && op !== 'hotSwapMap') {
+        throw new Error('Server has been destroyed');
+      }
       let result;
       switch (op) {
         case 'step':
@@ -59,14 +73,20 @@ if (!isMainThread && workerData && workerData.__knMapWorker === true) {
           result = server.setPlayerFlags(args[0], args[1]);
           break;
         case 'registerWeapon':
-          registeredWeapons.push(args[0]);
           result = server.registerWeapon(args[0]);
+          if (result && args[0] && typeof args[0].id === 'number') {
+            const idx = registeredWeapons.findIndex((w) => w.id === args[0].id);
+            if (idx >= 0) registeredWeapons[idx] = args[0];
+            else registeredWeapons.push(args[0]);
+          }
           break;
         case 'ksEval':
           server.ksEval(args[0]);
+          lastScript = { ksSource: args[0], ksBytecode: null, hmacKey: null };
           break;
         case 'ksLoadBytecode':
           server.ksLoadBytecode(args[0], args[1]);
+          lastScript = { ksSource: null, ksBytecode: args[0], hmacKey: args[1] ?? null };
           break;
         case 'ksCall':
           result = server.ksCall(args[0], args[1]);
@@ -85,7 +105,13 @@ if (!isMainThread && workerData && workerData.__knMapWorker === true) {
           break;
         case 'hotSwapMap': {
           const [mapJson, opts = {}] = args;
-          lastConfig = {
+          if (typeof mapJson !== 'string' || !mapJson.length) {
+            throw new Error('hotSwapMap requires a non-empty mapJson string');
+          }
+          JSON.parse(mapJson);
+          const prevConfig = lastConfig;
+          const prevScript = lastScript;
+          const nextConfig = {
             ...lastConfig,
             ...(opts.modeId !== undefined ? { modeId: opts.modeId } : {}),
             ...(opts.maxPlayers !== undefined ? { maxPlayers: opts.maxPlayers } : {}),
@@ -93,7 +119,24 @@ if (!isMainThread && workerData && workerData.__knMapWorker === true) {
             ...(opts.enableBots !== undefined ? { enableBots: opts.enableBots } : {}),
             mapJson,
           };
-          bootServer(lastConfig, opts.ksSource, opts.ksBytecode, opts.hmacKey);
+          const nextScript = {
+            ksSource: opts.ksSource ?? null,
+            ksBytecode: opts.ksBytecode ?? null,
+            hmacKey: opts.hmacKey ?? null,
+          };
+          try {
+            bootServer(nextConfig, nextScript.ksSource, nextScript.ksBytecode, nextScript.hmacKey);
+            lastConfig = nextConfig;
+            lastScript = nextScript;
+          } catch (swapErr) {
+            // Restore the previous server instance if the new map or script failed to load.
+            try {
+              bootServer(prevConfig, prevScript.ksSource, prevScript.ksBytecode, prevScript.hmacKey);
+            } catch {
+              // Previous server could not be restored; leave server null.
+            }
+            throw swapErr;
+          }
           result = true;
           break;
         }
@@ -101,8 +144,10 @@ if (!isMainThread && workerData && workerData.__knMapWorker === true) {
           const [scriptOrBytecode, hmacKey] = args;
           if (typeof scriptOrBytecode === 'string') {
             server.ksEval(scriptOrBytecode);
+            lastScript = { ksSource: scriptOrBytecode, ksBytecode: null, hmacKey: null };
           } else {
             server.ksLoadBytecode(scriptOrBytecode, hmacKey ?? null);
+            lastScript = { ksSource: null, ksBytecode: scriptOrBytecode, hmacKey: hmacKey ?? null };
           }
           result = true;
           break;
@@ -141,6 +186,7 @@ export function spawnMapWorker(options) {
   let nextId = 1;
   const pending = new Map();
   let terminated = false;
+  let exitError = null;
 
   worker.on('message', (msg) => {
     const entry = pending.get(msg.id);
@@ -151,20 +197,25 @@ export function spawnMapWorker(options) {
   });
 
   worker.on('error', (err) => {
+    exitError = err;
+    terminated = true;
     for (const entry of pending.values()) entry.reject(err);
     pending.clear();
   });
 
   worker.on('exit', (code) => {
-    if (!terminated && code !== 0) {
-      const err = new Error(`map-worker exited unexpectedly with code ${code}`);
+    const wasTerminated = terminated;
+    terminated = true;
+    if (!wasTerminated) {
+      const err = exitError || new Error(`map-worker exited unexpectedly with code ${code}`);
+      exitError = err;
       for (const entry of pending.values()) entry.reject(err);
       pending.clear();
     }
   });
 
   function rpc(op, ...args) {
-    if (terminated) return Promise.reject(new Error('map-worker has been terminated'));
+    if (terminated) return Promise.reject(exitError || new Error('map-worker has been terminated'));
     return new Promise((resolve, reject) => {
       const id = nextId++;
       pending.set(id, { resolve, reject });

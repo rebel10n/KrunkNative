@@ -2,7 +2,9 @@
 #include <server_log.h>
 
 void on_client_connect(ClientConnection *client) {
-    server_log("%s connected from %s", client->name, inet_ntoa(client->addr.sin_addr));
+    char ip[INET_ADDRSTRLEN] = "0.0.0.0";
+    inet_ntop(AF_INET, &client->addr.sin_addr, ip, sizeof(ip));
+    server_log("%s connected from %s", client->name, ip);
 }
 
 void on_client_disconnect(ClientConnection *client) {

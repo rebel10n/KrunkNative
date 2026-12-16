@@ -154,6 +154,7 @@ static void sha256_init(KsSha256 *ctx)
 
 static void sha256_update(KsSha256 *ctx, const uint8_t *data, size_t len)
 {
+    if (len == 0) return;
     ctx->count_bits += (uint64_t)len * 8u;
     size_t i = 0;
     if (ctx->buf_len > 0) {
@@ -194,6 +195,12 @@ static void sha256_final(KsSha256 *ctx, uint8_t out[32])
     for (int i = 0; i < 8; i++) wr_be32(out + (size_t)i * 4, ctx->state[i]);
 }
 
+static void ct_memzero(void *p, size_t n)
+{
+    volatile uint8_t *vp = (volatile uint8_t *)p;
+    for (size_t i = 0; i < n; i++) vp[i] = 0;
+}
+
 static void hmac_sha256_parts(const uint8_t *key, size_t key_len,
                               const uint8_t *p1, size_t len1,
                               const uint8_t *p2, size_t len2,
@@ -206,6 +213,7 @@ static void hmac_sha256_parts(const uint8_t *key, size_t key_len,
         sha256_init(&kh);
         sha256_update(&kh, key, key_len);
         sha256_final(&kh, kblock);
+        ct_memzero(&kh, sizeof kh);
     } else if (key_len > 0) {
         memcpy(kblock, key, key_len);
     }
@@ -228,12 +236,20 @@ static void hmac_sha256_parts(const uint8_t *key, size_t key_len,
     sha256_update(&ctx, opad, 64);
     sha256_update(&ctx, inner, 32);
     sha256_final(&ctx, out);
+
+    ct_memzero(kblock, sizeof kblock);
+    ct_memzero(ipad, sizeof ipad);
+    ct_memzero(opad, sizeof opad);
+    ct_memzero(inner, sizeof inner);
+    ct_memzero(&ctx, sizeof ctx);
 }
 
 static int ct_memeq(const uint8_t *a, const uint8_t *b, size_t n)
 {
-    uint8_t diff = 0;
-    for (size_t i = 0; i < n; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+    const volatile uint8_t *va = (const volatile uint8_t *)a;
+    const volatile uint8_t *vb = (const volatile uint8_t *)b;
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++) diff |= (uint8_t)(va[i] ^ vb[i]);
     return diff == 0;
 }
 
@@ -431,8 +447,12 @@ size_t ks_program_serialize(const KsProgram *prog, const uint8_t *hmac_key, size
                             uint32_t scramble_seed, uint8_t *out, size_t cap)
 {
     if (!prog) return 0;
+    if (!hmac_key && key_len > 0) return 0;
     if (prog->side != KS_SIDE_CLIENT && prog->side != KS_SIDE_SERVER && prog->side != KS_SIDE_SHARED) return 0;
     if (prog->code_len == 0 || !prog->code) return 0;
+    if (prog->num_count > 0 && !prog->nums) return 0;
+    if (prog->str_count > 0 && !prog->strs) return 0;
+    if (prog->action_count > 0 && !prog->actions) return 0;
     if (prog->num_count > KS_KNBC_MAX_NUMS || prog->str_count > KS_KNBC_MAX_STRS ||
         prog->action_count > KS_KNBC_MAX_ACTIONS || prog->global_count > KS_KNBC_MAX_GLOBALS ||
         prog->code_len > KS_KNBC_MAX_CODE) return 0;
@@ -446,6 +466,7 @@ size_t ks_program_serialize(const KsProgram *prog, const uint8_t *hmac_key, size
     size_t total_str_bytes = 0;
     for (uint32_t i = 0; i < prog->str_count; i++) {
         uint32_t slen = prog->strs[i].len;
+        if (slen > 0 && !prog->strs[i].data) return 0;
         if (slen > KS_KNBC_MAX_ONE_STR) return 0;
         if (!add_size(&total_str_bytes, slen) || total_str_bytes > KS_KNBC_MAX_STR_BYTES) return 0;
         if (!add_size(&payload_len, 4u + (size_t)slen)) return 0;
@@ -460,7 +481,7 @@ size_t ks_program_serialize(const KsProgram *prog, const uint8_t *hmac_key, size
     }
 
     if (!add_size(&payload_len, prog->code_len)) return 0;
-    if (payload_len > UINT32_MAX) return 0;
+    if (payload_len > UINT32_MAX || payload_len > SIZE_MAX - KS_KNBC_HEADER_SIZE) return 0;
 
     size_t total_size = (size_t)KS_KNBC_HEADER_SIZE + payload_len;
     if (!out || cap < total_size) return total_size;
@@ -588,10 +609,11 @@ static inline void bit_set(uint8_t *bits, uint32_t idx)
     bits[idx >> 3] |= (uint8_t)(1u << (idx & 7u));
 }
 
-static int valid_jump_target(uint32_t next_pc, int32_t rel, uint32_t code_len, const uint8_t *insn_starts)
+static int valid_jump_target(uint32_t next_pc, int32_t rel, uint32_t reg_start, uint32_t reg_end,
+                             const uint8_t *insn_starts)
 {
     int64_t target = (int64_t)next_pc + (int64_t)rel;
-    if (target < 0 || target >= (int64_t)code_len) return 0;
+    if (target < (int64_t)reg_start || target >= (int64_t)reg_end) return 0;
     return bit_get(insn_starts, (uint32_t)target);
 }
 
@@ -601,6 +623,10 @@ KsProgram *ks_program_verify_and_load(const uint8_t *buf, size_t len,
 {
     if (!buf || len < KS_KNBC_HEADER_SIZE) {
         set_err(err, "Truncated KNBC header.");
+        return NULL;
+    }
+    if (!hmac_key && key_len > 0) {
+        set_err(err, "Invalid HMAC key parameter.");
         return NULL;
     }
     if (buf[0] != KS_KNBC_MAGIC0 || buf[1] != KS_KNBC_MAGIC1 ||
@@ -747,8 +773,7 @@ KsProgram *ks_program_verify_and_load(const uint8_t *buf, size_t len,
                 set_err(err, "Invalid or truncated KNBC string entry.");
                 return NULL;
             }
-            total_str_bytes += slen;
-            if (total_str_bytes > KS_KNBC_MAX_STR_BYTES) {
+            if (!add_size(&total_str_bytes, slen) || total_str_bytes > KS_KNBC_MAX_STR_BYTES) {
                 ks_program_free(prog);
                 set_err(err, "KNBC string pool exceeds byte limit.");
                 return NULL;
@@ -934,17 +959,25 @@ KsProgram *ks_program_verify_and_load(const uint8_t *buf, size_t len,
         }
     }
 
-    // Pass 2: validate every operand index, local slot, API id, and jump target
+    // Pass 2: validate every operand index, local slot, API id, region boundary, and jump target
     pc = 0;
     size_t cur_reg = 0;
     const char *vfail = NULL;
     while (pc < code_len && !vfail) {
         while (cur_reg + 1 < region_count && pc >= regions[cur_reg + 1].entry) cur_reg++;
+        uint32_t reg_start = regions[cur_reg].entry;
+        uint32_t reg_end = (cur_reg + 1 < region_count) ? regions[cur_reg + 1].entry : code_len;
         uint16_t fn_locals = regions[cur_reg].locals;
         uint8_t op = prog->code[pc];
         uint32_t sz = opcode_size(op);
         uint32_t next_pc = pc + sz;
         const uint8_t *arg = prog->code + pc + 1;
+
+        // Every function region must terminate before falling into the next region.
+        if (next_pc == reg_end && op != KS_OPC_RETURN && op != KS_OPC_RETURN_UNDEF && op != KS_OPC_JMP) {
+            vfail = "KNBC function does not end with a terminating instruction.";
+            break;
+        }
 
         switch (op) {
         case KS_OPC_NUM:
@@ -987,7 +1020,7 @@ KsProgram *ks_program_verify_and_load(const uint8_t *buf, size_t len,
         case KS_OPC_JF:
         case KS_OPC_JF_KEEP:
         case KS_OPC_JT_KEEP:
-            if (!valid_jump_target(next_pc, rd_lei32(arg), code_len, insn_starts))
+            if (!valid_jump_target(next_pc, rd_lei32(arg), reg_start, reg_end, insn_starts))
                 vfail = "KNBC jump target out of bounds or misaligned.";
             break;
         case KS_OPC_CAST: {
@@ -1006,7 +1039,7 @@ KsProgram *ks_program_verify_and_load(const uint8_t *buf, size_t len,
             int32_t exit_rel = rd_lei32(arg + 6);
             if (s_arr >= fn_locals || s_idx >= fn_locals || s_var >= fn_locals)
                 vfail = "KNBC foreach local slot out of bounds.";
-            else if (!valid_jump_target(next_pc, exit_rel, code_len, insn_starts))
+            else if (!valid_jump_target(next_pc, exit_rel, reg_start, reg_end, insn_starts))
                 vfail = "KNBC foreach exit target out of bounds or misaligned.";
             break;
         }

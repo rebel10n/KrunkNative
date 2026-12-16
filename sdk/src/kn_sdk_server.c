@@ -32,6 +32,7 @@
 #define KN_SDK_FD_BASE (NET_LOOPBACK_FD_BASE + 1024)
 #define KN_SDK_QUEUE_MAX (16u * 1024u * 1024u)
 #define KN_SDK_CUSTOM_WEAPONS_MAX 32
+#define KN_SDK_WEAPON_ID_MAX 1024
 #define KN_SDK_EVENT_RING_CAP 512
 
 typedef struct {
@@ -55,6 +56,7 @@ struct KnSdkServer {
     double clock_s;
     double started_at;
     int tick_rate;
+    uint16_t max_players;
 
     KnSdkEventFn event_cb;
     void *event_user;
@@ -129,9 +131,9 @@ static void sdk_emit(KnSdkServer *s, const KnSdkEvent *ev) {
     KnSdkEvent *slot = &s->event_ring[tail];
     *slot = *ev;
     if (ev->type == KN_EV_KS_HOST_EVENT) {
-        size_t copy_len = ev->data.ks_event.payload_len;
+        size_t copy_len = ev->data.ks_event.payload ? ev->data.ks_event.payload_len : 0;
         if (copy_len > KN_SDK_EVENT_PAYLOAD_MAX) copy_len = KN_SDK_EVENT_PAYLOAD_MAX;
-        if (copy_len > 0 && ev->data.ks_event.payload) {
+        if (copy_len > 0) {
             memcpy(slot->data.ks_event.inline_payload, ev->data.ks_event.payload, copy_len);
         }
         slot->data.ks_event.payload_len = copy_len;
@@ -222,6 +224,12 @@ static int sdk_transport_poll(ClientConnection *client) {
         if (client->player) snprintf(ev.data.player.name, sizeof(ev.data.player.name), "%s", client->player->name);
         sdk_emit(g_sdk, &ev);
         net_remove_client(client);
+        // Client already disconnected and will not call pop_tx again; reclaim link slot and queues now.
+        if (link) {
+            q_free(&link->rx);
+            q_free(&link->tx);
+            link->used = 0;
+        }
         return 0;
     }
 
@@ -300,12 +308,13 @@ KnSdkServer *kn_sdk_server_create(const KnSdkServerConfig *cfg) {
     }
     s->map_doc = map_doc;
     s->tick_rate = cfg->tick_rate > 0 ? cfg->tick_rate : 60;
+    s->max_players = (uint16_t) (cfg->max_players > 0 && cfg->max_players <= 64 ? cfg->max_players : 16);
     s->clock_s = 1.0;
     s->started_at = s->clock_s;
 
     g_sdk = s;
     g_server = &s->server;
-    g_server->config.max_players = (uint16_t) (cfg->max_players > 0 && cfg->max_players <= 64 ? cfg->max_players : 16);
+    g_server->config.max_players = s->max_players;
     g_server->config.idle_timeout = 0.0f;
     g_server->config.idle_menu_timeout = 0.0f;
     g_server->config.idle_move_threshold = 0.0f;
@@ -350,6 +359,8 @@ KnSdkServer *kn_sdk_server_create(const KnSdkServerConfig *cfg) {
     if (g_server->game.bots && !cfg->enable_bots) g_server->game.bots->quota = 0;
     ks_server_round_init();
     accounts_init();
+    // accounts_init() resets max_players from g_gs_config; restore the SDK instance's configured cap.
+    g_server->config.max_players = s->max_players;
     pthread_mutex_unlock(&g_server->lock);
 
     if (!g_server->game.ready) {
@@ -448,14 +459,16 @@ int kn_sdk_server_drain_events(KnSdkServer *s, KnSdkEvent *out, int max_events) 
 }
 
 void kn_sdk_server_step(KnSdkServer *s, double dt_s) {
-    if (!s || s != g_sdk || dt_s <= 0.0) return;
+    if (!s || s != g_sdk || !isfinite(dt_s) || dt_s <= 0.0) return;
     if (dt_s > 0.25) dt_s = 0.25;
     s->clock_s += dt_s;
     const float now = (float) (s->clock_s - s->started_at);
 
     pthread_mutex_lock(&g_server->lock);
+    g_server->config.max_players = s->max_players;
     net_poll_clients();
     server_core_tick(now, (float) dt_s, s->clock_s);
+    g_server->config.max_players = s->max_players;
     pthread_mutex_unlock(&g_server->lock);
 }
 
@@ -479,8 +492,16 @@ int kn_sdk_server_client_connect(KnSdkServer *s, const char *remote_ip) {
         conn.transport = &g_sdk_transport;
 
         pthread_mutex_lock(&g_server->lock);
+        g_server->config.max_players = s->max_players;
         link->added = 1;
         net_add_client(&conn);
+        if (link->server_closed || !link->added) {
+            q_free(&link->rx);
+            q_free(&link->tx);
+            link->used = 0;
+            pthread_mutex_unlock(&g_server->lock);
+            return -1;
+        }
         const int joined_uid = g_server->client_count > 0 && g_server->clients[g_server->client_count - 1].player
                                    ? g_server->clients[g_server->client_count - 1].player->uid : -1;
         pthread_mutex_unlock(&g_server->lock);
@@ -514,6 +535,7 @@ int kn_sdk_server_client_push_rx(KnSdkServer *s, int fd, const uint8_t *data, si
 int kn_sdk_server_client_pop_tx(KnSdkServer *s, int fd, uint8_t *out, size_t cap) {
     SdkLink *link = link_for_fd(s, fd);
     if (!link) return -1;
+    if (cap > 0 && !out) return -1;
     if (link->tx.len > 0) return (int) q_pop(&link->tx, out, cap);
     if (link->server_closed) {
         q_free(&link->rx);
@@ -528,6 +550,7 @@ int kn_sdk_server_client_pop_tx(KnSdkServer *s, int fd, uint8_t *out, size_t cap
 
 int kn_sdk_teleport_player(KnSdkServer *s, int uid, float x, float y, float z, float yaw, float pitch) {
     if (!s || s != g_sdk) return 0;
+    if (!isfinite(x) || !isfinite(y) || !isfinite(z) || !isfinite(yaw) || !isfinite(pitch)) return 0;
     pthread_mutex_lock(&g_server->lock);
     Player *p = game_find_player(&g_server->game, uid);
     if (p) {
@@ -554,12 +577,25 @@ int kn_sdk_set_player_flags(KnSdkServer *s, int uid, uint32_t flags) {
 }
 
 int kn_sdk_register_weapon(KnSdkServer *s, const KnSdkWeaponDef *def) {
-    if (!s || s != g_sdk || !def || def->id < 0) return 0;
-    if (s->custom_weapon_count >= KN_SDK_CUSTOM_WEAPONS_MAX) return 0;
+    if (!s || s != g_sdk || !def || def->id < 0 || def->id > KN_SDK_WEAPON_ID_MAX) return 0;
 
     pthread_mutex_lock(&g_server->lock);
     Game *game = &g_server->game;
     const size_t target = (size_t) def->id;
+
+    // Reuse the existing custom slot when re-registering the same custom weapon id.
+    int slot = -1;
+    if (target < game->weapon_count && game->weapons[target] >= &s->custom_weapons[0] &&
+        game->weapons[target] < &s->custom_weapons[s->custom_weapon_count]) {
+        slot = (int) (game->weapons[target] - &s->custom_weapons[0]);
+    } else {
+        if (s->custom_weapon_count >= KN_SDK_CUSTOM_WEAPONS_MAX) {
+            pthread_mutex_unlock(&g_server->lock);
+            return 0;
+        }
+        slot = s->custom_weapon_count;
+    }
+
     if (target >= game->weapon_count) {
         const size_t next = target + 1;
         Weapon **grown = realloc(game->weapons, next * sizeof(*grown));
@@ -572,14 +608,15 @@ int kn_sdk_register_weapon(KnSdkServer *s, const KnSdkWeaponDef *def) {
         game->weapon_count = next;
     }
 
-    const int slot = s->custom_weapon_count++;
+    if (slot == s->custom_weapon_count) s->custom_weapon_count++;
     Weapon *w = &s->custom_weapons[slot];
-    if (game->weapons[target]) *w = *game->weapons[target];
-    else *w = g_pistol;
+    if (game->weapons[target] && game->weapons[target] != w) *w = *game->weapons[target];
+    else if (!game->weapons[target]) *w = g_pistol;
 
     snprintf(s->custom_weapon_names[slot], sizeof(s->custom_weapon_names[slot]), "%s", def->name ? def->name : "Custom");
     w->name = s->custom_weapon_names[slot];
     w->melee = (unsigned char) (def->kind == KN_WEP_MELEE);
+    w->projectile = (unsigned char) (def->kind == KN_WEP_PROJECTILE);
     w->type = (unsigned char) (def->kind == KN_WEP_MELEE ? 2 : 0);
     w->damage = def->damage;
     w->headshot_mlt = def->head_multiplier > 0.0f ? def->head_multiplier : 1.5f;
@@ -601,7 +638,7 @@ void kn_sdk_emit_host_event(KnSdkServer *s, int uid, const char *channel, const 
     ev.data.ks_event.uid = uid;
     if (channel) snprintf(ev.data.ks_event.channel, sizeof(ev.data.ks_event.channel), "%s", channel);
     ev.data.ks_event.payload = payload;
-    ev.data.ks_event.payload_len = len;
+    ev.data.ks_event.payload_len = payload ? len : 0;
     sdk_emit(s, &ev);
 }
 
@@ -685,6 +722,20 @@ static const KsApiImpl *sdk_ks_api_table(void) {
 }
 
 static int sdk_ks_attach_program(KnSdkServer *s, KsProgram *prog, char *err_buf, size_t err_cap) {
+    static KN_SERVER_TLS KsHost host = {
+        .side = KS_SIDE_SERVER,
+        .log = sdk_ks_log,
+        .now_ms = sdk_ks_now_ms,
+        .api = NULL,
+    };
+    host.api = sdk_ks_api_table();
+    KsScript *next_ks = ks_script_new(prog, &host, s);
+    if (!next_ks || ks_script_failed(next_ks)) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "ks_script_new failed");
+        if (next_ks) ks_script_free(next_ks);
+        ks_program_free(prog);
+        return 0;
+    }
     if (s->ks) {
         ks_script_free(s->ks);
         s->ks = NULL;
@@ -694,22 +745,7 @@ static int sdk_ks_attach_program(KnSdkServer *s, KsProgram *prog, char *err_buf,
         s->ks_prog = NULL;
     }
     s->ks_prog = prog;
-    static KN_SERVER_TLS KsHost host = {
-        .side = KS_SIDE_SERVER,
-        .log = sdk_ks_log,
-        .now_ms = sdk_ks_now_ms,
-        .api = NULL,
-    };
-    host.api = sdk_ks_api_table();
-    s->ks = ks_script_new(s->ks_prog, &host, s);
-    if (!s->ks || ks_script_failed(s->ks)) {
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "ks_script_new failed");
-        if (s->ks) ks_script_free(s->ks);
-        s->ks = NULL;
-        ks_program_free(s->ks_prog);
-        s->ks_prog = NULL;
-        return 0;
-    }
+    s->ks = next_ks;
     if (ks_script_has_hook(s->ks, "start")) ks_script_call_hook(s->ks, "start", NULL, 0);
     return 1;
 }

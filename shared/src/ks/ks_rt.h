@@ -212,6 +212,7 @@ typedef struct KsFrame {
     uint32_t ret_ip;   // ip to resume in the caller
     uint32_t base;     // stack index of local 0
     uint32_t entry_sp; // stack height to restore on return (callee slot)
+    uint32_t min_sp;   // operand stack floor (base + locals) for underflow checks
 } KsFrame;
 
 typedef struct KsHostCacheEntry {

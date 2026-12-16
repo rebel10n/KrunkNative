@@ -93,6 +93,40 @@ function mount(canvas, opts) {
     return null;
   };
 
+  const applyEditorTheme = (mod, theme) => {
+    if (!theme || typeof theme !== 'object') return false;
+    if (typeof document !== 'undefined' && document.documentElement && document.documentElement.style) {
+      const st = document.documentElement.style;
+      if (theme.bg) st.setProperty('--kn-editor-bg', String(theme.bg));
+      if (theme.surface) st.setProperty('--kn-editor-surface', String(theme.surface));
+      if (theme.accent) st.setProperty('--kn-editor-accent', String(theme.accent));
+      if (theme.text) st.setProperty('--kn-editor-text', String(theme.text));
+      if (theme.border) st.setProperty('--kn-editor-border', String(theme.border));
+    }
+    if (mod && typeof mod._kn_sdk_client_set_editor_theme_json === 'function') {
+      const ptr = allocUtf8(mod, JSON.stringify(theme));
+      if (!ptr) return false;
+      try {
+        return !!mod._kn_sdk_client_set_editor_theme_json(ptr);
+      } finally {
+        if (typeof mod._free === 'function') mod._free(ptr);
+      }
+    }
+    return true;
+  };
+
+  const pushFontBytes = (mod, bytes) => {
+    const u8 = toUint8Array(bytes);
+    if (!mod || !u8 || u8.byteLength === 0 || typeof mod._kn_sdk_client_load_font_memory !== 'function') return false;
+    const ptr = allocBytes(mod, u8);
+    if (!ptr) return false;
+    try {
+      return !!mod._kn_sdk_client_load_font_memory(ptr, u8.byteLength);
+    } finally {
+      if (typeof mod._free === 'function') mod._free(ptr);
+    }
+  };
+
   const applySettingsToWasm = (mod, obj) => {
     if (!mod || typeof mod._kn_sdk_client_apply_settings_json !== 'function') return;
     const ptr = allocUtf8(mod, JSON.stringify(obj));
@@ -173,7 +207,16 @@ function mount(canvas, opts) {
     mod.knSdkOnCustomEventFrame = (frameBytes) => {
       for (const fn of frameListeners) fn(frameBytes);
     };
+    if (typeof mod._kn_sdk_client_set_input_focus === 'function') {
+      mod._kn_sdk_client_set_input_focus(focusMode === 'canvas' ? 1 : 0);
+    }
     applySettingsToWasm(mod, settings);
+    if (typeof mod._kn_sdk_register_class_model === 'function') {
+      for (const [k, entry] of models.entries()) pushClassModelToWasm(mod, k, entry.bytes, entry.opts);
+    }
+    if (typeof mod._kn_sdk_register_viewmodel === 'function') {
+      for (const [k, entry] of viewmodels.entries()) pushViewmodelToWasm(mod, k, entry.bytes, entry.opts);
+    }
   };
 
   const onPlChange = () => {
@@ -197,14 +240,27 @@ function mount(canvas, opts) {
         document.removeEventListener('pointerlockchange', onPlChange);
         document.removeEventListener('webkitpointerlockchange', onPlChange);
       }
-      if (activeTransport && typeof activeTransport.close === 'function') activeTransport.close();
       const mod = getMod();
+      if (mod) {
+        mod.knSdkTransportGen = 0;
+        if (typeof mod._kn_sdk_transport_disconnect === 'function') {
+          mod._kn_sdk_transport_disconnect();
+        }
+        mod.knSdkTransport = null;
+        mod._knSdkActiveTransport = null;
+      }
+      if (activeTransport && typeof activeTransport.close === 'function') {
+        try { activeTransport.close(); } catch (e) {}
+      }
+      activeTransport = null;
       if (mod && typeof mod._kn_sdk_client_reset === 'function') {
         mod._kn_sdk_client_reset();
       }
       plListeners.clear();
       evListeners.clear();
       frameListeners.clear();
+      models.clear();
+      viewmodels.clear();
     },
 
     setInputFocus(mode) {
@@ -225,6 +281,7 @@ function mount(canvas, opts) {
 
     setPointerLock(locked) {
       const want = !!locked;
+      if (want && focusMode !== 'canvas') return;
       const mod = getMod();
       if (mod && typeof mod._kn_sdk_client_set_pointer_lock === 'function') {
         mod._kn_sdk_client_set_pointer_lock(want ? 1 : 0);
@@ -274,20 +331,30 @@ function mount(canvas, opts) {
     },
 
     connect(transport, target) {
-      if (activeTransport && typeof activeTransport.close === 'function') activeTransport.close();
-      activeTransport = transport;
+      const prev = activeTransport;
       const mod = getMod();
       if (mod) {
-        mod.knSdkTransport = transport;
+        mod.knSdkTransportGen = 0;
+        if (prev && prev === mod._knSdkActiveTransport) mod._knSdkActiveTransport = null;
+      }
+      if (prev && prev !== transport && typeof prev.close === 'function') {
+        try { prev.close(); } catch (e) {}
+      }
+      activeTransport = transport || null;
+      if (mod) {
+        mod.knSdkTransport = activeTransport;
         mod.knSdkTarget = target || '';
-        if (typeof mod._kn_sdk_transport_connect === 'function') {
+        if (activeTransport && typeof mod._kn_sdk_transport_connect === 'function') {
           mod._kn_sdk_transport_connect();
+        } else if (!activeTransport && typeof mod._kn_sdk_transport_disconnect === 'function') {
+          mod._kn_sdk_transport_disconnect();
         }
       }
     },
 
     registerClassModel(key, bytes, modelOpts) {
-      models.set(key, { bytes, opts: modelOpts || {} });
+      if (!bytes) models.delete(key);
+      else models.set(key, { bytes, opts: modelOpts || {} });
       const mod = getMod();
       if (mod) {
         mod.knSdkClassModels = models;
@@ -297,7 +364,8 @@ function mount(canvas, opts) {
     },
 
     registerViewmodel(weaponKey, bytes, modelOpts) {
-      viewmodels.set(weaponKey, { bytes, opts: modelOpts || {} });
+      if (!bytes) viewmodels.delete(weaponKey);
+      else viewmodels.set(weaponKey, { bytes, opts: modelOpts || {} });
       const mod = getMod();
       if (mod) {
         mod.knSdkViewmodels = viewmodels;
@@ -359,6 +427,39 @@ function mount(canvas, opts) {
         }
       }
       return false;
+    },
+
+    spawn(spawnOpts) {
+      const classIndex = spawnOpts && typeof spawnOpts.classIndex === 'number' ? (spawnOpts.classIndex | 0) : -1;
+      const mod = getMod();
+      if (mod && typeof mod._kn_sdk_client_spawn === 'function') {
+        return !!mod._kn_sdk_client_spawn(classIndex);
+      }
+      return false;
+    },
+
+    setSpectate(enabled) {
+      const mod = getMod();
+      if (mod && typeof mod._kn_sdk_client_set_spectate === 'function') {
+        return !!mod._kn_sdk_client_set_spectate(enabled ? 1 : 0);
+      }
+      return false;
+    },
+
+    setEditorTheme(theme) {
+      return applyEditorTheme(getMod(), theme);
+    },
+
+    async loadFont(bytesOrUrl) {
+      const mod = getMod();
+      if (typeof bytesOrUrl === 'string') {
+        if (typeof fetch !== 'function') return false;
+        const r = await fetch(bytesOrUrl);
+        if (!r.ok) return false;
+        const buf = await r.arrayBuffer();
+        return pushFontBytes(getMod(), buf);
+      }
+      return pushFontBytes(mod, bytesOrUrl);
     }
   };
 
@@ -376,8 +477,18 @@ function mount(canvas, opts) {
     }
     if (opts.showBanner === true) mod.knSdkBanner = true;
     if (typeof opts.brandName === 'string') mod.knSdkBrandName = opts.brandName;
-    if (opts.wasmUrl && typeof mod.locateFile !== 'function') {
-      mod.locateFile = (path) => (path.endsWith('.wasm') ? opts.wasmUrl : path);
+    if (typeof opts.scriptBrandName === 'string' && opts.scriptBrandName.length > 0) {
+      mod.knSdkScriptBrandName = opts.scriptBrandName;
+      if (typeof mod._kn_sdk_client_set_script_brand === 'function') {
+        const ptr = allocUtf8(mod, opts.scriptBrandName);
+        if (ptr) {
+          try { mod._kn_sdk_client_set_script_brand(ptr); } finally { if (typeof mod._free === 'function') mod._free(ptr); }
+        }
+      }
+    }
+    if (opts.editorTheme) applyEditorTheme(mod, opts.editorTheme);
+    if (opts.fontUrl && typeof fetch === 'function') {
+      handle.loadFont(opts.fontUrl).catch(() => {});
     }
     wireModuleHooks(mod);
   }

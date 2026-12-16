@@ -65,6 +65,7 @@ static void net_web_schedule_reconnect(Client *client) {
     emscripten_async_call(net_web_reconnect_later, client, delay);
 }
 
+#ifndef KN_SDK_EMBED
 static char *net_web_resolve_url(Client *client) {
     // 0. the brain matchmaker's target (servers_ui.c: seek webUrl or /native?target=host:port)
     if (client->net_ws_url[0]) return strdup(client->net_ws_url);
@@ -77,11 +78,22 @@ static char *net_web_resolve_url(Client *client) {
         return stringToNewUTF8(url);
     });
 }
+#endif
 
 // The bridge URL for the game server host:port (brain matchmaking, direct connect): the
 // endpoint of the chain above with `target=host:port` added. A `?ws=` URL that already
 // names a target is used as it is (pins every session to that server).
 void net_web_target_url(char *out, const size_t size, const char *host, const int port) {
+#ifdef KN_SDK_EMBED
+    char *url = (char *) EM_ASM_PTR({
+        var base = (typeof Module !== 'undefined' && Module && typeof Module.knSdkServerUrl === 'string')
+            ? Module.knSdkServerUrl : '';
+        if (!base) return 0;
+        var target = UTF8ToString($0) + ':' + $1;
+        if (/[?&]target=/.test(base)) return stringToNewUTF8(base);
+        return stringToNewUTF8(base + (base.indexOf('?') < 0 ? '?' : '&') + 'target=' + target);
+    }, host ? host : "", port);
+#else
     char *url = (char *) EM_ASM_PTR({
         var base = null; // (no comma-separated declarations: EM_ASM is a macro)
         var target = UTF8ToString($0) + ':' + $1;
@@ -92,6 +104,7 @@ void net_web_target_url(char *out, const size_t size, const char *host, const in
         if (!base) base = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/native';
         return stringToNewUTF8(base + (base.indexOf('?') < 0 ? '?' : '&') + 'target=' + target);
     }, host ? host : "", port);
+#endif
     snprintf(out, size, "%s", url ? url : "");
     free(url);
 }
@@ -284,6 +297,12 @@ int net_web_connect(Client *client) {
         return u.length > 0 ? stringToNewUTF8(u) : 0;
     });
     if (!sdk_url) return 0;
+    if (!emscripten_websocket_is_supported()) {
+        free(sdk_url);
+        client->net_hold_retry = 1;
+        on_client_socket_failed(client, "WebSockets are not supported by this browser");
+        return 0;
+    }
     char *url = sdk_url;
 #else
     if (!emscripten_websocket_is_supported()) {

@@ -565,10 +565,14 @@ int player_class_model_set_asset(Player *player, const char *asset_txt) {
 
 int player_class_model_stale(const Player *player, const PlayerClassModel *m) {
     if (!player || !player->mesh) return 0;
+    const PlayerMesh *pm = player->mesh;
     const ClassOverrides *o = class_of(player);
     // Runtime SDK class model registered, updated, or removed since this mesh was built.
+    // First-person local players do not render a third-person class model, so do not mark them stale.
+    const int class_camera = o->cam_offset[0] != 0.0f || o->cam_offset[1] != 0.0f || o->cam_offset[2] != 0.0f;
+    const int show_sdk = !pm->render_you || pm->kn_third_person || class_camera;
     KnSdkModelInfo sdk_info;
-    const int has_sdk = class_find_sdk_model(player, o, &sdk_info, NULL, NULL);
+    const int has_sdk = show_sdk && class_find_sdk_model(player, o, &sdk_info, NULL, NULL);
     if (has_sdk && (!m || m->sdk_gen != sdk_info.generation)) return 1;
     if (!has_sdk && m && m->sdk_gen != 0) return 1;
     if (has_sdk && m && m->sdk_gen == sdk_info.generation) return 0;

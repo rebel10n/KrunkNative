@@ -1669,7 +1669,9 @@ void net_add_client(ClientConnection *client) {
         return;
     }
 
-    snprintf(client->address, sizeof(client->address), "%s", inet_ntoa(client->addr.sin_addr));
+    if (!inet_ntop(AF_INET, &client->addr.sin_addr, client->address, sizeof(client->address))) {
+        snprintf(client->address, sizeof(client->address), "0.0.0.0");
+    }
     client->local = (ntohl(client->addr.sin_addr.s_addr) >> 24) == 127; // until a FORWARDED says otherwise
     client->first_packet_seen = 0;
     if (chat_command_ip_banned(net_chat_host(), client->address)) { // pnhBannedAddresses: close(4003, "banned")
@@ -1823,7 +1825,7 @@ static int net_teammates(const ClientConnection *a, const ClientConnection *b) {
 // guest's; join_timeout closes it. The log is throttled (one line a second) against floods.
 static int net_client_admitted(const ClientConnection *client, const char *what) {
     if (client->acct.join_state == SERVER_JOIN_READY) return 1;
-    static double last_log;
+    static KN_SERVER_TLS double last_log;
     const double now = net_time();
     if (now - last_log >= 1.0) {
         last_log = now;
@@ -2068,8 +2070,8 @@ static void net_handle_teleport(ClientConnection *client, const NetPacket *packe
 // Test only: KRUNKNATIVE_SERVER_POS_LOG=<file> appends one line per accepted input frame, the
 // authoritative feet after it: "seq delta x y z on_ground" (compare with the client's input CSV).
 static void net_pos_log_frame(const Player *player, const Input *input) {
-    static FILE *log;
-    static int opened;
+    static KN_SERVER_TLS FILE *log;
+    static KN_SERVER_TLS int opened;
     if (!opened) {
         opened = 1;
         const char *path = getenv("KRUNKNATIVE_SERVER_POS_LOG");
@@ -2983,7 +2985,7 @@ static void net_broadcast_states_tick(void) {
     uint8_t marker[NET_EXT_HEADER_SIZE];
     const uint16_t marker_len = net_ext_pack(marker, sizeof(marker), NET_EXT_PLAYER_SYNC, NULL, 0);
 
-    static NetSendBatch batch; // main thread only
+    static KN_SERVER_TLS NetSendBatch batch; // main thread only
     for (size_t i = 0; i < g_server->client_count; i++) {
         ClientConnection *client = &g_server->clients[i];
         const int spectating = net_is_spectating(client);

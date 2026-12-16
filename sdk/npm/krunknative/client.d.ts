@@ -38,6 +38,18 @@ export interface KnModelRegistrationOpts {
   attachPoint?: 'head' | 'back' | 'face' | 'hands' | 'aura';
 }
 
+export interface KnEditorTheme {
+  bg?: string;
+  surface?: string;
+  accent?: string;
+  text?: string;
+  border?: string;
+}
+
+export interface KnSpawnOptions {
+  classIndex?: number;
+}
+
 export interface KnMountOptions {
   wasmUrl?: string;
   jsUrl?: string;
@@ -45,6 +57,9 @@ export interface KnMountOptions {
   assetBase?: string;
   showBanner?: boolean;
   brandName?: string;
+  scriptBrandName?: string;
+  fontUrl?: string;
+  editorTheme?: KnEditorTheme;
   module?: Record<string, unknown>;
   settings?: KnClientSettings;
   transport?: KnClientTransport;
@@ -65,6 +80,10 @@ export interface KnClientHandle {
   onCustomEventFrame(cb: (frame: Uint8Array) => void): () => void;
   sendCustomEvent(channel: string, payload: Uint8Array): boolean;
   receiveCustomEventFrame(frame: Uint8Array): boolean;
+  spawn(opts?: KnSpawnOptions): boolean;
+  setSpectate(enabled: boolean): boolean;
+  setEditorTheme(theme: KnEditorTheme): boolean;
+  loadFont(bytesOrUrl: Uint8Array | ArrayBuffer | string): Promise<boolean>;
 }
 
 export declare const ACCESSORY_SLOTS: {

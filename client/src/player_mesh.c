@@ -1587,6 +1587,7 @@ void player_generate_meshes(Player *player, const int render_you) {
         free(player_mesh->anchor);
         free(player_mesh->body_anchor);
         free(player_mesh->upper_body_anchor);
+        free(player_mesh);
         return;
     }
 
@@ -1834,7 +1835,8 @@ void player_generate_meshes(Player *player, const int render_you) {
                 if (has_sdk_vm) {
                     char vm_key[128];
                     snprintf(vm_key, sizeof(vm_key), "sdk_vm_%s_%u", sdk_vm.key, sdk_vm.generation);
-                    for (int j = 0; j < 2; j++) {
+                    const int hands = weapon->akimbo ? 2 : 1;
+                    for (int j = 0; j < hands; j++) {
                         Mesh *weapon_mesh = NULL;
                         GltfInstance *weapon_model = NULL;
                         if (sdk_vm.format_glb) {
@@ -1874,7 +1876,6 @@ void player_generate_meshes(Player *player, const int render_you) {
                         weapon_mesh->transform.parent = &arms->anchor;
                         if (j) arms->weapon_left = weapon_mesh;
                         else arms->weapon_right = weapon_mesh;
-                        if (!weapon->akimbo) break;
                     }
                 } else if (weapon->src && !kn_kind) {
                     // player.skins[slot]: remodel / texture, yOff / zOff, mScl and the glow (ai); without one (or

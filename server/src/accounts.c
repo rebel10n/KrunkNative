@@ -116,13 +116,13 @@ typedef struct {
     char clan[8];
     int kills, deaths;
 } TurfRecord;
-static struct {
+static KN_SERVER_TLS struct {
     int eligible;              // this round counts (decided at the round start)
     int map_index;
     TurfRecord records[ACC_TURF_MAX];
     int count;
 } g_turf;
-static char g_clan_war_claimed[2][8]; // knClanWar: the clans that claimed an untagged side
+static KN_SERVER_TLS char g_clan_war_claimed[2][8]; // knClanWar: the clans that claimed an untagged side
 
 // Ranked lobby state (brain queue, see "ranked" below).
 #define ACC_RANKED_MAX 8
@@ -141,7 +141,7 @@ typedef struct {
     int class_index;           // the comp class at the leave (-1 none): kept for a rejoin (deob-10.0.3.js:216026-216033)
 } RankedSlot;
 
-static struct {
+static KN_SERVER_TLS struct {
     int active;
     char match_id[64];
     char queue[16];
@@ -863,7 +863,7 @@ void accounts_progress(const Player *player, const int stat, const char *key, co
 #endif
 #define ACC_SKIN_PENDING 128 // finds awaiting their announcement (a boss kill: every eligible player, twice on a double-drop weekend)
 static ClientConnection *acc_client_by_account(int account_id);
-static struct {
+static KN_SERVER_TLS struct {
     uint32_t rid;
     int account_id;
     int skin;
@@ -874,8 +874,8 @@ static struct {
 // Every grant now carries a ref unique to this process ("gs:<10 random hex>:<n>"), goes out reliably (brain.c resends
 // it after a reconnect until the reply comes) and the brain grants a ref once (give_skin_ref, skin_grants). The pending
 // table only names who to announce the find to: when it is full the skin is still granted, just not announced.
-static char g_grant_prefix[24];
-static uint64_t g_grant_seq;
+static KN_SERVER_TLS char g_grant_prefix[24];
+static KN_SERVER_TLS uint64_t g_grant_seq;
 
 void accounts_give_skin(const Player *player, const int skin, const char *reason) {
     const ClientConnection *client = player ? acc_client_by_id(player->uid) : NULL;
@@ -925,7 +925,7 @@ void accounts_give_skin(const Player *player, const int skin, const char *reason
 // prints nothing. Like give_skin, the frame is not reliable: a lost link loses the credit, it never
 // doubles it. Guests and hack-flagged accounts have no wallet to credit.
 #define ACC_JUNK_PENDING 16
-static struct {
+static KN_SERVER_TLS struct {
     uint32_t rid;
     int account_id;
     int64_t hundredths;
@@ -986,7 +986,7 @@ static int acc_handle_junk_reply(const cJSON *frame) {
 // windows (tabs 4, 5) kpd_demos / kpd_reviewers (accounts_kpd_list). Without a coordinator the call is
 // still applied (rate limits, log line) and acknowledged: there is nobody else to tell.
 #define ACC_KPD_PENDING 8
-static struct {
+static KN_SERVER_TLS struct {
     uint32_t rid;
     int conn_id;
     uint8_t tab;        // 0 a call, 1..5 an officer's list, ACC_KPD_RATE a verdict, ACC_KPD_APPLY / _OFFICER / _APPS
@@ -1192,7 +1192,7 @@ int accounts_kpd_apps(const int requester) {
 // follow (PLAYER_INFO on a level change), the account's social sockets get "ua" from the brain.
 #define ACC_GRANT_PENDING 4
 #define ACC_GRANT_TIMEOUT_S 10.0f
-static struct {
+static KN_SERVER_TLS struct {
     uint32_t rid;
     int conn_id;
     int64_t account_id;
@@ -1578,16 +1578,16 @@ static void acc_add_progress(cJSON *p, const ClientConnection *client, const Pla
 // The ongoing events the brain serves ("welcome" gameEvents, "game-events" pushes): v10's
 // game.ongoingEvents, which its host sets from the events API (the bundle only reads it). Empty
 // without a brain: no draws. accounts_round_changed reads it for the round's eventIndex.
-static KillPoolEvents g_kill_events;
+static KN_SERVER_TLS KillPoolEvents g_kill_events;
 // This round's draws of one connection, filled at the round's commit (acc_commit_round), read by its
 // stats (acc_player_stats) and the end items (NET_EXT_KN_END_ITEM)
 #define ACC_KILL_ITEMS_MAX 64
-static struct {
+static KN_SERVER_TLS struct {
     int client_id;
     int count;
     KillReward items[KILL_POOL_DRAWS_MAX];
 } g_kill_items[ACC_KILL_ITEMS_MAX];
-static int g_kill_item_count;
+static KN_SERVER_TLS int g_kill_item_count;
 
 static void acc_kill_events_set(const cJSON *events) {
     const int had = g_kill_events.count;
@@ -1965,7 +1965,7 @@ typedef struct {
     char guest_id[33];
 } GuestCreditPending;
 
-static GuestCreditPending g_guest_pending[ACC_GUEST_PENDING];
+static KN_SERVER_TLS GuestCreditPending g_guest_pending[ACC_GUEST_PENDING];
 
 static int acc_guest_id_valid(const char *id) {
     if (!id || strlen(id) != 32) return 0;
@@ -2270,7 +2270,7 @@ int accounts_clan_war_allowed(const ClientConnection *client) {
 }
 
 const char *accounts_clan_war_label(void) {
-    static char label[64];
+    static KN_SERVER_TLS char label[64];
     if (!acc_clan_war_active()) return NULL;
     const GameConfig *cfg = &g_server->game.config;
     const char *a = cfg->clan_war_tags[0][0] ? cfg->clan_war_tags[0] : g_clan_war_claimed[0][0] ? g_clan_war_claimed[0] : "?";
@@ -2999,7 +2999,7 @@ static void acc_reject(ClientConnection *client, const char *message, const char
 // apart), so the item is worn from the next spawn on.
 #define ACC_OWNED_PENDING 16
 #define ACC_OWNED_SPACING_S 1.0
-static struct {
+static KN_SERVER_TLS struct {
     uint32_t rid;
     int account_id;
     double at; // monotonic seconds of the request
@@ -3365,7 +3365,7 @@ typedef struct {
     time_t ended; // wall clock of the last connection's end, 0 = connected
 } AccResume;
 
-static AccResume g_resume[ACC_RESUME_MAX];
+static KN_SERVER_TLS AccResume g_resume[ACC_RESUME_MAX];
 
 static AccResume *acc_resume_find(const char *jti) {
     for (int i = 0; i < ACC_RESUME_MAX; i++) {
@@ -3416,7 +3416,7 @@ static void acc_resume_replace(const ClientConnection *client) {
 #define ACC_PW_FAILS_MAX 5
 #define ACC_PW_LOCK_SECONDS 60.0f
 
-static struct {
+static KN_SERVER_TLS struct {
     char address[48];
     int fails;
     float until; // g_server->now the lock ends (fails reset then)

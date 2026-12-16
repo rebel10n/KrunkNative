@@ -1,29 +1,21 @@
-name: Publish SDK (npm)
+name: Nightly SDK (npm)
+
+# Publish main to npm as krunknative@nightly once a night and on manual
+# dispatch. Never publishes to the `latest` dist-tag; base version in
+# sdk/npm/krunknative/package.json (0.6.9) is used as the nightly prefix
+# (0.6.9-nightly.<YYYYMMDD>.<shortsha>).
 
 on:
   schedule:
     - cron: '0 6 * * *'
-  push:
-    tags:
-      - 'sdk-v*'
-  workflow_dispatch:
-    inputs:
-      channel:
-        description: 'npm dist-tag channel'
-        required: true
-        default: 'nightly'
-        type: choice
-        options:
-          - nightly
-          - latest
-      version:
-        description: 'Optional explicit semver override (e.g. 0.1.0)'
-        required: false
-        default: ''
-        type: string
+  workflow_dispatch: {}
 
 permissions:
   contents: read
+
+concurrency:
+  group: sdk-nightly
+  cancel-in-progress: false
 
 env:
   EM_VERSION: 6.0.12
@@ -82,8 +74,8 @@ jobs:
           name: prebuild-wasm
           path: out-wasm/
 
-  publish:
-    name: Verify and Publish krunknative
+  publish-nightly:
+    name: Verify and Publish krunknative@nightly
     needs: [prebuild-linux, prebuild-wasm]
     runs-on: ${{ fromJSON(vars.KN_LINUX_RUNNER || '["self-hosted", "kn-ci"]') }}
     steps:
@@ -100,30 +92,24 @@ jobs:
         with:
           name: prebuild-wasm
           path: sdk/npm/krunknative/dist
-      - name: Compute version and dist-tag
+      - name: Compute nightly version
         id: ver
         run: |
           BASE_VER=$(node -p "require('./sdk/npm/krunknative/package.json').version.split('-')[0]")
           SHORT_SHA=$(git rev-parse --short=7 HEAD)
           DATE_UTC=$(date -u +%Y%m%d)
-          if [[ "${{ github.ref_type }}" == "tag" && "${{ github.ref_name }}" == sdk-v* ]]; then
-            PUB_VER="${GITHUB_REF_NAME#sdk-v}"
-            DIST_TAG="latest"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            PUB_VER="${{ inputs.version }}"
-            DIST_TAG="${{ inputs.channel || 'latest' }}"
-          elif [[ "${{ inputs.channel }}" == "latest" ]]; then
-            PUB_VER="${BASE_VER}"
-            DIST_TAG="latest"
-          else
-            PUB_VER="${BASE_VER}-nightly.${DATE_UTC}.${SHORT_SHA}"
-            DIST_TAG="nightly"
-          fi
+          PUB_VER="${BASE_VER}-nightly.${DATE_UTC}.${SHORT_SHA}"
           echo "version=${PUB_VER}" >> "$GITHUB_OUTPUT"
-          echo "tag=${DIST_TAG}" >> "$GITHUB_OUTPUT"
-          cd sdk/npm/krunknative
-          npm version "${PUB_VER}" --no-git-tag-version --allow-same-version
+          if npm view "krunknative@${PUB_VER}" version >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "krunknative@${PUB_VER} already published; skipping"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            cd sdk/npm/krunknative
+            npm version "${PUB_VER}" --no-git-tag-version --allow-same-version
+          fi
       - name: Standalone tarball smoke test
+        if: steps.ver.outputs.exists != 'true'
         run: |
           cd sdk/npm/krunknative
           TARBALL=$(npm pack --silent)
@@ -131,33 +117,45 @@ jobs:
           cd "$TMPDIR"
           npm init -y >/dev/null
           npm install --no-audit --no-fund "$GITHUB_WORKSPACE/sdk/npm/krunknative/$TARBALL" >/dev/null
-          node --input-type=module -e '
-            import assert from "node:assert/strict";
-            import { createServer } from "krunknative/server";
-            import { compileBytecode, verifyBytecode, loadBytecode } from "krunknative/ks";
-            import { encodeFrame, decodeFrame, OP } from "krunknative/wire";
-            import { ACCESSORY_SLOTS } from "krunknative/client";
-            assert.equal(ACCESSORY_SLOTS.head, 0);
-            const f = encodeFrame(OP.PING, { ok: 1 });
-            assert.equal(decodeFrame(f).opcode, OP.PING);
-            const key = Buffer.from("ci-smoke-key");
-            const bc = compileBytecode("public action start() { GAME.HOST.emit(\"ci\", \"ok\"); }", { side: "server", hmacKey: key, scrambleSeed: 42 });
-            assert.equal(verifyBytecode(bc, key).ok, true);
-            const srv = createServer({ mapJson: JSON.stringify({ name: "ci", spawns: [[0,10,0]], objects: [] }), maxPlayers: 4 });
-            loadBytecode(srv, bc, key);
-            const evs = srv.drainEvents();
-            assert.ok(evs.some(e => e.type === "ks_host_event" && e.channel === "ci"));
-            srv.destroy();
-            console.log("standalone tarball smoke test passed");
-          '
+          cat > smoke.mjs <<'EOF'
+          import assert from "node:assert/strict";
+          import { existsSync } from "node:fs";
+          import { fileURLToPath } from "node:url";
+          import { createServer } from "krunknative/server";
+          import { compileBytecode, verifyBytecode, loadBytecode } from "krunknative/ks";
+          import { encodeFrame, decodeFrame, OP } from "krunknative/wire";
+          import { ACCESSORY_SLOTS } from "krunknative/client";
+          import { createMapWorkerManager } from "krunknative/map-worker";
+          assert.equal(ACCESSORY_SLOTS.head, 0);
+          const f = encodeFrame(OP.PING, { ok: 1, tag: "nightly" });
+          const d = decodeFrame(f);
+          assert.equal(d.opcode, OP.PING);
+          assert.equal(d.value.tag, "nightly");
+          const key = Buffer.from("ci-nightly-key");
+          const bc = compileBytecode('public action start() { GAME.HOST.emit("ci", "ok"); }', { side: "server", hmacKey: key, scrambleSeed: 42 });
+          assert.equal(verifyBytecode(bc, key).ok, true);
+          const srv = createServer({ mapJson: JSON.stringify({ name: "ci", spawns: [[0,10,0]], objects: [] }), maxPlayers: 4 });
+          loadBytecode(srv, bc, key);
+          assert.ok(srv.drainEvents().some(e => e.type === "ks_host_event" && e.channel === "ci"));
+          srv.destroy();
+          const mgr = createMapWorkerManager();
+          const w = mgr.spawn("arena-1", { config: { mapJson: JSON.stringify({ name: "arena1", spawns: [[0,10,0]], objects: [] }), maxPlayers: 4 } });
+          assert.equal((await w.snapshot()).clients, 0);
+          await mgr.stopAll();
+          assert.ok(existsSync(fileURLToPath(import.meta.resolve("krunknative/dist/client.wasm"))));
+          assert.ok(existsSync(fileURLToPath(import.meta.resolve("krunknative/dist/client.wasm.br"))));
+          console.log("nightly tarball smoke test passed");
+          EOF
+          node smoke.mjs
           rm -rf "$TMPDIR" "$GITHUB_WORKSPACE/sdk/npm/krunknative/$TARBALL"
-      - name: Publish to npm
+      - name: Publish nightly to npm
+        if: steps.ver.outputs.exists != 'true'
         working-directory: sdk/npm/krunknative
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
-            echo "NPM_TOKEN secret is not configured; skipping publish step"
+            echo "NPM_TOKEN secret is not configured"
             exit 1
           fi
-          npm publish --access public --tag "${{ steps.ver.outputs.tag }}"
+          npm publish --access public --tag nightly

@@ -45,13 +45,23 @@ EM_JS(void, kn_sdk_js_on_custom_event, (const uint8_t *frame, int flen, const ch
         Module.knSdkOnCustomEvent(ch, pcopy);
     }
 });
+
+EM_JS(void, kn_sdk_js_deliver_custom_event, (const char *channel, const uint8_t *payload, int plen), {
+    if (typeof Module === 'undefined' || typeof Module.knSdkOnCustomEvent !== 'function') return;
+    var ch = UTF8ToString(channel);
+    var pcopy = plen > 0 ? new Uint8Array(HEAPU8.subarray(payload, payload + plen)) : new Uint8Array(0);
+    Module.knSdkOnCustomEvent(ch, pcopy);
+});
 #else
 #define KN_SDK_EXPORT
 #endif
 
 #ifdef KRUNKNATIVE_CLIENT
 #include <client.h>
+#include <spectate.h>
 #include <ui_logic.h>
+extern FT_Library g_freetype;
+extern FT_Face g_game_font;
 #endif
 
 #define KN_SDK_MAX_CLASS_MODELS 64
@@ -91,6 +101,11 @@ static struct {
     SdkModelEntry class_models[KN_SDK_MAX_CLASS_MODELS];
     SdkModelEntry viewmodels[KN_SDK_MAX_VIEWMODELS];
     SdkPlayerAccEntry player_accs[KN_SDK_MAX_ACC_PLAYERS];
+
+    char script_brand[64];
+    char editor_theme_json[1024];
+    uint8_t *font_buf;
+    size_t font_buf_len;
 
 #ifdef KRUNKNATIVE_CLIENT
     Client *client;
@@ -189,7 +204,7 @@ static int parse_glb_bounds(const uint8_t *data, const size_t len,
 
     const uint32_t chunk0_len = read_le32(data + 12);
     const uint32_t chunk0_type = read_le32(data + 16);
-    if (chunk0_type != 0x4E4F534Au || 20u + chunk0_len > total_len) return 0;
+    if (chunk0_type != 0x4E4F534Au || chunk0_len > total_len - 20u) return 0;
 
     float min_y = FLT_MAX;
     float max_y = -FLT_MAX;
@@ -197,34 +212,42 @@ static int parse_glb_bounds(const uint8_t *data, const size_t len,
     size_t faces = 0;
 
     char *json_str = malloc((size_t) chunk0_len + 1);
-    if (json_str) {
-        memcpy(json_str, data + 20, chunk0_len);
-        json_str[chunk0_len] = '\0';
-        cJSON *root = cJSON_Parse(json_str);
-        if (root) {
-            const cJSON *accessors = cJSON_GetObjectItemCaseSensitive(root, "accessors");
-            if (cJSON_IsArray(accessors)) {
-                const cJSON *acc = NULL;
-                cJSON_ArrayForEach(acc, accessors) {
-                    const cJSON *type = cJSON_GetObjectItemCaseSensitive(acc, "type");
-                    const cJSON *count = cJSON_GetObjectItemCaseSensitive(acc, "count");
-                    const cJSON *mn = cJSON_GetObjectItemCaseSensitive(acc, "min");
-                    const cJSON *mx = cJSON_GetObjectItemCaseSensitive(acc, "max");
-                    if (cJSON_IsString(type) && !strcmp(type->valuestring, "VEC3") &&
-                        cJSON_IsArray(mn) && cJSON_GetArraySize(mn) >= 3 &&
-                        cJSON_IsArray(mx) && cJSON_GetArraySize(mx) >= 3) {
-                        const float y0 = (float) cJSON_GetArrayItem(mn, 1)->valuedouble;
-                        const float y1 = (float) cJSON_GetArrayItem(mx, 1)->valuedouble;
+    if (!json_str) return 0;
+    memcpy(json_str, data + 20, chunk0_len);
+    json_str[chunk0_len] = '\0';
+    cJSON *root = cJSON_Parse(json_str);
+    free(json_str);
+    if (!cJSON_IsObject(root)) {
+        if (root) cJSON_Delete(root);
+        return 0;
+    }
+
+    const cJSON *accessors = cJSON_GetObjectItemCaseSensitive(root, "accessors");
+    if (cJSON_IsArray(accessors)) {
+        const cJSON *acc = NULL;
+        cJSON_ArrayForEach(acc, accessors) {
+            const cJSON *type = cJSON_GetObjectItemCaseSensitive(acc, "type");
+            const cJSON *count = cJSON_GetObjectItemCaseSensitive(acc, "count");
+            const cJSON *mn = cJSON_GetObjectItemCaseSensitive(acc, "min");
+            const cJSON *mx = cJSON_GetObjectItemCaseSensitive(acc, "max");
+            if (cJSON_IsString(type) && !strcmp(type->valuestring, "VEC3") &&
+                cJSON_IsArray(mn) && cJSON_GetArraySize(mn) >= 3 &&
+                cJSON_IsArray(mx) && cJSON_GetArraySize(mx) >= 3) {
+                const cJSON *mn_y = cJSON_GetArrayItem(mn, 1);
+                const cJSON *mx_y = cJSON_GetArrayItem(mx, 1);
+                if (cJSON_IsNumber(mn_y) && cJSON_IsNumber(mx_y)) {
+                    const float y0 = (float) mn_y->valuedouble;
+                    const float y1 = (float) mx_y->valuedouble;
+                    if (isfinite(y0) && isfinite(y1)) {
                         if (y0 < min_y) min_y = y0;
                         if (y1 > max_y) max_y = y1;
-                        if (cJSON_IsNumber(count) && count->valuedouble > 0) verts += (size_t) count->valuedouble;
                     }
                 }
+                if (cJSON_IsNumber(count) && count->valuedouble > 0) verts += (size_t) count->valuedouble;
             }
-            cJSON_Delete(root);
         }
-        free(json_str);
     }
+    cJSON_Delete(root);
 
     if (min_y > max_y) {
         min_y = 0.0f;
@@ -236,6 +259,12 @@ static int parse_glb_bounds(const uint8_t *data, const size_t len,
     if (out_verts) *out_verts = verts;
     if (out_faces) *out_faces = faces;
     return 1;
+}
+
+static unsigned sdk_next_gen(void) {
+    g_sdk.registry_gen++;
+    if (g_sdk.registry_gen == 0) g_sdk.registry_gen = 1;
+    return g_sdk.registry_gen;
 }
 
 static void free_model_entry(SdkModelEntry *e) {
@@ -279,6 +308,7 @@ KN_SDK_EXPORT void kn_sdk_client_set_input_focus(int canvas_focused) {
     if (!focused) {
         kn_sdk_client_set_pointer_lock(0);
 #ifdef KRUNKNATIVE_CLIENT
+        if (g_sdk.client) g_sdk.client->mouse_state.locked = 0;
         ui_controls_reset_keys();
 #endif
     }
@@ -291,7 +321,19 @@ KN_SDK_EXPORT int kn_sdk_client_get_input_focus(void) {
 
 KN_SDK_EXPORT void kn_sdk_client_notify_pointer_lock(int locked) {
     sdk_init_defaults();
-    const int next = locked ? 1 : 0;
+    int next = locked ? 1 : 0;
+    if (next && !g_sdk.input_focus) {
+#ifdef __EMSCRIPTEN__
+        kn_sdk_js_set_pointer_lock(0);
+#endif
+        next = 0;
+    }
+#ifdef KRUNKNATIVE_CLIENT
+    if (g_sdk.client) {
+        g_sdk.client->mouse_state.locked = next;
+        if (!next) ui_controls_reset_keys();
+    }
+#endif
     if (g_sdk.pointer_locked == next) return;
     g_sdk.pointer_locked = next;
     if (g_sdk.pointer_lock_cb) {
@@ -307,9 +349,12 @@ KN_SDK_EXPORT void kn_sdk_client_set_pointer_lock(int locked) {
     const int want = (locked && g_sdk.input_focus) ? 1 : 0;
 #ifdef __EMSCRIPTEN__
     kn_sdk_js_set_pointer_lock(want);
-#elif defined(KRUNKNATIVE_CLIENT)
+#endif
+#ifdef KRUNKNATIVE_CLIENT
     if (g_sdk.client && g_sdk.client->window) {
+#ifndef __EMSCRIPTEN__
         glfwSetInputMode(g_sdk.client->window, GLFW_CURSOR, want ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+#endif
         g_sdk.client->mouse_state.locked = want;
         if (!want) ui_controls_reset_keys();
     }
@@ -456,14 +501,18 @@ KN_SDK_EXPORT int kn_sdk_client_apply_settings_json(const char *json) {
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "crosshair")) && cJSON_IsObject(it)) {
         char *printed = cJSON_PrintUnformatted(it);
         if (printed) {
-            snprintf(s->crosshair_json, sizeof(s->crosshair_json), "%s", printed);
+            if (strlen(printed) < sizeof(s->crosshair_json)) {
+                snprintf(s->crosshair_json, sizeof(s->crosshair_json), "%s", printed);
+            }
             cJSON_free(printed);
         }
     }
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "keybinds")) && cJSON_IsObject(it)) {
         char *printed = cJSON_PrintUnformatted(it);
         if (printed) {
-            snprintf(s->keybinds_json, sizeof(s->keybinds_json), "%s", printed);
+            if (strlen(printed) < sizeof(s->keybinds_json)) {
+                snprintf(s->keybinds_json, sizeof(s->keybinds_json), "%s", printed);
+            }
             cJSON_free(printed);
         }
     }
@@ -499,9 +548,17 @@ KN_SDK_EXPORT size_t kn_sdk_client_get_settings_json(char *out, size_t cap) {
     cJSON_AddBoolToObject(root, "leftHanded", s->left_handed);
 
     cJSON *ch = cJSON_Parse(s->crosshair_json);
-    cJSON_AddItemToObject(root, "crosshair", cJSON_IsObject(ch) ? ch : cJSON_CreateObject());
+    if (!cJSON_IsObject(ch)) {
+        if (ch) cJSON_Delete(ch);
+        ch = cJSON_CreateObject();
+    }
+    cJSON_AddItemToObject(root, "crosshair", ch);
     cJSON *kb = cJSON_Parse(s->keybinds_json);
-    cJSON_AddItemToObject(root, "keybinds", cJSON_IsObject(kb) ? kb : cJSON_CreateObject());
+    if (!cJSON_IsObject(kb)) {
+        if (kb) cJSON_Delete(kb);
+        kb = cJSON_CreateObject();
+    }
+    cJSON_AddItemToObject(root, "keybinds", kb);
 
     char *printed = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -546,7 +603,7 @@ void kn_sdk_client_set_knw_tx_cb(KnSdkKnwFrameCb cb, void *user) {
 
 KN_SDK_EXPORT int kn_sdk_client_send_custom_event(const char *channel, const uint8_t *payload, size_t len) {
     sdk_init_defaults();
-    if (!channel || !*channel) return 0;
+    if (!channel || !*channel || strlen(channel) >= 128) return 0;
     if (len > 0 && !payload) return 0;
 
     KnwWriter w;
@@ -593,14 +650,20 @@ KN_SDK_EXPORT int kn_sdk_client_receive_knw_frame(const uint8_t *frame, size_t f
     const uint64_t arr_cnt = knw_read_varuint(&r);
     const uint8_t ch_tag = knw_read_u8(&r);
     const uint64_t ch_len = knw_read_varuint(&r);
+    if (r.err || arr_tag != KNW_VAL_ARRAY || arr_cnt < 2 ||
+        ch_tag != KNW_VAL_STRING || ch_len == 0 || ch_len >= 128 || ch_len > f.payload_len) {
+        knw_frame_free(&f);
+        return 0;
+    }
     const uint8_t *ch_bytes = knw_read_bytes(&r, (size_t) ch_len);
     const uint8_t pay_tag = knw_read_u8(&r);
     const uint64_t pay_len = knw_read_varuint(&r);
+    if (r.err || !ch_bytes || pay_tag != KNW_VAL_BYTES || pay_len > f.payload_len) {
+        knw_frame_free(&f);
+        return 0;
+    }
     const uint8_t *pay_bytes = knw_read_bytes(&r, (size_t) pay_len);
-
-    if (r.err || arr_tag != KNW_VAL_ARRAY || arr_cnt < 2 ||
-        ch_tag != KNW_VAL_STRING || !ch_bytes || ch_len == 0 || ch_len >= 128 ||
-        pay_tag != KNW_VAL_BYTES || (!pay_bytes && pay_len > 0)) {
+    if (r.err || (!pay_bytes && pay_len > 0)) {
         knw_frame_free(&f);
         return 0;
     }
@@ -612,6 +675,9 @@ KN_SDK_EXPORT int kn_sdk_client_receive_knw_frame(const uint8_t *frame, size_t f
     if (g_sdk.custom_event_cb) {
         g_sdk.custom_event_cb(channel, pay_bytes, (size_t) pay_len, g_sdk.custom_event_user);
     }
+#ifdef __EMSCRIPTEN__
+    kn_sdk_js_deliver_custom_event(channel, pay_bytes, (int) pay_len);
+#endif
 
     knw_frame_free(&f);
     return 1;
@@ -622,14 +688,14 @@ static int register_model_in_table(SdkModelEntry *table, int cap, const char *ke
                                    float scale, float y_offset,
                                    float off_x, float off_y, float off_z) {
     sdk_init_defaults();
-    if (!key || !*key) return 0;
+    if (!key || !*key || strlen(key) >= sizeof(table[0].info.key)) return 0;
 
     // Passing NULL/0 removes the entry if present.
     if (!data || len == 0) {
         for (int i = 0; i < cap; i++) {
             if (table[i].used && !strcmp(table[i].info.key, key)) {
                 free_model_entry(&table[i]);
-                g_sdk.registry_gen++;
+                sdk_next_gen();
                 return 1;
             }
         }
@@ -663,18 +729,18 @@ static int register_model_in_table(SdkModelEntry *table, int cap, const char *ke
     KnSdkModelInfo *info = &table[slot].info;
     snprintf(info->key, sizeof(info->key), "%s", key);
     info->format_glb = format_glb ? 1 : 0;
-    info->scale = scale != 0.0f ? scale : 1.0f;
-    info->y_offset = y_offset;
-    info->off_x = off_x;
-    info->off_y = off_y;
-    info->off_z = off_z;
+    info->scale = (isfinite(scale) && scale > 0.0f) ? scale : 1.0f;
+    info->y_offset = isfinite(y_offset) ? y_offset : 0.0f;
+    info->off_x = isfinite(off_x) ? off_x : 0.0f;
+    info->off_y = isfinite(off_y) ? off_y : 0.0f;
+    info->off_z = isfinite(off_z) ? off_z : 0.0f;
     info->recenter_y = recenter_y;
     info->min_y = min_y;
     info->max_y = max_y;
     info->vertex_count = verts;
     info->face_count = faces;
     info->byte_len = len;
-    info->generation = ++g_sdk.registry_gen;
+    info->generation = sdk_next_gen();
     return 1;
 }
 
@@ -718,7 +784,7 @@ KN_SDK_EXPORT int kn_sdk_set_player_accessory(int player_uid, int slot, const ui
         memset(&entry->slots[slot], 0, sizeof(entry->slots[slot]));
         entry->slots[slot].player_uid = player_uid;
         entry->slots[slot].slot = slot;
-        entry->slots[slot].generation = ++g_sdk.registry_gen;
+        entry->slots[slot].generation = sdk_next_gen();
 
         int any_active = 0;
         for (int s = 0; s < KN_ACC_SLOT_COUNT; s++) {
@@ -750,12 +816,12 @@ KN_SDK_EXPORT int kn_sdk_set_player_accessory(int player_uid, int slot, const ui
     info->slot = slot;
     info->active = 1;
     info->format_glb = format_glb ? 1 : 0;
-    info->scale = scale != 0.0f ? scale : 1.0f;
+    info->scale = (isfinite(scale) && scale > 0.0f) ? scale : 1.0f;
     info->recenter_y = recenter_y;
     info->vertex_count = verts;
     info->face_count = faces;
     info->byte_len = len;
-    info->generation = ++g_sdk.registry_gen;
+    info->generation = sdk_next_gen();
     return 1;
 }
 
@@ -806,4 +872,111 @@ int kn_sdk_get_player_accessory(int player_uid, int slot, KnSdkAccessoryInfo *ou
 unsigned kn_sdk_registry_generation(void) {
     sdk_init_defaults();
     return g_sdk.registry_gen;
+}
+
+KN_SDK_EXPORT void kn_sdk_client_set_script_brand(const char *name) {
+    sdk_init_defaults();
+    if (!name || !name[0]) {
+        g_sdk.script_brand[0] = '\0';
+        return;
+    }
+    snprintf(g_sdk.script_brand, sizeof(g_sdk.script_brand), "%s", name);
+}
+
+const char *kn_sdk_client_script_brand(void) {
+    sdk_init_defaults();
+    return g_sdk.script_brand[0] ? g_sdk.script_brand : "KrunkScript";
+}
+
+KN_SDK_EXPORT int kn_sdk_client_set_editor_theme_json(const char *json) {
+    sdk_init_defaults();
+    if (!json || !json[0]) {
+        g_sdk.editor_theme_json[0] = '\0';
+        return 1;
+    }
+    cJSON *root = cJSON_Parse(json);
+    if (!root || !cJSON_IsObject(root)) {
+        if (root) cJSON_Delete(root);
+        return 0;
+    }
+    char *printed = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!printed) return 0;
+    const size_t n = strlen(printed);
+    if (n >= sizeof(g_sdk.editor_theme_json)) {
+        free(printed);
+        return 0;
+    }
+    memcpy(g_sdk.editor_theme_json, printed, n + 1);
+    free(printed);
+    return 1;
+}
+
+size_t kn_sdk_client_get_editor_theme_json(char *out, size_t cap) {
+    sdk_init_defaults();
+    const char *src = g_sdk.editor_theme_json[0] ? g_sdk.editor_theme_json : "{}";
+    const size_t n = strlen(src);
+    if (!out || cap == 0) return n;
+    if (n >= cap) return 0;
+    memcpy(out, src, n + 1);
+    return n;
+}
+
+KN_SDK_EXPORT int kn_sdk_client_load_font_memory(const uint8_t *bytes, size_t len) {
+    sdk_init_defaults();
+    if (!bytes || len == 0 || len > 16u * 1024u * 1024u) return 0;
+    uint8_t *copy = malloc(len);
+    if (!copy) return 0;
+    memcpy(copy, bytes, len);
+#ifdef KRUNKNATIVE_CLIENT
+    if (!g_freetype) {
+        free(copy);
+        return 0;
+    }
+    FT_Face next_face = NULL;
+    if (FT_New_Memory_Face(g_freetype, (const FT_Byte *) copy, (FT_Long) len, 0, &next_face) != 0) {
+        free(copy);
+        return 0;
+    }
+    if (g_game_font) FT_Done_Face(g_game_font);
+    g_game_font = next_face;
+#endif
+    free(g_sdk.font_buf);
+    g_sdk.font_buf = copy;
+    g_sdk.font_buf_len = len;
+    return 1;
+}
+
+KN_SDK_EXPORT int kn_sdk_client_spawn(int class_index) {
+    sdk_init_defaults();
+#ifdef KRUNKNATIVE_CLIENT
+    if (!g_sdk.client) return 0;
+    if (class_index >= 0) g_sdk.client->menu_class_index = class_index;
+    spectate_set_requested(0);
+    kn_sdk_client_set_input_focus(1);
+    client_enter_game(g_sdk.client);
+    return 1;
+#else
+    (void) class_index;
+    return 1;
+#endif
+}
+
+KN_SDK_EXPORT int kn_sdk_client_set_spectate(int enabled) {
+    sdk_init_defaults();
+#ifdef KRUNKNATIVE_CLIENT
+    if (!g_sdk.client) return 0;
+    spectate_set_requested(enabled ? 1 : 0);
+    if (enabled) {
+        kn_sdk_client_set_input_focus(1);
+        client_enter_game(g_sdk.client);
+        if (!spectate_active()) spectate_begin(g_sdk.client);
+    } else {
+        spectate_end(g_sdk.client);
+    }
+    return 1;
+#else
+    (void) enabled;
+    return 1;
+#endif
 }

@@ -8,6 +8,7 @@
 // client script again (globals re-initialised every round) and calls start() once the round is
 // set up. KN additionally removes everything the old instance created (2.2 KN rules).
 #include "ks_client_internal.h"
+#include <kn_sdk_client.h>
 #include <ks_client.h>
 #include <ks_overlay.h>
 #include <console.h>
@@ -110,17 +111,19 @@ Game *ksc_game(void) { return g_ksc.client ? &g_ksc.client->game : NULL; }
 // errors dark red as v7's console styles) and on stdout / the browser console.
 // KRUNKNATIVE_KS_LOG_STDOUT=1 echoes it on stdout natively too (the client script tests, client/tests/ks_scene_e2e.py).
 static void ksc_console(const int is_error, const char *text) {
-    ui_console_printf(is_error ? "#ff6b6b" : "#00e5ff", "[KRUNKSCRIPT] %s", text);
+    const char *brand = kn_sdk_client_script_brand();
+    ui_console_printf(is_error ? "#ff6b6b" : "#00e5ff", "[%s] %s", brand, text);
 #ifdef __EMSCRIPTEN__
-    fprintf(stderr, "[KRUNKSCRIPT] %s%s\n", is_error ? "error: " : "", text);
+    fprintf(stderr, "[%s] %s%s\n", brand, is_error ? "error: " : "", text);
 #else
     static int echo = -1;
     if (echo < 0) {
-        const char *v = getenv("KRUNKNATIVE_KS_LOG_STDOUT");
-        echo = v && v[0] && v[0] != '0';
+        const char *v = getenv("KRUNKSCRIPT_LOG_STDOUT");
+        const char *v2 = getenv("KRUNKNATIVE_KS_LOG_STDOUT");
+        echo = (v && v[0] && v[0] != '0') || (v2 && v2[0] && v2[0] != '0');
     }
     if (echo) {
-        printf("[KRUNKSCRIPT] %s%s\n", is_error ? "error: " : "", text);
+        printf("[%s] %s%s\n", brand, is_error ? "error: " : "", text);
         fflush(stdout);
     }
 #endif

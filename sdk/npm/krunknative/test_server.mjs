@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from './server.js';
 import { createMapWorkerManager } from './map-worker.js';
+import { compileBytecode } from './ks.js';
 
 const testMap = JSON.stringify({
   name: 'sdk_napi_arena',
@@ -116,7 +117,28 @@ check(Array.isArray(snap.players), 'snapshot.players is array');
 
 // Teleport / flags on unknown uid returns false cleanly
 check(server.teleportPlayer(9999, 1, 2, 3, 0, 0) === false, 'teleportPlayer unknown uid returns false');
+check(server.teleportPlayer(0, Number.NaN, 2, 3, 0, 0) === false, 'teleportPlayer NaN returns false');
 check(server.setPlayerFlags(9999, { noclip: true, frozen: true }) === false, 'setPlayerFlags unknown uid returns false');
+
+// Invalid damage filter throws without breaking server
+let filterThrew = false;
+try {
+  server.setDamageFilter('not-a-fn');
+} catch {
+  filterThrew = true;
+}
+check(filterThrew, 'setDamageFilter rejects non-function');
+
+// Weapon re-registration on same id reuses slot; invalid id returns false
+for (let i = 0; i < 36; i++) {
+  check(server.registerWeapon({ id: 40, name: `Gloves v${i}`, kind: 'melee', damage: 30 + i }) === true,
+    'registerWeapon re-registering same id reuses slot');
+}
+check(server.registerWeapon({ id: -5, name: 'Bad' }) === false, 'registerWeapon negative id returns false');
+
+// step(NaN) does not poison snapshot.now
+server.step(Number.NaN);
+check(Number.isFinite(server.snapshot().now), 'step(NaN) does not poison server clock');
 
 // Disconnect and verify player_leave on next step
 server.disconnectClient(fd1);
@@ -179,6 +201,28 @@ await wA.hotSwapScript('public action start() { GAME.HOST.emit("swap", "script_v
 const scriptSwapEvs = await wA.drainEvents();
 const scriptSwapEv = scriptSwapEvs.find((e) => e.type === 'ks_host_event' && e.channel === 'swap');
 check(scriptSwapEv && dec.decode(scriptSwapEv.payload) === 'script_v2', 'hotSwapScript reloaded KS script live');
+
+// Signed bytecode hot-swap with string hmacKey + invalid map rollback while client is connected
+const bcKey = 'sdk-test-hmac-key';
+const signedBc = compileBytecode('public action start() { GAME.HOST.emit("swap", "bc_v3"); }', {
+  side: 'server',
+  hmacKey: bcKey,
+});
+await wA.connectClient('127.0.0.9');
+await wA.hotSwapMap(mapV2, { ksBytecode: signedBc, hmacKey: bcKey });
+const bcSwapEvs = await wA.drainEvents();
+const bcSwapEv = bcSwapEvs.find((e) => e.type === 'ks_host_event' && e.channel === 'swap');
+check(bcSwapEv && dec.decode(bcSwapEv.payload) === 'bc_v3', 'hotSwapMap loaded signed bytecode with string hmacKey');
+
+let badMapFailed = false;
+try {
+  await wA.hotSwapMap('{not valid json');
+} catch {
+  badMapFailed = true;
+}
+check(badMapFailed, 'hotSwapMap rejects invalid mapJson');
+const afterRollbackSnap = await wA.snapshot();
+check(typeof afterRollbackSnap.now === 'number', 'worker remains alive after failed hotSwapMap');
 
 await mgr.stopAll();
 check(mgr.list().length === 0, 'stopAll terminated all workers');

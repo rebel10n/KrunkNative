@@ -41,7 +41,7 @@ void server_set_clock(double (*clock)(void)) {
 
 #define SERVER_TRANSPORTS_MAX 4
 
-static const ServerTransport *g_transports[SERVER_TRANSPORTS_MAX];
+static KN_SERVER_TLS const ServerTransport *g_transports[SERVER_TRANSPORTS_MAX];
 
 void server_transport_register(const ServerTransport *transport) {
     for (int i = 0; i < SERVER_TRANSPORTS_MAX; i++) {

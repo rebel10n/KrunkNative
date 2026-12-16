@@ -931,6 +931,9 @@ int main(int argc, char **argv) {
     }
 #endif
     if (offline || scenario_path) g_krunker_start = 0; // an offline / scenario run stays local
+#ifdef KN_SDK_EMBED
+    g_krunker_start = 0; // embed builds never auto-join official krunker.io matchmaker
+#endif
     if (g_demo_file[0]) offline = g_krunker_start = 0;  // a demo file plays alone
     // the startup seek's request goes out now, while the window, GL and the menu page are set up
     // (backend_hot_start, net_hot.h); F5's relaunch rejoins its own lobby instead (servers_ui_hot_start)
@@ -1284,7 +1287,11 @@ int main(int argc, char **argv) {
         // Not fatal: the failure is reported to the menu (connection error screen,
         // which can retry or host an offline game) and net_web.c keeps retrying.
         // editor.html / viewer.html need no game server (app_mode.c)
-        if (app_mode_needs_server() && !brain_mode && !net_web_connect(&INSTANCE)) fprintf(stderr, "Failed to open websocket connection\n");
+        if (app_mode_needs_server() && !brain_mode && !net_web_connect(&INSTANCE)) {
+#ifndef KN_SDK_EMBED
+            fprintf(stderr, "Failed to open websocket connection\n");
+#endif
+        }
 #else
         if (brain_mode) {
             // the matchmaker starts the transport once seek-game answers (client_net_switch_server)
@@ -2516,6 +2523,7 @@ static void key_callback(GLFWwindow *window, const int key, const int scancode, 
 
 static void char_callback(GLFWwindow *window, const unsigned int codepoint) {
     (void) window;
+    if (!kn_sdk_client_get_input_focus()) return;
     if (krunker_captcha_inline_char(codepoint)) return; // the challenge drawn in the game UI: its widget's text
     // the developer console's input takes the typing too once Click to Play has closed the menu behind it
     if (html_ui_is_menu_open() || ui_console_shown() || ui_controls_chat_focused() || krunker_captcha_needs_player() || strike_page_typing()) html_ui_char(codepoint);
@@ -2812,6 +2820,12 @@ static void client_tick_game(Client *client, const float now, const float frame_
     const int menu_open = sdk_ui_focus || (html_menu && (html_ui_is_menu_open() || hud_ui_end_screen_interactive() || krunker_captcha_needs_player()));
     if (menu_open) {
         // Menu owns the input: no hotkeys, no look/move sampling.
+        if (sdk_ui_focus && client->mouse_state.locked) {
+#ifndef __EMSCRIPTEN__
+            glfwSetInputMode(client->window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+#endif
+            client->mouse_state.locked = 0;
+        }
         ui_controls_reset_keys(); // CONTROLS.resetKeys() when the pointer lock is lost
         double menu_x, menu_y;
         glfwGetCursorPos(client->window, &menu_x, &menu_y);

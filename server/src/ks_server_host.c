@@ -45,7 +45,7 @@ typedef struct {
 static KN_SERVER_TLS KsConn *g_conns;
 static KN_SERVER_TLS size_t g_conn_count, g_conn_cap;
 static KN_SERVER_TLS uint16_t g_msg_seq;
-static double (*g_clock)(void);
+static KN_SERVER_TLS double (*g_clock)(void);
 
 static double now_ms(void)
 {
@@ -201,7 +201,7 @@ static KsValue net_send(KsScript *s, void *user, const KsValue *args, int argc)
     snprintf(key, sizeof(key), "n_send%s", target);
     Game *game = game_of(s);
     if (!ks_game_rate(game, key, 20, 0)) return ks_bool(0);
-    static uint8_t body[KS_NET_MAX_BODY];
+    static KN_SERVER_TLS uint8_t body[KS_NET_MAX_BODY];
     const int len = encode(s, ARG(0), ARG(1), body);
     if (len < 0) return ks_bool(0);
     if (!target[0]) return ks_bool(0);
@@ -216,7 +216,7 @@ static KsValue net_broadcast(KsScript *s, void *user, const KsValue *args, int a
 {
     (void) user;
     if (!ks_game_rate(game_of(s), "c_broad", 10, 0)) return ks_bool(0);
-    static uint8_t body[KS_NET_MAX_BODY];
+    static KN_SERVER_TLS uint8_t body[KS_NET_MAX_BODY];
     const int len = encode(s, ARG(0), ARG(1), body);
     if (len < 0) return ks_bool(0);
     const uint16_t seq = g_msg_seq++;
