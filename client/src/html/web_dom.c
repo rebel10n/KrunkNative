@@ -39,15 +39,17 @@ EM_JS(int, kn_js_activate, (void), {
     return (typeof knActivate === 'function' && knActivate()) ? 1 : 0;
 });
 
-EM_JS(int, kn_js_root, (void), { return knId(document.documentElement); });
-EM_JS(int, kn_js_body, (void), { return knId(document.body); });
+EM_JS(int, kn_js_root, (void), { return typeof knId === 'function' ? knId(document.documentElement) : 0; });
+EM_JS(int, kn_js_body, (void), { return typeof knId === 'function' ? knId(document.body) : 0; });
 
 EM_JS(int, kn_js_by_id, (const char *id), {
+    if (typeof knId !== 'function') return 0;
     var el = document.getElementById(UTF8ToString(id));
     return el ? knId(el) : 0;
 });
 
 EM_JS(int, kn_js_query, (int root, const char *sel), {
+    if (typeof knId !== 'function' || typeof knEl !== 'function') return 0;
     var base = root ? knEl(root) : document;
     if (!base || !base.querySelector) return 0;
     var el = null;
@@ -56,6 +58,7 @@ EM_JS(int, kn_js_query, (int root, const char *sel), {
 });
 
 EM_JS(int, kn_js_query_all, (int root, const char *sel, uint32_t *out, int max), {
+    if (typeof knId !== 'function' || typeof knEl !== 'function') return 0;
     var base = root ? knEl(root) : document;
     if (!base || !base.querySelectorAll) return 0;
     var list;
@@ -609,18 +612,21 @@ EM_JS(void, kn_js_code_lines, (int id, const int *data, int n), {
 });
 
 EM_JS(int, kn_js_element_at, (float x, float y), {
+    if (typeof knId !== 'function') return 0;
     var el = null;
     try { el = document.elementFromPoint(x, y); } catch (e) { return 0; }
     return el ? knId(el) : 0;
 });
 
 EM_JS(int, kn_js_active_element, (void), {
+    if (typeof knId !== 'function') return 0;
     var el = document.activeElement;
     return el && el !== document.body && el !== document.documentElement ? knId(el) : 0;
 });
 
 // Writes x,y,w,h to out[0..3]; returns 0 when the element has no layout box (display:none).
 EM_JS(int, kn_js_get_rect, (int id, float *out), {
+    if (typeof knEl !== 'function') return 0;
     var el = knEl(id);
     if (!el || !el.getBoundingClientRect) return 0;
     var r = el.getBoundingClientRect();

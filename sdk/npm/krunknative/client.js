@@ -362,8 +362,10 @@ function mount(canvas, opts) {
     }
   };
 
-  if (typeof window !== 'undefined' && !opts.module) {
-    window.Module = window.Module || {};
+  if (typeof window !== 'undefined') {
+    if (typeof window.knId !== 'function') window.knId = () => 0;
+    if (typeof window.knEl !== 'function') window.knEl = () => null;
+    if (!opts.module) window.Module = window.Module || {};
   }
   const mod = getMod();
   if (mod) {
