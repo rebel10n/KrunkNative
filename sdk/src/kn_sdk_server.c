@@ -17,7 +17,12 @@
 #include <server_demo.h>
 #include <server_log.h>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>

@@ -30,8 +30,10 @@ EM_JS(void, web_console_banner, (const char *build, const char *backend, const c
     var L = "padding: 1px; border-radius: 3px 0 0 3px; color: #fff; background: #606060;";
     var R = "padding: 1px; border-radius: 0 3px 3px 0; color: #fff; background";
     var ua = navigator.userAgent.toString();
+    var brand = (typeof Module !== "undefined" && Module && typeof Module.knSdkBrandName === "string" && Module.knSdkBrandName.length > 0)
+        ? Module.knSdkBrandName : "Krunker Box Office";
     console.info("%c Browser %c " + ua.slice(ua.lastIndexOf(") ") + 2, ua.length) + " ", L, R + ": #1475b2;");
-    console.info("%c Krunker Box Office %c " + UTF8ToString(build) + " ", L, R + ": #f2a20d;");
+    console.info("%c " + brand + " %c " + UTF8ToString(build) + " ", L, R + ": #f2a20d;");
     var gpu = UTF8ToString(renderer);
     try {
         var gl = GL.currentContext && GL.currentContext.GLctx;
@@ -85,6 +87,14 @@ void startup_user_agent(char *out, const size_t n) {
 }
 
 void startup_banner(void) {
+#ifdef KN_SDK_EMBED
+#ifdef __EMSCRIPTEN__
+    const int want_banner = EM_ASM_INT({ return (typeof Module !== "undefined" && Module && Module.knSdkBanner === true) ? 1 : 0; });
+    if (!want_banner) return;
+#else
+    return;
+#endif
+#endif
 #ifdef __EMSCRIPTEN__
     web_console_banner(kn_build_string(), headless_gl_backend(), gl_string(GL_RENDERER), gl_string(GL_VERSION));
 #else

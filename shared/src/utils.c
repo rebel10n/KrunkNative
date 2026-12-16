@@ -197,6 +197,16 @@ int ensure_asset_file(const char *path) {
     path = file_redirect(path, redirected, sizeof(redirected)); // a resource pack's file (mod_pack.c)
     if (!access(path, F_OK)) return 1;
     if (web_asset_known_missing(path)) return 0;
+#ifdef KN_SDK_EMBED
+    // In embed mode, skip blocking HTTP asset fetches unless the host configured Module.knSdkAssetBase.
+    const int has_asset_base = EM_ASM_INT({
+        return (typeof Module !== "undefined" && Module && typeof Module.knSdkAssetBase === "string" && Module.knSdkAssetBase.length > 0) ? 1 : 0;
+    });
+    if (!has_asset_base) {
+        web_asset_mark_missing(path);
+        return 0;
+    }
+#endif
 
     void *data = NULL;
     int size = 0;

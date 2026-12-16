@@ -298,6 +298,7 @@ int geometry_cache_reload_all(void) {
 }
 
 GlyphCacheEntry *load_glyph(const char c) {
+    if (!g_game_font) return NULL;
     glyph_cache_map_itr cached = vt_get(&g_glyph_cache, c);
     if (!vt_is_end(cached)) return cached.data->val;
 

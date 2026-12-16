@@ -367,6 +367,9 @@ function mount(canvas, opts) {
   }
   const mod = getMod();
   if (mod) {
+    if (typeof opts.assetBase === 'string') mod.knSdkAssetBase = opts.assetBase;
+    if (opts.showBanner === true) mod.knSdkBanner = true;
+    if (typeof opts.brandName === 'string') mod.knSdkBrandName = opts.brandName;
     if (opts.wasmUrl && typeof mod.locateFile !== 'function') {
       mod.locateFile = (path) => (path.endsWith('.wasm') ? opts.wasmUrl : path);
     }

@@ -802,7 +802,9 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--version")) {
             // "KrunkNative client" stays in the line: launchers check it before installing a
             // staged update (launcher.c staged_client_runs), the installed ones included
-            printf("%s (KrunkNative client) %s\n", flavor_display_name(flavor_get()), kn_build_string());
+        #ifndef KN_SDK_EMBED
+    printf("%s (KrunkNative client) %s\n", flavor_display_name(flavor_get()), kn_build_string());
+#endif
             return 0;
         }
         if (!strcmp(argv[i], "--voice-info")) { // packaging checks: the voice codec is linked in
@@ -814,7 +816,9 @@ int main(int argc, char **argv) {
             return 0;
         }
     }
+#ifndef KN_SDK_EMBED
     printf("%s (KrunkNative client) %s\n", flavor_display_name(flavor_get()), kn_build_string());
+#endif
     install_root_chdir(); // packaged installs started from elsewhere: ui/ + assets/ (install_root.h)
     debug_capture_startup(); // KRUNKNATIVE_CAMERA/SCREENSHOT runs ignore stored settings (debug_capture.c)
     crash_report_init();     // crash handlers: a native crash leaves a report in <config>/krunknative/crash
@@ -837,6 +841,19 @@ int main(int argc, char **argv) {
     asset_fetch_client_init(); // missing game content is downloaded in the background (asset_fetch.h)
 #endif
 
+#ifdef KN_SDK_EMBED
+    if (FT_Init_FreeType(&g_freetype)) {
+        fprintf(stderr, "Failed to initialize FreeType\n");
+        return -1;
+    }
+    char *game_font_path = concat(assets_path(), "css/fonts/font2.ttf");
+    if (ensure_asset_file(game_font_path)) {
+        if (FT_New_Face(g_freetype, game_font_path, 0, &g_game_font)) {
+            g_game_font = NULL;
+        }
+    }
+    free(game_font_path);
+#else
     char *game_font_path = concat(assets_path(), "css/fonts/font2.ttf");
     ensure_asset_file(game_font_path);
 
@@ -846,6 +863,7 @@ int main(int argc, char **argv) {
     }
 
     free(game_font_path);
+#endif
 
     // --headless / KRUNKNATIVE_HEADLESS=1: GLFW's null platform + an EGL pbuffer context, no
     // window on any display (client/include/headless.h). Headless sessions keep the window
@@ -916,7 +934,9 @@ int main(int argc, char **argv) {
     if (g_demo_file[0]) offline = g_krunker_start = 0;  // a demo file plays alone
     // the startup seek's request goes out now, while the window, GL and the menu page are set up
     // (backend_hot_start, net_hot.h); F5's relaunch rejoins its own lobby instead (servers_ui_hot_start)
+#ifndef KN_SDK_EMBED
     if (!game_reload_resume_online()) backend_hot_start(offline || g_krunker_start || g_demo_file[0], scenario_path != NULL);
+#endif
 
     // --sandbox / ?sandbox without a map: v7.1.4 loadSandbox(config.blankMap)
     if (sandbox && !startup_map_name && !startup_map_path) startup_map_name = LOCAL_GAME_SANDBOX_MAP;
@@ -1053,7 +1073,23 @@ int main(int argc, char **argv) {
     glfwWindowHintString(GLFW_WAYLAND_APP_ID, window_wm_class());
 #endif
     headless_window_hints(); // headless: no GLFW context (headless_make_context_current creates it)
+#ifdef KN_SDK_EMBED
+    const char *win_title = "";
+#ifdef __EMSCRIPTEN__
+    char *sdk_brand = (char *) EM_ASM_PTR({
+        var b = (typeof Module !== "undefined" && Module && typeof Module.knSdkBrandName === "string")
+            ? Module.knSdkBrandName : (typeof document !== "undefined" ? (document.title || "") : "");
+        return stringToNewUTF8(b);
+    });
+    if (sdk_brand) win_title = sdk_brand;
+#endif
+    INSTANCE.window = glfwCreateWindow(window_width, window_height, win_title, NULL, NULL);
+#ifdef __EMSCRIPTEN__
+    free(sdk_brand);
+#endif
+#else
     INSTANCE.window = glfwCreateWindow(window_width, window_height, flavor_display_name(flavor_get()), NULL, NULL);
+#endif
     if (!INSTANCE.window) {
         const char *reason = NULL;
 #ifndef __EMSCRIPTEN__ // emscripten's GLFW port has no glfwGetError

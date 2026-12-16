@@ -42,6 +42,8 @@ export interface KnMountOptions {
   wasmUrl?: string;
   jsUrl?: string;
   assetBase?: string;
+  showBanner?: boolean;
+  brandName?: string;
   module?: Record<string, unknown>;
   settings?: KnClientSettings;
   transport?: KnClientTransport;

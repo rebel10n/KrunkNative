@@ -799,6 +799,7 @@ static KsValue sc_add_light_bar(KsScript *s, void *u, const KsValue *a, int n) {
 // Signs (3.3.2): the text drawn into a (w * 2) x (l * 2) canvas texture (UTILS.createCanvasText)
 
 static void text_blend(unsigned char *rgba, const int w, const int h, const char *text, float x, const float baseline, const vec4 c) {
+    if (!g_game_font) return;
     for (const unsigned char *p = (const unsigned char *) text; *p;) {
         unsigned int cp = *p++;
         int extra = cp >= 0xf0 ? 3 : cp >= 0xe0 ? 2 : cp >= 0xc0 ? 1 : 0;
@@ -830,6 +831,7 @@ static void text_blend(unsigned char *rgba, const int w, const int h, const char
 }
 
 static float text_width(const char *text) {
+    if (!g_game_font) return 0.0f;
     float wsum = 0.0f;
     for (const unsigned char *p = (const unsigned char *) text; *p;) {
         unsigned int cp = *p++;

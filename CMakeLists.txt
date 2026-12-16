@@ -346,13 +346,22 @@ if (EMSCRIPTEN)
         -sEXPORTED_RUNTIME_METHODS=ccall,cwrap,UTF8ToString,stringToNewUTF8,stackSave,stackRestore,stackAlloc
         -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_kn_ui_event,_kn_ui_resize_observed,_kn_ui_key_prevent
         -lwebsocket.js
-        --preload-file ${CMAKE_SOURCE_DIR}/ui/windows@/ui/windows
-        # SHELL: keeps each pair together (CMake de-duplicates a repeated --preload-file option)
-        "SHELL:--preload-file ${CMAKE_SOURCE_DIR}/ui/i18n/en.json@/ui/i18n/en.json"
-        "SHELL:--preload-file ${CMAKE_SOURCE_DIR}/ui/i18n/kn/en.json@/ui/i18n/kn/en.json"
-        # Krunker Strike's screen templates (client/src/ui/strike_ui.c), for the strike/ page
-        "SHELL:--preload-file ${CMAKE_SOURCE_DIR}/ui/strike/screens@/ui/strike/screens"
     )
+    if (KN_SDK_EMBED)
+        # Optimize aggressively for download + compile size; omit Krunker UI preloads so
+        # embedders do not need a client.data sidecar file.
+        target_compile_options(client PRIVATE -Oz)
+        target_link_options(client PRIVATE -Oz)
+    else ()
+        target_link_options(client PRIVATE
+            --preload-file ${CMAKE_SOURCE_DIR}/ui/windows@/ui/windows
+            # SHELL: keeps each pair together (CMake de-duplicates a repeated --preload-file option)
+            "SHELL:--preload-file ${CMAKE_SOURCE_DIR}/ui/i18n/en.json@/ui/i18n/en.json"
+            "SHELL:--preload-file ${CMAKE_SOURCE_DIR}/ui/i18n/kn/en.json@/ui/i18n/kn/en.json"
+            # Krunker Strike's screen templates (client/src/ui/strike_ui.c), for the strike/ page
+            "SHELL:--preload-file ${CMAKE_SOURCE_DIR}/ui/strike/screens@/ui/strike/screens"
+        )
+    endif ()
 
     # Assemble the static site: the ui/ page tree (its js/loader.js pulls in
     # client.js when served over HTTP), the wasm, the preloaded ui/windows package
@@ -731,7 +740,9 @@ else ()
         ${CMAKE_SOURCE_DIR}/server/include)
     target_compile_definitions(kn_sdk_server PRIVATE KN_SDK_THREAD_LOCAL=1)
     target_link_libraries(kn_sdk_server PUBLIC kn_build_info m)
-    if (NOT WIN32)
+    if (WIN32)
+        target_link_libraries(kn_sdk_server PUBLIC ws2_32 pthread)
+    else ()
         target_link_libraries(kn_sdk_server PUBLIC pthread)
     endif ()
 
