@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include <kn_sdk.h>
+#include <kn_krunkbox.h>
 
 #include <cJSON.h>
 
@@ -296,6 +297,10 @@ struct KnHwState {
     fn_hw_knet_bridge_send_to_conn bridge_send_to_conn;
 
     int rpc_registered;
+
+    KnKrunkbox *krunkbox;
+    uint64_t (*now_ms)(void *clock_ud);
+    void *clock_ud;
 };
 
 /* -------------------------------------------------------------------------
@@ -323,6 +328,28 @@ static int kn_hw_resp_set_body(hw_app_http_resp *resp, const void *data, size_t 
     if (resp->body) resp->body[len] = '\0';
     resp->body_len = len;
     return 0;
+}
+
+static int kn_hw_resp_set_body_cb(void *ud, const void *data, size_t len) {
+    return kn_hw_resp_set_body((hw_app_http_resp *) ud, data, len);
+}
+
+static int kn_hw_resp_add_header_cb(void *ud, const char *line) {
+    hw_app_http_resp *resp = (hw_app_http_resp *) ud;
+    if (!resp || !line || resp->extra_header_count >= HW_APP_MAX_HEADERS) return -1;
+    snprintf(resp->extra_headers[resp->extra_header_count++], HW_APP_MAX_HDR_LINE, "%s", line);
+    return 0;
+}
+
+static const char *kn_hw_req_get_header_cb(void *ud, const char *name) {
+    const hw_app_http_req *req = (const hw_app_http_req *) ud;
+    if (!req || !name || !req->headers) return NULL;
+    for (size_t i = 0; i < req->header_count; i++) {
+        if (req->headers[i].name && strcasecmp(req->headers[i].name, name) == 0) {
+            return req->headers[i].value;
+        }
+    }
+    return NULL;
 }
 
 static int kn_hw_resp_set_json(hw_app_http_resp *resp, int status, const char *json) {
@@ -1560,6 +1587,20 @@ static void *kn_hw_init(const hw_app_host_ctx *host, char *err, size_t err_cap) 
         st->rpc_registered = 1;
     }
 
+    st->now_ms = host ? host->now_ms : NULL;
+    st->clock_ud = host ? host->clock_ud : NULL;
+    st->krunkbox = kn_krunkbox_init(host ? host->arg : NULL, err, err_cap);
+    if (!st->krunkbox) {
+        if (st->rpc_registered && st->host_unregister) {
+            for (size_t i = 0; i < KN_HW_RPC_PREFIX_COUNT; i++) {
+                st->host_unregister(k_rpc_prefixes[i], kn_hw_rpc_dispatch);
+            }
+        }
+        pthread_mutex_destroy(&st->mu);
+        free(st);
+        return NULL;
+    }
+
     return st;
 }
 
@@ -1567,29 +1608,63 @@ static int kn_hw_on_http(void *state, const hw_app_http_req *req, hw_app_http_re
     KnHwState *st = (KnHwState *) state;
     if (!st || !req || !resp || !req->path) return 0;
 
-    if (req->method && strcmp(req->method, "GET") != 0) return 0;
-
-    if (strcmp(req->path, "/_kn/health") == 0) {
-        int count = 0;
-        pthread_mutex_lock(&st->mu);
-        for (int i = 0; i < KN_HW_MAX_LOBBIES; i++) {
-            if (st->lobbies[i]) count++;
+    if (!req->method || strcmp(req->method, "GET") == 0) {
+        if (strcmp(req->path, "/_kn/health") == 0) {
+            int count = 0;
+            pthread_mutex_lock(&st->mu);
+            for (int i = 0; i < KN_HW_MAX_LOBBIES; i++) {
+                if (st->lobbies[i]) count++;
+            }
+            pthread_mutex_unlock(&st->mu);
+            char json[128];
+            snprintf(json, sizeof(json), "{\"ok\":true,\"lobbies\":%d}", count);
+            return kn_hw_resp_set_json(resp, 200, json) == 0 ? 1 : -1;
         }
-        pthread_mutex_unlock(&st->mu);
-        char json[128];
-        snprintf(json, sizeof(json), "{\"ok\":true,\"lobbies\":%d}", count);
-        return kn_hw_resp_set_json(resp, 200, json) == 0 ? 1 : -1;
+
+        if (strcmp(req->path, "/_kn/lobbies") == 0) {
+            char *printed = build_lobbies_list_json(st, NULL);
+            if (!printed) return -1;
+            int rc = kn_hw_resp_set_json(resp, 200, printed);
+            free(printed);
+            return rc == 0 ? 1 : -1;
+        }
     }
 
-    if (strcmp(req->path, "/_kn/lobbies") == 0) {
-        char *printed = build_lobbies_list_json(st, NULL);
-        if (!printed) return -1;
-        int rc = kn_hw_resp_set_json(resp, 200, printed);
-        free(printed);
-        return rc == 0 ? 1 : -1;
+    if (st->krunkbox) {
+        KnKrunkboxHttpReq kreq;
+        memset(&kreq, 0, sizeof(kreq));
+        kreq.method = req->method;
+        kreq.path = req->path;
+        kreq.query = req->query;
+        kreq.get_header = kn_hw_req_get_header_cb;
+        kreq.header_ud = (void *) req;
+        kreq.body = req->body;
+        kreq.body_len = req->body_len;
+        kreq.now_ms = st->now_ms ? st->now_ms(st->clock_ud) : 0;
+
+        KnKrunkboxHttpResp kresp;
+        memset(&kresp, 0, sizeof(kresp));
+        kresp.status = resp->status;
+        kresp.content_type = resp->content_type;
+        kresp.content_type_cap = sizeof(resp->content_type);
+        kresp.add_header = kn_hw_resp_add_header_cb;
+        kresp.set_body = kn_hw_resp_set_body_cb;
+        kresp.ud = resp;
+
+        int krc = kn_krunkbox_handle_http(st->krunkbox, &kreq, &kresp);
+        if (krc != 0) {
+            resp->status = kresp.status;
+            return krc;
+        }
     }
 
     return 0;
+}
+
+static int kn_hw_on_reload(void *state, char *err, size_t err_cap) {
+    KnHwState *st = (KnHwState *) state;
+    if (!st || !st->krunkbox) return 0;
+    return kn_krunkbox_reload(st->krunkbox, err, err_cap);
 }
 
 static void kn_hw_destroy(void *state) {
@@ -1618,6 +1693,9 @@ static void kn_hw_destroy(void *state) {
         lobby_shutdown_and_release(st, to_stop[i]);
     }
 
+    kn_krunkbox_free(st->krunkbox);
+    st->krunkbox = NULL;
+
     pthread_mutex_destroy(&st->mu);
     free(st);
 }
@@ -1625,13 +1703,23 @@ static void kn_hw_destroy(void *state) {
 static const hw_app_module g_kn_hw_module = {
     .abi_version = HW_APP_ABI_VERSION,
     .name = "krunknative",
-    .default_mounts = { "/_kn/" },
-    .default_mount_count = 1,
+    .default_mounts = {
+        "/_kn/",
+        "/beta/",
+        "/auth",
+        "/sketchVersion",
+        "/sketch.user.js",
+        "/game",
+        "/source",
+        "/loader/",
+        "/cc"
+    },
+    .default_mount_count = 9,
     .init = kn_hw_init,
     .on_http = kn_hw_on_http,
     .on_ws = NULL,
     .allow_domain = NULL,
-    .on_reload = NULL,
+    .on_reload = kn_hw_on_reload,
     .destroy = kn_hw_destroy,
 };
 

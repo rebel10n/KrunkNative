@@ -82,3 +82,4 @@ sdk/npm/krunknative/native/build/
 sdk/npm/krunknative/prebuilds/
 build-sdk-wasm/
 sdk/npm/krunknative/dist/
+build-hw-release/

@@ -796,11 +796,18 @@ else ()
     if (NOT WIN32)
         set_target_properties(kn_sdk_server kn_build_info kn_klog cJSON pcg_basic PROPERTIES
             POSITION_INDEPENDENT_CODE ON)
-        add_library(krunknative_hw SHARED sdk/src/kn_holywisp_module.c)
+        add_library(krunknative_hw SHARED
+            sdk/src/kn_holywisp_module.c
+            sdk/src/kn_krunkbox.c
+            sdk/include/kn_krunkbox.h)
         target_include_directories(krunknative_hw PRIVATE
             ${CMAKE_SOURCE_DIR}/sdk/include
             ${CMAKE_SOURCE_DIR}/shared/lib/cJSON)
         target_link_libraries(krunknative_hw PRIVATE kn_sdk_server kn_klog cJSON ${CMAKE_DL_LIBS} pthread m)
+        if (OpenSSL_FOUND AND NOT CMAKE_SYSTEM_NAME STREQUAL "Windows")
+            target_link_libraries(krunknative_hw PRIVATE OpenSSL::Crypto)
+            target_compile_definitions(krunknative_hw PRIVATE KRUNKNATIVE_HAVE_TLS=1)
+        endif ()
 
         add_executable(kn_holywisp_test sdk/tests/kn_holywisp_test.c)
         target_include_directories(kn_holywisp_test PRIVATE ${CMAKE_SOURCE_DIR}/shared/lib/cJSON)

@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /* -------------------------------------------------------------------------
  * Minimal local copy of holyWisp ABI v1 structs for test harness
@@ -249,6 +251,72 @@ static void resp_free(hw_app_http_resp *r) {
     r->body = NULL;
 }
 
+static const char *resp_find_header(const hw_app_http_resp *r, const char *name) {
+    size_t nlen = strlen(name);
+    for (size_t i = 0; i < r->extra_header_count; i++) {
+        const char *line = r->extra_headers[i];
+        if (strncasecmp(line, name, nlen) == 0 && line[nlen] == ':') {
+            const char *v = line + nlen + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            return v;
+        }
+    }
+    return NULL;
+}
+
+static int write_fixture(const char *path, const void *data, size_t len) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return 0;
+    size_t nw = len > 0 ? fwrite(data, 1, len, fp) : 0;
+    fclose(fp);
+    return nw == len;
+}
+
+static int count_file_lines(const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return -1;
+    int lines = 0;
+    char buf[512];
+    while (fgets(buf, sizeof(buf), fp)) {
+        if (buf[0] != '\n' && buf[0] != '\0') lines++;
+    }
+    fclose(fp);
+    return lines;
+}
+
+static void cleanup_fixture_dir(const char *dir, const char *cc_raw_name) {
+    char p[1024];
+    if (cc_raw_name && *cc_raw_name) {
+        snprintf(p, sizeof(p), "%s/cc/%s", dir, cc_raw_name);
+        unlink(p);
+    }
+    snprintf(p, sizeof(p), "%s/cc", dir);
+    rmdir(p);
+    snprintf(p, sizeof(p), "%s/cc_checksums.txt", dir);
+    unlink(p);
+    snprintf(p, sizeof(p), "%s/loader/abc_123/manifest.json", dir);
+    unlink(p);
+    snprintf(p, sizeof(p), "%s/loader/abc_123/keystream.bin", dir);
+    unlink(p);
+    snprintf(p, sizeof(p), "%s/loader/abc_123/source.js", dir);
+    unlink(p);
+    snprintf(p, sizeof(p), "%s/loader/abc_123", dir);
+    rmdir(p);
+    snprintf(p, sizeof(p), "%s/loader/current.json", dir);
+    unlink(p);
+    snprintf(p, sizeof(p), "%s/loader", dir);
+    rmdir(p);
+    snprintf(p, sizeof(p), "%s/sketch.user.js", dir);
+    unlink(p);
+    snprintf(p, sizeof(p), "%s/game.min.js", dir);
+    unlink(p);
+    snprintf(p, sizeof(p), "%s/game.debug.js", dir);
+    unlink(p);
+    snprintf(p, sizeof(p), "%s/game.deob.js", dir);
+    unlink(p);
+    rmdir(dir);
+}
+
 static const char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 static void b64_enc_small(const uint8_t *in, size_t len, char *out) {
@@ -296,12 +364,55 @@ int main(void) {
     CHECK(mod != NULL, "hw_app_module_v1 returned non-NULL");
     CHECK(mod->abi_version == HW_APP_ABI_VERSION, "module abi_version == 1");
     CHECK(mod->name && strcmp(mod->name, "krunknative") == 0, "module name == krunknative");
-    CHECK(mod->default_mount_count == 1 && mod->default_mounts[0] && strcmp(mod->default_mounts[0], "/_kn/") == 0,
-          "default mount is /_kn/");
+    CHECK(mod->default_mount_count == 9 && mod->default_mounts[0] && strcmp(mod->default_mounts[0], "/_kn/") == 0 &&
+          mod->default_mounts[1] && strcmp(mod->default_mounts[1], "/beta/") == 0,
+          "default mounts include /_kn/ and krunkbox routes");
+    CHECK(mod->on_reload != NULL, "module exports on_reload hook");
+
+    /* Prepare temp krunkbox bin_dir fixture */
+    char tmp_dir[] = "/tmp/kn_krunkbox_test_XXXXXX";
+    CHECK(mkdtemp(tmp_dir) != NULL, "mkdtemp for krunkbox bin_dir succeeded");
+    char fpath[1024];
+    snprintf(fpath, sizeof(fpath), "%s/loader", tmp_dir);
+    CHECK(mkdir(fpath, 0755) == 0, "mkdir loader");
+    snprintf(fpath, sizeof(fpath), "%s/loader/abc_123", tmp_dir);
+    CHECK(mkdir(fpath, 0755) == 0, "mkdir loader/abc_123");
+
+    const char *sketch_v1 =
+        "// ==UserScript==\n"
+        "// @name Sketch\n"
+        "// @version 2.4.1\n"
+        "// ==/UserScript==\n"
+        "console.log('sketch 2.4.1');\n";
+    const char *game_min = "/* min */console.log('min');";
+    const char *game_debug = "/* debug */console.log('debug');";
+    const char *game_deob = "/* deob */console.log('deob');";
+    const char *loader_cur = "{\"build\":\"abc_123\"}";
+    const char *loader_man = "{\"files\":[\"keystream.bin\",\"source.js\"]}";
+    const uint8_t loader_ks[8] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04 };
+    const char *loader_src = "window.__loader=1;";
+
+    snprintf(fpath, sizeof(fpath), "%s/sketch.user.js", tmp_dir);
+    CHECK(write_fixture(fpath, sketch_v1, strlen(sketch_v1)), "write sketch.user.js");
+    snprintf(fpath, sizeof(fpath), "%s/game.min.js", tmp_dir);
+    CHECK(write_fixture(fpath, game_min, strlen(game_min)), "write game.min.js");
+    snprintf(fpath, sizeof(fpath), "%s/game.debug.js", tmp_dir);
+    CHECK(write_fixture(fpath, game_debug, strlen(game_debug)), "write game.debug.js");
+    snprintf(fpath, sizeof(fpath), "%s/game.deob.js", tmp_dir);
+    CHECK(write_fixture(fpath, game_deob, strlen(game_deob)), "write game.deob.js");
+    snprintf(fpath, sizeof(fpath), "%s/loader/current.json", tmp_dir);
+    CHECK(write_fixture(fpath, loader_cur, strlen(loader_cur)), "write loader/current.json");
+    snprintf(fpath, sizeof(fpath), "%s/loader/abc_123/manifest.json", tmp_dir);
+    CHECK(write_fixture(fpath, loader_man, strlen(loader_man)), "write loader/abc_123/manifest.json");
+    snprintf(fpath, sizeof(fpath), "%s/loader/abc_123/keystream.bin", tmp_dir);
+    CHECK(write_fixture(fpath, loader_ks, sizeof(loader_ks)), "write loader/abc_123/keystream.bin");
+    snprintf(fpath, sizeof(fpath), "%s/loader/abc_123/source.js", tmp_dir);
+    CHECK(write_fixture(fpath, loader_src, strlen(loader_src)), "write loader/abc_123/source.js");
 
     hw_app_host_ctx host;
     memset(&host, 0, sizeof(host));
     host.abi_version = HW_APP_ABI_VERSION;
+    host.arg = tmp_dir;
     char err[256] = "";
     void *state = mod->init(&host, err, sizeof(err));
     CHECK(state != NULL, "module init() succeeded");
@@ -535,7 +646,288 @@ int main(void) {
     CHECK(tx_calls > 0 && tx_bytes > 0 && tx_conn == 4242 && tx_stream == 7,
           "hw_knet_bridge_send_to_conn received server->client packets for conn 4242 stream 7");
 
-    /* 8. Destroy lobby-b explicitly, then destroy module cleanly */
+    /* 8. Krunkbox HTTP routes (CORS, /auth, /sketchVersion, /sketch.user.js, /game*, /loader*, /cc, reload) */
+    char cc_raw_name[64] = "";
+    {
+        /* 8a. OPTIONS /beta/auth -> 204 + CORS headers */
+        hw_app_http_req kreq;
+        hw_app_http_resp kresp;
+        memset(&kreq, 0, sizeof(kreq));
+        kreq.method = "OPTIONS";
+        kreq.path = "/beta/auth";
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 204, "OPTIONS /beta/auth -> 204");
+        const char *acao = resp_find_header(&kresp, "Access-Control-Allow-Origin");
+        const char *acapn = resp_find_header(&kresp, "Access-Control-Allow-Private-Network");
+        CHECK(acao && strcmp(acao, "*") == 0, "OPTIONS /beta/auth sets Access-Control-Allow-Origin: *");
+        CHECK(acapn && strcmp(acapn, "true") == 0, "OPTIONS /beta/auth sets Access-Control-Allow-Private-Network: true");
+        resp_free(&kresp);
+
+        /* 8b. GET /beta/auth and GET /auth -> 200 JSON */
+        kreq.method = "GET";
+        kreq.path = "/beta/auth";
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200, "GET /beta/auth -> 200");
+        CHECK(kresp.body && strstr((const char *) kresp.body, "\"ok\":true") != NULL &&
+              strstr((const char *) kresp.body, "\"userID\":\"bruh\"") != NULL &&
+              strstr((const char *) kresp.body, "\"spoofedIP\":\"73.250.99.3\"") != NULL,
+              "GET /beta/auth returns expected JSON payload");
+        resp_free(&kresp);
+
+        kreq.path = "/auth";
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200, "GET /auth (unprefixed) -> 200");
+        resp_free(&kresp);
+
+        /* 8c. POST /beta/sketchVersion (older, same, prerelease, invalid JSON) */
+        const char *sv_old = "{\"currentVersion\":\"2.3.0\"}";
+        memset(&kreq, 0, sizeof(kreq));
+        kreq.method = "POST";
+        kreq.path = "/beta/sketchVersion";
+        kreq.body = (const uint8_t *) sv_old;
+        kreq.body_len = strlen(sv_old);
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200, "POST /beta/sketchVersion (2.3.0) -> 200");
+        cJSON *sv_doc = cJSON_Parse((const char *) kresp.body);
+        CHECK(sv_doc && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sv_doc, "outdated")) &&
+              strcmp(cJSON_GetObjectItemCaseSensitive(sv_doc, "latestVersion")->valuestring, "2.4.1") == 0 &&
+              cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sv_doc, "sketchUpdated")) &&
+              strncmp(cJSON_GetObjectItemCaseSensitive(sv_doc, "updateURL")->valuestring, "sketch.user.js?", 15) == 0,
+              "POST /beta/sketchVersion marks 2.3.0 as outdated vs 2.4.1");
+        cJSON_Delete(sv_doc);
+        resp_free(&kresp);
+
+        const char *sv_same = "{\"currentVersion\":\"2.4.1\"}";
+        kreq.body = (const uint8_t *) sv_same;
+        kreq.body_len = strlen(sv_same);
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200, "POST /beta/sketchVersion (2.4.1) -> 200");
+        sv_doc = cJSON_Parse((const char *) kresp.body);
+        CHECK(sv_doc && cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(sv_doc, "outdated")),
+              "POST /beta/sketchVersion marks 2.4.1 as up-to-date");
+        cJSON_Delete(sv_doc);
+        resp_free(&kresp);
+
+        const char *sv_pre = "{\"currentVersion\":\"2.4.1-beta.1\"}";
+        kreq.body = (const uint8_t *) sv_pre;
+        kreq.body_len = strlen(sv_pre);
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200, "POST /beta/sketchVersion (prerelease) -> 200");
+        sv_doc = cJSON_Parse((const char *) kresp.body);
+        CHECK(sv_doc && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sv_doc, "outdated")),
+              "POST /beta/sketchVersion marks 2.4.1-beta.1 as older than 2.4.1");
+        cJSON_Delete(sv_doc);
+        resp_free(&kresp);
+
+        const char *sv_bad = "{not-valid-json";
+        kreq.body = (const uint8_t *) sv_bad;
+        kreq.body_len = strlen(sv_bad);
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 400,
+              "POST /beta/sketchVersion rejects invalid JSON with 400");
+        resp_free(&kresp);
+
+        /* 8d. GET / HEAD /beta/sketch.user.js + ETag + If-None-Match 304 */
+        memset(&kreq, 0, sizeof(kreq));
+        kreq.method = "GET";
+        kreq.path = "/beta/sketch.user.js";
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200, "GET /beta/sketch.user.js -> 200");
+        CHECK(kresp.body_len == strlen(sketch_v1) && memcmp(kresp.body, sketch_v1, kresp.body_len) == 0,
+              "GET /beta/sketch.user.js returns exact script body");
+        const char *sk_disp = resp_find_header(&kresp, "Content-Disposition");
+        const char *sk_etag_ptr = resp_find_header(&kresp, "ETag");
+        CHECK(sk_disp && strstr(sk_disp, "attachment; filename=\"sketch.user.js\"") != NULL,
+              "GET /beta/sketch.user.js sets Content-Disposition");
+        CHECK(sk_etag_ptr && strlen(sk_etag_ptr) == 130, "GET /beta/sketch.user.js sets quoted 128-hex SHA-512 ETag");
+        char sk_etag[256] = "";
+        if (sk_etag_ptr) snprintf(sk_etag, sizeof(sk_etag), "%s", sk_etag_ptr);
+        resp_free(&kresp);
+
+        hw_app_header inm_hdr = { "If-None-Match", sk_etag };
+        kreq.headers = &inm_hdr;
+        kreq.header_count = 1;
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 304 && kresp.body_len == 0,
+              "GET /beta/sketch.user.js with matching If-None-Match -> 304");
+        resp_free(&kresp);
+
+        kreq.method = "HEAD";
+        kreq.headers = NULL;
+        kreq.header_count = 0;
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200 && kresp.body_len == 0,
+              "HEAD /beta/sketch.user.js -> 200 empty body");
+        resp_free(&kresp);
+
+        /* 8e. Game bundles: /beta/game.min.js?v=123, /beta/game.debug.js, /beta/game?type=deob, /source.js */
+        memset(&kreq, 0, sizeof(kreq));
+        kreq.method = "GET";
+        kreq.path = "/beta/game.min.js";
+        kreq.query = "v=123";
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200, "GET /beta/game.min.js?v=123 -> 200");
+        CHECK(kresp.body_len == strlen(game_min) && memcmp(kresp.body, game_min, kresp.body_len) == 0,
+              "GET /beta/game.min.js?v=123 returns min bundle");
+        const char *gm_cc = resp_find_header(&kresp, "Cache-Control");
+        const char *gm_corp = resp_find_header(&kresp, "Cross-Origin-Resource-Policy");
+        const char *gm_etag_ptr = resp_find_header(&kresp, "ETag");
+        const char *gm_lm_ptr = resp_find_header(&kresp, "Last-Modified");
+        CHECK(gm_cc && strstr(gm_cc, "immutable") != NULL, "GET /beta/game.min.js?v=123 sets immutable Cache-Control");
+        CHECK(gm_corp && strcmp(gm_corp, "cross-origin") == 0, "GET /beta/game.min.js sets CORP: cross-origin");
+        CHECK(gm_etag_ptr != NULL && gm_lm_ptr != NULL, "GET /beta/game.min.js sets ETag and Last-Modified");
+        char gm_etag_weak[300] = "";
+        char gm_lm[128] = "";
+        if (gm_etag_ptr) snprintf(gm_etag_weak, sizeof(gm_etag_weak), "\"other\", W/%s", gm_etag_ptr);
+        if (gm_lm_ptr) snprintf(gm_lm, sizeof(gm_lm), "%s", gm_lm_ptr);
+        resp_free(&kresp);
+
+        hw_app_header gm_inm = { "If-None-Match", gm_etag_weak };
+        kreq.headers = &gm_inm;
+        kreq.header_count = 1;
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 304,
+              "GET /beta/game.min.js with weak/comma If-None-Match -> 304");
+        resp_free(&kresp);
+
+        hw_app_header gm_ims = { "If-Modified-Since", gm_lm };
+        kreq.headers = &gm_ims;
+        kreq.header_count = 1;
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 304,
+              "GET /beta/game.min.js with If-Modified-Since -> 304");
+        resp_free(&kresp);
+
+        memset(&kreq, 0, sizeof(kreq));
+        kreq.method = "GET";
+        kreq.path = "/beta/game.debug.js";
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200 &&
+              kresp.body_len == strlen(game_debug) && memcmp(kresp.body, game_debug, kresp.body_len) == 0,
+              "GET /beta/game.debug.js returns debug bundle");
+        resp_free(&kresp);
+
+        kreq.path = "/beta/game";
+        kreq.query = "type=deob";
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200 &&
+              kresp.body_len == strlen(game_deob) && memcmp(kresp.body, game_deob, kresp.body_len) == 0,
+              "GET /beta/game?type=deob returns deob bundle");
+        resp_free(&kresp);
+
+        kreq.path = "/source.js";
+        kreq.query = NULL;
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200 &&
+              kresp.body_len == strlen(game_min) && memcmp(kresp.body, game_min, kresp.body_len) == 0,
+              "GET /source.js returns min bundle");
+        resp_free(&kresp);
+
+        /* 8f. Loader routes + traversal rejection */
+        memset(&kreq, 0, sizeof(kreq));
+        kreq.method = "GET";
+        kreq.path = "/beta/loader/current.json";
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200 &&
+              strstr((const char *) kresp.body, "abc_123") != NULL,
+              "GET /beta/loader/current.json returns manifest JSON");
+        resp_free(&kresp);
+
+        kreq.path = "/beta/loader/abc_123/keystream.bin";
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200 &&
+              kresp.body_len == sizeof(loader_ks) && memcmp(kresp.body, loader_ks, sizeof(loader_ks)) == 0,
+              "GET /beta/loader/abc_123/keystream.bin returns exact binary bytes");
+        const char *ks_cc = resp_find_header(&kresp, "Cache-Control");
+        const char *ks_etag_ptr = resp_find_header(&kresp, "ETag");
+        CHECK(ks_cc && strstr(ks_cc, "immutable") != NULL, "loader build artifact sets immutable Cache-Control");
+        CHECK(ks_etag_ptr && strlen(ks_etag_ptr) == 66, "loader build artifact sets quoted 64-hex SHA-256 ETag");
+        char ks_etag[128] = "";
+        if (ks_etag_ptr) snprintf(ks_etag, sizeof(ks_etag), "%s", ks_etag_ptr);
+        resp_free(&kresp);
+
+        hw_app_header ks_inm = { "If-None-Match", ks_etag };
+        kreq.headers = &ks_inm;
+        kreq.header_count = 1;
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 304,
+              "GET /beta/loader/abc_123/keystream.bin with If-None-Match -> 304");
+        resp_free(&kresp);
+
+        kreq.headers = NULL;
+        kreq.header_count = 0;
+        kreq.path = "/beta/loader/../etc/passwd";
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 404,
+              "GET /beta/loader/../etc/passwd rejected with 404");
+        resp_free(&kresp);
+
+        /* 8g. POST /beta/cc deduplication and disk persistence */
+        const char *cc_payload = "function check(){return 42;}";
+        memset(&kreq, 0, sizeof(kreq));
+        kreq.method = "POST";
+        kreq.path = "/beta/cc";
+        kreq.body = (const uint8_t *) cc_payload;
+        kreq.body_len = strlen(cc_payload);
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200 &&
+              kresp.body_len == strlen(cc_payload) && memcmp(kresp.body, cc_payload, kresp.body_len) == 0,
+              "POST /beta/cc echoes request body");
+        resp_free(&kresp);
+
+        snprintf(fpath, sizeof(fpath), "%s/cc_checksums.txt", tmp_dir);
+        CHECK(count_file_lines(fpath) == 1, "POST /beta/cc wrote 1 checksum to cc_checksums.txt");
+        FILE *cfp = fopen(fpath, "r");
+        char first_hex[160] = "";
+        if (cfp) {
+            if (fgets(first_hex, sizeof(first_hex), cfp)) {
+                size_t hl = strlen(first_hex);
+                while (hl > 0 && (first_hex[hl - 1] == '\n' || first_hex[hl - 1] == '\r')) first_hex[--hl] = '\0';
+            }
+            fclose(cfp);
+        }
+        CHECK(strlen(first_hex) == 128, "cc_checksums.txt contains 128-hex SHA-512");
+        snprintf(cc_raw_name, sizeof(cc_raw_name), "cc_%.12s.raw.js", first_hex);
+        snprintf(fpath, sizeof(fpath), "%s/cc/%s", tmp_dir, cc_raw_name);
+        struct stat cc_st;
+        CHECK(stat(fpath, &cc_st) == 0 && (size_t) cc_st.st_size == strlen(cc_payload),
+              "POST /beta/cc wrote cc/cc_<12hex>.raw.js with exact payload size");
+
+        /* Second identical POST /beta/cc is deduped */
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200, "second POST /beta/cc -> 200");
+        resp_free(&kresp);
+        snprintf(fpath, sizeof(fpath), "%s/cc_checksums.txt", tmp_dir);
+        CHECK(count_file_lines(fpath) == 1, "second identical POST /beta/cc deduped (still 1 line)");
+
+        /* 8h. on_reload() picks up updated sketch.user.js version */
+        const char *sketch_v2 =
+            "// ==UserScript==\n"
+            "// @name Sketch\n"
+            "// @version 2.5.0\n"
+            "// ==/UserScript==\n"
+            "console.log('sketch 2.5.0');\n";
+        snprintf(fpath, sizeof(fpath), "%s/sketch.user.js", tmp_dir);
+        CHECK(write_fixture(fpath, sketch_v2, strlen(sketch_v2)), "overwrite sketch.user.js with 2.5.0");
+        CHECK(mod->on_reload(state, err, sizeof(err)) == 0, "mod->on_reload() succeeded");
+
+        memset(&kreq, 0, sizeof(kreq));
+        kreq.method = "POST";
+        kreq.path = "/beta/sketchVersion";
+        kreq.body = (const uint8_t *) sv_same; /* 2.4.1 */
+        kreq.body_len = strlen(sv_same);
+        resp_init(&kresp);
+        CHECK(mod->on_http(state, &kreq, &kresp) == 1 && kresp.status == 200,
+              "POST /beta/sketchVersion after on_reload -> 200");
+        sv_doc = cJSON_Parse((const char *) kresp.body);
+        CHECK(sv_doc && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sv_doc, "outdated")) &&
+              strcmp(cJSON_GetObjectItemCaseSensitive(sv_doc, "latestVersion")->valuestring, "2.5.0") == 0,
+              "on_reload() updated latestVersion to 2.5.0 and marked 2.4.1 outdated");
+        cJSON_Delete(sv_doc);
+        resp_free(&kresp);
+    }
+
+    /* 9. Destroy lobby-b explicitly, then destroy module cleanly */
     CHECK(call_rpc("lobby.destroy", "{\"id\":\"lobby-b\"}", out, sizeof(out), err, sizeof(err)) == 0,
           "lobby.destroy lobby-b succeeded");
     CHECK(g_mock_bridge.handler_count == 1, "lobby-b port unregistered on lobby.destroy");
@@ -545,6 +937,7 @@ int main(void) {
     CHECK(g_mock_bridge.handler_count == 0, "destroy() unregistered all remaining knet bridge ports");
 
     dlclose(handle);
+    cleanup_fixture_dir(tmp_dir, cc_raw_name);
 
     printf("kn_holywisp_test: %d/%d checks passed\n", g_checks - g_fails, g_checks);
     return g_fails == 0 ? 0 : 1;
