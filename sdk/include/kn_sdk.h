@@ -13,6 +13,7 @@ extern "C" {
 
 #define KN_SDK_ABI_VERSION 1u
 #define KN_SDK_MAX_CLIENTS 128
+#define KN_SDK_EVENT_PAYLOAD_MAX 1024u
 
 typedef struct KnSdkServer KnSdkServer;
 
@@ -66,6 +67,7 @@ typedef struct {
             char channel[64];
             const uint8_t *payload;
             size_t payload_len;
+            uint8_t inline_payload[KN_SDK_EVENT_PAYLOAD_MAX];
         } ks_event;
     } data;
 } KnSdkEvent;
@@ -122,6 +124,10 @@ void kn_sdk_server_destroy(KnSdkServer *s);
 void kn_sdk_server_set_event_cb(KnSdkServer *s, KnSdkEventFn fn, void *user);
 void kn_sdk_server_set_damage_filter(KnSdkServer *s, KnSdkDamageFilterFn fn, void *user);
 
+// Drain buffered events into `out` (up to `max_events`) without re-entrancy during step().
+// For KN_EV_KS_HOST_EVENT, `out[i].data.ks_event.payload` points into `out[i].data.ks_event.inline_payload`.
+int kn_sdk_server_drain_events(KnSdkServer *s, KnSdkEvent *out, int max_events);
+
 // Advance simulation by dt_s seconds (polls queued client RX frames, runs server_core_tick, flushes TX).
 void kn_sdk_server_step(KnSdkServer *s, double dt_s);
 
@@ -141,9 +147,21 @@ int kn_sdk_register_weapon(KnSdkServer *s, const KnSdkWeaponDef *def);
 // Emit a custom KN_EV_KS_HOST_EVENT or trigger/interact event through the server event sink.
 void kn_sdk_emit_host_event(KnSdkServer *s, int uid, const char *channel, const uint8_t *payload, size_t len);
 
-// KrunkScript bridge: evaluate a server script or call a named KS function with optional JSON payload.
-// Returns 1 on success, 0 on error (writing diagnostic text into err_buf if provided).
+// KrunkScript bridge: compile/verify/load KNBC bytecode, evaluate source, or call a named KS function.
+// kn_sdk_ks_compile_bytecode returns required byte size (0 on error); writes bytes when out != NULL && cap >= size.
+// side: 0 = client, 1 = server, 2 = shared.
+size_t kn_sdk_ks_compile_bytecode(const char *source, int side,
+                                  const uint8_t *hmac_key, size_t key_len,
+                                  uint32_t scramble_seed,
+                                  uint8_t *out, size_t cap,
+                                  char *err_buf, size_t err_cap);
+int kn_sdk_ks_verify_bytecode(const uint8_t *buf, size_t len,
+                              const uint8_t *hmac_key, size_t key_len,
+                              char *err_buf, size_t err_cap);
 int kn_sdk_ks_eval(KnSdkServer *s, const char *source, char *err_buf, size_t err_cap);
+int kn_sdk_ks_load_bytecode(KnSdkServer *s, const uint8_t *buf, size_t len,
+                            const uint8_t *hmac_key, size_t key_len,
+                            char *err_buf, size_t err_cap);
 int kn_sdk_ks_call(KnSdkServer *s, const char *fn_name, const char *payload_json);
 
 // Serialize a compact authoritative snapshot (players: uid, name, pos, dir, hp, active, weapon) as JSON.

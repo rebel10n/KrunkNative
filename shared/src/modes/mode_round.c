@@ -420,6 +420,7 @@ int mode_end_game(Game *game) {
             player->mode.respawn_timer = 0.001f; // KN: the server respawns them (v7 clients send "ent")
         }
         const int lead = mode_win_team(game, 0);
+        if (game->hooks.sdk_on_round_end) game->hooks.sdk_on_round_end(game, -1, lead, mode->config.id);
         mode->round_count--;
         mode_send_rounds(game, lead);
         mode->flipped_spawns = !mode->flipped_spawns;
@@ -467,12 +468,20 @@ int mode_end_game(Game *game) {
     return 0;
 }
 
+static ModeWinner mode_rule_winner(Game *game);
+
 // onPreEnd + onEnd (game_end_round, after the winner is known and before the end packets)
 void mode_on_game_end(Game *game) {
     GameMode *mode = game->mode;
     if (!mode || !game_is_authority(game)) return;
     if (mode->config.on_pre_end) mode->config.on_pre_end(game);
     if (mode->config.on_end) mode->config.on_end(game);
+    if (game->hooks.sdk_on_round_end) {
+        ModeWinner winner = mode_pick_winner(game);
+        if (winner.no_one) winner = mode_rule_winner(game);
+        const int winner_uid = winner.player ? winner.player->uid : -1;
+        game->hooks.sdk_on_round_end(game, winner_uid, winner.team, mode->config.id);
+    }
 }
 
 // ------------------------------------------------------------------ endGame

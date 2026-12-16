@@ -58,7 +58,7 @@ static void acc_flavor_tag(cJSON *frame) {
 #define ACC_HOST_IDLE_REVERT 60.0f   // an empty hosted lobby goes back to the public rotation
 #define ACC_VERSION "1.0.0"
 
-static struct {
+static KN_SERVER_TLS struct {
     int brain;                 // brain configured (brain_start succeeded)
     char lobby_id[8];          // local lobby id (tuple slot 0), the brain namespaces it "<node>:<id>"
     char match_id[48];         // this round's id for idempotent stats commits

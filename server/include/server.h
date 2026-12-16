@@ -312,7 +312,13 @@ typedef struct {
     Game game;
 } Server;
 
-extern Server *g_server;
+#if defined(KN_SDK_THREAD_LOCAL) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__)
+#define KN_SERVER_TLS _Thread_local
+#else
+#define KN_SERVER_TLS
+#endif
+
+extern KN_SERVER_TLS Server *g_server;
 
 // A connection's byte transport: TCP (server/src/net_tcp.c), UDP (net_udp.c) or the
 // in-process sandbox (sandbox.c). Every hook runs with g_server->lock held unless noted.

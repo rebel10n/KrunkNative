@@ -67,13 +67,13 @@ static ClientConnection *net_client_by_id(const int id) {
 // entries move when the array is compacted.
 #define NET_MAX_SPECTATORS 64
 
-static struct {
+static KN_SERVER_TLS struct {
     int id;
     int target_uid; // "fpSp": the player it follows, -1 free cam (informational, like the v3.1.1 server)
     float bot_path_at; // KrunkNative: game time of the last NET_EXT_KN_BOT_PATH sent to it (net_broadcast_bot_paths)
     float sent_bar[NET_INTER_BAR_COUNT]; // the followed player's interact / charge bar as last sent (net_broadcast_inter_progress)
 } g_spectators[NET_MAX_SPECTATORS];
-static int g_spectator_count;
+static KN_SERVER_TLS int g_spectator_count;
 
 static int net_spectator_index(const int id) {
     for (int i = 0; i < g_spectator_count; i++) {
@@ -334,9 +334,9 @@ void net_broadcast_ranked_notice(const char *name, const char *template) {
     }
 }
 
-static char g_game_announcement[NET_GAME_ANNOUNCEMENT_TEXT];
-static int g_game_ranked_queue;                    // the card's ranked-queue action (announce ranked-queue)
-static char g_game_ranked_label[NET_GAME_RANKED_LABEL];
+static KN_SERVER_TLS char g_game_announcement[NET_GAME_ANNOUNCEMENT_TEXT];
+static KN_SERVER_TLS int g_game_ranked_queue;                    // the card's ranked-queue action (announce ranked-queue)
+static KN_SERVER_TLS char g_game_ranked_label[NET_GAME_RANKED_LABEL];
 
 const char *net_game_announcement(void) { return g_game_announcement; }
 
@@ -1383,12 +1383,12 @@ static void net_cycle_map() {
 
 #define NET_PENDING_KICKS_MAX 32
 
-static struct {
+static KN_SERVER_TLS struct {
     int id;
     NetErrorPacket error;
 } g_pending_kicks[NET_PENDING_KICKS_MAX];
-static int g_pending_kick_count;
-static ChatCommandHost g_chat_host;
+static KN_SERVER_TLS int g_pending_kick_count;
+static KN_SERVER_TLS ChatCommandHost g_chat_host;
 
 // isDev: CLI / config op, a DEV account the brain verified (players.player_developer), or a
 // player on the server's own machine (it hosts this server, v3.1.1's offline host). Loopback

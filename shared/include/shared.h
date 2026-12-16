@@ -2103,6 +2103,7 @@ typedef struct {
     void (*sdk_on_damage)(const struct Game_t*, const Player *attacker, const Player *victim, int weapon_id, float damage, int crit, float remaining_hp);
     void (*sdk_on_kill)(const struct Game_t*, const Player *killer, const Player *victim, int weapon_id, int headshot);
     void (*sdk_on_trigger)(const struct Game_t*, const Player *player, int kind, int object_index, int trigger_id, const char *tag);
+    void (*sdk_on_round_end)(const struct Game_t*, int winner_uid, int winning_team, int mode_id);
 } GameHooks;
 
 // Server projectiles (Krunker v3.1.1 src/data/projectile.js). Units per second

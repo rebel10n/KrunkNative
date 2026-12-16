@@ -280,7 +280,9 @@ enum { KS_API_SIDE_CLIENT = 1, KS_API_SIDE_SERVER = 2, KS_API_SIDE_BOTH = 3 };
     X(PAYMENTS_TRANSACT, "PAYMENTS.transact", "transact", KS_API_PAYMENTS, FN, S, ANY) \
     X(TRIGGERS_GETBYINTERFACE, "TRIGGERS.getByInterface", "getByInterface", KS_API_TRIGGERS, FN, B, OBJARR) \
     X(OBJECTS_GETBYINTERFACE, "OBJECTS.getByInterface", "getByInterface", KS_API_OBJECTS, FN, B, OBJARR) \
-    X(LIVE_OBJECTS_ADDASSET, "LIVE_OBJECTS.addAsset", "addAsset", KS_API_LIVE_OBJECTS, FN, S, OBJ)
+    X(LIVE_OBJECTS_ADDASSET, "LIVE_OBJECTS.addAsset", "addAsset", KS_API_LIVE_OBJECTS, FN, S, OBJ) \
+    X(HOST, "HOST", "HOST", -1, NS, B, ANY) \
+    X(HOST_EMIT, "HOST.emit", "emit", KS_API_HOST, FN, B, BOOL)
 
 typedef enum {
 #define KS_API_X_ENUM(id, path, name, parent, kind, sides, ret) KS_API_##id,

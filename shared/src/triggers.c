@@ -333,6 +333,22 @@ static void trigger_fire(Game *game, Player *h, const TriggerSource *j, int *cha
 
 void game_on_trigger(Game *game, Player *source, Object *object, int *chain) {
     if (!object || !object->trig) return;
+    if (game->hooks.sdk_on_trigger) {
+        const int ev = game_object_event(object);
+        int kind = -1;
+        if (ev == TRIGGER_EVENT_ON_ENTER) kind = 0;
+        else if (ev == TRIGGER_EVENT_ON_EXIT_OBJECT) kind = 1;
+        else if (ev == TRIGGER_EVENT_ON_INTERACT || ev == TRIGGER_EVENT_ON_INTERACT_KEY) kind = 2;
+        if (kind >= 0) {
+            const char *tag = NULL;
+            if (object->trig->action_count > 0 && object->trig->actions && object->trig->actions[0].text[0]) {
+                tag = object->trig->actions[0].text;
+            } else if (object->trig->text[0]) {
+                tag = object->trig->text;
+            }
+            game->hooks.sdk_on_trigger(game, source, kind, map_object_uid(game, object), object->interface_id, tag);
+        }
+    }
     const TriggerSource j = {
         .object = object,
         .trig = object->trig,

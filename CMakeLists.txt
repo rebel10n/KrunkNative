@@ -729,6 +729,7 @@ else ()
         PRIVATE
         ${CMAKE_SOURCE_DIR}/shared/include
         ${CMAKE_SOURCE_DIR}/server/include)
+    target_compile_definitions(kn_sdk_server PRIVATE KN_SDK_THREAD_LOCAL=1)
     target_link_libraries(kn_sdk_server PUBLIC kn_build_info m)
     if (NOT WIN32)
         target_link_libraries(kn_sdk_server PUBLIC pthread)

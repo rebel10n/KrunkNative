@@ -1,26 +1,43 @@
 {
   "name": "krunknative",
   "version": "0.1.0",
-  "description": "KrunkNative embeddable game server SDK, WebGL2/WASM client runtime, and KNW1 binary wire helpers",
+  "type": "module",
+  "description": "KrunkNative embeddable game server SDK, WebGL2/WASM client runtime, worker_threads map manager, and KNW1 binary wire helpers",
   "license": "UNLICENSED",
   "exports": {
     "./server": {
-      "types": "./server.d.ts"
+      "types": "./server.d.ts",
+      "default": "./server.js"
     },
     "./client": {
       "types": "./client.d.ts",
       "default": "./client.js"
     },
+    "./map-worker": {
+      "types": "./map-worker.d.ts",
+      "default": "./map-worker.js"
+    },
     "./wire": {
       "types": "./wire.d.ts",
       "default": "./wire.js"
+    },
+    "./ks": {
+      "types": "./ks.d.ts",
+      "default": "./ks.js"
     }
   },
   "files": [
     "server.d.ts",
+    "server.js",
     "client.d.ts",
     "client.js",
+    "map-worker.d.ts",
+    "map-worker.js",
     "wire.d.ts",
-    "wire.js"
+    "wire.js",
+    "ks.d.ts",
+    "ks.js",
+    "native/kn_sdk_addon.c",
+    "native/CMakeLists.txt"
   ]
 }

@@ -17,11 +17,11 @@
 #include <sys/stat.h>
 #include <time.h>
 
-Server *g_server; // server_bin's one lobby, or the client's sandbox (sandbox.c)
+KN_SERVER_TLS Server *g_server; // server_bin's one lobby, or the client's sandbox (sandbox.c)
 
 // ------------------------------------------------------------------ clock
 
-static double (*g_server_clock)(void);
+static KN_SERVER_TLS double (*g_server_clock)(void);
 
 static double server_monotonic(void) {
     struct timespec ts;

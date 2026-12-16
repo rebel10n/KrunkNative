@@ -42,9 +42,9 @@ typedef struct {
     int in_count;
 } KsConn;
 
-static KsConn *g_conns;
-static size_t g_conn_count, g_conn_cap;
-static uint16_t g_msg_seq;
+static KN_SERVER_TLS KsConn *g_conns;
+static KN_SERVER_TLS size_t g_conn_count, g_conn_cap;
+static KN_SERVER_TLS uint16_t g_msg_seq;
 static double (*g_clock)(void);
 
 static double now_ms(void)
@@ -122,8 +122,8 @@ static ClientConnection *client_of_player(const Player *player)
 
 // ------------------------------------------------------------------ console (2.8)
 
-static long long g_log_window = -1;
-static int g_log_count;
+static KN_SERVER_TLS long long g_log_window = -1;
+static KN_SERVER_TLS int g_log_count;
 
 static void broadcast_log(const int is_error, const char *line)
 {
@@ -355,9 +355,9 @@ static KsValue chat_broadcast(KsScript *s, void *user, const KsValue *args, int 
 // unloaded, so callbacks of a script that was replaced or freed are dropped (even when the next
 // instance reuses its address).
 #define KS_STORAGE_LOCKS 64
-static char g_locks[KS_STORAGE_LOCKS][96];
-static int g_lock_count;
-static uint32_t g_script_gen = 1;
+static KN_SERVER_TLS char g_locks[KS_STORAGE_LOCKS][96];
+static KN_SERVER_TLS int g_lock_count;
+static KN_SERVER_TLS uint32_t g_script_gen = 1;
 
 static int lock_take(const char *key) // f2121: 0 when already held (the lock is taken otherwise)
 {
@@ -809,8 +809,8 @@ typedef struct {
     int wait_cur;                // player.waitCur: a transaction in flight (iïIïíiï, :219776-219790)
 } PayState;
 
-static PayState g_pay[PAY_STATES];
-static int g_pay_seq;            // iìÍìiií: the request ids
+static KN_SERVER_TLS PayState g_pay[PAY_STATES];
+static KN_SERVER_TLS int g_pay_seq;            // iìÍìiií: the request ids
 
 static PayState *pay_state(const int conn, const int create)
 {
@@ -1142,8 +1142,8 @@ static int account_of(void *host_user, const Player *player, char *id, const siz
 
 // ------------------------------------------------------------------ host
 
-static KsApiImpl g_api[KS_API_COUNT];
-static KsHost g_host;
+static KN_SERVER_TLS KsApiImpl g_api[KS_API_COUNT];
+static KN_SERVER_TLS KsHost g_host;
 
 static const KsHost *server_host(void)
 {
@@ -1211,7 +1211,7 @@ void ks_server_round_init(void)
     ks_game_start(game);
 }
 
-static double g_sync_timer;
+static KN_SERVER_TLS double g_sync_timer;
 
 void ks_server_tick(const float delta)
 {

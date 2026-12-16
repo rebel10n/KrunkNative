@@ -75,3 +75,8 @@ perf.data*
 
 # Per-agent and integration build dirs (cmake --preset <p> -B <dir>)
 cmake-build-*/
+
+# KrunkNative SDK native addon auto-build dirs
+build-sdk-pic/
+sdk/npm/krunknative/native/build/
+sdk/npm/krunknative/prebuilds/

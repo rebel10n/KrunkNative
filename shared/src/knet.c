@@ -807,13 +807,19 @@ void knet_conn_flush(KnetConn *conn, const double now, const KnetEmitFn emit, vo
     }
 }
 
-static NetVirtualSendFn g_net_virtual_send;
+#if defined(KN_SDK_THREAD_LOCAL) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__)
+#define KN_KNET_TLS _Thread_local
+#else
+#define KN_KNET_TLS
+#endif
+
+static KN_KNET_TLS NetVirtualSendFn g_net_virtual_send;
 void net_set_virtual_send(const NetVirtualSendFn fn) { g_net_virtual_send = fn; }
 NetVirtualSendFn net_virtual_send(void) { return g_net_virtual_send; }
-static NetVirtualSendFn g_net_loopback_send;
+static KN_KNET_TLS NetVirtualSendFn g_net_loopback_send;
 void net_set_loopback_send(const NetVirtualSendFn fn) { g_net_loopback_send = fn; }
 NetVirtualSendFn net_loopback_send(void) { return g_net_loopback_send; }
-static NetVirtualSendFn g_net_demo_send;
+static KN_KNET_TLS NetVirtualSendFn g_net_demo_send;
 void net_set_demo_send(const NetVirtualSendFn fn) { g_net_demo_send = fn; }
 NetVirtualSendFn net_demo_send(void) { return g_net_demo_send; }
 

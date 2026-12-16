@@ -55,19 +55,31 @@ export interface KnSdkSnapshot {
 
 export interface KnSdkServer {
   step(dtSeconds: number): void;
+  connectClient(remoteIp?: string): number;
+  disconnectClient(fd: number): void;
+  pushRx(fd: number, data: Uint8Array): boolean;
+  popTx(fd: number, maxBytes?: number): Uint8Array | null;
+  drainEvents(): KnSdkEvent[];
+  onEvent(cb: (ev: KnSdkEvent) => void): void;
+  setDamageFilter(cb: KnSdkDamageFilter | null): void;
+  teleportPlayer(uid: number, x: number, y: number, z: number, yaw: number, pitch: number): boolean;
+  setPlayerFlags(uid: number, flags: KnSdkPlayerFlags | number): boolean;
+  registerWeapon(def: KnSdkWeaponDef): boolean;
+  ksEval(source: string): void;
+  ksLoadBytecode(buf: Uint8Array, hmacKey?: Uint8Array | null): void;
+  ksCall(fnName: string, payloadJson?: string): boolean;
+  emitHostEvent(uid: number, channel: string, payload?: string | Uint8Array): void;
+  snapshot(): KnSdkSnapshot;
+  playerCount(): number;
+  clientCount(): number;
+  destroy(): void;
+
+  // Aliases
   clientConnect(remoteIp?: string): number;
   clientDisconnect(fd: number): void;
   clientPushRx(fd: number, data: Uint8Array): boolean;
   clientPopTx(fd: number, maxBytes?: number): Uint8Array | null;
-  onEvent(cb: (ev: KnSdkEvent) => void): void;
-  setDamageFilter(cb: KnSdkDamageFilter | null): void;
-  teleportPlayer(uid: number, x: number, y: number, z: number, yaw: number, pitch: number): boolean;
-  setPlayerFlags(uid: number, flags: KnSdkPlayerFlags): boolean;
-  registerWeapon(def: KnSdkWeaponDef): boolean;
-  ksEval(source: string): void;
-  ksCall(fnName: string, payloadJson?: string): boolean;
   getSnapshot(): KnSdkSnapshot;
-  destroy(): void;
 }
 
 export declare function createServer(config: KnSdkServerConfig): KnSdkServer;

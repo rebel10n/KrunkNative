@@ -7,6 +7,7 @@
 #include <game_config.h>
 #include <knet.h>
 #include <ks.h>
+#include <ks_api.h>
 #include <ks_server.h>
 #include <modes.h>
 #include <object_manager.h>
@@ -26,6 +27,7 @@
 #define KN_SDK_FD_BASE (NET_LOOPBACK_FD_BASE + 1024)
 #define KN_SDK_QUEUE_MAX (16u * 1024u * 1024u)
 #define KN_SDK_CUSTOM_WEAPONS_MAX 32
+#define KN_SDK_EVENT_RING_CAP 512
 
 typedef struct {
     uint8_t *data;
@@ -64,9 +66,14 @@ struct KnSdkServer {
     // Optional standalone KrunkScript runtime attached via kn_sdk_ks_eval()
     KsProgram *ks_prog;
     KsScript *ks;
+
+    // In-memory event ring buffer drained via kn_sdk_server_drain_events()
+    KnSdkEvent event_ring[KN_SDK_EVENT_RING_CAP];
+    int event_head;
+    int event_count;
 };
 
-static KnSdkServer *g_sdk;
+static KN_SERVER_TLS KnSdkServer *g_sdk;
 
 // ------------------------------------------------------------------ queues
 
@@ -110,7 +117,28 @@ static SdkLink *link_for_fd(KnSdkServer *s, int fd) {
 // ------------------------------------------------------------------ event helpers
 
 static void sdk_emit(KnSdkServer *s, const KnSdkEvent *ev) {
-    if (s && s->event_cb && ev) s->event_cb(s->event_user, ev);
+    if (!s || !ev) return;
+
+    // Push a self-contained copy into the ring buffer for non-reentrant host draining.
+    const int tail = (s->event_head + s->event_count) % KN_SDK_EVENT_RING_CAP;
+    KnSdkEvent *slot = &s->event_ring[tail];
+    *slot = *ev;
+    if (ev->type == KN_EV_KS_HOST_EVENT) {
+        size_t copy_len = ev->data.ks_event.payload_len;
+        if (copy_len > KN_SDK_EVENT_PAYLOAD_MAX) copy_len = KN_SDK_EVENT_PAYLOAD_MAX;
+        if (copy_len > 0 && ev->data.ks_event.payload) {
+            memcpy(slot->data.ks_event.inline_payload, ev->data.ks_event.payload, copy_len);
+        }
+        slot->data.ks_event.payload_len = copy_len;
+        slot->data.ks_event.payload = NULL;
+    }
+    if (s->event_count == KN_SDK_EVENT_RING_CAP) {
+        s->event_head = (s->event_head + 1) % KN_SDK_EVENT_RING_CAP;
+    } else {
+        s->event_count++;
+    }
+
+    if (s->event_cb) s->event_cb(s->event_user, ev);
 }
 
 static int hook_allow_damage(const Game *game, const Player *attacker, const Player *victim, int weapon_id) {
@@ -153,6 +181,16 @@ static void hook_on_trigger(const Game *game, const Player *player, int kind,
     ev.data.trigger.object_index = object_index;
     ev.data.trigger.trigger_id = trigger_id;
     if (tag) snprintf(ev.data.trigger.tag, sizeof(ev.data.trigger.tag), "%s", tag);
+    sdk_emit(g_sdk, &ev);
+}
+
+static void hook_on_round_end(const Game *game, int winner_uid, int winning_team, int mode_id) {
+    (void) game;
+    if (!g_sdk) return;
+    KnSdkEvent ev = {.type = KN_EV_ROUND_END};
+    ev.data.round_end.winner_uid = winner_uid;
+    ev.data.round_end.winning_team = winning_team;
+    ev.data.round_end.mode_id = mode_id;
     sdk_emit(g_sdk, &ev);
 }
 
@@ -302,6 +340,8 @@ KnSdkServer *kn_sdk_server_create(const KnSdkServerConfig *cfg) {
     g_server->game.hooks.sdk_on_damage = hook_on_damage;
     g_server->game.hooks.sdk_on_kill = hook_on_kill;
     g_server->game.hooks.sdk_on_trigger = hook_on_trigger;
+    g_server->game.hooks.sdk_on_round_end = hook_on_round_end;
+    g_server->game.load_in_timer = 0.0f;
     if (g_server->game.bots && !cfg->enable_bots) g_server->game.bots->quota = 0;
     ks_server_round_init();
     accounts_init();
@@ -384,6 +424,22 @@ void kn_sdk_server_set_damage_filter(KnSdkServer *s, KnSdkDamageFilterFn fn, voi
     if (!s) return;
     s->damage_filter = fn;
     s->damage_user = user;
+}
+
+int kn_sdk_server_drain_events(KnSdkServer *s, KnSdkEvent *out, int max_events) {
+    if (!s || !out || max_events <= 0) return 0;
+    int drained = 0;
+    while (drained < max_events && s->event_count > 0) {
+        out[drained] = s->event_ring[s->event_head];
+        if (out[drained].type == KN_EV_KS_HOST_EVENT) {
+            out[drained].data.ks_event.payload =
+                out[drained].data.ks_event.payload_len > 0 ? out[drained].data.ks_event.inline_payload : NULL;
+        }
+        s->event_head = (s->event_head + 1) % KN_SDK_EVENT_RING_CAP;
+        s->event_count--;
+        drained++;
+    }
+    return drained;
 }
 
 void kn_sdk_server_step(KnSdkServer *s, double dt_s) {
@@ -558,8 +614,72 @@ static void sdk_ks_log(void *user, int is_error, const char *line) {
                            (const uint8_t *) line, strlen(line));
 }
 
-int kn_sdk_ks_eval(KnSdkServer *s, const char *source, char *err_buf, size_t err_cap) {
-    if (!s || !source) return 0;
+static KsValue sdk_ks_emit_common(KsScript *ks, void *user, const KsValue *args, int argc, int has_uid_arg) {
+    KnSdkServer *s = (KnSdkServer *) user;
+    if (!s || argc < 1) return ks_bool(0);
+
+    char channel[64] = "";
+    ks_to_string(ks, args[0], channel, sizeof(channel));
+    if (!channel[0]) return ks_bool(0);
+
+    int uid = -1;
+    if (has_uid_arg && argc >= 3 && args[2].tag == KS_NUM) {
+        uid = (int) ks_to_number(args[2]);
+    }
+
+    const uint8_t *payload = NULL;
+    size_t payload_len = 0;
+    char payload_buf[KN_SDK_EVENT_PAYLOAD_MAX];
+    if (argc >= 2 && args[1].tag != KS_UNDEF && args[1].tag != KS_NULL) {
+        size_t slen = 0;
+        const char *str = ks_str_utf8(args[1], &slen);
+        if (str) {
+            payload = (const uint8_t *) str;
+            payload_len = slen;
+        } else {
+            payload_len = ks_to_string(ks, args[1], payload_buf, sizeof(payload_buf));
+            if (payload_len >= sizeof(payload_buf)) payload_len = sizeof(payload_buf) - 1;
+            payload = (const uint8_t *) payload_buf;
+        }
+    }
+
+    kn_sdk_emit_host_event(s, uid, channel, payload, payload_len);
+    return ks_bool(1);
+}
+
+static KsValue sdk_ks_host_emit(KsScript *ks, void *user, const KsValue *args, int argc) {
+    return sdk_ks_emit_common(ks, user, args, argc, 1);
+}
+
+static KsValue sdk_ks_network_send(KsScript *ks, void *user, const KsValue *args, int argc) {
+    return sdk_ks_emit_common(ks, user, args, argc, 1);
+}
+
+static KsValue sdk_ks_network_broadcast(KsScript *ks, void *user, const KsValue *args, int argc) {
+    return sdk_ks_emit_common(ks, user, args, argc, 0);
+}
+
+static KsApiImpl g_sdk_ks_api[KS_API_COUNT];
+static pthread_once_t g_sdk_ks_api_once = PTHREAD_ONCE_INIT;
+
+static void sdk_ks_api_init_once(void) {
+    memset(g_sdk_ks_api, 0, sizeof(g_sdk_ks_api));
+    g_sdk_ks_api[KS_API_NETWORK_SEND].fn = sdk_ks_network_send;
+    g_sdk_ks_api[KS_API_NETWORK_BROADCAST].fn = sdk_ks_network_broadcast;
+#ifdef KS_API_HOST_EMIT
+    g_sdk_ks_api[KS_API_HOST_EMIT].fn = sdk_ks_host_emit;
+#else
+    const int host_emit_id = ks_api_find("HOST.emit");
+    if (host_emit_id >= 0 && host_emit_id < KS_API_COUNT) g_sdk_ks_api[host_emit_id].fn = sdk_ks_host_emit;
+#endif
+}
+
+static const KsApiImpl *sdk_ks_api_table(void) {
+    pthread_once(&g_sdk_ks_api_once, sdk_ks_api_init_once);
+    return g_sdk_ks_api;
+}
+
+static int sdk_ks_attach_program(KnSdkServer *s, KsProgram *prog, char *err_buf, size_t err_cap) {
     if (s->ks) {
         ks_script_free(s->ks);
         s->ks = NULL;
@@ -568,18 +688,14 @@ int kn_sdk_ks_eval(KnSdkServer *s, const char *source, char *err_buf, size_t err
         ks_program_free(s->ks_prog);
         s->ks_prog = NULL;
     }
-    KsDiag diag = {0};
-    s->ks_prog = ks_compile(source, strlen(source), KS_SIDE_SERVER, &diag, NULL, 0, NULL);
-    if (!s->ks_prog) {
-        if (err_buf && err_cap) ks_diag_format(&diag, err_buf, err_cap);
-        return 0;
-    }
-    static const KsHost host = {
+    s->ks_prog = prog;
+    static KN_SERVER_TLS KsHost host = {
         .side = KS_SIDE_SERVER,
         .log = sdk_ks_log,
         .now_ms = sdk_ks_now_ms,
         .api = NULL,
     };
+    host.api = sdk_ks_api_table();
     s->ks = ks_script_new(s->ks_prog, &host, s);
     if (!s->ks || ks_script_failed(s->ks)) {
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "ks_script_new failed");
@@ -591,6 +707,78 @@ int kn_sdk_ks_eval(KnSdkServer *s, const char *source, char *err_buf, size_t err
     }
     if (ks_script_has_hook(s->ks, "start")) ks_script_call_hook(s->ks, "start", NULL, 0);
     return 1;
+}
+
+int kn_sdk_ks_eval(KnSdkServer *s, const char *source, char *err_buf, size_t err_cap) {
+    if (!s || !source) return 0;
+    KsDiag diag = {0};
+    KsProgram *prog = ks_compile(source, strlen(source), KS_SIDE_SERVER, &diag, NULL, 0, NULL);
+    if (!prog) {
+        if (err_buf && err_cap) ks_diag_format(&diag, err_buf, err_cap);
+        return 0;
+    }
+    return sdk_ks_attach_program(s, prog, err_buf, err_cap);
+}
+
+size_t kn_sdk_ks_compile_bytecode(const char *source, int side,
+                                  const uint8_t *hmac_key, size_t key_len,
+                                  uint32_t scramble_seed,
+                                  uint8_t *out, size_t cap,
+                                  char *err_buf, size_t err_cap) {
+    if (!source) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "missing KrunkScript source");
+        return 0;
+    }
+    const KsSide ks_side = side == 0 ? KS_SIDE_CLIENT : side == 2 ? KS_SIDE_SHARED : KS_SIDE_SERVER;
+    KsDiag diag = {0};
+    KsProgram *prog = ks_compile(source, strlen(source), ks_side, &diag, NULL, 0, NULL);
+    if (!prog) {
+        if (err_buf && err_cap) ks_diag_format(&diag, err_buf, err_cap);
+        return 0;
+    }
+    const size_t n = ks_program_serialize(prog, hmac_key, key_len, scramble_seed, out, cap);
+    ks_program_free(prog);
+    if (n == 0 && err_buf && err_cap) snprintf(err_buf, err_cap, "ks_program_serialize failed");
+    return n;
+}
+
+int kn_sdk_ks_verify_bytecode(const uint8_t *buf, size_t len,
+                              const uint8_t *hmac_key, size_t key_len,
+                              char *err_buf, size_t err_cap) {
+    if (!buf || len == 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "invalid bytecode buffer");
+        return 0;
+    }
+    KsDiag diag = {0};
+    KsProgram *prog = ks_program_verify_and_load(buf, len, hmac_key, key_len, &diag);
+    if (!prog) {
+        if (err_buf && err_cap) {
+            if (diag.message[0]) ks_diag_format(&diag, err_buf, err_cap);
+            else snprintf(err_buf, err_cap, "bytecode verification failed");
+        }
+        return 0;
+    }
+    ks_program_free(prog);
+    return 1;
+}
+
+int kn_sdk_ks_load_bytecode(KnSdkServer *s, const uint8_t *buf, size_t len,
+                            const uint8_t *hmac_key, size_t key_len,
+                            char *err_buf, size_t err_cap) {
+    if (!s || !buf || len == 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "invalid bytecode buffer");
+        return 0;
+    }
+    KsDiag diag = {0};
+    KsProgram *prog = ks_program_verify_and_load(buf, len, hmac_key, key_len, &diag);
+    if (!prog) {
+        if (err_buf && err_cap) {
+            if (diag.message[0]) ks_diag_format(&diag, err_buf, err_cap);
+            else snprintf(err_buf, err_cap, "bytecode verification failed");
+        }
+        return 0;
+    }
+    return sdk_ks_attach_program(s, prog, err_buf, err_cap);
 }
 
 int kn_sdk_ks_call(KnSdkServer *s, const char *fn_name, const char *payload_json) {
