@@ -102,6 +102,7 @@ static char g_find_prev_game[160];
 // full lobbies the seek answers named in a row (never joined): at most SEEK_FULL_SKIPS_MAX, then GameFull
 #define SEEK_FULL_SKIPS_MAX 3
 static int g_full_skips;
+static int g_transient_seek_retries;
 // Quick Play (quick_play_retry.h): a new-game search answered full is tried again, never the error. The
 // lobbies it was answered full by are left out of its next tries (g_full_ids, excludeRecent) until the brain
 // has no other lobby (NoAvailableServers): then they are asked again. g_saw_full: a full answer came in this
@@ -930,6 +931,7 @@ static void on_seek(void *user, const int status, const char *body, const size_t
         const cJSON *web = cJSON_GetObjectItem(res, "webUrl");
         const cJSON *region = cJSON_GetObjectItem(res, "region");
         g_full_skips = 0;
+        g_transient_seek_retries = 0;
         if (cJSON_IsString(region)) snprintf(g_region, sizeof(g_region), "%s", region_id_of(region->valuestring)); // the seek answer names its edge: its v10 id
         g_quick_join_left = 0;
         g_account_game[0] = 0;
@@ -963,6 +965,15 @@ static void on_seek(void *user, const int status, const char *body, const size_t
             cJSON_Delete(res);
             return;
         }
+        // Transient 5xx gateway/upstream error during an edge or matchmaker restart: retry briefly
+        // before showing "Unknown Join Issue" (HTTP 4xx GameIssue stays immediate for deterministic refusals).
+        if (qp && !quiet && status >= 500 && g_transient_seek_retries < 2) {
+            g_transient_seek_retries++;
+            cJSON_Delete(res);
+            brain_retry_later(find, find_both);
+            return;
+        }
+        g_transient_seek_retries = 0;
         // Quick Play: the lobby named is full (GameFull), or no lobby has room once the full ones answered this
         // search (NoAvailableServers): another try after the backoff, not the error (quick_play_retry.h). A search
         // that never saw a full lobby keeps the error: there are no lobbies at all.
