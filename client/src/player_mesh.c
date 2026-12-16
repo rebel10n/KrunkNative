@@ -1479,6 +1479,8 @@ static int player_find_sdk_viewmodel(const Weapon *weapon, const int weapon_id,
     return 0;
 }
 
+static void player_arm_parts_set_visible(const PlayerArms *arms, const int visible);
+
 int player_has_sdk_viewmodel(const Player *player) {
     if (!player || !player->weapon) return 0;
     const int weapon_id = (player->loadout_index < player->loadout_size)
@@ -1736,6 +1738,12 @@ void player_generate_meshes(Player *player, const int render_you) {
 
                 arms->anchor.parent = player_mesh->upper_body_anchor;
                 player_mesh->arms[i] = arms;
+                // Keep arms->anchor for viewmodel sway/recoil, but hide Krunker's blocky default
+                // first-person arm geometry when hideDefaultWeapon or a custom SDK viewmodel is active.
+                if (!third_person && (kn_sdk_client_hide_default_weapon() ||
+                                      player_find_sdk_viewmodel(weapon, player->loadout[i], NULL, NULL, NULL))) {
+                    player_arm_parts_set_visible(arms, 0);
+                }
                 int sel_skin = -1;                        // arms->selection: the store skin worn,
                 char sel_model[128] = "", sel_tex[192] = ""; // the model / texture keys built
                 const ViewerSkin *gun_skin = NULL;        // the gun's store skin or altSkin remodel as drawn (the charm's)
@@ -2333,7 +2341,9 @@ void player_update_meshes(Player *player, const int is_preview) {
     // hand hide while the weapon itself stays (also under the scope rule above).
     if (player->render_you && !third_person && player->loadout_index >= 0 && player->loadout_index < player->loadout_size) {
         const int scoped_out = player->weapon->scope && aim_val_mlt >= 1.0f;
-        player_arm_parts_set_visible(player_mesh->arms[player->loadout_index], settings->show_hands && !scoped_out);
+        const int sdk_hide_arms = kn_sdk_client_hide_default_weapon() || player_has_sdk_viewmodel(player);
+        player_arm_parts_set_visible(player_mesh->arms[player->loadout_index],
+                                     settings->show_hands && !scoped_out && !sdk_hide_arms);
     }
 
     // 1.5 * -stepHalfRotate * (renderYou && !thirdPerson ? 0 : 1): other players' (and a third-person
