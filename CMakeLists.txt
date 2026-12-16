@@ -792,6 +792,25 @@ else ()
     target_link_libraries(kn_sdk_client_test PRIVATE cJSON m)
     add_test(NAME kn_sdk_client_test COMMAND kn_sdk_client_test)
 
+    # Same-address-space holyWisp app module (libkrunknative_hw.so) + dlopen unit test
+    if (NOT WIN32)
+        set_target_properties(kn_sdk_server kn_build_info kn_klog cJSON pcg_basic PROPERTIES
+            POSITION_INDEPENDENT_CODE ON)
+        add_library(krunknative_hw SHARED sdk/src/kn_holywisp_module.c)
+        target_include_directories(krunknative_hw PRIVATE
+            ${CMAKE_SOURCE_DIR}/sdk/include
+            ${CMAKE_SOURCE_DIR}/shared/lib/cJSON)
+        target_link_libraries(krunknative_hw PRIVATE kn_sdk_server kn_klog cJSON ${CMAKE_DL_LIBS} pthread m)
+
+        add_executable(kn_holywisp_test sdk/tests/kn_holywisp_test.c)
+        target_include_directories(kn_holywisp_test PRIVATE ${CMAKE_SOURCE_DIR}/shared/lib/cJSON)
+        target_link_libraries(kn_holywisp_test PRIVATE cJSON ${CMAKE_DL_LIBS} pthread m)
+        set_target_properties(kn_holywisp_test PROPERTIES ENABLE_EXPORTS ON)
+        target_compile_definitions(kn_holywisp_test PRIVATE KN_HW_SO_PATH="$<TARGET_FILE:krunknative_hw>")
+        add_dependencies(kn_holywisp_test krunknative_hw)
+        add_test(NAME kn_holywisp_test COMMAND kn_holywisp_test)
+    endif ()
+
     # game ids and their short ?game= link form (shared/src/server_names.c: brain + client)
     add_executable(server_names_test shared/include/server_names.h shared/src/server_names.c shared/tests/server_names_test.c)
     add_test(NAME server_names_test COMMAND server_names_test)
