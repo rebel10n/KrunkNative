@@ -94,6 +94,16 @@ int ks_diag_format(const KsDiag *d, char *buf, size_t n);
 KsProgram *ks_compile(const char *source, size_t len, KsSide side, KsDiag *err, KsDiag *warnings, int max_warnings, int *warning_count);
 void       ks_program_free(KsProgram *);
 
+// Secure binary bytecode container (KNBC v1): optional per-build opcode/constant
+// scrambling (when scramble_seed != 0) and HMAC-SHA256 authentication (when
+// hmac_key != NULL && key_len > 0).
+// ks_program_serialize returns the required byte size; if out != NULL && cap >= size,
+// writes the container into out. Returns 0 on error.
+size_t     ks_program_serialize(const KsProgram *prog, const uint8_t *hmac_key, size_t key_len, uint32_t scramble_seed, uint8_t *out, size_t cap);
+// Verifies header, optional HMAC-SHA256 tag, unscrambles, and validates bytecode
+// structure before constructing a KsProgram. Returns NULL and fills *err on failure.
+KsProgram *ks_program_verify_and_load(const uint8_t *buf, size_t len, const uint8_t *hmac_key, size_t key_len, KsDiag *err);
+
 // Front end only (WP1): same diagnostics as ks_compile without building a
 // program (editor validate, ksc check, server pre-validation). 0 ok, -1 error.
 int        ks_validate(const char *source, size_t len, KsSide side, KsDiag *err, KsDiag *warnings, int max_warnings, int *warning_count);

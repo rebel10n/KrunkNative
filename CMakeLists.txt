@@ -2159,6 +2159,16 @@ else ()
     endif ()
     add_test(NAME ks_vm_test COMMAND ks_vm_test ${CMAKE_SOURCE_DIR}/shared/tests/ks)
 
+    # ks_bytecode_test: KNBC v1 secure bytecode container round-trip, HMAC/structural
+    # security rejection tests, and VM numeric loop throughput benchmark.
+    add_executable(ks_bytecode_test sdk/tests/ks_bytecode_test.c ${KS_SOURCES})
+    target_link_libraries(ks_bytecode_test PRIVATE m)
+    if (KRUNKNATIVE_KS_SANITIZE)
+        target_compile_options(ks_bytecode_test PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+        target_link_libraries(ks_bytecode_test PRIVATE -fsanitize=address,undefined)
+    endif ()
+    add_test(NAME ks_bytecode_test COMMAND ks_bytecode_test)
+
     # gl_feedback_check_test: the debug build's framebuffer / texture feedback-loop assertion
     # (client/include/gl_feedback_check.h, what WebGL and ANGLE reject) in a headless context;
     # exits 77 (skipped) without GL or in a release build (no check)
