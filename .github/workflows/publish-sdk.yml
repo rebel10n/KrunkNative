@@ -23,8 +23,8 @@ env:
 
 jobs:
   prebuild-linux:
-    name: Prebuild linux-x64 N-API
-    runs-on: ${{ fromJSON(vars.KN_LINUX_RUNNER || '["self-hosted", "kn-ci"]') }}
+    name: Prebuild linux-x64 N-API (glibc <= 2.35)
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -40,6 +40,12 @@ jobs:
           mkdir -p out-prebuild/linux-x64
           cp sdk/npm/krunknative/native/build/kn_sdk_addon.node out-prebuild/linux-x64/kn_sdk_addon.node
           strip --strip-unneeded out-prebuild/linux-x64/kn_sdk_addon.node
+          MAX_GLIBC=$(objdump -T out-prebuild/linux-x64/kn_sdk_addon.node | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1)
+          echo "Max required glibc: ${MAX_GLIBC}"
+          if [[ "$(printf '%s\nGLIBC_2.35\n' "$MAX_GLIBC" | sort -V | tail -n 1)" != "GLIBC_2.35" ]]; then
+            echo "ERROR: prebuild requires ${MAX_GLIBC} (> GLIBC_2.35)"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: prebuild-linux-x64
