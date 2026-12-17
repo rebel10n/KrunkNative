@@ -604,6 +604,7 @@ function mount(canvas, opts) {
   }
   const mod = getMod();
   if (mod) {
+    if (opts.disableEngineAudio === true) mod.knSdkDisableAudio = true;
     if (typeof opts.serverUrl === 'string' && opts.serverUrl.length > 0) mod.knSdkServerUrl = opts.serverUrl;
     if (typeof opts.assetBase === 'string') {
       mod.knSdkAssetBase = opts.assetBase;

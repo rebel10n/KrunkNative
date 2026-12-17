@@ -19,7 +19,9 @@ static struct {
     const Player *built_for;
     float keep;     // the camera distance shown (eases out after a wall pulled it in)
     int own_model, viewmodel; // the last frame's passes (third_person_note_frame)
-} g_tp = {.built = -1};
+    int sdk_on;     // SDK embed host forced third-person on
+    float sdk_dist; // SDK embed distance (<= 0 uses default TP_OFFSET_Z = 14)
+} g_tp = {.built = -1, .sdk_dist = -1.0f};
 
 static void tp_send(Client *client, const int on) {
     client_chat_send(client, on ? "/thirdperson on" : "/thirdperson off"); // offline: the sandbox server
@@ -54,6 +56,18 @@ void third_person_toggle(Client *client) {
     else third_person_request(client);
 }
 
+void third_person_set_sdk(Client *client, const int enabled, const float dist) {
+    (void) client;
+    g_tp.sdk_on = enabled ? 1 : 0;
+    g_tp.sdk_dist = dist;
+    if (!g_tp.sdk_on) {
+        g_tp.wanted = 0;
+        g_tp.granted = 0;
+        g_tp.reask = 0;
+        g_tp.cancelled = 0;
+    }
+}
+
 void third_person_on_grant(Client *client, const int on) {
     (void) client;
     if (on && g_tp.cancelled) { // the answer to a request firstperson already took back
@@ -77,7 +91,7 @@ void third_person_on_init(Client *client) {
 // toggleAim / updateAim only zoom; the camera stays at thrdPX/PY/PZ), so only a grant changes it,
 // and third_person_frame rebuilds the meshes before the frame's input, camera and passes.
 int third_person_model(void) {
-    return g_tp.granted;
+    return g_tp.granted || g_tp.sdk_on;
 }
 
 // v10's own camera offsets (the game's thirdPerson setting, class camOffX/Y/Z, a camType other than
@@ -134,6 +148,10 @@ static vec3 tp_eye(const Player *me) {
 static vec3 tp_offset(const Client *client) {
     // a prop: camera.position.set(0, 0, iîiïìïi) in the look frame (:221701)
     if (prop_hunt_me(client)) return (vec3) {0.0f, 0.0f, prop_hunt_camera_distance()};
+    if (g_tp.sdk_on && g_tp.sdk_dist >= 0.0f) {
+        const float s = fminf(1.0f, g_tp.sdk_dist / TP_OFFSET_Z);
+        return (vec3) {TP_OFFSET_X * s, TP_OFFSET_Y * s, g_tp.sdk_dist};
+    }
     return (vec3) {TP_OFFSET_X, TP_OFFSET_Y, TP_OFFSET_Z};
 }
 

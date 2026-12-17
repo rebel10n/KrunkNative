@@ -1284,7 +1284,15 @@ int main(int argc, char **argv) {
     // Start Offline, resource swapper, Discord RPC) before the audio device and the page.
     if (!SCENARIO_ACTIVE()) client_settings_startup(&INSTANCE, &offline);
 
+#ifdef __EMSCRIPTEN__
+    if (!SCENARIO_ACTIVE() && !EM_ASM_INT({
+            return (typeof Module !== 'undefined' && Module.knSdkDisableAudio === true) ? 1 : 0;
+        })) {
+        audio_init();
+    }
+#else
     if (!SCENARIO_ACTIVE()) audio_init();
+#endif
 
     // Krunker v10.0.3 is the only version (shared/include/ruleset.h): the version toggle's saved
     // choice (storage "knRuleset") means nothing any more and is removed

@@ -44,6 +44,8 @@ float third_person_camera_spot(const Game*, vec3 eye, float pitch, float yaw, ve
 void third_person_request(Client*);
 void third_person_first_person(Client*);
 void third_person_toggle(Client*);
+// SDK embed host control: drive third-person directly (dist <= 0 uses default shoulder offset).
+void third_person_set_sdk(Client*, int enabled, float dist);
 // NET_PACKET_CHEAT NET_CHEAT_THIRD_PERSON from the server.
 void third_person_on_grant(Client*, int on);
 // New connection / round (INIT): the grant is the server's per round; a wanted camera asks again.

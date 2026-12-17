@@ -389,7 +389,120 @@ void s2c_ui_on_init(Client* _p0) {}
 void s2c_ui_tick(Client* _p0) {}
 void s2c_ui_wars_clan(Client* _p0, int has, const char *clan_name) {}
 void trade_ui_on_ext(Client* _p0, uint16_t subtype, const uint8_t *body, uint16_t length) {}
-void ui_bhop_fill_input(Client* _p0, Input* _p1) {}
+static struct {
+    int mode;
+    int state;
+    int did_crouch;
+    double zero_some;
+    double next_zero_some;
+    double ramp_timer;
+    unsigned ramp_start;
+    unsigned frame;
+} g_embed_bhop = {0, 0, 0, 0.0, 0.0, 0.0, 0, 0};
+
+static double embed_bhop_rand(double lo, double hi) {
+    return (double) rand() / ((double) RAND_MAX + 1.0) * (hi - lo) + lo;
+}
+
+static int embed_bhop_on_ramp(const Player *lp) {
+    const Map *map = (lp && lp->on_ground && lp->game) ? lp->game->map : NULL;
+    if (!map) return 0;
+    const int was_on_ground = lp->on_ground && !lp->did_jump;
+    for (size_t i = 0; i < map->object_count; i++) {
+        const Object *o = map->objects[i];
+        if (!o || !o->active || !o->ramp) continue;
+        const float half_w = o->scale.x * 0.5f, half_h = o->scale.y * 0.5f, half_l = o->scale.z * 0.5f;
+        const float cy = o->position.y + half_h;
+        if (!(lp->position.x - lp->scale < o->position.x + half_w && lp->position.x + lp->scale > o->position.x - half_w &&
+              lp->position.z - lp->scale < o->position.z + half_l && lp->position.z + lp->scale > o->position.z - half_l &&
+              lp->position.y <= cy + half_h && lp->position.y + lp->height >= cy - half_h)) continue;
+        if (lp->position.y >= cy + half_h) continue;
+        const float dir = (float) M_PI * 0.5f * (float) o->direction;
+        const vec2 point = {lp->position.x + lp->scale * cosf(dir), lp->position.z + lp->scale * sinf(dir)};
+        const float progress = fmaxf(0.0f, fminf(1.0f, progress_on_line(o->ramp->start, o->ramp->end, point)));
+        const float ramp_y = cy - half_h + (half_h * 2.0f + 0.01f) * progress;
+        if (lp->position.y <= ramp_y || was_on_ground) return 1;
+    }
+    return 0;
+}
+
+int ui_bhop_mode(void) { return g_embed_bhop.mode; }
+
+void ui_bhop_set_mode(int mode) {
+    if (mode == 4) mode = UI_BHOP_HOLD_JUMP_CROUCH;
+    if (mode != UI_BHOP_DISABLED && mode != UI_BHOP_SLIDEHOP && mode != UI_BHOP_HOLD_JUMP_CROUCH &&
+        mode != UI_BHOP_ALWAYS_JUMP && mode != UI_BHOP_HOLD_JUMP) {
+        mode = UI_BHOP_DISABLED;
+    }
+    g_embed_bhop.mode = mode;
+}
+
+void ui_bhop_set_bind(const char *code) { (void) code; }
+
+void ui_bhop_fill_input(Client *client, Input *input) {
+    const Player *lp = client ? client->me : NULL;
+    if (!input || !lp || !lp->active) return;
+    g_embed_bhop.frame++;
+    if (lp->noclip || g_embed_bhop.mode == UI_BHOP_DISABLED) {
+        g_embed_bhop.state = 0;
+        g_embed_bhop.ramp_timer = 0.0;
+        g_embed_bhop.ramp_start = 0;
+        g_embed_bhop.did_crouch = 0;
+        return;
+    }
+    const int mode = g_embed_bhop.mode;
+    const int moving = input->move_dir != -1;
+    const int jump_held = input->jump || ui_controls_code_down(32);
+    const int crouch_held = input->crouch || ui_controls_code_down(16);
+    const int auto_bhop = (mode == UI_BHOP_SLIDEHOP || mode == UI_BHOP_ALWAYS_JUMP) && moving;
+    const int hold_bhop = (mode == UI_BHOP_HOLD_JUMP_CROUCH || mode == UI_BHOP_HOLD_JUMP) && jump_held;
+
+    if (auto_bhop || hold_bhop) {
+        if (embed_bhop_on_ramp(lp)) {
+            g_embed_bhop.state = 0;
+            const double now = glfwGetTime() * 1000.0;
+            if (g_embed_bhop.ramp_timer <= now) {
+                g_embed_bhop.ramp_timer = 0.0;
+                g_embed_bhop.ramp_start = 0;
+            }
+            if (!g_embed_bhop.ramp_timer) {
+                g_embed_bhop.ramp_timer = now + 20.0 + floor(embed_bhop_rand(0.0, 10.0));
+                g_embed_bhop.ramp_start = g_embed_bhop.frame + (unsigned) floor(embed_bhop_rand(1.0, 4.0));
+                input->jump = 0;
+            } else {
+                input->jump = (unsigned char) (g_embed_bhop.frame >= g_embed_bhop.ramp_start && now < g_embed_bhop.ramp_timer);
+            }
+        } else {
+            g_embed_bhop.ramp_timer = 0.0;
+            g_embed_bhop.ramp_start = 0;
+            g_embed_bhop.state ^= 1;
+            input->jump = (unsigned char) g_embed_bhop.state;
+        }
+    } else {
+        g_embed_bhop.state = 0;
+        g_embed_bhop.ramp_timer = 0.0;
+        g_embed_bhop.ramp_start = 0;
+    }
+
+    const int want_slidehop = mode == UI_BHOP_SLIDEHOP || (mode == UI_BHOP_HOLD_JUMP_CROUCH && crouch_held);
+    if (!want_slidehop) {
+        g_embed_bhop.did_crouch = 0;
+        return;
+    }
+    const int on_ground = lp->on_ground;
+    if (on_ground && !input->jump && crouch_held) {
+        input->crouch = 1;
+        g_embed_bhop.did_crouch = 1;
+        return;
+    }
+    if (!g_embed_bhop.did_crouch) g_embed_bhop.zero_some = g_embed_bhop.next_zero_some;
+    const int will_crouch = !on_ground && lp->velocity.y < g_embed_bhop.zero_some;
+    input->crouch = (unsigned char) will_crouch;
+    if (!g_embed_bhop.did_crouch && will_crouch) {
+        g_embed_bhop.next_zero_some = embed_bhop_rand(-0.005, 0.015);
+    }
+    g_embed_bhop.did_crouch = will_crouch;
+}
 int ui_loadout_class_open(const Client *client, int class_index) { return 0; }
 int ui_loadout_copy_seed(int index, int copy_id) { return 0; }
 int ui_loadout_copy_style(int index, int copy_id) { return 0; }

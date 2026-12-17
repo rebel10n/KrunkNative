@@ -35,6 +35,16 @@ export interface KnClientSettings {
   hideDefaultHud?: boolean;
   hideCrosshair?: boolean;
   hideDefaultWeapon?: boolean;
+  bhopMode?: 0 | 1 | 2 | 3 | 4 | 5;
+  thirdPerson?: boolean;
+  thirdPersonDist?: number;
+  wallLean?: boolean;
+  weaponBob?: number;
+  weaponLean?: number;
+  screenShake?: number | boolean;
+  useDamageOverlay?: boolean;
+  disableGamepad?: boolean;
+  disableCons?: boolean;
 }
 
 export interface KnClientTransport {
@@ -88,6 +98,7 @@ export interface KnMountOptions {
   hideDefaultHud?: boolean;
   hideCrosshair?: boolean;
   hideDefaultWeapon?: boolean;
+  disableEngineAudio?: boolean;
   module?: Record<string, unknown>;
   settings?: KnClientSettings;
   transport?: KnClientTransport;

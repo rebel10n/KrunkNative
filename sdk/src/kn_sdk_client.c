@@ -59,6 +59,7 @@ EM_JS(void, kn_sdk_js_deliver_custom_event, (const char *channel, const uint8_t 
 #ifdef KRUNKNATIVE_CLIENT
 #include <client.h>
 #include <spectate.h>
+#include <third_person.h>
 #include <ui_logic.h>
 extern FT_Library g_freetype;
 extern FT_Face g_game_font;
@@ -160,6 +161,16 @@ static void sdk_init_defaults(void) {
     s->hide_default_hud = 0;
     s->hide_crosshair = 0;
     s->hide_default_weapon = 0;
+    s->bhop_mode = -1;
+    s->third_person = 0;
+    s->third_person_dist = -1.0f;
+    s->wall_lean = 0;
+    s->weapon_bob = 0.9f;
+    s->weapon_lean = 1.0f;
+    s->screen_shake = 1.0f;
+    s->use_damage_overlay = 1;
+    s->use_damage_overlay_set = 0;
+    s->disable_gamepad = 0;
     snprintf(s->crosshair_json, sizeof(s->crosshair_json), "{}");
     snprintf(s->keybinds_json, sizeof(s->keybinds_json), "{}");
 }
@@ -485,6 +496,21 @@ static void sdk_apply_settings_to_engine(const KnSdkClientSettings *s) {
     if (s->hide_default_hud) {
         sdk_push_setting_bool("showUI", 0);
     }
+
+    if (s->bhop_mode >= 0) {
+        ui_bhop_set_mode(s->bhop_mode);
+        ui_bhop_set_bind("");
+    }
+
+    third_person_set_sdk(g_sdk.client, s->third_person, s->third_person_dist);
+
+    sdk_push_setting_bool("wallLean", s->wall_lean);
+    sdk_push_setting_float("weaponBob", s->weapon_bob);
+    sdk_push_setting_float("weaponLean", s->weapon_lean);
+    sdk_push_setting_bool("screenShake", s->screen_shake > 0.0f ? 1 : 0);
+    const int eff_damage_overlay = s->use_damage_overlay_set ? s->use_damage_overlay : (s->hide_default_hud ? 0 : 1);
+    sdk_push_setting_bool("useDamageOverlay", eff_damage_overlay);
+    sdk_push_setting_bool("disableCons", s->disable_gamepad);
 }
 #endif
 
@@ -657,6 +683,31 @@ KN_SDK_EXPORT int kn_sdk_client_apply_settings_json(const char *json) {
         s->hide_default_weapon = cJSON_IsTrue(it) ? 1 : 0;
     if (s->hide_default_weapon != prev_hide_default_weapon) sdk_next_gen();
 
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "bhopMode")) && cJSON_IsNumber(it))
+        s->bhop_mode = (int) clampf((float) it->valuedouble, 0.0f, 5.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "thirdPerson")) && cJSON_IsBool(it))
+        s->third_person = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "thirdPersonDist")) && cJSON_IsNumber(it))
+        s->third_person_dist = clampf((float) it->valuedouble, 0.0f, 64.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "wallLean")) && cJSON_IsBool(it))
+        s->wall_lean = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "weaponBob")) && cJSON_IsNumber(it))
+        s->weapon_bob = clampf((float) it->valuedouble, 0.0f, 2.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "weaponLean")) && cJSON_IsNumber(it))
+        s->weapon_lean = clampf((float) it->valuedouble, 0.0f, 2.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "screenShake"))) {
+        if (cJSON_IsBool(it)) s->screen_shake = cJSON_IsTrue(it) ? 1.0f : 0.0f;
+        else if (cJSON_IsNumber(it)) s->screen_shake = clampf((float) it->valuedouble, 0.0f, 2.0f);
+    }
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "useDamageOverlay")) && cJSON_IsBool(it)) {
+        s->use_damage_overlay = cJSON_IsTrue(it) ? 1 : 0;
+        s->use_damage_overlay_set = 1;
+    }
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "disableGamepad")) && cJSON_IsBool(it))
+        s->disable_gamepad = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "disableCons")) && cJSON_IsBool(it))
+        s->disable_gamepad = cJSON_IsTrue(it) ? 1 : 0;
+
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "crosshair")) && cJSON_IsObject(it)) {
         char *printed = cJSON_PrintUnformatted(it);
         if (printed) {
@@ -721,6 +772,17 @@ KN_SDK_EXPORT size_t kn_sdk_client_get_settings_json(char *out, size_t cap) {
     cJSON_AddBoolToObject(root, "hideDefaultHud", s->hide_default_hud);
     cJSON_AddBoolToObject(root, "hideCrosshair", s->hide_crosshair);
     cJSON_AddBoolToObject(root, "hideDefaultWeapon", s->hide_default_weapon);
+    cJSON_AddNumberToObject(root, "bhopMode", s->bhop_mode >= 0 ? s->bhop_mode : 0);
+    cJSON_AddBoolToObject(root, "thirdPerson", s->third_person);
+    if (s->third_person_dist >= 0.0f) cJSON_AddNumberToObject(root, "thirdPersonDist", s->third_person_dist);
+    cJSON_AddBoolToObject(root, "wallLean", s->wall_lean);
+    cJSON_AddNumberToObject(root, "weaponBob", s->weapon_bob);
+    cJSON_AddNumberToObject(root, "weaponLean", s->weapon_lean);
+    cJSON_AddNumberToObject(root, "screenShake", s->screen_shake);
+    cJSON_AddBoolToObject(root, "useDamageOverlay",
+                          s->use_damage_overlay_set ? s->use_damage_overlay : (s->hide_default_hud ? 0 : 1));
+    cJSON_AddBoolToObject(root, "disableGamepad", s->disable_gamepad);
+    cJSON_AddBoolToObject(root, "disableCons", s->disable_gamepad);
 
     cJSON *ch = cJSON_Parse(s->crosshair_json);
     if (!cJSON_IsObject(ch)) {

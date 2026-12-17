@@ -52,6 +52,16 @@ typedef struct KnSdkClientSettings {
     int hide_default_hud;
     int hide_crosshair;
     int hide_default_weapon;
+    int bhop_mode;            // -1 = unset, 0..5 = UI_BHOP_* mode
+    int third_person;         // 0/1 SDK native third-person camera toggle
+    float third_person_dist;  // < 0 = default shoulder distance (14), >= 0 = custom distance (0..42.8)
+    int wall_lean;            // 0/1 wall-slide camera roll (wallLean)
+    float weapon_bob;         // viewmodel bob multiplier (weaponBob)
+    float weapon_lean;        // viewmodel lean multiplier (weaponLean)
+    float screen_shake;       // camera shake intensity/toggle (> 0 enables screenShake)
+    int use_damage_overlay;   // 0/1 Krunker blood vignette (defaults to 0 when hide_default_hud)
+    int use_damage_overlay_set; // 1 when useDamageOverlay was explicitly set in JSON
+    int disable_gamepad;      // 0/1 disable controller polling (disableCons)
     char crosshair_json[512]; // raw JSON object string, e.g. "{}"
     char keybinds_json[1024]; // raw JSON object string, e.g. "{}"
 } KnSdkClientSettings;
