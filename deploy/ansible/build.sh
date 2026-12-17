@@ -62,9 +62,9 @@ for codename in "${codenames[@]}"; do
                 -DKRUNKNATIVE_HTML_ENGINE=OFF -DGLFW_BUILD_X11=OFF -DGLFW_BUILD_WAYLAND=OFF $KN_CMAKE_ARGS >/build/configure.log
             cmake --build /build --target $TARGETS
             for t in $TARGETS; do
-                f=$(find /build -type f -name "$t" -perm -u+x | head -1)
+                f=$(find /build -maxdepth 2 -type f \( -name "$t" -o -name "lib${t}.so" \) | head -1)
                 [ -n "$f" ] || { echo "missing $t" >&2; exit 1; }
-                install -m 0755 "$f" /out/bin/"$t"
+                install -m 0755 "$f" "/out/bin/$(basename "$f")"
             done
             strip --strip-unneeded /out/bin/*
             chown -R "$HOST_UID:$HOST_GID" /out /build'

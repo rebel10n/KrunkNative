@@ -57,7 +57,7 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_branch == 'main')
+       github.event.workflow_run.head_branch == 'main' && vars.KN_DEPLOY_EDGES == '1')
     runs-on: ubuntu-latest
     outputs:
       first: ${{ steps.plan.outputs.first }}

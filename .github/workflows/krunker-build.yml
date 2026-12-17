@@ -35,8 +35,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      KRUNKER_BUNDLE: ssh://kru/home/kru/krunkbox/bin/game.deob.js
-      # -F: ci_config below (kru through divide, the CI keys, host keys checked)
+      KRUNKER_BUNDLE: https://kru.eli.gift/game.deob.js
+      # -F: ci_config below (edge through divide, the CI keys, host keys checked)
       KRUNKER_BUILD_SSH: -F ~/.ssh/ci_config
       PUBLISHED: https://dl.krunk.io/updates/client/krunker-build.json
       XDG_CACHE_HOME: ${{ github.workspace }}/.cache
@@ -47,6 +47,7 @@ jobs:
       # CT 120 on the Proxmox host divide, reached only through it) and each host's CI key. Used to read
       # the bundle and to publish. Without the secrets (a fork) the bundle is unreachable: a warning.
       - name: SSH setup
+        if: vars.KN_UPDATES_UPLOAD == '1'
         env:
           KRU_SSH_KEY: ${{ secrets.KRU_SSH_KEY }}
           KRU_KNOWN_HOSTS: ${{ secrets.KRU_KNOWN_HOSTS }}

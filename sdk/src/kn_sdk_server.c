@@ -346,6 +346,8 @@ KnSdkServer *kn_sdk_server_create(const KnSdkServerConfig *cfg) {
 
     g_server->game.server = g_server;
     game_configure(&g_server->game, NULL, maps, 1, modes, 1, NULL, 0, NULL, 0);
+    // Mark SDK lobbies as custom-hosted so map.config (settings, cls, weps, knTPCam, customOnly weapons) applies.
+    game_config_host(&g_server->game, NULL, GAME_HOST_CUSTOM);
     game_init(&g_server->game, 0, 0, 0);
 
     pthread_mutex_lock(&g_server->lock);
@@ -361,6 +363,7 @@ KnSdkServer *kn_sdk_server_create(const KnSdkServerConfig *cfg) {
     accounts_init();
     // accounts_init() resets max_players from g_gs_config; restore the SDK instance's configured cap.
     g_server->config.max_players = s->max_players;
+    g_server->game.config.max_players = s->max_players;
     pthread_mutex_unlock(&g_server->lock);
 
     if (!g_server->game.ready) {

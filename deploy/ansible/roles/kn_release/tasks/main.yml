@@ -46,7 +46,6 @@
     install_recommends: false
 
 - name: Binaries ({{ kn_build_codename }} build)
-  register: kn_release_bin_sync
   ansible.posix.synchronize:
     src: "{{ kn_artifact_root }}/{{ kn_build_codename }}/bin/"
     dest: "{{ kn_svc_base }}/releases/{{ kn_svc_release_id }}/bin/"

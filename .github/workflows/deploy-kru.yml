@@ -83,21 +83,22 @@ jobs:
       - name: Build web client (dist/web)
         run: make web
 
-      # Debian bookworm container: same glibc/OpenSSL as kru. Stamped with the service sources'
-      # own commit and its time, so an unchanged source builds a byte-identical kn_brain (no restart).
+      # Debian trixie container: same glibc/OpenSSL as edge (172.16.5.10). Stamped with the service
+      # sources' own commit and its time, so an unchanged source builds a byte-identical kn_brain.
       - name: Version metadata (service binaries)
         id: meta
         run: tools/release/version-meta.sh --server "$GITHUB_SHA" | tee -a "$GITHUB_OUTPUT"
 
-      - name: Build services (dist/deploy/bookworm)
+      - name: Build services (dist/deploy/trixie)
         env:
           KN_CMAKE_ARGS: ${{ steps.meta.outputs.cmake_flags }}
-        run: TARGETS="kn_brain kn_migrate" deploy/ansible/build.sh bookworm
+        run: TARGETS="kn_brain kn_migrate krunknative_hw" deploy/ansible/build.sh trixie
 
-      # ci_config: deploy/ansible/ssh_config with divide -> its CI key (the jump in front of kru,
-      # -o ProxyJump=divide from inventory group divide; ssh passes -F on to the jump) and the
-      # host keys checked everywhere. The kru connection itself takes -i id_kru and KRU_HOST below.
-      - name: SSH setup
+      # Edge deploy (172.16.5.10 via ProxyJump divide): scoped strictly to web pages, kn_brain
+      # binaries, and libhw_krunknative.so. Never touches /etc/holywisp/*, openresty, or net-bridge.
+      # Gated on vars.KN_DEPLOY_EDGE == '1' so pushes stay green while edge CI SSH access is staged.
+      - name: SSH setup (edge)
+        if: vars.KN_DEPLOY_EDGE == '1'
         env:
           KRU_SSH_KEY: ${{ secrets.KRU_SSH_KEY }}
           KRU_KNOWN_HOSTS: ${{ secrets.KRU_KNOWN_HOSTS }}
@@ -121,31 +122,47 @@ jobs:
             deploy/ansible/ssh_config > ~/.ssh/ci_config
           chmod 600 ~/.ssh/ci_config
 
-      # Assets are only in the checkout as the tracked subset (maps, shaders, skins):
-      # the 1.5 GB content tree already on kru is left as is (kn_web_sync_assets=false).
-      - name: Deploy (ansible central.yml)
-        working-directory: deploy/ansible
+      - name: Deploy web, kn_brain, and libhw_krunknative.so to edge
+        if: vars.KN_DEPLOY_EDGE == '1'
         env:
-          KRU_HOST: ${{ secrets.KRU_HOST }}
-          KRU_PORT: ${{ secrets.KRU_PORT }}
-          KN_SMTP_HOST: ${{ secrets.KN_SMTP_HOST }}
-          KN_SMTP_PORT: ${{ secrets.KN_SMTP_PORT }}
-          KN_SMTP_TLS: ${{ secrets.KN_SMTP_TLS }}
-          KN_SMTP_USER: ${{ secrets.KN_SMTP_USER }}
-          KN_SMTP_PASSWORD: ${{ secrets.KN_SMTP_PASSWORD }}
-          KN_SMTP_FROM: ${{ secrets.KN_SMTP_FROM }}
-          KN_AI_UPSTREAM_URL: ${{ secrets.KN_AI_UPSTREAM_URL }}
-          KN_AI_UPSTREAM_KEY: ${{ secrets.KN_AI_UPSTREAM_KEY }}
-          KN_DISCORD_CLIENT_ID: ${{ secrets.KN_DISCORD_CLIENT_ID }}
-          KN_DISCORD_CLIENT_SECRET: ${{ secrets.KN_DISCORD_CLIENT_SECRET }}
-          KN_DISCORD_BOT_TOKEN: ${{ secrets.KN_DISCORD_BOT_TOKEN }}
-          KN_DISCORD_GUILD_ID: ${{ secrets.KN_DISCORD_GUILD_ID }}
+          EDGE_HOST: ${{ secrets.KRU_HOST }}
+          EDGE_PORT: ${{ secrets.KRU_PORT }}
+          RELEASE_ID: ${{ github.sha }}
         run: |
-          # Overrides ansible.cfg's `-F ssh_config`: ci_config (above) holds the jump host divide.
-          export ANSIBLE_SSH_ARGS="-F $HOME/.ssh/ci_config -i $HOME/.ssh/id_kru -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o ControlMaster=auto -o ControlPersist=60s"
-          ansible-playbook central.yml \
-            -e "ansible_host=$KRU_HOST" -e "ansible_port=${KRU_PORT:-22}" \
-            -e kn_web_sync_assets=false -e "kn_release_id=${GITHUB_SHA::12}"
+          set -euo pipefail
+          SSH_OPTS="-F $HOME/.ssh/ci_config -i $HOME/.ssh/id_kru -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o ProxyJump=divide -p ${EDGE_PORT:-22}"
+          REV="${RELEASE_ID:0:16}"
+
+          # 1. Web pages: /opt/krunknative-pages/releases/<rev> + atomic current symlink
+          ssh $SSH_OPTS "root@${EDGE_HOST}" "mkdir -p /opt/krunknative-pages/releases/${REV}"
+          rsync -az --delete --exclude='assets/***' -e "ssh $SSH_OPTS" dist/web/ "root@${EDGE_HOST}:/opt/krunknative-pages/releases/${REV}/"
+          ssh $SSH_OPTS "root@${EDGE_HOST}" "ln -sfn /opt/krunknative-pages/releases/${REV} /opt/krunknative-pages/current"
+
+          # 2. kn_brain / kn_migrate: copy atomically and restart coord/finder only on binary change
+          BRAIN_BIN="dist/deploy/trixie/bin/kn_brain"
+          MIG_BIN="dist/deploy/trixie/bin/kn_migrate"
+          if [ -f "$BRAIN_BIN" ]; then
+            NEW_SHA=$(sha256sum "$BRAIN_BIN" | awk '{print $1}')
+            OLD_SHA=$(ssh $SSH_OPTS "root@${EDGE_HOST}" "sha256sum /opt/krunknative-brain/bin/kn_brain 2>/dev/null | awk '{print \$1}'" || true)
+            if [ "$NEW_SHA" != "$OLD_SHA" ]; then
+              rsync -az -e "ssh $SSH_OPTS" "$BRAIN_BIN" "root@${EDGE_HOST}:/opt/krunknative-brain/bin/kn_brain.new"
+              if [ -f "$MIG_BIN" ]; then
+                rsync -az -e "ssh $SSH_OPTS" "$MIG_BIN" "root@${EDGE_HOST}:/opt/krunknative-brain/bin/kn_migrate.new"
+              fi
+              ssh $SSH_OPTS "root@${EDGE_HOST}" "chmod 755 /opt/krunknative-brain/bin/kn_brain.new && mv -f /opt/krunknative-brain/bin/kn_brain.new /opt/krunknative-brain/bin/kn_brain && ([ -f /opt/krunknative-brain/bin/kn_migrate.new ] && chmod 755 /opt/krunknative-brain/bin/kn_migrate.new && mv -f /opt/krunknative-brain/bin/kn_migrate.new /opt/krunknative-brain/bin/kn_migrate || true) && systemctl restart kn-brain-coord.service kn-brain-finder.service"
+            fi
+          fi
+
+          # 3. holyWisp app module: atomic swap + restart abulxt-edge-wisp only on .so change
+          HW_SO="dist/deploy/trixie/bin/libkrunknative_hw.so"
+          if [ -f "$HW_SO" ]; then
+            NEW_SO_SHA=$(sha256sum "$HW_SO" | awk '{print $1}')
+            OLD_SO_SHA=$(ssh $SSH_OPTS "root@${EDGE_HOST}" "sha256sum /usr/lib/holywisp/apps/libhw_krunknative.so 2>/dev/null | awk '{print \$1}'" || true)
+            if [ "$NEW_SO_SHA" != "$OLD_SO_SHA" ]; then
+              rsync -az -e "ssh $SSH_OPTS" "$HW_SO" "root@${EDGE_HOST}:/usr/lib/holywisp/apps/libhw_krunknative.so.new"
+              ssh $SSH_OPTS "root@${EDGE_HOST}" "chmod 755 /usr/lib/holywisp/apps/libhw_krunknative.so.new && mv -f /usr/lib/holywisp/apps/libhw_krunknative.so.new /usr/lib/holywisp/apps/libhw_krunknative.so && systemctl restart abulxt-edge-wisp.service"
+            fi
+          fi
 
       # Front end, after central.yml so the services and the own asset origin (assets.krunk.io =
       # kru) are current first. GitHub Pages: staged here (before the Cloudflare deploy below,

@@ -1,6 +1,12 @@
 #include <server.h>
 #include <server_log.h>
 
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
+
 void on_client_connect(ClientConnection *client) {
     char ip[INET_ADDRSTRLEN] = "0.0.0.0";
     inet_ntop(AF_INET, &client->addr.sin_addr, ip, sizeof(ip));
