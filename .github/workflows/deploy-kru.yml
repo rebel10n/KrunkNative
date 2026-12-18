@@ -131,12 +131,15 @@ jobs:
         run: |
           set -euo pipefail
           SSH_OPTS="-F $HOME/.ssh/ci_config -i $HOME/.ssh/id_kru -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o ProxyJump=divide -p ${EDGE_PORT:-22}"
-          REV="${RELEASE_ID:0:16}"
 
-          # 1. Web pages: /opt/krunknative-pages/releases/<rev> + atomic current symlink
-          ssh $SSH_OPTS "root@${EDGE_HOST}" "mkdir -p /opt/krunknative-pages/releases/${REV}"
-          rsync -az --delete --exclude='assets/***' -e "ssh $SSH_OPTS" dist/web/ "root@${EDGE_HOST}:/opt/krunknative-pages/releases/${REV}/"
-          ssh $SSH_OPTS "root@${EDGE_HOST}" "ln -sfn /opt/krunknative-pages/releases/${REV} /opt/krunknative-pages/current"
+          # 1. Web pages: the staged site (deploy/pages/stage.py --target nginx: kn-config.json, hashed client
+          # files, 404.html, previous client builds kept for cached pages), NOT the raw dist/web. A raw
+          # dist/web has no kn-config.json (brain / knet / asset origins) and the page cannot connect.
+          deploy/pages/owned.sh stage
+          REV=$(cd dist/owned-pages && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+          ssh $SSH_OPTS "root@${EDGE_HOST}" "install -d -m 0755 /opt/krunknative-pages/releases/${REV}"
+          rsync -rt --checksum --delete --chmod=D755,F644 -e "ssh $SSH_OPTS" dist/owned-pages/ "root@${EDGE_HOST}:/opt/krunknative-pages/releases/${REV}/"
+          ssh $SSH_OPTS "root@${EDGE_HOST}" "find /opt/krunknative-pages/releases/${REV} -type f -size +1k \\( -name '*.wasm' -o -name '*.data' -o -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.json' -o -name '*.svg' -o -name '*.txt' -o -name '*.webmanifest' \\) -exec gzip -k -9 -n -f {} + && test -s /opt/krunknative-pages/releases/${REV}/kn-config.json && ln -sfn /opt/krunknative-pages/releases/${REV} /opt/krunknative-pages/current"
 
           # 2. kn_brain / kn_migrate: copy atomically and restart coord/finder only on binary change
           BRAIN_BIN="dist/deploy/trixie/bin/kn_brain"
