@@ -376,7 +376,7 @@ if (EMSCRIPTEN)
         -sSTACK_SIZE=8388608
         -sFORCE_FILESYSTEM=1
         -sEXPORTED_RUNTIME_METHODS=HEAPU8,ccall,cwrap,UTF8ToString,stringToUTF8,stringToNewUTF8,lengthBytesUTF8,stackSave,stackRestore,stackAlloc
-        -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_kn_ui_event,_kn_ui_resize_observed,_kn_ui_key_prevent
+        -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_kn_ui_event,_kn_ui_resize_observed,_kn_ui_key_prevent,_kn_sdk_client_update_gltf_material_texture
         -lwebsocket.js
     )
     if (KN_SDK_EMBED)

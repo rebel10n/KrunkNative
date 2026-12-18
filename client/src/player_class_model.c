@@ -507,7 +507,9 @@ void player_class_model_update(Player *player, PlayerClassModel *m, MeshTransfor
     }
     m->last_position = p;
     m->has_last = 1;
-    if (player->uid != -1 && player->active && m->has_anims) {
+    // Skip locomotion clip selection while a one-shot clip (emote/action) is active.
+    // gltf_instance_play_clip also guards against interrupting it when reps == 0.
+    if (player->uid != -1 && player->active && m->has_anims && !gltf_instance_clip_running(m->gltf)) {
         if (player->crouch_val != 0.0f) {
             static const char *const k_crouch[] = {"Crouch", "Idle"};
             class_play_any(m, k_crouch, 2, 0);

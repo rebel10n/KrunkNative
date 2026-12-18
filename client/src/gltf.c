@@ -4,6 +4,7 @@
 #include <rt.h> // rt_materials_hint_*: Box Office material classes
 #include <gltf.h>
 #include <gltf_meshopt.h>
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +44,7 @@ typedef struct {
     // the material's extras (GLTFLoader: material.userData), read by v10.0.3's model setup (deob-10.0.3.js:233662-233669)
     float env;                // parseFloat(userData.env): > 0 opts the material into getEnvMap reflections
     int no_fog;               // userData.noFog: material.fog = false
+    unsigned int dynamic_base_texture; // owned override from gltf_update_material_texture (0 = none)
 } GltfMaterial;
 
 typedef struct {
@@ -100,6 +102,7 @@ struct GltfDynamicPrimitive {
 };
 
 static GltfModel *g_gltf_models;
+static GltfInstance *g_gltf_instances;
 static double g_gltf_clock_override = -1.0;
 
 double gltf_clock(void) {
@@ -936,6 +939,15 @@ void gltf_model_evict(const char *cache_key) {
             free(pr->joints);
             free(pr->weights);
         }
+        if (m->materials) {
+            for (size_t i = 0; i < m->material_count; i++) {
+                if (m->materials[i].dynamic_base_texture) {
+                    gl_release_texture(m->materials[i].dynamic_base_texture);
+                    glDeleteTextures(1, &m->materials[i].dynamic_base_texture);
+                    m->materials[i].dynamic_base_texture = 0;
+                }
+            }
+        }
         free(m->primitives);
         free(m->materials);
         free(m->textures);
@@ -1067,7 +1079,9 @@ static Mesh *instance_mesh(const GltfModel *model, const GltfPrimitive *prim, Ge
     if (prim->material >= 0 && (size_t) prim->material < model->material_count) {
         const GltfMaterial *m = &model->materials[prim->material];
         material->color = m->color;
-        material->texture = gltf_texture((GltfModel *) model, m->base_image, m->base_sampler);
+        material->texture = m->dynamic_base_texture
+                                ? m->dynamic_base_texture
+                                : gltf_texture((GltfModel *) model, m->base_image, m->base_sampler);
         material->emissive = m->emissive;
         if (m->emissive_image >= 0) {
             material->emissive_texture = gltf_texture((GltfModel *) model, m->emissive_image, m->emissive_sampler);
@@ -1087,7 +1101,7 @@ static Mesh *instance_mesh(const GltfModel *model, const GltfPrimitive *prim, Ge
         material->no_depth_write = m->blend;
         material->double_sided = m->double_sided;
         // GLTFLoader's sRGB base colour / emissive maps (kept by v10.0.3 for an asset with env, client.h)
-        material->gltf_srgb_maps = m->base_image >= 0 || m->emissive_image >= 0;
+        material->gltf_srgb_maps = m->dynamic_base_texture || m->base_image >= 0 || m->emissive_image >= 0;
         // v10.0.3 model setup (deob-10.0.3.js:233662-233669): userData.noFog, and the opt-in reflections
         if (m->no_fog) material->fog_enabled = 0;
         if (m->env > 0.0f) material->scene_env_intensity = m->env < 4.0f ? m->env : 4.0f;
@@ -1170,8 +1184,9 @@ GltfInstance *gltf_instance_create(GltfModel *model, const float time_scale) {
     instance->nodes = calloc(data->nodes_count ? data->nodes_count : 1, sizeof(GltfInstanceNode));
     instance->meshes = calloc(model->primitive_count ? model->primitive_count : 1, sizeof(Mesh *));
     instance->mesh_names = calloc(model->primitive_count ? model->primitive_count : 1, sizeof(const char *));
+    instance->mesh_materials = calloc(model->primitive_count ? model->primitive_count : 1, sizeof(int));
     instance->dynamic = calloc(model->primitive_count ? model->primitive_count : 1, sizeof(GltfDynamicPrimitive));
-    if (!instance->nodes || !instance->meshes || !instance->mesh_names || !instance->dynamic) {
+    if (!instance->nodes || !instance->meshes || !instance->mesh_names || !instance->mesh_materials || !instance->dynamic) {
         gltf_instance_fini(instance);
         return NULL;
     }
@@ -1250,8 +1265,11 @@ GltfInstance *gltf_instance_create(GltfModel *model, const float time_scale) {
             dynamic_upload(instance, d);
         }
         instance->mesh_names[instance->mesh_count] = prim->node >= 0 && data->nodes[prim->node].name ? data->nodes[prim->node].name : "";
+        instance->mesh_materials[instance->mesh_count] = prim->material;
         instance->meshes[instance->mesh_count++] = mesh;
     }
+    instance->next = g_gltf_instances;
+    g_gltf_instances = instance;
     return instance;
 }
 
@@ -1544,6 +1562,13 @@ void scene_remove_gltf(Scene *scene, const GltfInstance *instance) {
 
 void gltf_instance_fini(GltfInstance *instance) {
     if (!instance) return;
+    for (GltfInstance **pp = &g_gltf_instances; *pp; pp = &(*pp)->next) {
+        if (*pp == instance) {
+            *pp = instance->next;
+            break;
+        }
+    }
+    instance->next = NULL;
     for (size_t i = 0; i < instance->dynamic_count; i++) {
         GltfDynamicPrimitive *d = &instance->dynamic[i];
         if (d->mesh && d->mesh->geometry) {
@@ -1561,6 +1586,141 @@ void gltf_instance_fini(GltfInstance *instance) {
     free(instance->nodes);
     free(instance->meshes);
     free(instance->mesh_names);
+    free(instance->mesh_materials);
     free(instance->dynamic);
     free(instance);
+}
+
+static int str_eq_or_icontains(const char *haystack, const char *needle) {
+    if (!haystack || !haystack[0] || !needle || !needle[0]) return 0;
+    if (strcmp(haystack, needle) == 0) return 1;
+    const size_t nlen = strlen(needle);
+    for (const char *h = haystack; *h; h++) {
+        size_t i = 0;
+        while (i < nlen && h[i] &&
+               tolower((unsigned char) h[i]) == tolower((unsigned char) needle[i])) {
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static int gltf_material_matches(const cgltf_material *src, const char *mat_name) {
+    if (!src || !mat_name || !mat_name[0]) return 0;
+    if (str_eq_or_icontains(src->name, mat_name)) return 1;
+    const cgltf_texture *base_tex = NULL;
+    if (src->has_pbr_metallic_roughness && src->pbr_metallic_roughness.base_color_texture.texture) {
+        base_tex = src->pbr_metallic_roughness.base_color_texture.texture;
+    } else if (src->has_pbr_specular_glossiness && src->pbr_specular_glossiness.diffuse_texture.texture) {
+        base_tex = src->pbr_specular_glossiness.diffuse_texture.texture;
+    }
+    if (base_tex) {
+        if (str_eq_or_icontains(base_tex->name, mat_name)) return 1;
+        if (base_tex->image && str_eq_or_icontains(base_tex->image->name, mat_name)) return 1;
+    }
+    return 0;
+}
+
+int gltf_update_material_texture(const char *mat_name, const unsigned char *rgba, const int width, const int height) {
+    if (!mat_name || !mat_name[0] || !rgba) return 0;
+    if (width <= 0 || width > 2048 || height <= 0 || height > 2048) return 0;
+    if (!g_gltf_models) return 0;
+#ifndef __EMSCRIPTEN__
+    if (!glGetIntegerv || !glActiveTexture || !glBindTexture || !glGenTextures || !glTexImage2D ||
+        !glTexParameteri || !glGenerateMipmap) {
+        return 0;
+    }
+#endif
+
+    const unsigned int checker = texture_checker();
+    const float aniso = gltf_max_anisotropy();
+    int saved_gl = 0;
+    GLint prev_active_unit = GL_TEXTURE0;
+    GLint prev_binding_2d = 0;
+    int updated = 0;
+    unsigned int updated_tex[64];
+    int updated_tex_count = 0;
+
+    for (GltfModel *model = g_gltf_models; model; model = model->next) {
+        if (model->shadowed || !model->data || !model->materials) continue;
+        const cgltf_data *data = model->data;
+        for (size_t i = 0; i < model->material_count && i < data->materials_count; i++) {
+            if (!gltf_material_matches(&data->materials[i], mat_name)) continue;
+
+            GltfMaterial *m = &model->materials[i];
+            unsigned int tex = m->dynamic_base_texture;
+            int created = 0;
+            if (!tex && m->base_image >= 0 && (size_t) m->base_image < data->images_count && model->textures) {
+                const unsigned int existing = model->textures[m->base_image];
+                if (existing && existing != checker) tex = existing;
+            }
+
+            if (!saved_gl) {
+                glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active_unit);
+                glActiveTexture(GL_TEXTURE0);
+                glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_binding_2d);
+                saved_gl = 1;
+            }
+
+            if (!tex) {
+                glGenTextures(1, &tex);
+                if (!tex) continue;
+                m->dynamic_base_texture = tex;
+                created = 1;
+            }
+
+            // Avoid re-uploading the same GL texture twice when matching materials share an image.
+            int already = 0;
+            if (!created) {
+                for (int u = 0; u < updated_tex_count; u++) {
+                    if (updated_tex[u] == tex) {
+                        already = 1;
+                        break;
+                    }
+                }
+            }
+            if (already) continue;
+
+            const cgltf_sampler *sampler =
+                m->base_sampler >= 0 && (size_t) m->base_sampler < data->samplers_count
+                    ? &data->samplers[m->base_sampler]
+                    : NULL;
+            glBindTexture(GL_TEXTURE_2D, tex);
+            g_active_texture = tex;
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, sampler ? gl_wrap(sampler->wrap_s) : GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, sampler ? gl_wrap(sampler->wrap_t) : GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            glGenerateMipmap(GL_TEXTURE_2D);
+            if (aniso > 1.0f) glTexParameterf(GL_TEXTURE_2D, GLTF_TEXTURE_MAX_ANISOTROPY, aniso);
+
+            if (created) {
+                for (GltfInstance *inst = g_gltf_instances; inst; inst = inst->next) {
+                    if (inst->model != model || !inst->meshes || !inst->mesh_materials) continue;
+                    for (size_t k = 0; k < inst->mesh_count; k++) {
+                        if (inst->mesh_materials[k] != (int) i) continue;
+                        Mesh *mesh = inst->meshes[k];
+                        if (!mesh || !mesh->material || mesh->material->vtable != &basic_material_vtable) continue;
+                        BasicMaterial *bm = (BasicMaterial *) mesh->material;
+                        bm->texture = tex;
+                        bm->gltf_srgb_maps = 1;
+                    }
+                }
+            }
+
+            if (updated_tex_count < (int) (sizeof(updated_tex) / sizeof(updated_tex[0]))) {
+                updated_tex[updated_tex_count++] = tex;
+            }
+            updated++;
+        }
+    }
+
+    if (saved_gl) {
+        glBindTexture(GL_TEXTURE_2D, (GLuint) prev_binding_2d);
+        g_active_texture = (unsigned int) prev_binding_2d;
+        glActiveTexture((GLenum) prev_active_unit);
+    }
+    return updated;
 }

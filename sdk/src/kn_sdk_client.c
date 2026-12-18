@@ -58,6 +58,7 @@ EM_JS(void, kn_sdk_js_deliver_custom_event, (const char *channel, const uint8_t 
 
 #ifdef KRUNKNATIVE_CLIENT
 #include <client.h>
+#include <gltf.h>
 #include <spectate.h>
 #include <third_person.h>
 #include <ui_logic.h>
@@ -1364,5 +1365,16 @@ KN_SDK_EXPORT int kn_sdk_client_set_spectate(int enabled) {
 #else
     (void) enabled;
     return 1;
+#endif
+}
+
+KN_SDK_EXPORT int kn_sdk_client_update_gltf_material_texture(const char *mat_name, const unsigned char *rgba,
+                                                             int width, int height) {
+    if (!mat_name || !mat_name[0] || !rgba) return 0;
+    if (width <= 0 || width > 2048 || height <= 0 || height > 2048) return 0;
+#ifdef KRUNKNATIVE_CLIENT
+    return gltf_update_material_texture(mat_name, rgba, width, height);
+#else
+    return 0;
 #endif
 }

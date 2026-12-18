@@ -46,6 +46,7 @@ typedef struct GltfInstance {
 
     // private
     GltfModel *model;
+    int *mesh_materials; // per mesh: GltfMaterial index (-1 none)
     GltfInstanceNode *nodes;
     GltfDynamicPrimitive *dynamic;
     size_t dynamic_count;
@@ -56,6 +57,7 @@ typedef struct GltfInstance {
     int clip_reps;     // GLTF_CLIPS_ONCE repetitions
     double clip_start; // `time` when that clip started
     double last_now;   // gltf_instance_update's previous `now`, < 0 before the first call
+    struct GltfInstance *next;
 } GltfInstance;
 
 // Loads (or returns the cached) model at `path` (a full path, e.g. under assets_path()).
@@ -127,3 +129,6 @@ Geometry *gltf_empty_geometry(void);
 void scene_remove_gltf(Scene*, const GltfInstance*);
 // Frees the meshes, their materials and the instance's GL buffers; the model stays cached.
 void gltf_instance_fini(GltfInstance*);
+// Upload a dynamic RGBA texture onto loaded GLTF/GLB materials whose name or base-color
+// texture name matches `mat_name` (exact or case-insensitive substring). Returns updated count.
+int gltf_update_material_texture(const char *mat_name, const unsigned char *rgba, int width, int height);

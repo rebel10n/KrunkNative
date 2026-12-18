@@ -395,6 +395,21 @@ static void test_world_mesh_registry(void) {
     printf("  [ok] static world mesh GLB registry (create, overwrite, remove, clear, sanitize)\n");
 }
 
+static void test_gltf_material_texture_validation(void) {
+    const uint8_t rgba[4] = {255, 0, 0, 255};
+    assert(kn_sdk_client_update_gltf_material_texture(NULL, rgba, 1, 1) == 0);
+    assert(kn_sdk_client_update_gltf_material_texture("", rgba, 1, 1) == 0);
+    assert(kn_sdk_client_update_gltf_material_texture("face", NULL, 1, 1) == 0);
+    assert(kn_sdk_client_update_gltf_material_texture("face", rgba, 0, 1) == 0);
+    assert(kn_sdk_client_update_gltf_material_texture("face", rgba, 1, 0) == 0);
+    assert(kn_sdk_client_update_gltf_material_texture("face", rgba, -4, 4) == 0);
+    assert(kn_sdk_client_update_gltf_material_texture("face", rgba, 2049, 4) == 0);
+    assert(kn_sdk_client_update_gltf_material_texture("face", rgba, 4, 2049) == 0);
+    // Headless build without KRUNKNATIVE_CLIENT returns 0 cleanly.
+    assert(kn_sdk_client_update_gltf_material_texture("face", rgba, 1, 1) == 0);
+    printf("  [ok] gltf material texture update validation\n");
+}
+
 int main(void) {
     printf("kn_sdk_client_test:\n");
     test_settings_json_roundtrip();
@@ -402,6 +417,7 @@ int main(void) {
     test_custom_event_knw1_framing();
     test_model_and_accessory_registries();
     test_world_mesh_registry();
+    test_gltf_material_texture_validation();
     printf("all kn_sdk_client_test checks passed.\n");
     return 0;
 }

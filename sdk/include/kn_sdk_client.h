@@ -190,6 +190,12 @@ int    kn_sdk_client_load_font_memory(const uint8_t *bytes, size_t len);
 int kn_sdk_client_spawn(int class_index);
 int kn_sdk_client_set_spectate(int enabled);
 
+// Update the base-color RGBA texture of loaded GLTF/GLB materials matching mat_name
+// (exact or case-insensitive substring match against material or base-color texture name).
+// Returns the count of updated textures (0 if none matched or GL is unavailable).
+int kn_sdk_client_update_gltf_material_texture(const char *mat_name, const unsigned char *rgba,
+                                               int width, int height);
+
 #ifdef KRUNKNATIVE_CLIENT
 void kn_sdk_client_bind(void *client);
 #endif
