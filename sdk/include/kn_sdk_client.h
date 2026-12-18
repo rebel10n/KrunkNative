@@ -82,6 +82,7 @@ typedef struct KnSdkModelInfo {
     size_t face_count;
     size_t byte_len;
     unsigned generation;
+    float rot_y;
 } KnSdkModelInfo;
 
 // Metadata for a per-player runtime accessory slot.
@@ -148,6 +149,7 @@ int  kn_sdk_client_receive_knw_frame(const uint8_t *frame, size_t frame_len);
 // Runtime custom player models, viewmodels, and modular accessories (in-memory GLB or OBJ).
 int kn_sdk_register_class_model(const char *key, const uint8_t *data, size_t len,
                                 int format_glb, float scale, float y_offset);
+int kn_sdk_set_class_model_rot_y(const char *key, float rot_y);
 int kn_sdk_register_viewmodel(const char *weapon_key, const uint8_t *data, size_t len,
                               int format_glb, float scale, float off_x, float off_y, float off_z);
 int kn_sdk_set_player_accessory(int player_uid, int slot, const uint8_t *data, size_t len,

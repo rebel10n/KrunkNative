@@ -308,13 +308,23 @@ static int class_find_sdk_model(const Player *player, const ClassOverrides *o,
     return 0;
 }
 
+static void class_play_any(PlayerClassModel *m, const char *const *clips, const int count, const int reps) {
+    if (!m || !m->gltf || !clips) return;
+    for (int i = 0; i < count; i++) {
+        if (clips[i] && gltf_instance_has_clip(m->gltf, clips[i])) {
+            class_play(m, clips[i], reps);
+            return;
+        }
+    }
+}
+
 static int class_build_sdk_model(PlayerClassModel *m, const KnSdkModelInfo *info,
                                  const uint8_t *bytes, const size_t len) {
     char cache_key[128];
     snprintf(cache_key, sizeof(cache_key), "sdk_class_%s_%u", info->key, info->generation);
     const float scale = info->scale != 0.0f ? info->scale : 1.0f;
     m->holder.position = (vec3) {0.0f, info->y_offset + (info->format_glb ? 0.0f : CLASS_OBJ_Y), 0.0f};
-    m->holder.rotation = (vec3) {0.0f, 0.0f, 0.0f};
+    m->holder.rotation = (vec3) {0.0f, info->rot_y, 0.0f};
     m->holder.scale = (vec3) {scale, scale, scale};
     m->sdk_gen = info->generation;
 
@@ -326,7 +336,8 @@ static int class_build_sdk_model(PlayerClassModel *m, const KnSdkModelInfo *info
         m->gltf->root.parent = &m->holder;
         m->has_anims = (unsigned char) gltf_model_animated(gm);
         gltf_instance_stop_clips(m->gltf);
-        class_play(m, "Idle", 0);
+        static const char *const k_idle_clips[] = {"Idle"};
+        class_play_any(m, k_idle_clips, 1, 0);
         return 1;
     }
 
@@ -485,17 +496,42 @@ void player_class_model_update(Player *player, PlayerClassModel *m, MeshTransfor
     }
     if (!m->gltf) return;
 
-    // players.update (:191184-191187): the frame's own move picks the looping clip
+    // players.update (:191184-191187): the frame's own move picks the looping clip, with fallbacks for custom GLBs.
     const vec3 p = player->position;
     float moved = 0.0f;
+    float horiz_moved = 0.0f;
     if (m->has_last) {
         const float dx = p.x - m->last_position.x, dy = p.y - m->last_position.y, dz = p.z - m->last_position.z;
+        horiz_moved = sqrtf(dx * dx + dz * dz);
         moved = sqrtf(dx * dx + dy * dy + dz * dz);
     }
     m->last_position = p;
     m->has_last = 1;
-    if (player->uid != -1 && player->active && m->has_anims)
-        class_play(m, player->crouch_val != 0.0f ? "Crouch" : moved > CLASS_MOVE_STEP ? "Move" : "Idle", 0);
+    if (player->uid != -1 && player->active && m->has_anims) {
+        if (player->crouch_val != 0.0f) {
+            static const char *const k_crouch[] = {"Crouch", "Idle"};
+            class_play_any(m, k_crouch, 2, 0);
+        } else if (!player->on_ground) {
+            if (horiz_moved > CLASS_MOVE_STEP) {
+                static const char *const k_jump_run[] = {"Jump run start", "Jump idle start", "Jump", "Move", "Run Boost", "Walk", "Idle"};
+                class_play_any(m, k_jump_run, 7, 0);
+            } else {
+                static const char *const k_jump_idle[] = {"Jump idle start", "Jump run start", "Jump", "Idle"};
+                class_play_any(m, k_jump_idle, 4, 0);
+            }
+        } else if (moved > CLASS_MOVE_STEP) {
+            if (horiz_moved > 0.65f) {
+                static const char *const k_run[] = {"Move", "Run Boost", "Walk", "Idle"};
+                class_play_any(m, k_run, 4, 0);
+            } else {
+                static const char *const k_walk[] = {"Move", "Walk", "Run Boost", "Idle"};
+                class_play_any(m, k_walk, 4, 0);
+            }
+        } else {
+            static const char *const k_idle[] = {"Idle"};
+            class_play_any(m, k_idle, 1, 0);
+        }
+    }
     gltf_instance_update(m->gltf, gltf_clock());
 }
 

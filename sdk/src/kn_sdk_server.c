@@ -8,6 +8,7 @@
 #include <knet.h>
 #include <ks.h>
 #include <ks_api.h>
+#include <ks_game.h>
 #include <ks_server.h>
 #include <modes.h>
 #include <object_manager.h>
@@ -518,6 +519,20 @@ int kn_sdk_server_client_connect(KnSdkServer *s, const char *remote_ip) {
     return -1;
 }
 
+int kn_sdk_server_client_uid(KnSdkServer *s, int fd) {
+    if (!s || s != g_sdk || fd < 0) return -1;
+    pthread_mutex_lock(&g_server->lock);
+    int uid = -1;
+    for (size_t i = 0; i < g_server->client_count; i++) {
+        if (g_server->clients[i].fd == fd) {
+            uid = g_server->clients[i].player ? g_server->clients[i].player->uid : -1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_server->lock);
+    return uid;
+}
+
 void kn_sdk_server_client_disconnect(KnSdkServer *s, int fd) {
     SdkLink *link = link_for_fd(s, fd);
     if (!link) return;
@@ -826,12 +841,20 @@ int kn_sdk_ks_load_bytecode(KnSdkServer *s, const uint8_t *buf, size_t len,
 }
 
 int kn_sdk_ks_call(KnSdkServer *s, const char *fn_name, const char *payload_json) {
-    if (!s || !s->ks || !fn_name || !ks_script_has_hook(s->ks, fn_name)) return 0;
-    if (payload_json) {
-        KsValue arg = ks_str(s->ks, payload_json, strlen(payload_json));
-        return ks_script_call_hook(s->ks, fn_name, &arg, 1) == 0;
+    if (!s || s != g_sdk || !fn_name) return 0;
+    pthread_mutex_lock(&g_server->lock);
+    KsScript *ks = s->ks ? s->ks : ks_game_script(&g_server->game);
+    int ok = 0;
+    if (ks && ks_script_has_hook(ks, fn_name)) {
+        if (payload_json) {
+            KsValue arg = ks_str(ks, payload_json, strlen(payload_json));
+            ok = ks_script_call_hook(ks, fn_name, &arg, 1) == 0;
+        } else {
+            ok = ks_script_call_hook(ks, fn_name, NULL, 0) == 0;
+        }
     }
-    return ks_script_call_hook(s->ks, fn_name, NULL, 0) == 0;
+    pthread_mutex_unlock(&g_server->lock);
+    return ok;
 }
 
 // ------------------------------------------------------------------ snapshot & queries

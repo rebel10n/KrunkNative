@@ -104,6 +104,8 @@ const MeshTransform *gltf_instance_node(const GltfInstance*, size_t index);
 // reps 0 loops it (no restart when it already is the looping clip, and no effect while a reps > 0
 // clip is still playing: v7's isRunning guard). Unknown names: no change.
 void gltf_instance_play_clip(GltfInstance*, const char *clip, int reps);
+// 1 when the model contains an animation clip named `clip`.
+int gltf_instance_has_clip(const GltfInstance*, const char *clip);
 // 1 while a reps > 0 clip plays (not yet clamped on its last frame).
 #define GLTF_HAVE_CLIP_RUNNING 1
 int gltf_instance_clip_running(const GltfInstance*);

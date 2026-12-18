@@ -229,6 +229,9 @@ uniform bool use_metal_rough_map;
 uniform sampler2D metal_rough_map;
 uniform float metalness_factor;
 uniform float roughness_factor;
+uniform bool use_ao_map;
+uniform bool ao_in_mr_map;
+uniform float ao_strength;
 uniform bool use_normal_map;
 uniform sampler2D normal_map;
 uniform float normal_scale;
@@ -253,6 +256,8 @@ uniform bool use_scene_env;
 uniform sampler2D scene_env_map;
 uniform sampler2D scene_env_dfg;
 uniform float scene_env_intensity;
+uniform bool scene_env_equirect;
+uniform bool hemi_enabled;
 bool pbr_active;  // the material's PBR shading (set in main, lit materials only)
 float pbr_alpha;  // GGX alpha = roughness^2
 vec3 pbr_f0;      // specular F0 = mix(0.04, albedo, metalness)
@@ -711,7 +716,16 @@ void krunker_multiscatter(vec3 f0, vec2 dfg, out vec3 single_scatter, out vec3 m
 vec3 krunker_ambient_irradiance(vec3 normal) {
     float light_scale = correct_lights ? 1.0 : PI;
     vec3 flat_ambient = ambient_color.rgb * ambient_intensity * light_scale;
-    if ((rt_effects & 64) == 0 || sky_ambient_mode == 0) return flat_ambient;
+    if ((rt_effects & 64) == 0 || sky_ambient_mode == 0) {
+        if (hemi_enabled) {
+            float hemi_t = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
+            vec3 hemi_sky = vec3(0.9373, 0.8863, 1.0);      // #efe2ff
+            vec3 hemi_ground = vec3(0.2275, 0.1137, 0.2588); // #3a1d42
+            vec3 hemi = mix(hemi_ground, hemi_sky, hemi_t);
+            return flat_ambient * mix(vec3(1.0), hemi * 1.15, 0.65);
+        }
+        return flat_ambient;
+    }
     vec3 sky;
     if (sky_ambient_mode == 1) {
         sky = krunker_scene_env_sample(normal, 1.0);
@@ -894,7 +908,7 @@ uniform vec3 rt_cine_sun;
 uniform float rt_cine_exposure;
 bool krunker_cine() { return KN_RT_CINE != 0 && (rt_effects & 65536) != 0; }
 
-vec3 krunker_lambert(vec3 diffuse, vec3 normal) {
+vec3 krunker_lambert(vec3 diffuse, vec3 normal, float mat_ao) {
     float light_scale = correct_lights ? 1.0 : PI;
     vec3 view_dir = normalize(camera_position - world_pos);
     // AmbientLight (or the Box Office sky ambient) + the map's sun (skyLight, the only shadow caster)
@@ -913,7 +927,7 @@ vec3 krunker_lambert(vec3 diffuse, vec3 normal) {
     // Box Office RT AO (1.0 unless RT_EFFECT_AO). Cinematic softens it (ao^0.6): in a small room every AO ray hits,
     // and with the reduced fill and the curve's toe full-strength AO crushed interiors to near black
     float ao = krunker_rt_ao();
-    irradiance *= krunker_cine() ? pow(ao, 0.6) : ao;
+    irradiance *= (krunker_cine() ? pow(ao, 0.6) : ao) * mat_ao;
     vec3 outgoing = irradiance * diffuse * RECIPROCAL_PI + emissive_radiance;
     vec3 sun = light_color.rgb * light_intensity * light_scale * krunker_shadow_mask(normal); // getShadow scales the light
     if (krunker_cine()) sun *= rt_cine_sun;
@@ -957,6 +971,13 @@ vec3 krunker_lambert(vec3 diffuse, vec3 normal) {
 // 6), the two PMREM levels lodMax - floor(mip) and the next one blended by fract(mip). Level = 6 - mip, so the
 // table's linear filter across its 9 columns is that blend. roughnessToMip: deob:70426-70448.
 vec3 krunker_scene_env_sample(vec3 dir, float roughness) {
+    if (scene_env_equirect) {
+        vec3 d = normalize(dir);
+        float u = atan(d.z, d.x) * 0.15915494309189535 + 0.5;
+        float v = asin(clamp(d.y, -1.0, 1.0)) * RECIPROCAL_PI + 0.5;
+        float lod = clamp(roughness * 6.0, 0.0, 6.0);
+        return textureLod(scene_env_map, vec2(u, v), lod).rgb;
+    }
     float mip;
     if (roughness >= 0.8) mip = (1.0 - roughness) * (-1.0 + 2.0) / (1.0 - 0.8) - 2.0;
     else if (roughness >= 0.4) mip = (0.8 - roughness) * (2.0 + 1.0) / (0.8 - 0.4) - 1.0;
@@ -1031,13 +1052,8 @@ vec3 krunker_filmic_shoulder(vec3 color) {
 // Bloom weight (Box Office rtBloom, render_target.c / rt_bloom.frag): while rt_bloom_out is set (opaque
 // draws into the half-float scene target), alpha = 1 + weight, where weight is how far the colour went above 1
 // before the tone curve plus the material's emissive glow (dim emissive tints stay out of it), faded by fog.
-#if KN_RT
 uniform bool rt_bloom_out;
 uniform float rt_bloom_scale; // RT_VM_BLOOM_SCALE for the first-person viewmodel (rt.h), else 1
-#else
-const bool rt_bloom_out = false;
-const float rt_bloom_scale = 1.0;
-#endif
 const float RT_BLOOM_WEIGHT_MAX = 4.0; // rt.h RT_BLOOM_WEIGHT_MAX
 const float RT_CINE_SPEC_BLOOM = 0.35; // rt.h RT_CINE_SPEC_BLOOM
 float krunker_bloom_weight(vec3 color, vec3 emissive, float fog_amount) {
@@ -1426,7 +1442,7 @@ void main() {
         if (use_specular_map) specular_strength = texture(specular_map, maps_flip_v ? vec2(t_tex_coord.x, 1.0 - t_tex_coord.y) : t_tex_coord.xy).r;
         if (use_normal_map) normal = krunker_perturb_normal(normal, t_tex_coord.xy, krunker_normal_map_sample(t_tex_coord.xy));
         normal = krunker_rt_bevel(normal); // Box Office RT bevelled cube edges (no-op unless RT_EFFECT_BEVEL on a map cube)
-        float metalness = 0.0, roughness = 1.0;
+        float metalness = 0.0, roughness = 1.0, mat_ao = 1.0;
         bool rt_mat_active = (rt_effects & 128) != 0 && rt_mat_enabled; // RT_EFFECT_MATERIALS: a Box Office class
         bool rt_water_on = (rt_effects & 32768) != 0 && rt_water_kind > 0 && rt_mat_active; // RT_EFFECT_WATER (rt.h)
         if (use_metal_rough_map || use_scene_env || rt_mat_active) {
@@ -1434,6 +1450,9 @@ void main() {
             // alpha = roughness^2; roughness is clamped as three.js does (0.04 minimum). A GLB env material is
             // shaded so with its factors alone too (v10's GLB materials are MeshStandardMaterial).
             vec3 mr = use_metal_rough_map ? texture(metal_rough_map, t_tex_coord.xy).rgb : vec3(1.0);
+            if (use_ao_map && ao_in_mr_map && use_metal_rough_map) {
+                mat_ao = mix(1.0, mr.r, ao_strength);
+            }
             float mf = rt_mat_active ? rt_mat_metalness : metalness_factor;
             float rf = rt_mat_active ? rt_mat_roughness : roughness_factor;
             // A Box Office part mask (use_metal_rough_map with a class: rt_masks.c) stores absolute roughness, metal
@@ -1459,8 +1478,11 @@ void main() {
             diffuse = albedo * (1.0 - metalness);
         }
 
-        base_color.rgb = krunker_lambert(diffuse, normal);
-        if (use_scene_env) base_color.rgb += krunker_scene_env(albedo, metalness, roughness, normal);
+        if (use_ao_map && (!ao_in_mr_map || !use_metal_rough_map)) {
+            mat_ao = mix(1.0, texture(light_map, t_tex_coord.xy).r, ao_strength);
+        }
+        base_color.rgb = krunker_lambert(diffuse, normal, mat_ao);
+        if (use_scene_env) base_color.rgb += krunker_scene_env(albedo, metalness, roughness, normal) * mat_ao;
         else if (rt_mat_active && !rt_water_on) base_color.rgb += krunker_rt_mat_specular(max(albedo, vec3(rt_mat_f0)), metalness, roughness, normal);
         // Subtle Schlick Fresnel rim reflection for low-roughness translucent PBR (glass, bottles).
         if (!rt_water_on && base_color.a < 0.99 && use_scene_env && roughness < 0.25) {

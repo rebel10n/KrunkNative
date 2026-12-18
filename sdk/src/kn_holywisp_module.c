@@ -823,8 +823,9 @@ static void lobby_exec_cmd(KnHwLobby *lobby, KnSdkServer *s, KnHwCmd *cmd) {
                 snprintf(cmd->err, sizeof(cmd->err), "lobby client table full");
                 break;
             }
-            char buf[64];
-            snprintf(buf, sizeof(buf), "{\"fd\":%d}", fd);
+            int uid = kn_sdk_server_client_uid(s, fd);
+            char buf[96];
+            snprintf(buf, sizeof(buf), "{\"fd\":%d,\"uid\":%d}", fd, uid);
             cmd->resp_json = strdup(buf);
             cmd->status = cmd->resp_json ? 0 : -1;
             break;

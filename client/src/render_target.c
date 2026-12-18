@@ -727,8 +727,8 @@ int render_target_begin(Client *client) {
     const int taa = s->rt_taa && taa_init_program(); // TAA resolves the scene target
     rt.taa_jittered = 0;
     if (!taa) { taa_delete_targets(); camera_set_jitter(0.0f, 0.0f); }
-    // bloom (rtBloom): the weight lives in a half-float target, written by basic.frag only while ray tracing runs
-    int bloom = s->rt_bloom && s->rt_mode > RT_MODE_OFF && !rt.bloom_failed && rt_supported() && bloom_init_program();
+    // bloom (rtBloom): the weight lives in a half-float target, written by basic.frag (raster and ray-traced modes)
+    int bloom = s->rt_bloom && !rt.bloom_failed && rt_supported() && bloom_init_program();
     rt.bloom = 0;
     if (!bloom) bloom_delete_targets();
     // mod shader passes (mod_shader.h) read the scene from the target; none enabled: nothing changes here.

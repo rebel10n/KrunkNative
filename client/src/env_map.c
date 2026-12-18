@@ -6,14 +6,22 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define ENV_ROWS 128   // the canvas height (deob-10.0.3.js:231135): one table row per canvas row
 #define ENV_LEVELS 9   // PMREMGenerator._lodMeshes for a 64 px cube: lodMax 6 - LOD_MIN 4 + 1 + 6 (deob:70799)
 #define ENV_GGX_SAMPLES 256 // the GGX filter's GGX_SAMPLES (deob:70877)
 
+#define PROBE_FACE_SIZE 128
+#define PROBE_EQ_W 256
+#define PROBE_EQ_H 128
+#define PROBE_MIP_LEVELS 7
+
 static unsigned int g_env_texture;   // ENV_LEVELS x ENV_ROWS RGBA16F, linear radiance (unit BASIC_SCENE_ENV_TEXTURE_UNIT)
+static unsigned int g_probe_texture; // 256 x 128 mipmapped RGBA16F equirect probe captured from the 3D scene
 static unsigned int g_dfg_texture;   // 16 x 16 RG16F DFG_LUT (unit BASIC_SCENE_ENV_DFG_TEXTURE_UNIT)
+static int g_env_is_equirect;        // 1 when g_probe_texture is active and bound as scene_env_map
 static char g_env_key[128];           // getEnvMap's cache key: top + mid + fog hex (deob:231126); rtSky: sky_physical_key()
 static char g_dome_colors[3][8];     // skyDomeCols as "#rrggbb"
 static int g_dome_count;
@@ -186,6 +194,20 @@ static void env_ggx_level(const EnvRgb prev[ENV_ROWS], EnvRgb out[ENV_ROWS], con
     }
 }
 
+static void env_ensure_dfg(void) {
+    if (g_dfg_texture) return;
+    glActiveTexture(GL_TEXTURE0 + BASIC_SCENE_ENV_DFG_TEXTURE_UNIT);
+    glGenTextures(1, &g_dfg_texture);
+    glBindTexture(GL_TEXTURE_2D, g_dfg_texture);
+    // DataTexture(data, 16, 16, RGFormat, HalfFloatType), Linear filters, clamped (deob:69410-69417)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RG16F, 16, 16, 0, GL_RG, GL_HALF_FLOAT, env_dfg_lut);
+    glActiveTexture(GL_TEXTURE0);
+}
+
 static void env_upload(const EnvRgb levels[ENV_LEVELS][ENV_ROWS]) {
     static float pixels[ENV_ROWS][ENV_LEVELS][4];
     for (int j = 0; j < ENV_ROWS; j++) {
@@ -210,19 +232,8 @@ static void env_upload(const EnvRgb levels[ENV_LEVELS][ENV_ROWS]) {
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, ENV_LEVELS, ENV_ROWS, 0, GL_RGBA, GL_FLOAT, pixels);
-
-    if (!g_dfg_texture) {
-        glActiveTexture(GL_TEXTURE0 + BASIC_SCENE_ENV_DFG_TEXTURE_UNIT);
-        glGenTextures(1, &g_dfg_texture);
-        glBindTexture(GL_TEXTURE_2D, g_dfg_texture);
-        // DataTexture(data, 16, 16, RGFormat, HalfFloatType), Linear filters, clamped (deob:69410-69417)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RG16F, 16, 16, 0, GL_RG, GL_HALF_FLOAT, env_dfg_lut);
-    }
     glActiveTexture(GL_TEXTURE0);
+    env_ensure_dfg();
 }
 
 void env_map_note_sky_dome(const char *const *colors, const int count) {
@@ -298,7 +309,9 @@ void env_map_update(const vec4 *fog_color) {
     env_upload(levels);
     g_env_rough_up = env_level_at(levels[ENV_LEVELS - 1], 1.0f);
     snprintf(g_env_key, sizeof(g_env_key), "%s", key);
-    basic_material_set_scene_env(g_env_texture, g_dfg_texture);
+    if (!g_env_is_equirect) {
+        basic_material_set_scene_env(g_env_texture, g_dfg_texture);
+    }
 }
 
 void env_map_refresh(void) {
@@ -309,7 +322,7 @@ void env_map_refresh(void) {
 }
 
 int env_map_sky_up(float rgb[3]) {
-    if (!g_env_texture) return 0;
+    if (!g_env_texture && !g_probe_texture) return 0;
     rgb[0] = g_env_rough_up.r;
     rgb[1] = g_env_rough_up.g;
     rgb[2] = g_env_rough_up.b;
@@ -320,10 +333,268 @@ int env_map_has_dome(void) {
     return g_dome_count > 0;
 }
 
+int env_map_is_equirect(void) {
+    return g_env_is_equirect && g_probe_texture != 0;
+}
+
+static void probe_sample_bilinear(const unsigned char *face, const int size, float nx, float ny, float out[3]) {
+    float fx = (nx * 0.5f + 0.5f) * (float) size - 0.5f;
+    float fy = (ny * 0.5f + 0.5f) * (float) size - 0.5f;
+    if (fx < 0.0f) fx = 0.0f;
+    if (fy < 0.0f) fy = 0.0f;
+    if (fx > (float) (size - 1)) fx = (float) (size - 1);
+    if (fy > (float) (size - 1)) fy = (float) (size - 1);
+    const int x0 = (int) fx, y0 = (int) fy;
+    const int x1 = x0 + 1 < size ? x0 + 1 : x0;
+    const int y1 = y0 + 1 < size ? y0 + 1 : y0;
+    const float tx = fx - (float) x0, ty = fy - (float) y0;
+    const unsigned char *p00 = face + (y0 * size + x0) * 4;
+    const unsigned char *p10 = face + (y0 * size + x1) * 4;
+    const unsigned char *p01 = face + (y1 * size + x0) * 4;
+    const unsigned char *p11 = face + (y1 * size + x1) * 4;
+    const float inv255 = 1.0f / 255.0f;
+    for (int c = 0; c < 3; c++) {
+        const float a = (float) p00[c] + ((float) p10[c] - (float) p00[c]) * tx;
+        const float b = (float) p01[c] + ((float) p11[c] - (float) p01[c]) * tx;
+        out[c] = (a + (b - a) * ty) * inv255;
+    }
+}
+
+static void probe_sample_cube(const unsigned char *faces, const int size, const float dx, const float dy, const float dz, float out[3]) {
+    const float ax = fabsf(dx), ay = fabsf(dy), az = fabsf(dz);
+    const size_t stride = (size_t) size * (size_t) size * 4;
+    int face = 5;
+    float nx = 0.0f, ny = 0.0f;
+    // Matches camera.c rotate_x(-rx) * rotate_y(-ry) * rotate_z(-rz) for each face rotation in k_face_rot.
+    if (ax >= ay && ax >= az) {
+        if (dx >= 0.0f) { face = 0; nx = dz / ax;  ny = dy / ax; }
+        else            { face = 1; nx = -dz / ax; ny = dy / ax; }
+    } else if (ay >= az) {
+        if (dy >= 0.0f) { face = 2; nx = dx / ay;  ny = dz / ay; }
+        else            { face = 3; nx = dx / ay;  ny = -dz / ay; }
+    } else {
+        if (dz >= 0.0f) { face = 4; nx = -dx / az; ny = dy / az; }
+        else            { face = 5; nx = dx / az;  ny = dy / az; }
+    }
+    probe_sample_bilinear(faces + (size_t) face * stride, size, nx, ny, out);
+}
+
+int env_map_capture_probe(const Scene *scene, const vec3 pos) {
+    if (!scene || scene->mesh_count == 0) return 0;
+
+    int prev_vp[4] = {0, 0, 1, 1};
+    int prev_draw_fbo = 0, prev_read_fbo = 0;
+    glGetIntegerv(GL_VIEWPORT, prev_vp);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_fbo);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
+    while (glGetError() != GL_NO_ERROR) {}
+
+    unsigned int fbo = 0, color_tex = 0, depth_rb = 0;
+    glGenTextures(1, &color_tex);
+    glBindTexture(GL_TEXTURE_2D, color_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, PROBE_FACE_SIZE, PROBE_FACE_SIZE, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+
+    glGenRenderbuffers(1, &depth_rb);
+    glBindRenderbuffer(GL_RENDERBUFFER, depth_rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, PROBE_FACE_SIZE, PROBE_FACE_SIZE);
+
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_tex, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth_rb);
+
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_FRAMEBUFFER, (unsigned int) prev_draw_fbo);
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        g_active_texture = 0;
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteRenderbuffers(1, &depth_rb);
+        glDeleteTextures(1, &color_tex);
+        return 0;
+    }
+
+    const size_t face_bytes = (size_t) PROBE_FACE_SIZE * (size_t) PROBE_FACE_SIZE * 4;
+    unsigned char *faces = malloc(face_bytes * 6);
+    float *mip_a = malloc((size_t) PROBE_EQ_W * (size_t) PROBE_EQ_H * 4 * sizeof(float));
+    float *mip_b = malloc((size_t) PROBE_EQ_W * (size_t) PROBE_EQ_H * 4 * sizeof(float));
+    if (!faces || !mip_a || !mip_b) {
+        free(faces);
+        free(mip_a);
+        free(mip_b);
+        glBindFramebuffer(GL_FRAMEBUFFER, (unsigned int) prev_draw_fbo);
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        g_active_texture = 0;
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteRenderbuffers(1, &depth_rb);
+        glDeleteTextures(1, &color_tex);
+        return 0;
+    }
+
+    const unsigned int prev_env = g_env_is_equirect && g_probe_texture ? g_probe_texture : g_env_texture;
+    const int prev_equirect = g_env_is_equirect;
+    // Unbind scene_env during capture so shaders never sample the texture we are regenerating.
+    basic_material_set_scene_env(0, 0);
+    g_env_is_equirect = 0;
+
+    static const vec3 k_face_rot[6] = {
+        { 0.0f,                -(float) M_PI * 0.5f, 0.0f }, // +X
+        { 0.0f,                 (float) M_PI * 0.5f, 0.0f }, // -X
+        { (float) M_PI * 0.5f,  0.0f,                0.0f }, // +Y
+        { -(float) M_PI * 0.5f, 0.0f,                0.0f }, // -Y
+        { 0.0f,                 (float) M_PI,        0.0f }, // +Z
+        { 0.0f,                 0.0f,                0.0f }, // -Z
+    };
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    g_active_texture = 0;
+    glViewport(0, 0, PROBE_FACE_SIZE, PROBE_FACE_SIZE);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    scene_set_frustum_culling(0);
+
+    for (int f = 0; f < 6; f++) {
+        Camera cam;
+        memset(&cam, 0, sizeof(cam));
+        cam.position = pos;
+        cam.rotation = k_face_rot[f];
+        cam.fov = (float) M_PI * 0.5f;
+        cam.zoom = 1.0f;
+        cam.near = 0.5f;
+        cam.far = 600.0f;
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        scene_render(scene, &cam);
+        glReadPixels(0, 0, PROBE_FACE_SIZE, PROBE_FACE_SIZE, GL_RGBA, GL_UNSIGNED_BYTE, faces + (size_t) f * face_bytes);
+    }
+
+    scene_set_frustum_culling(1);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (unsigned int) prev_read_fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (unsigned int) prev_draw_fbo);
+    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteRenderbuffers(1, &depth_rb);
+    glDeleteTextures(1, &color_tex);
+
+    // Project the 6 cube faces into a 256x128 equirectangular level 0 map.
+    float avg_up[3] = {0.0f, 0.0f, 0.0f};
+    int avg_up_n = 0;
+    for (int y = 0; y < PROBE_EQ_H; y++) {
+        const float v = ((float) y + 0.5f) / (float) PROBE_EQ_H;
+        const float elev = (v - 0.5f) * (float) M_PI;
+        const float ce = cosf(elev), se = sinf(elev);
+        for (int x = 0; x < PROBE_EQ_W; x++) {
+            const float u = ((float) x + 0.5f) / (float) PROBE_EQ_W;
+            const float azim = (u - 0.5f) * 2.0f * (float) M_PI;
+            const float dx = ce * cosf(azim);
+            const float dy = se;
+            const float dz = ce * sinf(azim);
+            float rgb[3];
+            probe_sample_cube(faces, PROBE_FACE_SIZE, dx, dy, dz, rgb);
+            float *dst = mip_a + ((size_t) y * PROBE_EQ_W + (size_t) x) * 4;
+            dst[0] = rgb[0];
+            dst[1] = rgb[1];
+            dst[2] = rgb[2];
+            dst[3] = 1.0f;
+            if (dy > 0.5f) {
+                avg_up[0] += rgb[0];
+                avg_up[1] += rgb[1];
+                avg_up[2] += rgb[2];
+                avg_up_n++;
+            }
+        }
+    }
+    free(faces);
+
+    glActiveTexture(GL_TEXTURE0 + BASIC_SCENE_ENV_TEXTURE_UNIT);
+    if (!g_probe_texture) glGenTextures(1, &g_probe_texture);
+    glBindTexture(GL_TEXTURE_2D, g_probe_texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, PROBE_MIP_LEVELS - 1);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
+    int mw = PROBE_EQ_W, mh = PROBE_EQ_H;
+    float *src_mip = mip_a;
+    float *dst_mip = mip_b;
+    for (int level = 0; level < PROBE_MIP_LEVELS; level++) {
+        glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA16F, mw, mh, 0, GL_RGBA, GL_FLOAT, src_mip);
+        if (level + 1 >= PROBE_MIP_LEVELS) break;
+        const int nw = mw > 1 ? mw / 2 : 1;
+        const int nh = mh > 1 ? mh / 2 : 1;
+        for (int y = 0; y < nh; y++) {
+            const int sy0 = y * 2 < mh ? y * 2 : mh - 1;
+            const int sy1 = sy0 + 1 < mh ? sy0 + 1 : sy0;
+            for (int x = 0; x < nw; x++) {
+                const int sx0 = (x * 2) % mw;
+                const int sx1 = (sx0 + 1) % mw;
+                const float *p00 = src_mip + ((size_t) sy0 * (size_t) mw + (size_t) sx0) * 4;
+                const float *p10 = src_mip + ((size_t) sy0 * (size_t) mw + (size_t) sx1) * 4;
+                const float *p01 = src_mip + ((size_t) sy1 * (size_t) mw + (size_t) sx0) * 4;
+                const float *p11 = src_mip + ((size_t) sy1 * (size_t) mw + (size_t) sx1) * 4;
+                float *o = dst_mip + ((size_t) y * (size_t) nw + (size_t) x) * 4;
+                o[0] = 0.25f * (p00[0] + p10[0] + p01[0] + p11[0]);
+                o[1] = 0.25f * (p00[1] + p10[1] + p01[1] + p11[1]);
+                o[2] = 0.25f * (p00[2] + p10[2] + p01[2] + p11[2]);
+                o[3] = 1.0f;
+            }
+        }
+        float *tmp = src_mip;
+        src_mip = dst_mip;
+        dst_mip = tmp;
+        mw = nw;
+        mh = nh;
+    }
+
+    free(mip_a);
+    free(mip_b);
+    glActiveTexture(GL_TEXTURE0);
+    g_active_texture = 0;
+
+    if (glGetError() != GL_NO_ERROR) {
+        if (g_probe_texture) {
+            glDeleteTextures(1, &g_probe_texture);
+            g_probe_texture = 0;
+        }
+        g_env_is_equirect = prev_equirect;
+        basic_material_set_scene_env(prev_env, g_dfg_texture);
+        return 0;
+    }
+
+    env_ensure_dfg();
+    if (avg_up_n > 0) {
+        g_env_rough_up = (EnvRgb) {avg_up[0] / (float) avg_up_n, avg_up[1] / (float) avg_up_n, avg_up[2] / (float) avg_up_n};
+    }
+    g_env_is_equirect = 1;
+    basic_material_set_scene_env(g_probe_texture, g_dfg_texture);
+    return 1;
+}
+
+void env_map_clear_probe(void) {
+    if (g_probe_texture) {
+        gl_release_texture(g_probe_texture);
+        glDeleteTextures(1, &g_probe_texture);
+        g_probe_texture = 0;
+    }
+    g_env_is_equirect = 0;
+    basic_material_set_scene_env(g_env_texture, g_dfg_texture);
+}
+
 void env_map_fini(void) {
     basic_material_set_scene_env(0, 0);
+    if (g_probe_texture) glDeleteTextures(1, &g_probe_texture);
     if (g_env_texture) glDeleteTextures(1, &g_env_texture);
     if (g_dfg_texture) glDeleteTextures(1, &g_dfg_texture);
-    g_env_texture = g_dfg_texture = 0;
+    g_probe_texture = g_env_texture = g_dfg_texture = 0;
+    g_env_is_equirect = 0;
     g_env_key[0] = 0;
 }

@@ -32,10 +32,13 @@ typedef struct {
     int double_sided;
     int mr_image;             // metallicRoughnessTexture (G roughness, B metalness; linear), -1 = none
     int mr_sampler;
+    int ao_image;             // occlusionTexture (R channel; linear), -1 = none
+    int ao_sampler;
     int normal_image;         // normalTexture (tangent space; linear), -1 = none
     int normal_sampler;
     float metallic;           // metallicFactor (glTF default 1)
     float roughness;          // roughnessFactor (glTF default 1)
+    float ao_strength;        // occlusionTexture.scale (glTF default 1)
     float normal_scale;       // normalTexture.scale
     // the material's extras (GLTFLoader: material.userData), read by v10.0.3's model setup (deob-10.0.3.js:233662-233669)
     float env;                // parseFloat(userData.env): > 0 opts the material into getEnvMap reflections
@@ -432,9 +435,9 @@ static void load_materials(GltfModel *model) {
         const cgltf_material *src = &data->materials[i];
         GltfMaterial *m = &model->materials[i];
         m->color = (vec4) {1.0f, 1.0f, 1.0f, 1.0f};
-        m->base_image = m->emissive_image = m->mr_image = m->normal_image = -1;
-        m->base_sampler = m->emissive_sampler = m->mr_sampler = m->normal_sampler = -1;
-        m->metallic = m->roughness = m->normal_scale = 1.0f;
+        m->base_image = m->emissive_image = m->mr_image = m->ao_image = m->normal_image = -1;
+        m->base_sampler = m->emissive_sampler = m->mr_sampler = m->ao_sampler = m->normal_sampler = -1;
+        m->metallic = m->roughness = m->ao_strength = m->normal_scale = 1.0f;
         if (src->has_pbr_metallic_roughness) {
             const float *f = src->pbr_metallic_roughness.base_color_factor;
             m->color = (vec4) {f[0], f[1], f[2], f[3]};
@@ -450,6 +453,8 @@ static void load_materials(GltfModel *model) {
         const float *e = src->emissive_factor;
         float strength = src->has_emissive_strength ? src->emissive_strength.emissive_strength : 1.0f;
         m->emissive_image = texture_view_image(&src->emissive_texture, data, &m->emissive_sampler);
+        m->ao_image = texture_view_image(&src->occlusion_texture, data, &m->ao_sampler);
+        if (m->ao_image >= 0) m->ao_strength = src->occlusion_texture.scale;
         m->normal_image = texture_view_image(&src->normal_texture, data, &m->normal_sampler);
         if (m->normal_image >= 0) m->normal_scale = src->normal_texture.scale;
         if (e[0] > 0.0f || e[1] > 0.0f || e[2] > 0.0f) m->emissive = (vec4) {e[0], e[1], e[2], strength};
@@ -1070,9 +1075,11 @@ static Mesh *instance_mesh(const GltfModel *model, const GltfPrimitive *prim, Ge
         }
         // PBR maps (basic.frag's PBR path): a map that fails to load leaves 0 and the material unchanged
         material->metal_rough_texture = gltf_texture((GltfModel *) model, m->mr_image, m->mr_sampler);
+        material->ao_texture = gltf_texture((GltfModel *) model, m->ao_image, m->ao_sampler);
         material->normal_texture = gltf_texture((GltfModel *) model, m->normal_image, m->normal_sampler);
         material->metalness_factor = m->metallic;
         material->roughness_factor = m->roughness;
+        material->ao_strength = m->ao_strength;
         material->normal_scale = m->normal_scale;
         material->alpha_test = m->alpha_test;
         material->base.transparent = m->blend;
@@ -1430,6 +1437,14 @@ int gltf_instance_clip_running(const GltfInstance *instance) {
     if (instance->clip < 0 || (size_t) instance->clip >= instance->model->data->animations_count) return 0;
     const float duration = clip_duration(&instance->model->data->animations[instance->clip]);
     return instance->time - instance->clip_start < (double) duration * instance->clip_reps;
+}
+
+int gltf_instance_has_clip(const GltfInstance *instance, const char *clip) {
+    if (!instance || !clip || !instance->model || !instance->model->data) return 0;
+    const cgltf_data *data = instance->model->data;
+    for (size_t a = 0; a < data->animations_count; a++)
+        if (data->animations[a].name && !strcmp(data->animations[a].name, clip)) return 1;
+    return 0;
 }
 
 void gltf_instance_play_clip(GltfInstance *instance, const char *clip, const int reps) {

@@ -138,6 +138,7 @@ function mount(canvas, opts) {
   const models = new Map();
   const viewmodels = new Map();
   const worldMeshes = new Map();
+  let cachedFontBytes = null;
 
   const getMod = () => {
     if (opts.module) return opts.module;
@@ -199,7 +200,11 @@ function mount(canvas, opts) {
     const scale = (modelOpts && typeof modelOpts.scale === 'number') ? modelOpts.scale : 1.0;
     const yOff = (modelOpts && typeof modelOpts.yOffset === 'number') ? modelOpts.yOffset : 0.0;
     try {
-      return !!mod._kn_sdk_register_class_model(keyPtr, dataPtr, u8 ? u8.byteLength : 0, fmtGlb, scale, yOff);
+      const ok = !!mod._kn_sdk_register_class_model(keyPtr, dataPtr, u8 ? u8.byteLength : 0, fmtGlb, scale, yOff);
+      if (ok && modelOpts && typeof modelOpts.rotY === 'number' && typeof mod._kn_sdk_set_class_model_rot_y === 'function') {
+        mod._kn_sdk_set_class_model_rot_y(keyPtr, modelOpts.rotY);
+      }
+      return ok;
     } finally {
       if (typeof mod._free === 'function') {
         if (keyPtr) mod._free(keyPtr);
@@ -302,18 +307,33 @@ function mount(canvas, opts) {
     mod.knSdkOnCustomEventFrame = (frameBytes) => {
       for (const fn of frameListeners) fn(frameBytes);
     };
-    if (typeof mod._kn_sdk_client_set_input_focus === 'function') {
-      mod._kn_sdk_client_set_input_focus(focusMode === 'canvas' ? 1 : 0);
-    }
-    applySettingsToWasm(mod, settings);
-    if (typeof mod._kn_sdk_register_class_model === 'function') {
-      for (const [k, entry] of models.entries()) pushClassModelToWasm(mod, k, entry.bytes, entry.opts);
-    }
-    if (typeof mod._kn_sdk_register_viewmodel === 'function') {
-      for (const [k, entry] of viewmodels.entries()) pushViewmodelToWasm(mod, k, entry.bytes, entry.opts);
-    }
-    if (typeof mod._kn_sdk_register_world_mesh === 'function') {
-      for (const [id, entry] of worldMeshes.entries()) pushWorldMeshToWasm(mod, id, entry.bytes, entry.opts);
+    const flushPendingAssets = (targetMod) => {
+      if (!targetMod) return;
+      if (typeof targetMod._kn_sdk_client_set_input_focus === 'function') {
+        targetMod._kn_sdk_client_set_input_focus(focusMode === 'canvas' ? 1 : 0);
+      }
+      applySettingsToWasm(targetMod, settings);
+      if (typeof targetMod._kn_sdk_register_class_model === 'function') {
+        for (const [k, entry] of models.entries()) pushClassModelToWasm(targetMod, k, entry.bytes, entry.opts);
+      }
+      if (typeof targetMod._kn_sdk_register_viewmodel === 'function') {
+        for (const [k, entry] of viewmodels.entries()) pushViewmodelToWasm(targetMod, k, entry.bytes, entry.opts);
+      }
+      if (typeof targetMod._kn_sdk_register_world_mesh === 'function') {
+        for (const [id, entry] of worldMeshes.entries()) pushWorldMeshToWasm(targetMod, id, entry.bytes, entry.opts);
+      }
+      if (cachedFontBytes && typeof targetMod._kn_sdk_client_load_font_memory === 'function') {
+        pushFontBytes(targetMod, cachedFontBytes);
+      }
+    };
+    flushPendingAssets(mod);
+    if (!mod._knSdkAssetsInitHooked) {
+      mod._knSdkAssetsInitHooked = true;
+      const prevInit = mod.onRuntimeInitialized;
+      mod.onRuntimeInitialized = function () {
+        if (typeof prevInit === 'function') prevInit.apply(this, arguments);
+        flushPendingAssets(mod);
+      };
     }
   };
 
@@ -360,6 +380,7 @@ function mount(canvas, opts) {
       models.clear();
       viewmodels.clear();
       worldMeshes.clear();
+      cachedFontBytes = null;
     },
 
     setInputFocus(mode) {
@@ -585,15 +606,20 @@ function mount(canvas, opts) {
     },
 
     async loadFont(bytesOrUrl) {
-      const mod = getMod();
       if (typeof bytesOrUrl === 'string') {
         if (typeof fetch !== 'function') return false;
         const r = await fetch(bytesOrUrl);
         if (!r.ok) return false;
         const buf = await r.arrayBuffer();
-        return pushFontBytes(getMod(), buf);
+        const u8 = new Uint8Array(buf);
+        if (u8.byteLength === 0) return false;
+        cachedFontBytes = u8;
+        return pushFontBytes(getMod(), u8);
       }
-      return pushFontBytes(mod, bytesOrUrl);
+      const u8 = toUint8Array(bytesOrUrl);
+      if (!u8 || u8.byteLength === 0) return false;
+      cachedFontBytes = u8;
+      return pushFontBytes(getMod(), u8);
     }
   };
 

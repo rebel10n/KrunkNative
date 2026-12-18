@@ -306,13 +306,16 @@ typedef struct {
     int projection_uv;        // skin `projection`: screen-space texture coordinates (render.js vTexCoords)
 
     // glTF PBR maps (gltf.c, three.js MeshStandardMaterial): metallicRoughnessTexture (G = roughness,
-    // B = metalness, times the factors; unit 5) and normalTexture (tangent space, normalScale; unit 6).
+    // B = metalness, times the factors; unit 5), occlusionTexture (R = AO, reuses unit 5 when packed in ORM or
+    // unit 3 when separate and light_map is 0), and normalTexture (tangent space, normalScale; unit 6).
     // 0 = none: the material keeps the lighting setting's own model (basic.frag)
     unsigned int metal_rough_texture;
     unsigned int normal_texture;
+    unsigned int ao_texture;
     float metalness_factor;   // metallicFactor (1 by glTF default)
     float roughness_factor;   // roughnessFactor (1 by glTF default)
     float normal_scale;       // normalTexture.scale (1 by glTF default)
+    float ao_strength;        // occlusionTexture.strength (1 by glTF default)
     // v10.0.3 user-asset companion maps (applyAssetCompanionMaps, deob-10.0.3.js:231711; player_class_model.c): the
     // "s" specularMap (unit 11; MeshPhongMaterial's specularStrength is its red), and maps_flip_v: the normal and
     // specular maps keep three's flipY false over an OBJ's flipped base map, so they sample at (u, 1 - v)

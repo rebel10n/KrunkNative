@@ -22,7 +22,7 @@
 //   - The PMREM cube's own texel blur (16 px faces from level 3 on) is not modelled; the GGX cascade is.
 // AI.spawn's "reflections" option (refl: metallic materials of an AI's model, deob:211721, 205080) sets the same
 // scene_env_intensity on the AI's model (client/src/ai_render.c air_apply_refl).
-#include <common.h>
+#include <client.h>
 
 // skyDomeInit (deob:231159): skyDomeCols = [col0, col1, col2].filter(Boolean) of the data the dome
 // was built from. `colors` holds the colours left after the filter (count 0..3). Like v10's, the
@@ -47,3 +47,10 @@ void env_map_fini(void);
 // blends the map's sky_color / fog instead).
 int env_map_sky_up(float rgb[3]);
 int env_map_has_dome(void);
+// 1 when g_scene_env_texture holds a 2D equirectangular mipmap chain from a 3D cubemap probe capture.
+int env_map_is_equirect(void);
+// One-shot 6-face (128x128) GPU reflection probe capture from `pos` into an equirectangular mipmap chain.
+// Returns 1 on success and binds the captured probe via basic_material_set_scene_env(); keeps existing PMREM on failure.
+int env_map_capture_probe(const Scene *scene, vec3 pos);
+// Discards any captured scene probe and falls back to the sky-dome PMREM table.
+void env_map_clear_probe(void);

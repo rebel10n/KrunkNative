@@ -352,6 +352,9 @@ U(u_use_metal_rough_map, "use_metal_rough_map");
 U(u_metal_rough_map, "metal_rough_map");
 U(u_metalness_factor, "metalness_factor");
 U(u_roughness_factor, "roughness_factor");
+U(u_use_ao_map, "use_ao_map");
+U(u_ao_in_mr_map, "ao_in_mr_map");
+U(u_ao_strength, "ao_strength");
 // Box Office material classes (rt.h RT_EFFECT_MATERIALS)
 U(u_rt_mat_enabled, "rt_mat_enabled");
 U(u_rt_mat_metalness, "rt_mat_metalness");
@@ -388,6 +391,8 @@ U(u_use_scene_env, "use_scene_env");
 U(u_scene_env_map, "scene_env_map");
 U(u_scene_env_dfg, "scene_env_dfg");
 U(u_scene_env_intensity, "scene_env_intensity");
+U(u_scene_env_equirect, "scene_env_equirect");
+U(u_hemi_enabled, "hemi_enabled");
 U(u_emissive_srgb, "emissive_srgb");
 // Box Office sky-dome ambient (rt.h RT_EFFECT_SKY_AMBIENT): basic.frag krunker_ambient_irradiance
 U(u_sky_ambient_mode, "sky_ambient_mode");   // 0 constant ambient, 1 the PMREM table (unit 9), 2 sky_color / fog blend
@@ -706,6 +711,8 @@ void basic_material_update_uniforms(Material *base) {
     }
 
     gl_uniform_1i(&u_use_scene_env, program, scene_env);
+    gl_uniform_1i(&u_scene_env_equirect, program, env_map_is_equirect());
+    gl_uniform_1i(&u_hemi_enabled, program, env_map_has_dome());
     // Box Office sky-dome ambient (rt.h RT_EFFECT_SKY_AMBIENT): lit, non-unlit materials read the sky's
     // irradiance instead of the constant AmbientLight. Mode 1 samples the PMREM table (also used by scene_env, same
     // unit); mode 2 (no sky dome: the table was painted from the fog alone) blends the map's sky_color and fog in
@@ -759,18 +766,34 @@ void basic_material_update_uniforms(Material *base) {
         glBindTexture(GL_TEXTURE_2D, material->metal_rough_texture);
         glActiveTexture(GL_TEXTURE0);
     }
+    const int ao_in_mr = material->ao_texture != 0 && material->ao_texture == material->metal_rough_texture;
+    const int ao_separate = material->ao_texture != 0 && !ao_in_mr && !material->light_map;
+    const int use_ao = ao_in_mr || ao_separate;
+    gl_uniform_1i(&u_use_ao_map, program, use_ao);
+    gl_uniform_1i(&u_ao_in_mr_map, program, ao_in_mr);
+    if (use_ao) {
+        gl_uniform_1f(&u_ao_strength, program, material->ao_strength);
+        if (ao_separate) {
+            // Reuse unit 3 (light_map) when no Krunker lightMap is bound so zero extra samplers are declared.
+            gl_uniform_1i(&u_light_map, program, BASIC_LIGHT_MAP_TEXTURE_UNIT);
+            glActiveTexture(GL_TEXTURE0 + BASIC_LIGHT_MAP_TEXTURE_UNIT);
+            glBindTexture(GL_TEXTURE_2D, material->ao_texture);
+            glActiveTexture(GL_TEXTURE0);
+        }
+    }
     // Box Office tone mapping and bloom (doc/raytracing.md "Tone mapping and bloom"): the filmic shoulder replaces
     // the None / Linear curve for every draw of the traced world and the viewmodel (transparent ones too, so glass
     // keeps the same highlights); opaque draws also write the bloom weight into the half-float scene target's
-    // alpha while render_target.c runs bloom. KRUNKNATIVE_RT_NO_FILMIC=1 (dev) keeps Krunker's curve for A/B.
+    // alpha while render_target.c runs bloom (both raster and ray-traced modes). KRUNKNATIVE_RT_NO_FILMIC=1 (dev)
+    // keeps Krunker's curve for A/B.
     static int no_filmic = -1;
     if (no_filmic < 0) { const char *v = getenv("KRUNKNATIVE_RT_NO_FILMIC"); no_filmic = v && *v && *v != '0'; }
     const int rt_traced_draw = rt_world_effects() != 0;
     if (rt_program) {
         gl_uniform_1i(&u_rt_filmic, program, rt_traced_draw && !no_filmic);
-        gl_uniform_1i(&u_rt_bloom_out, program, rt_traced_draw && !material->base.transparent && render_target_bloom_active());
-        gl_uniform_1f(&u_rt_bloom_scale, program, rt_viewmodel_drawing() ? RT_VM_BLOOM_SCALE : 1.0f);
     }
+    gl_uniform_1i(&u_rt_bloom_out, program, !material->base.transparent && render_target_bloom_active());
+    gl_uniform_1f(&u_rt_bloom_scale, program, rt_viewmodel_drawing() ? RT_VM_BLOOM_SCALE : 1.0f);
 
     // Box Office material classes (rt.h "material classes", rt_materials.c): resolved on demand for the world draw
     // while RT_EFFECT_MATERIALS is set; basic.frag then runs its PBR branch with the class factors. The DFG LUT

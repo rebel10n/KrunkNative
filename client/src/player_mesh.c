@@ -1888,7 +1888,18 @@ void player_generate_meshes(Player *player, const int render_you) {
                         weapon_mesh->transform.scale = (vec3) {vm_scale, vm_scale, vm_scale};
                         if (weapon->has_rotation) weapon_mesh->transform.rotation = weapon->rotation;
                         else weapon_mesh->transform.rotation.y = (float) M_PI * 0.5f;
-                        weapon_mesh->transform.parent = &arms->anchor;
+                        // Enable melee punch arm animation on SDK melee viewmodels even with hideDefaultWeapon set.
+                        if (weapon->melee && render_you && !j) {
+                            arms->melee_pose = 1;
+                            player_melee_arms_base_pose(arms);
+                            arms->melee_position = weapon_mesh->transform.position;
+                            arms->melee_rotation = weapon_mesh->transform.rotation;
+                            weapon_mesh->transform.parent = &arms->right->pivot;
+                        } else if (weapon->melee && render_you && j) {
+                            weapon_mesh->transform.parent = &arms->left->pivot;
+                        } else {
+                            weapon_mesh->transform.parent = &arms->anchor;
+                        }
                         if (j) arms->weapon_left = weapon_mesh;
                         else arms->weapon_right = weapon_mesh;
                     }

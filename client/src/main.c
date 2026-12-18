@@ -180,6 +180,7 @@ typedef struct {
 
 static SdkMountedWorldMesh g_sdk_world_meshes[KN_SDK_MAX_WORLD_MESHES];
 static unsigned g_sdk_world_mesh_gen = 0;
+static int g_sdk_world_probe_pending = 0;
 
 static void sdk_world_mesh_unmount(Client *client, SdkMountedWorldMesh *e) {
     if (!e || !e->used) return;
@@ -260,6 +261,11 @@ static void sdk_world_meshes_sync(Client *client) {
             dst->generation = info.generation;
             dst->cast_shadow = info.cast_shadow;
             dst->inst = inst;
+            g_sdk_world_probe_pending = 1;
+        }
+        if (count == 0) {
+            g_sdk_world_probe_pending = 0;
+            env_map_clear_probe();
         }
         shadow_mark_dirty();
     }
@@ -275,6 +281,65 @@ static void sdk_world_meshes_sync(Client *client) {
             }
         }
     }
+}
+
+static void sdk_world_probe_capture_if_pending(const Client *client) {
+    if (!g_sdk_world_probe_pending || !client || !client->scene) return;
+    g_sdk_world_probe_pending = 0;
+
+    int have_bounds = 0;
+    float min_x = 0.0f, min_y = 0.0f, min_z = 0.0f;
+    float max_x = 0.0f, max_y = 0.0f, max_z = 0.0f;
+    for (int i = 0; i < KN_SDK_MAX_WORLD_MESHES; i++) {
+        const SdkMountedWorldMesh *wm = &g_sdk_world_meshes[i];
+        if (!wm->used || !wm->inst) continue;
+        for (size_t k = 0; k < wm->inst->mesh_count; k++) {
+            Mesh *mesh = wm->inst->meshes[k];
+            if (!mesh || !mesh->geometry || mesh->geometry->bound_radius <= 0.0f) continue;
+            mesh_update_transform_matrix(mesh);
+            const float *mat = mesh->transform_matrix;
+            const float *c = mesh->geometry->bound_center;
+            const float cx = mat[0] * c[0] + mat[1] * c[1] + mat[2] * c[2] + mat[3];
+            const float cy = mat[4] * c[0] + mat[5] * c[1] + mat[6] * c[2] + mat[7];
+            const float cz = mat[8] * c[0] + mat[9] * c[1] + mat[10] * c[2] + mat[11];
+            float max_s2 = 0.0f;
+            for (int col = 0; col < 3; col++) {
+                const float s2 = mat[col] * mat[col] + mat[4 + col] * mat[4 + col] + mat[8 + col] * mat[8 + col];
+                if (s2 > max_s2) max_s2 = s2;
+            }
+            const float r = mesh->geometry->bound_radius * sqrtf(max_s2);
+            const float bx0 = cx - r, bx1 = cx + r;
+            const float by0 = cy - r, by1 = cy + r;
+            const float bz0 = cz - r, bz1 = cz + r;
+            if (!have_bounds) {
+                min_x = bx0; max_x = bx1;
+                min_y = by0; max_y = by1;
+                min_z = bz0; max_z = bz1;
+                have_bounds = 1;
+            } else {
+                if (bx0 < min_x) min_x = bx0;
+                if (bx1 > max_x) max_x = bx1;
+                if (by0 < min_y) min_y = by0;
+                if (by1 > max_y) max_y = by1;
+                if (bz0 < min_z) min_z = bz0;
+                if (bz1 > max_z) max_z = bz1;
+            }
+        }
+    }
+
+    // Default to Roulette pit interior center for large casino world meshes, else bounding box center.
+    vec3 probe_pos = {0.55f, 9.2f, -0.1f};
+    if (have_bounds) {
+        const float span_x = max_x - min_x;
+        const float span_z = max_z - min_z;
+        const int contains_pit = probe_pos.x >= min_x && probe_pos.x <= max_x &&
+                                 probe_pos.y >= min_y && probe_pos.y <= max_y &&
+                                 probe_pos.z >= min_z && probe_pos.z <= max_z;
+        if (!(contains_pit && (span_x > 40.0f || span_z > 40.0f))) {
+            probe_pos = (vec3) {0.5f * (min_x + max_x), 0.5f * (min_y + max_y), 0.5f * (min_z + max_z)};
+        }
+    }
+    env_map_capture_probe(client->scene, probe_pos);
 }
 
 static vec4 json_color_or(const cJSON *json, const vec4 fallback) {
@@ -3266,6 +3331,7 @@ static void client_tick_game(Client *client, const float now, const float frame_
         sdk_world_meshes_sync(client);    // SDK static world/scene GLB meshes (kn_sdk_client.h)
         shadow_player_casters(client); // shadowsDynamic: the players' head / body / legs cast (shadow.c)
         shadow_update(); // sun shadow map, re-rendered after a map load or every frame with shadowsDynamic (shadow.c)
+        sdk_world_probe_capture_if_pending(client); // 1-shot GPU reflection probe for newly mounted SDK world meshes
         ocean_update(client->scene, &client->camera, delta * 1000.0f); // v7 ocean: time + mirror reflection pass (ocean.c)
         sky_tick(delta * 1000.0f);
         gpu_timer_mark(GPU_PASS_PRE);

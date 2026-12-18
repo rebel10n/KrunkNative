@@ -353,6 +353,14 @@ void kn_sdk_client_bind(void *client) {
     sdk_init_defaults();
     g_sdk.client = (Client *) client;
     sdk_apply_settings_to_engine(&g_sdk.settings);
+    // Flush any font registered before FreeType finished initializing.
+    if (g_sdk.font_buf && g_sdk.font_buf_len > 0 && g_freetype) {
+        FT_Face next_face = NULL;
+        if (FT_New_Memory_Face(g_freetype, (const FT_Byte *) g_sdk.font_buf, (FT_Long) g_sdk.font_buf_len, 0, &next_face) == 0) {
+            if (g_game_font) FT_Done_Face(g_game_font);
+            g_game_font = next_face;
+        }
+    }
 }
 #endif
 
@@ -1013,6 +1021,19 @@ KN_SDK_EXPORT int kn_sdk_register_class_model(const char *key, const uint8_t *da
                                    0.0f, 0.0f, 0.0f);
 }
 
+KN_SDK_EXPORT int kn_sdk_set_class_model_rot_y(const char *key, float rot_y) {
+    sdk_init_defaults();
+    if (!key || !*key || !isfinite(rot_y)) return 0;
+    for (int i = 0; i < KN_SDK_MAX_CLASS_MODELS; i++) {
+        if (g_sdk.class_models[i].used && !sdk_stricmp(g_sdk.class_models[i].info.key, key)) {
+            g_sdk.class_models[i].info.rot_y = rot_y;
+            g_sdk.class_models[i].info.generation = sdk_next_gen();
+            return 1;
+        }
+    }
+    return 0;
+}
+
 KN_SDK_EXPORT int kn_sdk_register_viewmodel(const char *weapon_key, const uint8_t *data, size_t len,
                                             int format_glb, float scale,
                                             float off_x, float off_y, float off_z) {
@@ -1296,17 +1317,15 @@ KN_SDK_EXPORT int kn_sdk_client_load_font_memory(const uint8_t *bytes, size_t le
     if (!copy) return 0;
     memcpy(copy, bytes, len);
 #ifdef KRUNKNATIVE_CLIENT
-    if (!g_freetype) {
-        free(copy);
-        return 0;
+    if (g_freetype) {
+        FT_Face next_face = NULL;
+        if (FT_New_Memory_Face(g_freetype, (const FT_Byte *) copy, (FT_Long) len, 0, &next_face) != 0) {
+            free(copy);
+            return 0;
+        }
+        if (g_game_font) FT_Done_Face(g_game_font);
+        g_game_font = next_face;
     }
-    FT_Face next_face = NULL;
-    if (FT_New_Memory_Face(g_freetype, (const FT_Byte *) copy, (FT_Long) len, 0, &next_face) != 0) {
-        free(copy);
-        return 0;
-    }
-    if (g_game_font) FT_Done_Face(g_game_font);
-    g_game_font = next_face;
 #endif
     free(g_sdk.font_buf);
     g_sdk.font_buf = copy;
