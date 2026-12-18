@@ -586,6 +586,8 @@ typedef struct {
     // v7 hasAnim weapon / melee skins: the GLTF remodel (gltf.h) of weapon_right [0] / weapon_left [1],
     // parented to that mesh, which is then an empty carrier (its pose and visibility drive the model)
     struct GltfInstance *weapon_models[2];
+    unsigned char sdk_weapon_model; // 1 when weapon_models[] holds a runtime SDK weapon GLB
+    unsigned char is_melee_weapon;  // 1 when this slot's weapon is melee (kept empty-handed on class models)
     // v10.0.4 counter skins (skin_counter.h): the stat counter on weapon_right's skin, NULL none
     struct SkinCounter *counter;
 

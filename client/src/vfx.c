@@ -1107,11 +1107,11 @@ static void local_shot(Client *client, Player *me) {
     if (vfx.log) fprintf(stderr, "[vfx] shot %s scoped=%d\n", money ? "cash" : weapon->src ? weapon->src : "?", scoped); // cash: the drawn stack, whatever the table's src
 
     PlayerArms *arms = held_arms(me);
-    // v10.0.3 class models (config.mdl, player_class_model.h) have no weaponMeshes: shoot draws no muzzle sprites, screen
-    // flash or casings (`renderYou && config.mdl !== 2` and the weapon mesh, deob-10.0.3.js:196426-196484) and no tracer
-    // of its own (`isYou && ... && weaponMeshes[loadoutIndex]`, :196958); the default body's arms are only anchors here
+    // v10.0.3 class models (config.mdl, player_class_model.h) have no weaponMeshes unless a runtime SDK weapon model
+    // is mounted on the hand anchors; keep muzzle sprites, casings, and tracers active when an SDK viewmodel is active.
     const PlayerMesh *me_mesh = me->mesh;
-    const int no_weapon_mesh = me_mesh && player_class_model_replaces_body(me_mesh->class_model);
+    const int has_sdk_vm = player_has_sdk_viewmodel(me);
+    const int no_weapon_mesh = me_mesh && player_class_model_replaces_body(me_mesh->class_model) && !has_sdk_vm;
     if (vfx.log && no_weapon_mesh) fprintf(stderr, "[vfx] shot: a class model, no muzzle / casings / own tracer\n");
     // v10 players.js: the weapon mesh creates its muzzles at z = -muzOff, y = muzOffY (x 0), so the
     // tracer leaves the barrel even when no flash ever init()s them (muzzleFlash off, nMuz, hidden)
@@ -1129,24 +1129,36 @@ static void local_shot(Client *client, Player *me) {
 
     // !isWeaponHidden: showWeapon/Sec/Mel off means no muzzle sprites, overlay flash or casings
     if (me->render_you && !sprite_model && !money && !no_weapon_mesh && ui_controls_weapon_visible(client)) {
-        if (vfx.settings.muzzle_flash && !fx->no_muzzle && !camera_offset_active(client)) {
+        const int third_person = camera_offset_active(client);
+        if (vfx.settings.muzzle_flash && !fx->no_muzzle) {
             for (int i = 0; i < muzzle_count; i++) {
-                VfxMuzzle *muzzle = &vfx.muzzles[i];
-                if (arms) arms->muzzle[i] = muzzle_local(me, fx, i); // muzzles[i].init(...)
+                const vec3 local = muzzle_local(me, fx, i);
+                if (arms) arms->muzzle[i] = local; // muzzles[i].init(...)
 
-                muzzle->active = 1;
-                muzzle->texture = fx->muz_id == 3 ? VFX_TEX_PART_3 : VFX_TEX_PART_2;
-                muzzle->size = fx->muz_mlt * 4.0f;
-                muzzle->rotation = vfx_sprite_rotations[(int) rand_int(0.0f, 2.0f)];
-                muzzle->local = muzzle_local(me, fx, i);
-                muzzle->age = 0.0f;
-                muzzle->frames = 0;
+                if (!third_person) {
+                    VfxMuzzle *muzzle = &vfx.muzzles[i];
+                    muzzle->active = 1;
+                    muzzle->texture = fx->muz_id == 3 ? VFX_TEX_PART_3 : VFX_TEX_PART_2;
+                    muzzle->size = fx->muz_mlt * 4.0f;
+                    muzzle->rotation = vfx_sprite_rotations[(int) rand_int(0.0f, 2.0f)];
+                    muzzle->local = local;
+                    muzzle->age = 0.0f;
+                    muzzle->frames = 0;
+                } else if (vfx.settings.particles) {
+                    // Third-person F5 skips vfx_render_fps, so draw a world-space muzzle sprite at the barrel tip.
+                    vec3 world;
+                    if (arms_point(me, local, &world)) {
+                        const int tex = fx->muz_id == 3 ? VFX_TEX_PART_3 : VFX_TEX_PART_2;
+                        sprite_add(world, tex, VFX_BLEND_NORMAL, fx->muz_mlt * 4.0f, v3(0.0f, 0.0f, 0.0f),
+                                   0.0f, VFX_FLASH_MIN_MS * 2.0f, 1);
+                    }
+                }
             }
 
             vec3 world;
             vec2 screen;
 
-            if (!scoped && arms_point(me, vfx.muzzles[0].local, &world) && project_to_screen(&client->camera, world, &screen)) {
+            if (!third_person && !scoped && arms_point(me, vfx.muzzles[0].local, &world) && project_to_screen(&client->camera, world, &screen)) {
                 vfx.screen_flash_active = 1;
                 vfx.screen_flash_age = 0.0f;
                 vfx.screen_flash_frames = 0;
@@ -1171,7 +1183,7 @@ static void local_shot(Client *client, Player *me) {
     if (vfx.settings.muzzle_flash && !fx->no_muzzle && !money) {
         const vec3 aim = direction_from_angles(me->direction.y, me->direction.x);
         vec3 tip;
-        const int viewmodel = me->render_you && !sprite_model && !no_weapon_mesh && !camera_offset_active(client) && ui_controls_weapon_visible(client);
+        const int viewmodel = me->render_you && !sprite_model && !no_weapon_mesh && (!camera_offset_active(client) || has_sdk_vm) && ui_controls_weapon_visible(client);
         if (!viewmodel || !arms_point(me, muzzle_local(me, fx, 0), &tip)) {
             tip = v3(me->position.x, me->position.y + me->height - game_constants.camera_height, me->position.z);
             tip = v3_add(tip, v3_scale(aim, 1.5f));
@@ -1315,7 +1327,8 @@ void vfx_remote_shot(Client *client, const Player *shooter, const vec3 hit, cons
         spawn_tracer(start, hit, v3_length(v3_sub(hit, start)), trail);
     }
 
-    // Box Office RT muzzle-flash light (rt.h RT_FLASH_*): ahead of the shooter's eye, along the shot
+    // Muzzle flash: raster mode (rt_mode == RT_MODE_OFF) spawns a world-space sprite at the remote barrel tip;
+    // RT mode spawns a transient forward point light (rt.h RT_FLASH_*) ahead of the shooter's eye.
     const Weapon *weapon = shooter->weapon;
     if (vfx.settings.muzzle_flash && weapon && !weapon->melee && !weapon_fx(weapon)->no_muzzle) {
         const vec3 eye = {shooter->position.x, shooter->position.y + shooter->height - game_constants.camera_height -
@@ -1323,6 +1336,17 @@ void vfx_remote_shot(Client *client, const Player *shooter, const vec3 hit, cons
         const vec3 to_hit = v3_sub(hit, eye);
         const float length = v3_length(to_hit);
         const vec3 aim = length > 1e-3f ? v3_scale(to_hit, 1.0f / length) : direction_from_angles(shooter->direction.y, shooter->direction.x);
+        if (client_render_settings()->rt_mode == RT_MODE_OFF && vfx.settings.particles) {
+            const VfxWeaponFx *fx = weapon_fx(weapon);
+            const int muzzle_count = fx->akimbo ? 2 : 1;
+            const int tex = fx->muz_id == 3 ? VFX_TEX_PART_3 : VFX_TEX_PART_2;
+            for (int i = 0; i < muzzle_count; i++) {
+                vec3 muzzle_pos = v3_add(eye, v3_scale(aim, 1.5f));
+                arms_point(shooter, muzzle_local(shooter, fx, i), &muzzle_pos);
+                sprite_add(muzzle_pos, tex, VFX_BLEND_NORMAL, fx->muz_mlt * 4.0f, v3(0.0f, 0.0f, 0.0f),
+                           0.0f, VFX_FLASH_MIN_MS * 2.0f, 1);
+            }
+        }
         flash_light_spawn(v3_add(eye, v3_scale(aim, 1.5f + RT_FLASH_FORWARD)), RT_FLASH_COLOR, RT_FLASH_INTENSITY, RT_FLASH_RANGE, RT_FLASH_LIFE_MS);
     }
 

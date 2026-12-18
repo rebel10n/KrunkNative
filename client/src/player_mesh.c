@@ -1881,6 +1881,10 @@ void player_generate_meshes(Player *player, const int render_you) {
                             weapon_mesh->recenter_y = 1;
                         }
                         arms->weapon_models[j] = weapon_model;
+                        if (weapon_model) {
+                            arms->sdk_weapon_model = 1;
+                            arms->is_melee_weapon = (unsigned char) (weapon->melee != 0);
+                        }
                         weapon_mesh->transform.position.x = (j ? weapon->offset.x * -2.0f : 0.0f) + sdk_vm.off_x;
                         weapon_mesh->transform.position.y = sdk_vm.off_y;
                         weapon_mesh->transform.position.z = sdk_vm.off_z;

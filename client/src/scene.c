@@ -20,12 +20,23 @@ void scene_add_player_mesh(Scene *scene, const PlayerMesh *player_mesh, const si
     // a probe of the parts (Scene.lasting 0: stalker_render.c, om_outline.c, main.c's sync hiding) leaves the pet out:
     // scene_add_pet remembers the scene, and the probe's is gone once it returns (a later removal read it)
     if (scene->lasting) scene_add_pet(scene, player_mesh->pet, player_mesh->render_you);
-    // v10.0.3 class model (player_class_model.h): generateMeshes builds it instead of the body, arms and weapons
+    // v10.0.3 class model (player_class_model.h): generateMeshes builds it instead of the body, arms and weapons.
+    // Keep runtime SDK non-melee weapon GLBs mounted on the hand anchors so remote and F5 third-person avatars
+    // visibly hold their equipped weapon while melee/empty-handed avatars stay empty-handed.
     if (player_mesh->class_model && player_class_model_replaces_body(player_mesh->class_model)) {
         scene_add_class_model(scene, player_mesh->class_model, scene->lasting && player_mesh->render_you);
         for (int i = 0; i < 5; i++) {
             if (player_mesh->sdk_accessories[i]) scene_add_mesh(scene, player_mesh->sdk_accessories[i]);
             scene_add_gltf(scene, player_mesh->sdk_accessory_models[i]);
+        }
+        if (player_mesh->arms) {
+            for (size_t i = 0; i < loadout_size; i++) {
+                const PlayerArms *arms = player_mesh->arms[i];
+                if (!arms || !arms->sdk_weapon_model || arms->is_melee_weapon) continue;
+                for (int k = 0; k < 2; k++) {
+                    if (arms->weapon_models[k]) scene_add_gltf(scene, arms->weapon_models[k]);
+                }
+            }
         }
         return;
     }
