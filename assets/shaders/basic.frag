@@ -14,6 +14,7 @@ out vec4 frag_color;
 
 in vec2 tex_coord;
 in vec3 world_pos;
+in vec3 world_normal;
 in vec3 local_pos;
 in float view_depth;
 in vec4 shadow_coord;
@@ -37,6 +38,7 @@ uniform bool unlit;
 uniform bool ambient_enabled;
 uniform bool material_fog_enabled;
 uniform bool use_flat_normal;
+uniform bool use_vertex_normal;
 uniform vec3 flat_normal;
 
 uniform vec4 color;
@@ -1406,6 +1408,9 @@ void main() {
 
         if (use_flat_normal) {
             normal = normalize(flat_normal);
+        } else if (use_vertex_normal && dot(world_normal, world_normal) > 1e-4) {
+            normal = normalize(world_normal);
+            if (!gl_FrontFacing) normal = -normal;
         } else {
             vec3 dx = dFdx(world_pos);
             vec3 dy = dFdy(world_pos);
@@ -1457,6 +1462,17 @@ void main() {
         base_color.rgb = krunker_lambert(diffuse, normal);
         if (use_scene_env) base_color.rgb += krunker_scene_env(albedo, metalness, roughness, normal);
         else if (rt_mat_active && !rt_water_on) base_color.rgb += krunker_rt_mat_specular(max(albedo, vec3(rt_mat_f0)), metalness, roughness, normal);
+        // Subtle Schlick Fresnel rim reflection for low-roughness translucent PBR (glass, bottles).
+        if (!rt_water_on && base_color.a < 0.99 && use_scene_env && roughness < 0.25) {
+            vec3 view_dir = normalize(camera_position - world_pos);
+            float ndv = clamp(dot(normal, view_dir), 0.0, 1.0);
+            float om = 1.0 - ndv;
+            float om2 = om * om;
+            float fresnel = 0.04 + 0.96 * (om2 * om2 * om);
+            float gloss = 1.0 - roughness / 0.25;
+            vec3 rim_env = krunker_scene_env_sample(reflect(-view_dir, normal), roughness) * scene_env_intensity;
+            base_color.rgb += rim_env * fresnel * gloss * 0.5;
+        }
         if (rt_water_on) krunker_rt_water(base_color, normal, roughness); // Box Office RT water / glass (rt.h)
     }
 

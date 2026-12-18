@@ -289,6 +289,34 @@ static unsigned char *gltf_decode_image(const unsigned char *bytes, const size_t
     return pixels;
 }
 
+#define GLTF_TEXTURE_MAX_ANISOTROPY 0x84FE
+#define GLTF_MAX_TEXTURE_MAX_ANISOTROPY 0x84FF
+#define GLTF_ANISOTROPY_CAP 8.0f
+
+static float gltf_max_anisotropy(void) {
+    static int checked = 0;
+    static float aniso = 0.0f;
+    if (checked) return aniso;
+    checked = 1;
+    int extensions = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &extensions);
+    int have = 0;
+    for (int i = 0; i < extensions && !have; i++) {
+        const char *name = (const char *) glGetStringi(GL_EXTENSIONS, (unsigned int) i);
+        if (!name) continue;
+        have = !strcmp(name, "GL_EXT_texture_filter_anisotropic") ||
+               !strcmp(name, "GL_ARB_texture_filter_anisotropic") ||
+               !strcmp(name, "EXT_texture_filter_anisotropic");
+    }
+    if (have) {
+        float max_val = 0.0f;
+        glGetFloatv(GLTF_MAX_TEXTURE_MAX_ANISOTROPY, &max_val);
+        while (glGetError() != GL_NO_ERROR) {} // avoid stale errors if the driver rejects the query
+        if (max_val > 1.0f) aniso = max_val < GLTF_ANISOTROPY_CAP ? max_val : GLTF_ANISOTROPY_CAP;
+    }
+    return aniso;
+}
+
 static unsigned int gltf_texture(GltfModel *model, const int index, const int sampler_index) {
     if (index < 0 || (size_t) index >= model->data->images_count) return 0;
     if (model->texture_tried[index]) return model->textures[index];
@@ -352,7 +380,11 @@ static unsigned int gltf_texture(GltfModel *model, const int index, const int sa
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl_filter(sampler ? sampler->mag_filter : 0, GL_LINEAR) == GL_NEAREST ? GL_NEAREST : GL_LINEAR);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    if (min_filter != GL_NEAREST && min_filter != GL_LINEAR) glGenerateMipmap(GL_TEXTURE_2D);
+    if (min_filter != GL_NEAREST && min_filter != GL_LINEAR) {
+        glGenerateMipmap(GL_TEXTURE_2D);
+        const float aniso = gltf_max_anisotropy();
+        if (aniso > 1.0f) glTexParameterf(GL_TEXTURE_2D, GLTF_TEXTURE_MAX_ANISOTROPY, aniso);
+    }
     stbi_image_free(pixels);
 
     model->textures[index] = texture;
@@ -1054,6 +1086,9 @@ static Mesh *instance_mesh(const GltfModel *model, const GltfPrimitive *prim, Ge
         if (m->env > 0.0f) material->scene_env_intensity = m->env < 4.0f ? m->env : 4.0f;
     }
     material->use_vertex_color = prim->color_vbo != 0; // three.js GLTFLoader: vertexColors with COLOR_0
+    // Skinned/morph primitives deform positions in dynamic_upload() without updating normal_vbo,
+    // so only static GLB primitives shade with interpolated vertex normals.
+    material->use_vertex_normal = !prim->dynamic && prim->normal_vbo != 0;
     Mesh *mesh = mesh_init(geometry, (Material *) material);
     if (!mesh) material_fini((Material *) material);
     return mesh;

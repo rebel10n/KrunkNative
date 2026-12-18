@@ -3,9 +3,12 @@ layout (location = 0) in vec3 v_pos;
 layout (location = 1) in vec2 v_tex_coord;
 // three.js vertexColors (ladders, prefab.c): only read when the material sets use_vertex_color
 layout (location = 2) in vec3 v_color;
+// glTF vertex normals (gltf.c): only read when the material sets use_vertex_normal
+layout (location = 3) in vec3 v_normal;
 
 out vec2 tex_coord;
 out vec3 world_pos;
+out vec3 world_normal;
 out vec3 local_pos;
 out float view_depth;
 out vec4 shadow_coord;
@@ -26,6 +29,7 @@ uniform float liquid_value;  // liquidVal at the last 50 ms liquid update
 // THREE.Sprite (map-G: SPRITE, "msp" sprites): the XY unit quad is laid out in view space around
 // the transformed origin, scaled by the transform's x / y axis lengths (sizeAttenuation true)
 uniform bool sprite;
+uniform bool use_vertex_normal;
 
 void main() {
     tex_coord = v_tex_coord;
@@ -47,6 +51,19 @@ void main() {
         transformed_pos = inverse(camera_world_inverse) * view_pos;
     }
     world_pos = transformed_pos.xyz;
+    // Cofactor matrix preserves normal direction under non-uniform scale without calling inverse();
+    // flip sign when determinant is negative so mirrored meshes keep outward normals.
+    world_normal = vec3(0.0);
+    if (use_vertex_normal) {
+        mat3 m = mat3(transform);
+        vec3 c0 = cross(m[1], m[2]);
+        vec3 c1 = cross(m[2], m[0]);
+        vec3 c2 = cross(m[0], m[1]);
+        float det = dot(m[0], c0);
+        vec3 wn = mat3(c0, c1, c2) * v_normal;
+        float len2 = dot(wn, wn);
+        if (det != 0.0 && len2 > 1e-20) world_normal = (det < 0.0 ? -wn : wn) * inversesqrt(len2);
+    }
     shadow_coord = shadow_matrix * transformed_pos;
     view_depth = -view_pos.z; // three.js fogDepth = -mvPosition.z (view-space depth, not distance)
     gl_Position = camera_projection * view_pos;

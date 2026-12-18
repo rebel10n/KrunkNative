@@ -1139,6 +1139,20 @@ int main(int argc, char **argv) {
     // * resolution) with the canvas at window size (55.js setResMlt). A HiDPI-aware GLFW
     // canvas makes the framebuffer CSS px x devicePixelRatio (window/cursor sizes stay CSS
     // px); render_target.c then scales the scene by `resolution` on top of it.
+    // Cap web HiDPI scaling at 2.0 so 3x displays do not multiply fill-rate cost by 9x.
+    EM_ASM({
+        if (typeof GLFW === "object" && GLFW && typeof GLFW.getDevicePixelRatio === "function") {
+            if (!GLFW._knDprCapped) {
+                GLFW._knDprCapped = true;
+                var origGetDpr = GLFW.getDevicePixelRatio;
+                GLFW.getDevicePixelRatio = function() {
+                    var dpr = origGetDpr.call(GLFW);
+                    return dpr > 2.0 ? 2.0 : dpr;
+                };
+            }
+            GLFW.scale = GLFW.getDevicePixelRatio();
+        }
+    });
     glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_TRUE);
     web_canvas_size(&window_width, &window_height);
 #elif defined(KRUNKNATIVE_GL_ANGLE)

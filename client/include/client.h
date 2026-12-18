@@ -253,6 +253,7 @@ typedef struct {
     int ambient_enabled;
     int fog_enabled;
     int use_flat_normal;
+    int use_vertex_normal;  // static GLB primitives: shade with interpolated attribute 3 (basic.vert)
     vec3 flat_normal;
 
     vec4 color;

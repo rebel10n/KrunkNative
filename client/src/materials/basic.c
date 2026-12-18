@@ -284,6 +284,7 @@ U(u_unlit, "unlit");
 U(u_ambient_enabled, "ambient_enabled");
 U(u_material_fog_enabled, "material_fog_enabled");
 U(u_use_flat_normal, "use_flat_normal");
+U(u_use_vertex_normal, "use_vertex_normal");
 U(u_flat_normal, "flat_normal");
 U(u_color, "color");
 U(u_emissive, "emissive");
@@ -563,6 +564,7 @@ void basic_material_update_uniforms(Material *base) {
     gl_uniform_1i(&u_ambient_enabled, program, material->ambient_enabled);
     gl_uniform_1i(&u_material_fog_enabled, program, material->fog_enabled);
     gl_uniform_1i(&u_use_flat_normal, program, material->use_flat_normal);
+    gl_uniform_1i(&u_use_vertex_normal, program, material->use_vertex_normal);
     gl_uniform_3f(&u_flat_normal, program, material->flat_normal.x, material->flat_normal.y, material->flat_normal.z);
 
     // three.js Texture.updateMatrix: setUvTransform(offset, repeat, rotation, center (0, 0)):
@@ -613,8 +615,10 @@ void basic_material_update_uniforms(Material *base) {
 
     gl_uniform_mat3(&u_tex_transform, program, GL_TRUE, transform);
     gl_uniform_1i(&u_tex, program, 0);
-    // GLB maps keep GLTFLoader's sRGB only for an asset with env (deob-10.0.3.js:233656-233658, client.h)
-    const int gltf_srgb = material->gltf_srgb_maps && material->env_map;
+    // v10.0.3 GLB environment reflections: only "if (!material.envMap)" (deob:233666), so a skin env map wins
+    const int scene_env = material->scene_env_intensity > 0.0f && !material->env_map && g_scene_env_texture && g_scene_env_dfg;
+    // GLB maps keep GLTFLoader's sRGB for env or PBR metal-rough materials (deob-10.0.3.js:233656-233658, client.h)
+    const int gltf_srgb = material->gltf_srgb_maps && (material->env_map || scene_env || material->metal_rough_texture != 0);
     gl_uniform_1i(&u_tex_srgb, program, material->texture_srgb || gltf_srgb);
     gl_uniform_1i(&u_emissive_srgb, program, material->emissive_srgb || gltf_srgb);
     gl_uniform_1i(&u_sprite, program, material->sprite);
@@ -701,8 +705,6 @@ void basic_material_update_uniforms(Material *base) {
         glActiveTexture(GL_TEXTURE0);
     }
 
-    // v10.0.3 GLB environment reflections: only "if (!material.envMap)" (deob:233666), so a skin env map wins
-    const int scene_env = material->scene_env_intensity > 0.0f && !material->env_map && g_scene_env_texture && g_scene_env_dfg;
     gl_uniform_1i(&u_use_scene_env, program, scene_env);
     // Box Office sky-dome ambient (rt.h RT_EFFECT_SKY_AMBIENT): lit, non-unlit materials read the sky's
     // irradiance instead of the constant AmbientLight. Mode 1 samples the PMREM table (also used by scene_env, same
