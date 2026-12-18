@@ -946,6 +946,20 @@ int main(void) {
         }
     }
 
+    /* 8j. Deep health probe hw_app_health_v1 for holywisp libs / hw_libs_health */
+    {
+        typedef int (*fn_health)(void *state, char *detail, size_t detail_cap);
+        fn_health health_fn = NULL;
+        *(void **) (&health_fn) = dlsym(handle, "hw_app_health_v1");
+        CHECK(health_fn != NULL, "dlsym hw_app_health_v1 succeeded");
+        if (health_fn) {
+            char detail[256] = { 0 };
+            int hrc = health_fn(state, detail, sizeof(detail));
+            CHECK(hrc == 0 && strstr(detail, "\"ok\":true") != NULL && strstr(detail, "\"krunkbox\":true") != NULL,
+                  "hw_app_health_v1 reports healthy with lobbies and krunkbox");
+        }
+    }
+
     /* 9. Destroy lobby-b explicitly, then destroy module cleanly */
     CHECK(call_rpc("lobby.destroy", "{\"id\":\"lobby-b\"}", out, sizeof(out), err, sizeof(err)) == 0,
           "lobby.destroy lobby-b succeeded");

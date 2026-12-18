@@ -1764,6 +1764,30 @@ int hw_krunk_host_call(const char *op, const uint8_t *arg, size_t arg_len, uint8
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((visibility("default")))
 #endif
+int hw_app_health_v1(void *state, char *detail, size_t detail_cap) {
+    KnHwState *st = (KnHwState *) state;
+    if (!st) {
+        if (detail && detail_cap) snprintf(detail, detail_cap, "{\"ok\":false,\"error\":\"null state\"}");
+        return -1;
+    }
+    int lobbies = 0;
+    pthread_mutex_lock(&st->mu);
+    for (int i = 0; i < KN_HW_MAX_LOBBIES; i++) {
+        if (st->lobbies[i]) lobbies++;
+    }
+    pthread_mutex_unlock(&st->mu);
+    const int has_kb = st->krunkbox != NULL;
+    if (detail && detail_cap) {
+        snprintf(detail, detail_cap, "{\"ok\":%s,\"lobbies\":%d,\"krunkbox\":%s,\"rpc\":%s}",
+                 has_kb ? "true" : "false", lobbies, has_kb ? "true" : "false",
+                 st->rpc_registered ? "true" : "false");
+    }
+    return has_kb ? 0 : 1;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("default")))
+#endif
 const hw_app_module *hw_app_module_v1(void) {
     return &g_kn_hw_module;
 }
