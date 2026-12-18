@@ -278,6 +278,7 @@ int finder_init(Brain *b) {
     fc.max_failures = (int) kn_config_int(cfg, "finder.max_failures", 3);
     fc.max_per_ip = (int) kn_config_int(cfg, "finder.max_per_ip", 64);
     fc.heartbeat_interval_s = (int) kn_config_int(cfg, "finder.heartbeat_interval_s", 60);
+    snprintf(fc.host_allow, sizeof(fc.host_allow), "%s", kn_config_str(cfg, "finder.host_allow", ""));
     if (fc.max_failures < 1) fc.max_failures = 1;
     g_f.t = finder_table_new(&fc);
     g_f.submit_per_min = (int) kn_config_int(cfg, "finder.submit_per_min", 30);

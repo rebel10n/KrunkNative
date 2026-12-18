@@ -2,6 +2,7 @@
  * services/brain/finder_table.c - finder server table (finder_table.h).
  */
 #include <ctype.h>
+#include <fnmatch.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,7 @@ void finder_config_defaults(FinderConfig *c) {
     c->expire_ms = 180000;
     c->max_per_ip = 64;
     c->heartbeat_interval_s = 60;
+    c->host_allow[0] = '\0';
 }
 
 FinderTable *finder_table_new(const FinderConfig *cfg) {
@@ -87,6 +89,21 @@ static void copy_clean(char *dst, size_t cap, const char *src) {
     dst[o] = 0;
 }
 
+/* host_allow: comma-separated fnmatch globs; empty allows any host. Keeps foreign or legacy registrants
+ * (hosts the finder cannot poll) from churning the table: each one re-registers, fails its polls and expires. */
+static int host_allowed(const FinderConfig *cfg, const char *host) {
+    if (!cfg->host_allow[0]) return 1;
+    char list[sizeof(cfg->host_allow)], lower[FINDER_HOST_MAX];
+    snprintf(list, sizeof(list), "%s", cfg->host_allow);
+    snprintf(lower, sizeof(lower), "%s", host);
+    for (char *p = lower; *p; p++) *p = (char) tolower((unsigned char) *p);
+    for (char *save = NULL, *tok = strtok_r(list, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        while (*tok == ' ') tok++;
+        if (*tok && fnmatch(tok, lower, 0) == 0) return 1;
+    }
+    return 0;
+}
+
 FinderEntry *finder_heartbeat(FinderTable *t, const char *host, int port, int query_port, const char *name,
                               const char *community, int online_mode, const char *submitter, uint64_t now_ms,
                               int *created, const char **err) {
@@ -98,6 +115,10 @@ FinderEntry *finder_heartbeat(FinderTable *t, const char *host, int port, int qu
     }
     if (port <= 0 || port > 65535) {
         *err = "invalid port";
+        return NULL;
+    }
+    if (!host_allowed(&t->cfg, host)) {
+        *err = "host not allowed";
         return NULL;
     }
     if (query_port <= 0 || query_port > 65535) query_port = port;

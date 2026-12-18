@@ -22,6 +22,7 @@ typedef struct FinderConfig {
     int expire_ms;                 /* no heartbeat for this long -> dropped (180 s) */
     int max_per_ip;                /* entries one submitter IP may hold (64) */
     int heartbeat_interval_s;      /* told to servers in the reply (60) */
+    char host_allow[256];          /* comma list of host globs a heartbeat may name ("ashburn-*.krunk.io"); empty = any */
 } FinderConfig;
 
 void finder_config_defaults(FinderConfig *c);

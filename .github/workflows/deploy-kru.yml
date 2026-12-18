@@ -132,6 +132,8 @@ jobs:
           set -euo pipefail
           SSH_OPTS="-F $HOME/.ssh/ci_config -i $HOME/.ssh/id_kru -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o ProxyJump=divide -p ${EDGE_PORT:-22}"
 
+          remote() { ssh $SSH_OPTS "root@${EDGE_HOST}" bash -s -- "$@" < deploy/edge/remote.sh; }
+
           # 1. Web pages: the staged site (deploy/pages/stage.py --target nginx: kn-config.json, hashed client
           # files, 404.html, previous client builds kept for cached pages), NOT the raw dist/web. A raw
           # dist/web has no kn-config.json (brain / knet / asset origins) and the page cannot connect.
@@ -139,9 +141,9 @@ jobs:
           REV=$(cd dist/owned-pages && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
           ssh $SSH_OPTS "root@${EDGE_HOST}" "install -d -m 0755 /opt/krunknative-pages/releases/${REV}"
           rsync -rt --checksum --delete --chmod=D755,F644 -e "ssh $SSH_OPTS" dist/owned-pages/ "root@${EDGE_HOST}:/opt/krunknative-pages/releases/${REV}/"
-          ssh $SSH_OPTS "root@${EDGE_HOST}" "find /opt/krunknative-pages/releases/${REV} -type f -size +1k \\( -name '*.wasm' -o -name '*.data' -o -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.json' -o -name '*.svg' -o -name '*.txt' -o -name '*.webmanifest' \\) -exec gzip -k -9 -n -f {} + && test -s /opt/krunknative-pages/releases/${REV}/kn-config.json && ln -sfn /opt/krunknative-pages/releases/${REV} /opt/krunknative-pages/current"
+          remote pages-activate "$REV"
 
-          # 2. kn_brain / kn_migrate: copy atomically and restart coord/finder only on binary change
+          # 2. kn_brain / kn_migrate: staged as .new, sha checked, kept as .prev, reverted when coord / finder do not answer
           BRAIN_BIN="dist/deploy/trixie/bin/kn_brain"
           MIG_BIN="dist/deploy/trixie/bin/kn_migrate"
           if [ -f "$BRAIN_BIN" ]; then
@@ -149,23 +151,31 @@ jobs:
             OLD_SHA=$(ssh $SSH_OPTS "root@${EDGE_HOST}" "sha256sum /opt/krunknative-brain/bin/kn_brain 2>/dev/null | awk '{print \$1}'" || true)
             if [ "$NEW_SHA" != "$OLD_SHA" ]; then
               rsync -az -e "ssh $SSH_OPTS" "$BRAIN_BIN" "root@${EDGE_HOST}:/opt/krunknative-brain/bin/kn_brain.new"
+              MSHA=""
               if [ -f "$MIG_BIN" ]; then
                 rsync -az -e "ssh $SSH_OPTS" "$MIG_BIN" "root@${EDGE_HOST}:/opt/krunknative-brain/bin/kn_migrate.new"
+                MSHA=$(sha256sum "$MIG_BIN" | awk '{print $1}')
               fi
-              ssh $SSH_OPTS "root@${EDGE_HOST}" "chmod 755 /opt/krunknative-brain/bin/kn_brain.new && mv -f /opt/krunknative-brain/bin/kn_brain.new /opt/krunknative-brain/bin/kn_brain && ([ -f /opt/krunknative-brain/bin/kn_migrate.new ] && chmod 755 /opt/krunknative-brain/bin/kn_migrate.new && mv -f /opt/krunknative-brain/bin/kn_migrate.new /opt/krunknative-brain/bin/kn_migrate || true) && systemctl restart kn-brain-coord.service kn-brain-finder.service"
+              remote brain-swap "$NEW_SHA" $MSHA
             fi
           fi
 
-          # 3. holyWisp app module: atomic swap + restart abulxt-edge-wisp only on .so change
+          # 3. holyWisp app module: staged as .new, sha checked, kept as .prev, abulxt-edge-wisp restarted
+          # only after the check and reverted when /_kn/health does not answer
           HW_SO="dist/deploy/trixie/bin/libkrunknative_hw.so"
           if [ -f "$HW_SO" ]; then
             NEW_SO_SHA=$(sha256sum "$HW_SO" | awk '{print $1}')
             OLD_SO_SHA=$(ssh $SSH_OPTS "root@${EDGE_HOST}" "sha256sum /usr/lib/holywisp/apps/libhw_krunknative.so 2>/dev/null | awk '{print \$1}'" || true)
             if [ "$NEW_SO_SHA" != "$OLD_SO_SHA" ]; then
               rsync -az -e "ssh $SSH_OPTS" "$HW_SO" "root@${EDGE_HOST}:/usr/lib/holywisp/apps/libhw_krunknative.so.new"
-              ssh $SSH_OPTS "root@${EDGE_HOST}" "chmod 755 /usr/lib/holywisp/apps/libhw_krunknative.so.new && mv -f /usr/lib/holywisp/apps/libhw_krunknative.so.new /usr/lib/holywisp/apps/libhw_krunknative.so && systemctl restart abulxt-edge-wisp.service"
+              remote so-swap "$NEW_SO_SHA"
             fi
           fi
+
+          # 4. Smoke test: krunk.io/kn-config.json and a listed server; a failure puts the previous
+          # pages release back (non-zero exit). Then keep the live release, its rollback target and the newest 3.
+          remote pages-smoke
+          remote pages-prune
 
       # Front end, after central.yml so the services and the own asset origin (assets.krunk.io =
       # kru) are current first. GitHub Pages: staged here (before the Cloudflare deploy below,

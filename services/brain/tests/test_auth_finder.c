@@ -117,6 +117,17 @@ static void test_finder(void) {
     CHECK(!finder_heartbeat(t, "bad host!", 1, 1, "", "", 0, "1", 0, &created, &err) && err);
     CHECK(!finder_heartbeat(t, "h", 0, 1, "", "", 0, "1", 0, &created, &err) && err);
 
+    /* host_allow: only matching hosts register */
+    FinderConfig ac;
+    finder_config_defaults(&ac);
+    snprintf(ac.host_allow, sizeof(ac.host_allow), "ashburn-*.krunk.io, 10.0.0.*");
+    FinderTable *at = finder_table_new(&ac);
+    CHECK(finder_heartbeat(at, "ashburn-3.krunk.io", 21017, 0, "", "", 0, "1", 0, &created, &err) && created);
+    CHECK(finder_heartbeat(at, "10.0.0.9", 21015, 0, "", "", 0, "1", 0, &created, &err));
+    CHECK(!finder_heartbeat(at, "ams-1.krunk.io", 21015, 0, "", "", 0, "1", 0, &created, &err) && err);
+    CHECK(finder_table_count(at) == 2);
+    finder_table_free(at);
+
     FinderFilter all = {.online_mode = -1};
     cJSON *list = finder_list(t, &all, 0);
     CHECK(cJSON_GetArraySize(list) == 0); /* unverified: never listed */
