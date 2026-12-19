@@ -101,7 +101,8 @@ static struct {
     // bloom (rtBloom)
     int hdr;                                             // the allocated scene target is RGBA16F
     int bloom;                                           // this frame: begin() enabled bloom (end() runs the chain)
-    int bloom_failed;                                    // a half-float target was refused once: bloom stays off
+    int bloom_failed;                                    // a half-float target was refused once for bloom_failed_samples
+    int bloom_failed_samples;
     int bloom_initialized;
     unsigned int bloom_program;
     int bloom_loc_source, bloom_loc_texel, bloom_loc_mode, bloom_loc_radius;
@@ -739,6 +740,11 @@ int render_target_begin(Client *client) {
     const int taa = s->rt_taa && taa_init_program(); // TAA resolves the scene target
     rt.taa_jittered = 0;
     if (!taa) { taa_delete_targets(); camera_set_jitter(0.0f, 0.0f); }
+    int samples = 0;
+    if (s->anti_alias) samples = rt.max_samples < RT_MAX_SAMPLES ? rt.max_samples : RT_MAX_SAMPLES;
+    if (rt.bloom_failed && rt.bloom_failed_samples != samples) {
+        rt.bloom_failed = 0;
+    }
     // bloom (rtBloom): the weight lives in a half-float target, written by basic.frag (raster and ray-traced modes)
     int bloom = s->rt_bloom && !rt.bloom_failed && rt_supported() && bloom_init_program();
     rt.bloom = 0;
@@ -761,18 +767,17 @@ int render_target_begin(Client *client) {
     if (width > max_size) width = max_size;
     if (height > max_size) height = max_size;
 
-    int samples = 0;
-    if (s->anti_alias) samples = rt.max_samples < RT_MAX_SAMPLES ? rt.max_samples : RT_MAX_SAMPLES;
-
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &rt.prev_draw_fbo);
     if (bloom && !rt_allocate(width, height, samples, 1)) {
         fprintf(stderr, "render_target: no half-float scene target, rtBloom ignored\n");
-        rt.bloom_failed = 1; // not retried every frame
+        rt.bloom_failed = 1; // not retried every frame for this sample count
+        rt.bloom_failed_samples = samples;
         bloom = 0;
     } else if (bloom && samples && !rt.samples) {
         // a float multisample buffer was refused: keep MSAA, drop bloom (antiAlias was asked first)
         fprintf(stderr, "render_target: no half-float MSAA buffer, rtBloom ignored with antiAlias\n");
         rt.bloom_failed = 1;
+        rt.bloom_failed_samples = samples;
         bloom = 0;
     }
     if (!bloom && !rt_allocate(width, height, samples, 0)) {

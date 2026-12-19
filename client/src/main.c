@@ -600,7 +600,7 @@ static void web_canvas_size(int *width, int *height) {
     double css_height = 0.0;
 
     EM_ASM({
-        var c = document.getElementById('canvas');
+        var c = (typeof Module !== 'undefined' && Module.canvas) || document.getElementById('canvas');
         if (!c) return;
         var w = c.style.width;
         var h = c.style.height;
@@ -673,7 +673,7 @@ EM_JS(void, web_take_look, (double *dx, double *dy), {
     var look = Module.knLook;
     if (!look) {
         look = Module.knLook = {x: 0, y: 0, lx: 0, ly: 0};
-        var canvas = document.getElementById('canvas');
+        var canvas = (typeof Module !== 'undefined' && Module.canvas) || document.getElementById('canvas');
         var rawOk = canvas && canvas.onpointerrawupdate !== undefined && PointerEvent.prototype.getCoalescedEvents != null;
         var add = function (e) {
             var m = Module.knMouse || {flick: 0, clamp: 200, raw: 0};
@@ -2874,6 +2874,9 @@ void client_tick(Client *client, const float now, const float delta) {
     client_offline_pump(client, delta); // offline: the sandbox server's step on this frame (net/offline.c)
     demo_play_pump(client, delta);      // a K.P.D replay: the demo's packets up to the playhead (net/demo_play.c)
     client_tick_net(client);
+#ifdef KN_SDK_EMBED
+    client->net_connected = (client->net_status == NET_STATUS_CONNECTED && client->net_session_connected) ? 1 : 0;
+#endif
     client_game_events_tick(client); // death delay -> menu (net/game_events.c)
 
     if (client->game.ready) client_tick_game(client, now, delta);
@@ -3017,9 +3020,7 @@ static void client_tick_game(Client *client, const float now, const float frame_
     if (menu_open) {
         // Menu owns the input: no hotkeys, no look/move sampling.
         if (sdk_ui_focus && client->mouse_state.locked) {
-#ifndef __EMSCRIPTEN__
             glfwSetInputMode(client->window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
-#endif
             client->mouse_state.locked = 0;
         }
         ui_controls_reset_keys(); // CONTROLS.resetKeys() when the pointer lock is lost
@@ -3041,7 +3042,11 @@ static void client_tick_game(Client *client, const float now, const float frame_
         // runs free or a KrunkScript INPUTS.unlockMouse freed it until lockMouse / a click.
     } else {
         const int prev_locked = client->mouse_state.locked;
-        const int glfw_locked = glfwGetInputMode(client->window, GLFW_CURSOR) == GLFW_CURSOR_DISABLED;
+        int glfw_locked = glfwGetInputMode(client->window, GLFW_CURSOR) == GLFW_CURSOR_DISABLED;
+        if (glfw_locked && !kn_sdk_client_get_pointer_lock()) {
+            glfwSetInputMode(client->window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+            glfw_locked = 0;
+        }
         const int sdk_locked = kn_sdk_client_get_input_focus() && kn_sdk_client_get_pointer_lock();
         client->mouse_state.locked = glfw_locked || sdk_locked;
         if (client->mouse_state.locked && !prev_locked) {
@@ -3299,8 +3304,13 @@ static void client_tick_game(Client *client, const float now, const float frame_
     camera_feel_update(MIN(delta, game_constants.max_delta)); // RENDER.updateShake(deltaMs)
     hud_ui_nuke_flash_step(delta); // index.js gameLoop: the Nuke's #imgFlash fades by gameTimeDiff
     for (size_t i = 0; i < client->game.player_count; i++) player_mesh_debug_log(client->game.players[i], now); // KRUNKNATIVE_PLAYER_LOG
-    static unsigned int weapon_skin_tick; // every 30 frames: the pending weapon skins' files (client_refresh_weapon_skins)
-    if (!(++weapon_skin_tick % 30)) client_refresh_weapon_skins(client);
+    static unsigned int weapon_skin_tick; // every 30 frames or immediately on SDK registry change
+    static unsigned last_sdk_skin_gen;
+    const unsigned cur_sdk_skin_gen = kn_sdk_registry_generation();
+    if (!(++weapon_skin_tick % 30) || last_sdk_skin_gen != cur_sdk_skin_gen) {
+        last_sdk_skin_gen = cur_sdk_skin_gen;
+        client_refresh_weapon_skins(client);
+    }
 
     // World + first-person scene, then the native HUD / overlay (client_tick composites the page after).
     // resolution/antiAlias/aspectRatio/saturationn/hue: world + first-person passes go

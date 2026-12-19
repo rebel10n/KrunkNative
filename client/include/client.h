@@ -348,6 +348,7 @@ typedef struct {
     // ("env", limitMM 0..4, deob-10.0.3.js:233665-233669; gltf.c), 0 = none. The env map is render.getEnvMap's
     // (basic_material_set_scene_env, units 9 and 10); a material with a skin env_map keeps that one instead.
     float scene_env_intensity;
+    int scene_env_override;
     // v10.0.3 GLB colour spaces (deob:233656-233658): GLTFLoader tags the base colour and emissive maps sRGB, and
     // Krunker resets every map of the material to encodingTypes[texEncode || 0] (NoColorSpace) unless the asset
     // has `env` and no texEncode. gltf_srgb_maps: the maps carry GLTFLoader's tag (decoded while env_map is set);

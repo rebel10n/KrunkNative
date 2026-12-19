@@ -888,12 +888,16 @@ int ks_client_handle_packet(Client *client, const int type, const void *payload,
                 KsBinDec dec = {body + 1 + id_len, body_len - 1 - id_len, 0, 0};
                 cJSON *doc = ks_bin_to_cjson(&dec);
                 if (doc) {
-                    char *printed = cJSON_PrintUnformatted(doc);
-                    cJSON_Delete(doc);
-                    if (printed) {
-                        kn_sdk_client_deliver_custom_event(sdk_id, (const uint8_t *) printed, strlen(printed));
-                        cJSON_free(printed);
+                    if (cJSON_IsString(doc) && doc->valuestring) {
+                        kn_sdk_client_deliver_custom_event(sdk_id, (const uint8_t *) doc->valuestring, strlen(doc->valuestring));
+                    } else {
+                        char *printed = cJSON_PrintUnformatted(doc);
+                        if (printed) {
+                            kn_sdk_client_deliver_custom_event(sdk_id, (const uint8_t *) printed, strlen(printed));
+                            cJSON_free(printed);
+                        }
                     }
+                    cJSON_Delete(doc);
                 }
             }
         }

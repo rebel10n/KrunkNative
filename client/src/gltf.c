@@ -43,6 +43,8 @@ typedef struct {
     float normal_scale;       // normalTexture.scale
     // the material's extras (GLTFLoader: material.userData), read by v10.0.3's model setup (deob-10.0.3.js:233662-233669)
     float env;                // parseFloat(userData.env): > 0 opts the material into getEnvMap reflections
+    int env_override;         // explicit SDK override (allows env = 0 to disable fallback IBL)
+    float emissive_scale;     // explicit SDK emissive scale multiplier (default 1.0)
     int no_fog;               // userData.noFog: material.fog = false
     unsigned int dynamic_base_texture; // owned override from gltf_update_material_texture (0 = none)
 } GltfMaterial;
@@ -441,6 +443,7 @@ static void load_materials(GltfModel *model) {
         m->base_image = m->emissive_image = m->mr_image = m->ao_image = m->normal_image = -1;
         m->base_sampler = m->emissive_sampler = m->mr_sampler = m->ao_sampler = m->normal_sampler = -1;
         m->metallic = m->roughness = m->ao_strength = m->normal_scale = 1.0f;
+        m->emissive_scale = 1.0f;
         if (src->has_pbr_metallic_roughness) {
             const float *f = src->pbr_metallic_roughness.base_color_factor;
             m->color = (vec4) {f[0], f[1], f[2], f[3]};
@@ -1096,6 +1099,11 @@ static Mesh *instance_mesh(const GltfModel *model, const GltfPrimitive *prim, Ge
                     : gltf_texture((GltfModel *) model, m->emissive_image, m->emissive_sampler);
             if (material->emissive.w == 0.0f) material->emissive = (vec4) {1.0f, 1.0f, 1.0f, 1.0f};
         }
+        if (m->emissive_scale != 1.0f) {
+            material->emissive.x *= m->emissive_scale;
+            material->emissive.y *= m->emissive_scale;
+            material->emissive.z *= m->emissive_scale;
+        }
         // PBR maps (basic.frag's PBR path): a map that fails to load leaves 0 and the material unchanged
         material->metal_rough_texture = gltf_texture((GltfModel *) model, m->mr_image, m->mr_sampler);
         material->ao_texture = gltf_texture((GltfModel *) model, m->ao_image, m->ao_sampler);
@@ -1113,7 +1121,9 @@ static Mesh *instance_mesh(const GltfModel *model, const GltfPrimitive *prim, Ge
         material->gltf_srgb_maps = m->dynamic_base_texture || m->base_image >= 0 || m->emissive_image >= 0;
         // v10.0.3 model setup (deob-10.0.3.js:233662-233669): userData.noFog, and the opt-in reflections
         if (m->no_fog) material->fog_enabled = 0;
-        if (m->env > 0.0f) material->scene_env_intensity = m->env < 4.0f ? m->env : 4.0f;
+        material->scene_env_override = m->env_override;
+        if (m->env_override) material->scene_env_intensity = m->env < 4.0f ? m->env : 4.0f;
+        else if (m->env > 0.0f) material->scene_env_intensity = m->env < 4.0f ? m->env : 4.0f;
     }
     material->use_vertex_color = prim->color_vbo != 0; // three.js GLTFLoader: vertexColors with COLOR_0
     // Skinned/morph primitives deform positions in dynamic_upload() without updating normal_vbo,
@@ -1767,9 +1777,13 @@ int gltf_set_material_pbr(const char *mat_name, const float roughness, const flo
             GltfMaterial *m = &model->materials[i];
             if (roughness >= 0.0f) m->roughness = gltf_clampf(roughness, 0.0f, 1.0f);
             if (metalness >= 0.0f) m->metallic = gltf_clampf(metalness, 0.0f, 1.0f);
-            if (env_intensity >= 0.0f) m->env = gltf_clampf(env_intensity, 0.0f, 4.0f);
+            if (env_intensity >= 0.0f) {
+                m->env = gltf_clampf(env_intensity, 0.0f, 4.0f);
+                m->env_override = 1;
+            }
             if (normal_scale >= 0.0f) m->normal_scale = gltf_clampf(normal_scale, 0.0f, 4.0f);
             if (ao_strength >= 0.0f) m->ao_strength = gltf_clampf(ao_strength, 0.0f, 2.0f);
+            if (emissive_scale >= 0.0f) m->emissive_scale = gltf_clampf(emissive_scale, 0.0f, 8.0f);
 
             for (GltfInstance *inst = g_gltf_instances; inst; inst = inst->next) {
                 if (inst->model != model || !inst->meshes || !inst->mesh_materials) continue;
@@ -1780,14 +1794,16 @@ int gltf_set_material_pbr(const char *mat_name, const float roughness, const flo
                     BasicMaterial *bm = (BasicMaterial *) mesh->material;
                     if (roughness >= 0.0f) bm->roughness_factor = m->roughness;
                     if (metalness >= 0.0f) bm->metalness_factor = m->metallic;
-                    if (env_intensity >= 0.0f) bm->scene_env_intensity = m->env;
+                    if (env_intensity >= 0.0f) {
+                        bm->scene_env_intensity = m->env;
+                        bm->scene_env_override = 1;
+                    }
                     if (normal_scale >= 0.0f) bm->normal_scale = m->normal_scale;
                     if (ao_strength >= 0.0f) bm->ao_strength = m->ao_strength;
                     if (emissive_scale >= 0.0f) {
-                        const float es = gltf_clampf(emissive_scale, 0.0f, 8.0f);
-                        bm->emissive.x = m->emissive.x * es;
-                        bm->emissive.y = m->emissive.y * es;
-                        bm->emissive.z = m->emissive.z * es;
+                        bm->emissive.x = m->emissive.x * m->emissive_scale;
+                        bm->emissive.y = m->emissive.y * m->emissive_scale;
+                        bm->emissive.z = m->emissive.z * m->emissive_scale;
                     }
                 }
             }

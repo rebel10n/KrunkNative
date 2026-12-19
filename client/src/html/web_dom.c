@@ -2140,7 +2140,13 @@ void html_ui_backend_mouse_button(const int b, const int a, const int m) { (void
 void html_ui_backend_scroll(const double dx, const double dy) { (void) dx; (void) dy; }
 void html_ui_backend_key(const int k, const int s, const int a, const int m) { (void) k; (void) s; (void) a; (void) m; }
 void html_ui_backend_char(const unsigned int c) { (void) c; }
-int html_ui_backend_available(void) { return 1; }
+int html_ui_backend_available(void) {
+#ifdef KN_SDK_EMBED
+    return 0;
+#else
+    return 1;
+#endif
+}
 
 // ------------------------------------------------------------------ self-test (?kn_selftest=1)
 // Exercises every DOM op against the live page and prints PASS/FAIL lines to the console.

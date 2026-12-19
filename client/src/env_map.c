@@ -356,7 +356,7 @@ static void probe_sample_bilinear(const unsigned char *face, const int size, flo
     for (int c = 0; c < 3; c++) {
         const float a = (float) p00[c] + ((float) p10[c] - (float) p00[c]) * tx;
         const float b = (float) p01[c] + ((float) p11[c] - (float) p01[c]) * tx;
-        out[c] = (a + (b - a) * ty) * inv255;
+        out[c] = env_srgb_decode((a + (b - a) * ty) * inv255);
     }
 }
 
@@ -461,6 +461,10 @@ int env_map_capture_probe(const Scene *scene, const vec3 pos) {
     glDepthMask(GL_TRUE);
     scene_set_frustum_culling(0);
 
+    float prev_jx = 0.0f, prev_jy = 0.0f;
+    camera_get_jitter(&prev_jx, &prev_jy);
+    camera_set_jitter(0.0f, 0.0f);
+
     for (int f = 0; f < 6; f++) {
         Camera cam;
         memset(&cam, 0, sizeof(cam));
@@ -475,6 +479,8 @@ int env_map_capture_probe(const Scene *scene, const vec3 pos) {
         scene_render(scene, &cam);
         glReadPixels(0, 0, PROBE_FACE_SIZE, PROBE_FACE_SIZE, GL_RGBA, GL_UNSIGNED_BYTE, faces + (size_t) f * face_bytes);
     }
+
+    camera_set_jitter(prev_jx, prev_jy);
 
     scene_set_frustum_culling(1);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (unsigned int) prev_read_fbo);

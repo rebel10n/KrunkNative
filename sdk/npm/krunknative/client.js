@@ -91,6 +91,10 @@ function mount(canvas, opts) {
   if (!canvas) return Promise.reject(new Error('krunknative/client: canvas is required'));
   opts = opts || {};
 
+  const initialSettings = Object.assign({}, opts.settings || {});
+  if (typeof opts.hideDefaultHud === 'boolean') initialSettings.hideDefaultHud = opts.hideDefaultHud;
+  if (typeof opts.hideCrosshair === 'boolean') initialSettings.hideCrosshair = opts.hideCrosshair;
+  if (typeof opts.hideDefaultWeapon === 'boolean') initialSettings.hideDefaultWeapon = opts.hideDefaultWeapon;
   const settings = Object.assign({
     fov: 90,
     weaponFov: 70,
@@ -125,10 +129,7 @@ function mount(canvas, opts) {
     hideDefaultWeapon: false,
     crosshair: {},
     keybinds: {}
-  }, opts.settings || {});
-  if (typeof opts.hideDefaultHud === 'boolean') settings.hideDefaultHud = opts.hideDefaultHud;
-  if (typeof opts.hideCrosshair === 'boolean') settings.hideCrosshair = opts.hideCrosshair;
-  if (typeof opts.hideDefaultWeapon === 'boolean') settings.hideDefaultWeapon = opts.hideDefaultWeapon;
+  }, initialSettings);
 
   let focusMode = 'canvas';
   let activeTransport = opts.transport || null;
@@ -343,7 +344,9 @@ function mount(canvas, opts) {
       if (typeof targetMod._kn_sdk_client_set_input_focus === 'function') {
         targetMod._kn_sdk_client_set_input_focus(focusMode === 'canvas' ? 1 : 0);
       }
-      applySettingsToWasm(targetMod, settings);
+      if (Object.keys(initialSettings).length > 0) {
+        applySettingsToWasm(targetMod, initialSettings);
+      }
       if (typeof targetMod._kn_sdk_register_class_model === 'function') {
         for (const [k, entry] of models.entries()) pushClassModelToWasm(targetMod, k, entry.bytes, entry.opts);
       }
@@ -387,6 +390,35 @@ function mount(canvas, opts) {
       for (const fn of plListeners) fn(locked);
     }
   };
+  // Emscripten GLFW attaches a window-capture keydown listener that preventDefault()s Tab and Backspace globally.
+  const isEditableTarget = (t) => {
+    if (!t || typeof t !== 'object') return false;
+    const tag = t.tagName ? String(t.tagName).toUpperCase() : '';
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!t.isContentEditable;
+  };
+  const onPreGlfwKeydown = (ev) => {
+    if (!ev || (ev.key !== 'Backspace' && ev.key !== 'Tab')) return;
+    if (focusMode !== 'ui' && !isEditableTarget(ev.target)) return;
+    if (ev._knGlfwGuard) return;
+    ev._knGlfwGuard = true;
+    const origPrevent = typeof ev.preventDefault === 'function' ? ev.preventDefault.bind(ev) : null;
+    if (!origPrevent) return;
+    let restored = false;
+    const restore = () => {
+      if (restored) return;
+      restored = true;
+      ev.preventDefault = origPrevent;
+    };
+    ev.preventDefault = () => {};
+    if (typeof document !== 'undefined') {
+      document.addEventListener('keydown', restore, { capture: true, once: true });
+    }
+    if (typeof queueMicrotask === 'function') queueMicrotask(restore);
+    else Promise.resolve().then(restore);
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', onPreGlfwKeydown, true);
+  }
   if (typeof document !== 'undefined') {
     document.addEventListener('pointerlockchange', onPlChange);
     document.addEventListener('webkitpointerlockchange', onPlChange);
@@ -394,6 +426,9 @@ function mount(canvas, opts) {
 
   const handle = {
     unmount() {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', onPreGlfwKeydown, true);
+      }
       if (typeof document !== 'undefined') {
         document.removeEventListener('pointerlockchange', onPlChange);
         document.removeEventListener('webkitpointerlockchange', onPlChange);
@@ -659,8 +694,7 @@ function mount(canvas, opts) {
           }
         }
       }
-      for (const fn of evListeners) fn(ch, u8);
-      return true;
+      return false;
     },
 
     receiveCustomEventFrame(frameBytes) {

@@ -42,11 +42,6 @@ EM_JS(void, kn_sdk_js_on_custom_event, (const uint8_t *frame, int flen, const ch
         var fcopy = new Uint8Array(HEAPU8.subarray(frame, frame + flen));
         Module.knSdkOnCustomEventFrame(fcopy);
     }
-    if (typeof Module.knSdkOnCustomEvent === 'function') {
-        var ch = UTF8ToString(channel);
-        var pcopy = plen > 0 ? new Uint8Array(HEAPU8.subarray(payload, payload + plen)) : new Uint8Array(0);
-        Module.knSdkOnCustomEvent(ch, pcopy);
-    }
 });
 
 EM_JS(void, kn_sdk_js_deliver_custom_event, (const char *channel, const uint8_t *payload, int plen), {
@@ -435,8 +430,13 @@ KN_SDK_EXPORT void kn_sdk_client_set_pointer_lock(int locked) {
 #endif
 #ifdef KRUNKNATIVE_CLIENT
     if (g_sdk.client && g_sdk.client->window) {
+        if (!want) {
+            glfwSetInputMode(g_sdk.client->window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+        }
 #ifndef __EMSCRIPTEN__
-        glfwSetInputMode(g_sdk.client->window, GLFW_CURSOR, want ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+        else {
+            glfwSetInputMode(g_sdk.client->window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+        }
 #endif
         g_sdk.client->mouse_state.locked = want;
         if (!want) ui_controls_reset_keys();

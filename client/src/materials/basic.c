@@ -639,7 +639,7 @@ void basic_material_update_uniforms(Material *base) {
     // In SDK embed mode, standard GLBs without Krunker's proprietary extras.env inherit g_sdk_pbr.env_map_intensity
     // so PMREM IBL stays active on raster PBR (rtMode=0).
     float eff_scene_env = material->scene_env_intensity;
-    if (eff_scene_env <= 0.0f && g_sdk_pbr.env_map_intensity > 0.0f && !material->unlit &&
+    if (!material->scene_env_override && eff_scene_env <= 0.0f && g_sdk_pbr.env_map_intensity > 0.0f && !material->unlit &&
         (material->metal_rough_texture || material->normal_texture || material->ao_texture || material->gltf_srgb_maps)) {
         eff_scene_env = g_sdk_pbr.env_map_intensity;
     }

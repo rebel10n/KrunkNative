@@ -2351,6 +2351,20 @@ void player_update_meshes(Player *player, const int is_preview) {
     const float step_half_rotate = -cosf(2.0f * player->step_chase) * 0.5f * step_mlt;
     const float aim_val = third_person ? 0.0f : aim_val_mlt;
     const float aim_lean = (aim_val <= 0.5f ? aim_val : 0.5f - (aim_val - 0.5f)) * (player->weapon->aim_lean ? player->weapon->aim_lean : 0.5f); // (aimLean || 0.5)
+    // Detect in-slot weapon ID swaps (e.g. server weapon:equip) before swap_anim so there is no 1-frame pop.
+    const int cur_weapon_id = (player->loadout && player->loadout_index >= 0 && player->loadout_index < player->loadout_size)
+        ? player->loadout[player->loadout_index] : -1;
+    if (player_mesh->swap_tween_loadout != player->loadout_index ||
+        player_mesh->swap_tween_weapon_id != cur_weapon_id) {
+        const int had_prev = player_mesh->swap_tween_weapon_id >= 0;
+        const int weapon_id_changed = had_prev && cur_weapon_id >= 0 && player_mesh->swap_tween_weapon_id != cur_weapon_id;
+        player_mesh->swap_tween_loadout = player->loadout_index;
+        player_mesh->swap_tween_weapon_id = cur_weapon_id;
+        player_mesh->swap_tween_clock = gltf_clock();
+        if (weapon_id_changed && player->is_you && player->swap_timer <= 0.0f) {
+            player_trigger_swap_anim(player);
+        }
+    }
     // ao = swapTime / weapon.swapTime. players.js reload() only sets swapTime for isYou on a
     // rendering client, so other players never show the swap dip (their swap_timer is set by
     // player_spawn but only ticks down in procInputs, which they never run here).
@@ -2610,20 +2624,6 @@ void player_update_meshes(Player *player, const int is_preview) {
     }
 
     // swapTweenA: swapWeapon (spawn included) sets 0.5 and tweens it to 1 over 1200 ms, Elastic.Out (deob-10.0.7.js:176445)
-    // Also detect in-slot weapon ID swaps (e.g. server weapon:equip) so swap_timer + swap_tween play.
-    const int cur_weapon_id = (player->loadout && player->loadout_index >= 0 && player->loadout_index < player->loadout_size)
-        ? player->loadout[player->loadout_index] : -1;
-    if (player_mesh->swap_tween_loadout != player->loadout_index ||
-        player_mesh->swap_tween_weapon_id != cur_weapon_id) {
-        const int had_prev = player_mesh->swap_tween_weapon_id >= 0;
-        const int weapon_id_changed = had_prev && cur_weapon_id >= 0 && player_mesh->swap_tween_weapon_id != cur_weapon_id;
-        player_mesh->swap_tween_loadout = player->loadout_index;
-        player_mesh->swap_tween_weapon_id = cur_weapon_id;
-        player_mesh->swap_tween_clock = gltf_clock();
-        if (weapon_id_changed && player->is_you && player->swap_timer <= 0.0f) {
-            player_trigger_swap_anim(player);
-        }
-    }
     // sniperFlapAnim: rotateMesh(flapMesh, flap.rot * swapTweenA + 3 * stepChase - ... , null, null) (:173489-173491);
     // off, the flap keeps loadMesh's x 0
     PlayerArms *flap_arms = charm_arms;
