@@ -69,6 +69,8 @@ void player_class_model_keep(const Player*);
 int player_class_model_spawn_rebuild(const Player*);
 // The drawn GLTF class model of the player (meshRef with playClip), NULL when none
 GltfInstance *player_class_model_gltf(const Player*);
+// Hand bone transform on a drawn GLTF class model ("RightHand" / "hand.R" or "LeftHand" / "hand.L"), NULL when absent.
+MeshTransform *player_class_model_hand_bone(PlayerClassModel*, int left);
 // The drawn class model of player `uid` built as `serial` (getAsset's handle, ks_scene.c), NULL once it is gone
 PlayerClassModel *player_class_model_find(const Game*, int uid, unsigned serial);
 // players.playClip's client branch (deob-10.0.3.js:193817-193819): an active player with hasAnims whose model is drawn

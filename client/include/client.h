@@ -677,6 +677,10 @@ typedef struct {
     Mesh *sdk_accessories[5];
     struct GltfInstance *sdk_accessory_models[5];
     MeshTransform sdk_accessory_holders[5];
+    // Paired left-hand accessory slot for custom GLB avatars with hand bones (KN_ACC_HANDS).
+    Mesh *sdk_accessories_l[5];
+    struct GltfInstance *sdk_accessory_models_l[5];
+    MeshTransform sdk_accessory_holders_l[5];
     unsigned sdk_registry_gen;
 
     // built with v10's Stalker look (modelOverrides.Stalker: black, opacity 0.1, the melee_0_5 knife):

@@ -28,6 +28,8 @@ void scene_add_player_mesh(Scene *scene, const PlayerMesh *player_mesh, const si
         for (int i = 0; i < 5; i++) {
             if (player_mesh->sdk_accessories[i]) scene_add_mesh(scene, player_mesh->sdk_accessories[i]);
             scene_add_gltf(scene, player_mesh->sdk_accessory_models[i]);
+            if (player_mesh->sdk_accessories_l[i]) scene_add_mesh(scene, player_mesh->sdk_accessories_l[i]);
+            scene_add_gltf(scene, player_mesh->sdk_accessory_models_l[i]);
         }
         if (player_mesh->arms) {
             for (size_t i = 0; i < loadout_size; i++) {
@@ -53,6 +55,8 @@ void scene_add_player_mesh(Scene *scene, const PlayerMesh *player_mesh, const si
     for (int i = 0; i < 5; i++) {
         if (player_mesh->sdk_accessories[i]) scene_add_mesh(scene, player_mesh->sdk_accessories[i]);
         scene_add_gltf(scene, player_mesh->sdk_accessory_models[i]);
+        if (player_mesh->sdk_accessories_l[i]) scene_add_mesh(scene, player_mesh->sdk_accessories_l[i]);
+        scene_add_gltf(scene, player_mesh->sdk_accessory_models_l[i]);
     }
 
     if (player_mesh->body) {
@@ -134,6 +138,8 @@ void scene_remove_player_mesh(Scene *scene, const PlayerMesh *player_mesh, const
     for (int i = 0; i < 5; i++) {
         if (player_mesh->sdk_accessories[i]) scene_remove_mesh(scene, player_mesh->sdk_accessories[i]);
         scene_remove_gltf(scene, player_mesh->sdk_accessory_models[i]);
+        if (player_mesh->sdk_accessories_l[i]) scene_remove_mesh(scene, player_mesh->sdk_accessories_l[i]);
+        scene_remove_gltf(scene, player_mesh->sdk_accessory_models_l[i]);
     }
 
     if (player_mesh->body) {

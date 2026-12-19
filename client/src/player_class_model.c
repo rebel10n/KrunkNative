@@ -545,6 +545,18 @@ GltfInstance *player_class_model_gltf(const Player *player) {
     return player_class_model_replaces_body(m) ? m->gltf : NULL;
 }
 
+MeshTransform *player_class_model_hand_bone(PlayerClassModel *m, const int left) {
+    if (!player_class_model_replaces_body(m) || !m->gltf) return NULL;
+    static const char *const k_right[] = {"RightHand", "hand.R"};
+    static const char *const k_left[] = {"LeftHand", "hand.L"};
+    const char *const *names = left ? k_left : k_right;
+    for (int i = 0; i < 2; i++) {
+        MeshTransform *bone = gltf_instance_bone(m->gltf, names[i]);
+        if (bone) return bone;
+    }
+    return NULL;
+}
+
 static PlayerClassModel *class_drawn(const Player *player) {
     const PlayerMesh *pm = player ? player->mesh : NULL;
     PlayerClassModel *m = pm ? pm->class_model : NULL;

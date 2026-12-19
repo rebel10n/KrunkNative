@@ -15,6 +15,7 @@
 
 #include <entities.h>
 #include <gltf.h>
+#include <kn_sdk_client.h>
 #include <net_ext.h>
 #include <player_pose.h>
 #include <nettspend.h>
@@ -250,6 +251,15 @@ static void pose_weapons(Player *player, PlayerMesh *pm, const int hide) {
     }
 }
 
+static void sync_hands_accessory_visible(PlayerMesh *pm, const MeshTransform *anchor, const int left, const int visible) {
+    MeshTransform *holder = left ? &pm->sdk_accessory_holders_l[KN_ACC_HANDS] : &pm->sdk_accessory_holders[KN_ACC_HANDS];
+    if (holder->parent != anchor) return;
+    Mesh *mesh = left ? pm->sdk_accessories_l[KN_ACC_HANDS] : pm->sdk_accessories[KN_ACC_HANDS];
+    GltfInstance *model = left ? pm->sdk_accessory_models_l[KN_ACC_HANDS] : pm->sdk_accessory_models[KN_ACC_HANDS];
+    if (mesh) mesh->visible = visible;
+    if (model) gltf_instance_set_visible(model, visible);
+}
+
 // syncHands (:193452-193476): first person with the melee arms, at IÌïìïìi in the knife's arm with that
 // arm's turn undone; else in the held weapon at IÏiîìïï (0, -1.5, 0), turned with armR when a third-person
 // pose holds (armR or hold)
@@ -258,6 +268,8 @@ static void sync_hands(Player *player, PlayerMesh *pm, PlayerArms *arms, const i
     h->scale = (vec3) {1.0f, 1.0f, 1.0f};
     if (!arms) {
         h->parent = NULL;
+        // Hide non-bone KN_ACC_HANDS accessories so they do not render at world origin (0, 0, 0).
+        sync_hands_accessory_visible(pm, h, 0, 0);
         return;
     }
     if (first_person && arms->melee_pose && arms->weapon_right && arms->weapon_right->transform.parent) {
@@ -265,6 +277,7 @@ static void sync_hands(Player *player, PlayerMesh *pm, PlayerArms *arms, const i
         h->parent = arm;
         h->position = (vec3) {0.9f, -0.95f, 0.72f};
         pose_undo_turn(h, arm);
+        sync_hands_accessory_visible(pm, h, 0, 1);
         return;
     }
     h->parent = &arms->anchor;
@@ -274,6 +287,7 @@ static void sync_hands(Player *player, PlayerMesh *pm, PlayerArms *arms, const i
     const PlayerPose *pose = &player->pose;
     if (!first_person && pose->has && player->pose_lerp.active && ((pose->has & PLAYER_POSE_ARM_R) || pose->hold))
         pose_turn(h, player->pose_lerp.arm_r, shoulder, mirror);
+    sync_hands_accessory_visible(pm, h, 0, 1);
 }
 
 // syncHandL (:193527-193549): at the left hand of the "l" arm (the split one, the melee one or the merged
@@ -284,12 +298,14 @@ static void sync_hand_l(Player *player, PlayerMesh *pm, PlayerArms *arms) {
     PlayerArmMesh *arm = arms ? pose_arm(arms, 0, player->left_handed) : NULL;
     if (!arm || !arm->lower || !arm->lower->mesh_count) {
         h->parent = NULL;
+        sync_hands_accessory_visible(pm, h, 1, 0);
         return;
     }
     const Mesh *skin = arm->lower->meshes[arm->lower->mesh_count - 1]; // the hand: the forearm's last segment
     h->parent = &arm->pivot;
     h->position = transform_point_to(&skin->transform, (vec3) {0.0f, 0.5f, 0.0f}, &arm->pivot);
     pose_undo_turn(h, &arm->pivot);
+    sync_hands_accessory_visible(pm, h, 1, 1);
 }
 
 int player_pose_face_ride_yaw(const Player *player, float *yaw) {

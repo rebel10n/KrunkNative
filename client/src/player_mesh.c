@@ -1519,6 +1519,34 @@ int player_has_sdk_viewmodel(const Player *player) {
     return player_find_sdk_viewmodel(player->weapon, weapon_id, NULL, NULL, NULL);
 }
 
+static void player_attach_sdk_accessory(const char *cache_key, const KnSdkAccessoryInfo *info,
+                                        const uint8_t *bytes, const size_t len,
+                                        MeshTransform *holder, Mesh **out_mesh, GltfInstance **out_model) {
+    if (info->format_glb) {
+        GltfModel *gm = gltf_model_load_memory(cache_key, bytes, len);
+        if (!gm) return;
+        GltfInstance *inst = gltf_instance_create(gm, 1.0f);
+        if (!inst) return;
+        inst->root.parent = holder;
+        *out_model = inst;
+        return;
+    }
+    float recenter_y = info->recenter_y;
+    Geometry *geo = load_obj_model_memory(cache_key, bytes, len, &recenter_y);
+    if (!geo) return;
+    BasicMaterial *mat = basic_material_init();
+    if (!mat) return;
+    Mesh *mesh = mesh_init(geo, (Material *) mat);
+    if (!mesh) {
+        material_fini((Material *) mat);
+        return;
+    }
+    mesh->transform.parent = holder;
+    mesh->transform.position.y = recenter_y;
+    mesh->recenter_y = 1;
+    *out_mesh = mesh;
+}
+
 // Attach runtime SDK modular accessories (KN_ACC_HEAD..KN_ACC_AURA) to the player rig.
 static void player_build_sdk_accessories(const Player *player, PlayerMesh *player_mesh, const int third_person) {
     player_mesh->sdk_registry_gen = kn_sdk_registry_generation();
@@ -1541,6 +1569,9 @@ static void player_build_sdk_accessories(const Player *player, PlayerMesh *playe
         // so rotate attached accessories by PI and mirror their base Z offsets.
         if (custom_body) holder->rotation.y = (float) M_PI;
 
+        char cache_key[96];
+        snprintf(cache_key, sizeof(cache_key), "sdk_acc_%d_%d_%u", player->uid, slot, info.generation);
+
         switch (slot) {
             case KN_ACC_HEAD:
                 holder->parent = custom_body ? player_mesh->anchor : player_mesh->body_anchor;
@@ -1554,10 +1585,42 @@ static void player_build_sdk_accessories(const Player *player, PlayerMesh *playe
                 holder->parent = custom_body ? player_mesh->anchor : player_mesh->body_anchor;
                 holder->position = (vec3) {0.0f, base_y + 4.8f, custom_body ? -1.3f : 1.3f};
                 break;
-            case KN_ACC_HANDS:
+            case KN_ACC_HANDS: {
+                MeshTransform *right_bone = custom_body ? player_class_model_hand_bone(player_mesh->class_model, 0) : NULL;
+                MeshTransform *left_bone = custom_body ? player_class_model_hand_bone(player_mesh->class_model, 1) : NULL;
+                if (right_bone || left_bone) {
+                    const vec3 cs = player_mesh->class_model->holder.scale;
+                    const float px = fabsf(cs.x) > 1e-4f ? fabsf(cs.x) : 1.0f;
+                    const float py = fabsf(cs.y) > 1e-4f ? fabsf(cs.y) : 1.0f;
+                    const float pz = fabsf(cs.z) > 1e-4f ? fabsf(cs.z) : 1.0f;
+                    // Bones live inside class_model->holder (already rotated and scaled), so undo holder scale
+                    // and skip the M_PI flip applied to anchor-attached custom-body slots.
+                    holder->rotation.y = 0.0f;
+                    holder->scale = (vec3) {s / px, s / py, s / pz};
+                    holder->position = (vec3) {info.off_x / px, info.off_y / py, info.off_z / pz};
+                    if (right_bone) {
+                        holder->parent = right_bone;
+                        player_attach_sdk_accessory(cache_key, &info, bytes, len, holder,
+                                                    &player_mesh->sdk_accessories[slot],
+                                                    &player_mesh->sdk_accessory_models[slot]);
+                    }
+                    if (left_bone) {
+                        MeshTransform *holder_l = &player_mesh->sdk_accessory_holders_l[slot];
+                        memset(holder_l, 0, sizeof(*holder_l));
+                        holder_l->parent = left_bone;
+                        // Mirror X so a right-hand glove GLB (double-sided) fits the left hand.
+                        holder_l->scale = (vec3) {-s / px, s / py, s / pz};
+                        holder_l->position = (vec3) {-info.off_x / px, info.off_y / py, info.off_z / pz};
+                        player_attach_sdk_accessory(cache_key, &info, bytes, len, holder_l,
+                                                    &player_mesh->sdk_accessories_l[slot],
+                                                    &player_mesh->sdk_accessory_models_l[slot]);
+                    }
+                    continue;
+                }
                 holder->parent = &player_mesh->hands_anchor;
                 holder->position = (vec3) {0.0f, 0.0f, 0.0f};
                 break;
+            }
             case KN_ACC_AURA:
             default:
                 holder->parent = player_mesh->anchor;
@@ -1568,30 +1631,13 @@ static void player_build_sdk_accessories(const Player *player, PlayerMesh *playe
         holder->position.y += info.off_y;
         holder->position.z += info.off_z;
 
-        char cache_key[96];
-        snprintf(cache_key, sizeof(cache_key), "sdk_acc_%d_%d_%u", player->uid, slot, info.generation);
-        if (info.format_glb) {
-            GltfModel *gm = gltf_model_load_memory(cache_key, bytes, len);
-            if (!gm) continue;
-            GltfInstance *inst = gltf_instance_create(gm, 1.0f);
-            if (!inst) continue;
-            inst->root.parent = holder;
-            player_mesh->sdk_accessory_models[slot] = inst;
-        } else {
-            float recenter_y = info.recenter_y;
-            Geometry *geo = load_obj_model_memory(cache_key, bytes, len, &recenter_y);
-            if (!geo) continue;
-            BasicMaterial *mat = basic_material_init();
-            if (!mat) continue;
-            Mesh *mesh = mesh_init(geo, (Material *) mat);
-            if (!mesh) {
-                material_fini((Material *) mat);
-                continue;
-            }
-            mesh->transform.parent = holder;
-            mesh->transform.position.y = recenter_y;
-            mesh->recenter_y = 1;
-            player_mesh->sdk_accessories[slot] = mesh;
+        player_attach_sdk_accessory(cache_key, &info, bytes, len, holder,
+                                    &player_mesh->sdk_accessories[slot],
+                                    &player_mesh->sdk_accessory_models[slot]);
+        // hands_anchor stays unparented until sync_hands() attaches it to active arms.
+        if (slot == KN_ACC_HANDS && player_mesh->hands_anchor.parent == NULL) {
+            if (player_mesh->sdk_accessories[slot]) player_mesh->sdk_accessories[slot]->visible = 0;
+            if (player_mesh->sdk_accessory_models[slot]) gltf_instance_set_visible(player_mesh->sdk_accessory_models[slot], 0);
         }
     }
 }
@@ -2226,7 +2272,10 @@ void player_update_meshes(Player *player, const int is_preview) {
 
     // v7 animated cosmetics: RENDER's mixers advance with the frame clock
     for (int i = 0; i < PLAYER_COSMETIC_SLOTS; i++) gltf_instance_update(player_mesh->cosmetic_models[i], gltf_clock());
-    for (int i = 0; i < KN_ACC_SLOT_COUNT; i++) gltf_instance_update(player_mesh->sdk_accessory_models[i], gltf_clock());
+    for (int i = 0; i < KN_ACC_SLOT_COUNT; i++) {
+        gltf_instance_update(player_mesh->sdk_accessory_models[i], gltf_clock());
+        gltf_instance_update(player_mesh->sdk_accessory_models_l[i], gltf_clock());
+    }
 
     player_update_pet_and_effects(player, player_mesh);
 
@@ -2681,6 +2730,8 @@ void player_meshes_fini(Player *player) {
     for (int i = 0; i < KN_ACC_SLOT_COUNT; i++) {
         fx_mesh_fini(player_mesh->sdk_accessories[i]);
         fx_gltf_fini(player_mesh->sdk_accessory_models[i]);
+        fx_mesh_fini(player_mesh->sdk_accessories_l[i]);
+        fx_gltf_fini(player_mesh->sdk_accessory_models_l[i]);
     }
 
     if (player_mesh->prop) fx_mesh_fini(player_mesh->prop);
