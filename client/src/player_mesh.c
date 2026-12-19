@@ -1514,7 +1514,7 @@ static void player_arm_parts_set_visible(const PlayerArms *arms, const int visib
 
 int player_has_sdk_viewmodel(const Player *player) {
     if (!player || !player->weapon) return 0;
-    const int weapon_id = (player->loadout_index < player->loadout_size)
+    const int weapon_id = (player->loadout_index >= 0 && player->loadout_index < player->loadout_size)
         ? player->loadout[player->loadout_index] : 0;
     return player_find_sdk_viewmodel(player->weapon, weapon_id, NULL, NULL, NULL);
 }
@@ -1938,7 +1938,7 @@ void player_generate_meshes(Player *player, const int render_you) {
                         const float vm_scale = sdk_vm.scale != 0.0f ? sdk_vm.scale : 1.0f;
                         weapon_mesh->transform.scale = (vec3) {vm_scale, vm_scale, vm_scale};
                         // Third-person GLB world weapons point along +Z at the muzzle, while stock Krunker OBJs point along +X.
-                        if (weapon->has_rotation) weapon_mesh->transform.rotation = weapon->rotation;
+                        if (!sdk_vm.format_glb && weapon->has_rotation) weapon_mesh->transform.rotation = weapon->rotation;
                         else if (third_person && sdk_vm.format_glb) weapon_mesh->transform.rotation.y = (float) M_PI;
                         else weapon_mesh->transform.rotation.y = (float) M_PI * 0.5f;
                         // Enable melee punch arm animation on SDK melee viewmodels even with hideDefaultWeapon set.
