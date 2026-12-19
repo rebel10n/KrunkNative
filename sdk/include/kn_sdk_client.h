@@ -152,6 +152,7 @@ int    kn_sdk_client_hide_default_weapon(void);
 void kn_sdk_client_set_custom_event_cb(KnSdkCustomEventCb cb, void *user);
 void kn_sdk_client_set_knw_tx_cb(KnSdkKnwFrameCb cb, void *user);
 int  kn_sdk_client_send_custom_event(const char *channel, const uint8_t *payload, size_t len);
+void kn_sdk_client_deliver_custom_event(const char *channel, const uint8_t *payload, size_t len);
 int  kn_sdk_client_receive_knw_frame(const uint8_t *frame, size_t frame_len);
 
 // Runtime custom player models, viewmodels, and modular accessories (in-memory GLB or OBJ).
@@ -220,6 +221,10 @@ int kn_sdk_client_update_gltf_material_texture(const char *mat_name, const unsig
 int kn_sdk_client_set_material_pbr(const char *mat_name, float roughness, float metalness,
                                    float env_intensity, float normal_scale, float ao_strength,
                                    float emissive_scale);
+
+// Re-capture the 3D scene equirectangular IBL reflection probe at (x, y, z) on demand.
+// Returns 1 on success, 0 if no scene/GL context is bound.
+int kn_sdk_client_recapture_env_probe(float x, float y, float z);
 
 #ifdef KRUNKNATIVE_CLIENT
 void kn_sdk_client_bind(void *client);

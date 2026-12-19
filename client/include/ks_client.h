@@ -49,6 +49,7 @@ void ks_client_player_spawned(Client*, const Player*);              // onPlayerS
 void ks_client_player_killed(Client*, int victim_uid, int killer_uid); // onPlayerDeath; killer -1 = none
 // NET_PACKET_SCRIPT_MSG / SCRIPT_LOG / SCRIPT_SYNC (200-202). 1 = handled.
 int  ks_client_handle_packet(Client*, int type, const void *payload, uint16_t length);
+int  ks_client_send_sdk_custom_event(Client*, const char *channel, const uint8_t *payload, size_t len);
 void ks_client_div_clicked(const char *id); // onDIVClicked for map GUI elements (#cusDIV<i>)
 
 // ---- state other client code reads

@@ -8,6 +8,7 @@
 // client script again (globals re-initialised every round) and calls start() once the round is
 // set up. KN additionally removes everything the old instance created (2.2 KN rules).
 #include "ks_client_internal.h"
+#include <cJSON.h>
 #include <kn_sdk_client.h>
 #include <ks_client.h>
 #include <ks_overlay.h>
@@ -668,6 +669,201 @@ void ks_client_player_killed(Client *client, const int victim_uid, const int kil
 
 void ks_client_div_clicked(const char *id) { ks_ui_click(id); }
 
+// ---------------------------------------------------------------------------
+// Direct-WS SDK custom event <-> NET_PACKET_SCRIPT_MSG (8-tag ks_serial format)
+
+typedef struct {
+    const uint8_t *in;
+    size_t len, pos;
+    int depth;
+} KsBinDec;
+
+static int ks_bin_varint(KsBinDec *d, uint64_t *v) {
+    uint64_t r = 0;
+    for (int shift = 0; shift < 64; shift += 7) {
+        if (d->pos >= d->len) return 0;
+        const uint8_t b = d->in[d->pos++];
+        r |= (uint64_t) (b & 0x7Fu) << shift;
+        if (!(b & 0x80u)) { *v = r; return 1; }
+    }
+    return 0;
+}
+
+static char *ks_bin_str(KsBinDec *d) {
+    uint64_t n = 0;
+    if (!ks_bin_varint(d, &n) || n > d->len - d->pos || n > 65536u) return NULL;
+    char *s = malloc((size_t) n + 1);
+    if (!s) return NULL;
+    if (n) memcpy(s, d->in + d->pos, (size_t) n);
+    s[n] = '\0';
+    d->pos += (size_t) n;
+    return s;
+}
+
+static cJSON *ks_bin_to_cjson(KsBinDec *d) {
+    if (d->pos >= d->len || d->depth > 64) return NULL;
+    const uint8_t tag = d->in[d->pos++];
+    switch (tag) {
+        case 0: /* undef */
+        case 1: /* null */
+            return cJSON_CreateNull();
+        case 2: return cJSON_CreateBool(0);
+        case 3: return cJSON_CreateBool(1);
+        case 4: {
+            if (d->len - d->pos < 8) return NULL;
+            uint64_t bits = 0;
+            for (int i = 0; i < 8; i++) bits |= (uint64_t) d->in[d->pos + i] << (8 * i);
+            d->pos += 8;
+            double x = 0.0;
+            memcpy(&x, &bits, 8);
+            return cJSON_CreateNumber(x);
+        }
+        case 5: {
+            char *s = ks_bin_str(d);
+            if (!s) return NULL;
+            cJSON *node = cJSON_CreateString(s);
+            free(s);
+            return node;
+        }
+        case 6: {
+            uint64_t n = 0;
+            if (!ks_bin_varint(d, &n) || n > 4096u) return NULL;
+            cJSON *arr = cJSON_CreateArray();
+            if (!arr) return NULL;
+            d->depth++;
+            for (uint64_t i = 0; i < n; i++) {
+                cJSON *item = ks_bin_to_cjson(d);
+                if (!item) { d->depth--; cJSON_Delete(arr); return NULL; }
+                cJSON_AddItemToArray(arr, item);
+            }
+            d->depth--;
+            return arr;
+        }
+        case 7: {
+            uint64_t n = 0;
+            if (!ks_bin_varint(d, &n) || n > 4096u) return NULL;
+            cJSON *obj = cJSON_CreateObject();
+            if (!obj) return NULL;
+            d->depth++;
+            for (uint64_t i = 0; i < n; i++) {
+                char *k = ks_bin_str(d);
+                cJSON *v = k ? ks_bin_to_cjson(d) : NULL;
+                if (!k || !v) { free(k); cJSON_Delete(v); d->depth--; cJSON_Delete(obj); return NULL; }
+                cJSON_AddItemToObject(obj, k, v);
+                free(k);
+            }
+            d->depth--;
+            return obj;
+        }
+        default: return NULL;
+    }
+}
+
+typedef struct {
+    uint8_t *out;
+    size_t cap, len;
+    int err, depth;
+} KsBinEnc;
+
+static void ks_enc_byte(KsBinEnc *e, const uint8_t b) {
+    if (e->err || e->len >= e->cap) { e->err = 1; return; }
+    e->out[e->len++] = b;
+}
+
+static void ks_enc_varint(KsBinEnc *e, uint64_t v) {
+    do {
+        uint8_t b = (uint8_t) (v & 0x7Fu);
+        v >>= 7;
+        if (v) b |= 0x80u;
+        ks_enc_byte(e, b);
+    } while (v && !e->err);
+}
+
+static void ks_enc_str(KsBinEnc *e, const char *s, const size_t n) {
+    ks_enc_varint(e, (uint64_t) n);
+    if (e->err || n > e->cap - e->len) { e->err = 1; return; }
+    if (n) memcpy(e->out + e->len, s, n);
+    e->len += n;
+}
+
+static void cjson_to_ks_bin(KsBinEnc *e, const cJSON *v) {
+    if (e->err || e->depth > 64) { e->err = 1; return; }
+    if (!v || cJSON_IsNull(v)) { ks_enc_byte(e, 1); return; }
+    if (cJSON_IsBool(v)) { ks_enc_byte(e, cJSON_IsTrue(v) ? 3 : 2); return; }
+    if (cJSON_IsNumber(v)) {
+        ks_enc_byte(e, 4);
+        uint64_t bits = 0;
+        const double d = v->valuedouble;
+        memcpy(&bits, &d, 8);
+        for (int i = 0; i < 8; i++) ks_enc_byte(e, (uint8_t) ((bits >> (8 * i)) & 0xFFu));
+        return;
+    }
+    if (cJSON_IsString(v)) {
+        const char *s = v->valuestring ? v->valuestring : "";
+        ks_enc_byte(e, 5);
+        ks_enc_str(e, s, strlen(s));
+        return;
+    }
+    if (cJSON_IsArray(v)) {
+        const int n = cJSON_GetArraySize(v);
+        ks_enc_byte(e, 6);
+        ks_enc_varint(e, (uint64_t) (n > 0 ? n : 0));
+        e->depth++;
+        for (const cJSON *it = v->child; it && !e->err; it = it->next) cjson_to_ks_bin(e, it);
+        e->depth--;
+        return;
+    }
+    if (cJSON_IsObject(v)) {
+        int n = 0;
+        for (const cJSON *it = v->child; it; it = it->next) if (it->string) n++;
+        ks_enc_byte(e, 7);
+        ks_enc_varint(e, (uint64_t) n);
+        e->depth++;
+        for (const cJSON *it = v->child; it && !e->err; it = it->next) {
+            if (!it->string) continue;
+            ks_enc_str(e, it->string, strlen(it->string));
+            cjson_to_ks_bin(e, it);
+        }
+        e->depth--;
+        return;
+    }
+    ks_enc_byte(e, 1);
+}
+
+int ks_client_send_sdk_custom_event(Client *client, const char *channel, const uint8_t *payload, const size_t len) {
+    if (!client || !channel || !channel[0]) return 0;
+    const size_t id_len = strlen(channel);
+    if (id_len > KS_NET_ID_MAX) return 0;
+
+    uint8_t body[KS_NET_MAX_BODY];
+    body[0] = (uint8_t) id_len;
+    memcpy(body + 1, channel, id_len);
+
+    KsBinEnc enc = {body + 1 + id_len, sizeof(body) - 1 - id_len, 0, 0, 0};
+    cJSON *doc = (payload && len > 0) ? cJSON_ParseWithLength((const char *) payload, len) : NULL;
+    if (doc) {
+        cjson_to_ks_bin(&enc, doc);
+        cJSON_Delete(doc);
+    } else if (payload && len > 0) {
+        ks_enc_byte(&enc, 5);
+        ks_enc_str(&enc, (const char *) payload, len);
+    } else {
+        ks_enc_byte(&enc, 1);
+    }
+    if (enc.err || enc.len == 0) return 0;
+
+    const size_t total = 1 + id_len + enc.len;
+    const int chunks = ks_net_chunk_count(total);
+    if (chunks <= 0 || chunks > 255) return 0;
+    const uint16_t seq = ++g_ksc.net_seq;
+    for (int i = 0; i < chunks; i++) {
+        uint8_t pkt[NET_MAX_PAYLOAD];
+        const uint16_t plen = ks_net_make_chunk(body, total, seq, i, pkt);
+        if (!plen || !net_send(client, NET_PACKET_SCRIPT_MSG, pkt, plen)) return 0;
+    }
+    return 1;
+}
+
 int ks_client_handle_packet(Client *client, const int type, const void *payload, const uint16_t length) {
     (void) client;
     if (type == NET_PACKET_SCRIPT_LOG) {
@@ -681,6 +877,27 @@ int ks_client_handle_packet(Client *client, const int type, const void *payload,
         const uint8_t *body = NULL;
         size_t body_len = 0;
         if (ks_net_reassemble(&g_ksc.reasm, payload, length, &body, &body_len) != 1) return 1;
+
+        // Forward server->client KS network messages to SDK custom-event listeners even without a client .ks script.
+        if (body_len >= 1) {
+            const size_t id_len = body[0];
+            if (id_len > 0 && id_len <= KS_NET_ID_MAX && 1 + id_len <= body_len) {
+                char sdk_id[KS_NET_ID_MAX + 1];
+                memcpy(sdk_id, body + 1, id_len);
+                sdk_id[id_len] = '\0';
+                KsBinDec dec = {body + 1 + id_len, body_len - 1 - id_len, 0, 0};
+                cJSON *doc = ks_bin_to_cjson(&dec);
+                if (doc) {
+                    char *printed = cJSON_PrintUnformatted(doc);
+                    cJSON_Delete(doc);
+                    if (printed) {
+                        kn_sdk_client_deliver_custom_event(sdk_id, (const uint8_t *) printed, strlen(printed));
+                        cJSON_free(printed);
+                    }
+                }
+            }
+        }
+
         KsScript *s = ksc_script();
         if (!s || !ksc_has_hook("onNetworkMessage")) return 1;
         char id[KS_NET_ID_MAX + 1];

@@ -670,6 +670,7 @@ typedef struct {
     double pet_clock;             // gltf_clock() of the last pet / item-effect update, < 0 before the first
     double swap_tween_clock;      // swapTweenA: gltf_clock() of the last swap (0.5 -> 1, 1200 ms Elastic.Out), < 0 none
     int swap_tween_loadout;       // the loadoutIndex that swap started, -1 before the first
+    int swap_tween_weapon_id;     // the equipped weapon ID that swap started, -1 before the first
     float effect_timer;           // players.js itemEffects effectTimer (ms)
     // a weapon skin's model was not on disk when this was built (the plain weapon shows meanwhile):
     // player_weapon_skin_ready() says when to rebuild the player's meshes (client_refresh_weapon_skins)

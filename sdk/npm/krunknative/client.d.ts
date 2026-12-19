@@ -141,6 +141,7 @@ export interface KnClientHandle {
     aoStrength?: number;
     emissiveScale?: number;
   }): number;
+  recaptureEnvProbe(pos?: [number, number, number]): boolean;
 }
 
 export declare const ACCESSORY_SLOTS: {

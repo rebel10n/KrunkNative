@@ -1702,6 +1702,7 @@ void player_generate_meshes(Player *player, const int render_you) {
     player_mesh->pet_clock = -1.0;
     player_mesh->swap_tween_clock = -1.0;
     player_mesh->swap_tween_loadout = -1;
+    player_mesh->swap_tween_weapon_id = -1;
 
     // generateMeshes: petHolder = genObj3D(3, player.height, 0) on objInstances; regenMeshes / players.add:
     // game.pets.add(player) (a preview pet for the menu / viewer model, uid -1)
@@ -2609,9 +2610,19 @@ void player_update_meshes(Player *player, const int is_preview) {
     }
 
     // swapTweenA: swapWeapon (spawn included) sets 0.5 and tweens it to 1 over 1200 ms, Elastic.Out (deob-10.0.7.js:176445)
-    if (player_mesh->swap_tween_loadout != player->loadout_index) {
+    // Also detect in-slot weapon ID swaps (e.g. server weapon:equip) so swap_timer + swap_tween play.
+    const int cur_weapon_id = (player->loadout && player->loadout_index >= 0 && player->loadout_index < player->loadout_size)
+        ? player->loadout[player->loadout_index] : -1;
+    if (player_mesh->swap_tween_loadout != player->loadout_index ||
+        player_mesh->swap_tween_weapon_id != cur_weapon_id) {
+        const int had_prev = player_mesh->swap_tween_weapon_id >= 0;
+        const int weapon_id_changed = had_prev && cur_weapon_id >= 0 && player_mesh->swap_tween_weapon_id != cur_weapon_id;
         player_mesh->swap_tween_loadout = player->loadout_index;
+        player_mesh->swap_tween_weapon_id = cur_weapon_id;
         player_mesh->swap_tween_clock = gltf_clock();
+        if (weapon_id_changed && player->is_you && player->swap_timer <= 0.0f) {
+            player_trigger_swap_anim(player);
+        }
     }
     // sniperFlapAnim: rotateMesh(flapMesh, flap.rot * swapTweenA + 3 * stepChase - ... , null, null) (:173489-173491);
     // off, the flap keeps loadMesh's x 0

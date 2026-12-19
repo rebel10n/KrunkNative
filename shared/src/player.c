@@ -619,6 +619,12 @@ static void player_feel_swap(Player *player) {
     player_tween_start(&player->swap_tween, player->swap_tween_r, 0.0f, player->weapon->swap_time + 0.22f, PLAYER_EASE_BACK_IN_OUT);
 }
 
+void player_trigger_swap_anim(Player *player) {
+    if (!player || !player->weapon) return;
+    player->swap_timer = player->weapon->swap_time > 0.0f ? player->weapon->swap_time : 0.25f;
+    if (!player->aim_val) player_feel_swap(player);
+}
+
 // Math.random-like source for jumpRot that leaves the shared pcg32 stream alone.
 static float player_feel_random(const float min, const float max) {
     static uint32_t state = 0x9e3779b9u;
@@ -1387,6 +1393,7 @@ void player_swap_weapon(Player *player, const int index, const int force_swap, c
         if (target && !target->no_swap) return;
     }
 
+    const Weapon *prev_weapon = player->weapon;
     int loadout_changed = force_swap || player->loadout_index != index;
     const int prev_index = player->loadout_index;
     player->loadout_index = index;
@@ -1449,7 +1456,11 @@ void player_swap_weapon(Player *player, const int index, const int force_swap, c
 #endif
 
     if (!instant_swap && player->weapon) {
-        if (!recon && loadout_changed) player->swap_timer = player->weapon->swap_time;
+        const int weapon_changed = prev_weapon && prev_weapon != player->weapon;
+        if (!recon && (loadout_changed || weapon_changed)) {
+            player->swap_timer = player->weapon->swap_time > 0.0f ? player->weapon->swap_time : 0.25f;
+            if (weapon_changed && !player->aim_val) player_feel_swap(player);
+        }
 
         // TODO: animations & HUD
     }
@@ -2652,7 +2663,7 @@ void player_proc_input(Player *player, const Input *raw_input, const int recon, 
             // TODO: play reload end sound
 
             if (!player->reload_timer) {
-                player->did_shoot = 0;
+                if (!player->weapon || !player->weapon->no_auto) player->did_shoot = 0;
                 if (zombies_finite_ammo(player)) zombies_reload_finish(player); // WP-H: from the reserve
                 else player->ammo[player->loadout_index] = (unsigned int) mode_ammo_limit(player->game, (int) player->weapon->ammo);
             }

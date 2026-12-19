@@ -13,10 +13,10 @@
 #define ENV_LEVELS 9   // PMREMGenerator._lodMeshes for a 64 px cube: lodMax 6 - LOD_MIN 4 + 1 + 6 (deob:70799)
 #define ENV_GGX_SAMPLES 256 // the GGX filter's GGX_SAMPLES (deob:70877)
 
-#define PROBE_FACE_SIZE 128
-#define PROBE_EQ_W 256
-#define PROBE_EQ_H 128
-#define PROBE_MIP_LEVELS 7
+#define PROBE_FACE_SIZE 256
+#define PROBE_EQ_W 512
+#define PROBE_EQ_H 256
+#define PROBE_MIP_LEVELS 8
 
 static unsigned int g_env_texture;   // ENV_LEVELS x ENV_ROWS RGBA16F, linear radiance (unit BASIC_SCENE_ENV_TEXTURE_UNIT)
 static unsigned int g_probe_texture; // 256 x 128 mipmapped RGBA16F equirect probe captured from the 3D scene
@@ -438,8 +438,10 @@ int env_map_capture_probe(const Scene *scene, const vec3 pos) {
 
     const unsigned int prev_env = g_env_is_equirect && g_probe_texture ? g_probe_texture : g_env_texture;
     const int prev_equirect = g_env_is_equirect;
-    // Unbind scene_env during capture so shaders never sample the texture we are regenerating.
-    basic_material_set_scene_env(0, 0);
+    // Bind the non-probe sky/ambient PMREM (g_env_texture) during capture so metallic/PBR interior
+    // surfaces stay properly lit in the captured cubemap without sampling g_probe_texture itself.
+    env_ensure_dfg();
+    basic_material_set_scene_env(g_env_texture, g_env_texture ? g_dfg_texture : 0);
     g_env_is_equirect = 0;
 
     static const vec3 k_face_rot[6] = {
@@ -466,6 +468,7 @@ int env_map_capture_probe(const Scene *scene, const vec3 pos) {
         cam.rotation = k_face_rot[f];
         cam.fov = (float) M_PI * 0.5f;
         cam.zoom = 1.0f;
+        cam.aspect_override = 1.0f;
         cam.near = 0.5f;
         cam.far = 600.0f;
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);

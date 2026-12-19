@@ -61,7 +61,9 @@ EM_JS(void, kn_sdk_js_deliver_custom_event, (const char *channel, const uint8_t 
 
 #ifdef KRUNKNATIVE_CLIENT
 #include <client.h>
+#include <env_map.h>
 #include <gltf.h>
+#include <ks_client.h>
 #include <render_settings.h>
 #include <spectate.h>
 #include <third_person.h>
@@ -926,12 +928,29 @@ KN_SDK_EXPORT int kn_sdk_client_send_custom_event(const char *channel, const uin
         g_sdk.knw_tx_cb(frame, frame_len, g_sdk.knw_tx_user);
     }
 
+#ifdef KRUNKNATIVE_CLIENT
+    if (g_sdk.client && (g_sdk.client->net_connected || g_sdk.client->offline)) {
+        ks_client_send_sdk_custom_event(g_sdk.client, channel, payload, len);
+    }
+#endif
+
 #ifdef __EMSCRIPTEN__
     kn_sdk_js_on_custom_event(frame, (int) frame_len, channel, payload, (int) len);
 #endif
 
     free(frame);
     return 1;
+}
+
+void kn_sdk_client_deliver_custom_event(const char *channel, const uint8_t *payload, size_t len) {
+    sdk_init_defaults();
+    if (!channel || !*channel) return;
+    if (g_sdk.custom_event_cb) {
+        g_sdk.custom_event_cb(channel, payload ? payload : (const uint8_t *) "", len, g_sdk.custom_event_user);
+    }
+#ifdef __EMSCRIPTEN__
+    kn_sdk_js_deliver_custom_event(channel, payload ? payload : (const uint8_t *) "", (int) len);
+#endif
 }
 
 KN_SDK_EXPORT int kn_sdk_client_receive_knw_frame(const uint8_t *frame, size_t frame_len) {
@@ -1461,6 +1480,17 @@ KN_SDK_EXPORT int kn_sdk_client_set_material_pbr(const char *mat_name, float rou
     return gltf_set_material_pbr(mat_name, roughness, metalness, env_intensity, normal_scale, ao_strength,
                                  emissive_scale);
 #else
+    return 0;
+#endif
+}
+
+KN_SDK_EXPORT int kn_sdk_client_recapture_env_probe(float x, float y, float z) {
+#ifdef KRUNKNATIVE_CLIENT
+    sdk_init_defaults();
+    if (!g_sdk.client || !g_sdk.client->scene) return 0;
+    return env_map_capture_probe(g_sdk.client->scene, (vec3) {x, y, z});
+#else
+    (void) x; (void) y; (void) z;
     return 0;
 #endif
 }

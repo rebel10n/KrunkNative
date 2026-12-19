@@ -624,6 +624,15 @@ function mount(canvas, opts) {
       }
     },
 
+    recaptureEnvProbe(pos) {
+      const mod = getMod();
+      if (!mod || typeof mod._kn_sdk_client_recapture_env_probe !== 'function') return false;
+      const x = Array.isArray(pos) && typeof pos[0] === 'number' ? pos[0] : 0;
+      const y = Array.isArray(pos) && typeof pos[1] === 'number' ? pos[1] : 9.2;
+      const z = Array.isArray(pos) && typeof pos[2] === 'number' ? pos[2] : 0;
+      return !!mod._kn_sdk_client_recapture_env_probe(x, y, z);
+    },
+
     onCustomEvent(cb) {
       evListeners.add(cb);
       return () => evListeners.delete(cb);
