@@ -789,18 +789,6 @@ GltfModel *gltf_model_load_memory(const char *cache_key, const uint8_t *bytes, c
     for (GltfModel *m = g_gltf_models; m; m = m->next)
         if (!m->shadowed && !strcmp(m->path, cache_key)) return m->data ? m : NULL;
 
-    GltfModel *model = calloc(1, sizeof(GltfModel));
-    if (!model) return NULL;
-    const size_t key_len = strlen(cache_key);
-    model->path = malloc(key_len + 1);
-    if (!model->path) {
-        free(model);
-        return NULL;
-    }
-    memcpy(model->path, cache_key, key_len + 1);
-    model->next = g_gltf_models;
-    g_gltf_models = model;
-
     cgltf_options options = {0};
     cgltf_data *data = NULL;
     if (cgltf_parse(&options, bytes, len, &data) != cgltf_result_success) return NULL;
@@ -819,7 +807,25 @@ GltfModel *gltf_model_load_memory(const char *cache_key, const uint8_t *bytes, c
         cgltf_free(data);
         return NULL;
     }
+
+    // Link into g_gltf_models only after parsing, buffer loading, and decoding succeed
+    // so failed loads never leave a zombie data == NULL cache node.
+    GltfModel *model = calloc(1, sizeof(GltfModel));
+    if (!model) {
+        cgltf_free(data);
+        return NULL;
+    }
+    const size_t key_len = strlen(cache_key);
+    model->path = malloc(key_len + 1);
+    if (!model->path) {
+        free(model);
+        cgltf_free(data);
+        return NULL;
+    }
+    memcpy(model->path, cache_key, key_len + 1);
     model->data = data;
+    model->next = g_gltf_models;
+    g_gltf_models = model;
     model->textures = calloc(data->images_count ? data->images_count : 1, sizeof(unsigned int));
     model->texture_tried = calloc(data->images_count ? data->images_count : 1, 1);
     model->in_scene = calloc(data->nodes_count ? data->nodes_count : 1, 1);

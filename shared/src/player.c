@@ -24,6 +24,9 @@
 #include <string.h>
 #include <ruleset.h>
 #include <hitboxes.h> // v10.0.2 posed hit boxes
+#ifdef KRUNKNATIVE_CLIENT
+#include <kn_sdk_client.h>
+#endif
 
 // Krunker combat constants (v3.1.1 / v7.1.4 src/config.js), used by the spread update and
 // the hitscan/damage code below. Head / leg zones: shared/src/effects.c (player_hit_*).
@@ -1419,6 +1422,9 @@ void player_swap_weapon(Player *player, const int index, const int force_swap, c
         for (size_t i = 0; i < player->loadout_size; i++) {
             const PlayerArms *arms = player_mesh->arms[i];
             const int show = i == player->loadout_index;
+            const int hide_sdk_fp_arms = player->render_you && !player_mesh->kn_third_person &&
+                (kn_sdk_client_hide_default_weapon() || arms->sdk_weapon_model);
+            const int arm_show = show && !hide_sdk_fp_arms;
 
             if (arms->weapon_right) arms->weapon_right->visible = show;
             if (arms->weapon_left) arms->weapon_left->visible = show;
@@ -1427,13 +1433,13 @@ void player_swap_weapon(Player *player, const int index, const int force_swap, c
             for (int j = 0; j < 2; j++) {
                 const PlayerArmMesh *arm = j ? arms->left : arms->right;
 
-                if (arm->extender) arm->extender->visible = show;
+                if (arm->extender) arm->extender->visible = arm_show;
 
-                if (arm->upper) arm->upper->visible = show;
-                if (arm->joint) arm->joint->visible = show;
+                if (arm->upper) arm->upper->visible = arm_show;
+                if (arm->joint) arm->joint->visible = arm_show;
 
-                for (size_t k = 0; k < arm->lower->mesh_count; k++) {
-                    arm->lower->meshes[k]->visible = show;
+                for (size_t k = 0; arm->lower && k < arm->lower->mesh_count; k++) {
+                    arm->lower->meshes[k]->visible = arm_show;
                 }
             }
         }

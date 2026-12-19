@@ -58,6 +58,7 @@ export interface KnModelRegistrationOpts {
   textureUrl?: string;
   scale?: number;
   yOffset?: number;
+  rotY?: number;
   offX?: number;
   offY?: number;
   offZ?: number;

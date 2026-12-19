@@ -1537,6 +1537,9 @@ static void player_build_sdk_accessories(const Player *player, PlayerMesh *playe
         memset(holder, 0, sizeof(*holder));
         const float s = info.scale != 0.0f ? info.scale : 1.0f;
         holder->scale = (vec3) {s, s, s};
+        // Custom class models are rotated to face -Z (matching TP GLB world weapons),
+        // so rotate attached accessories by PI and mirror their base Z offsets.
+        if (custom_body) holder->rotation.y = (float) M_PI;
 
         switch (slot) {
             case KN_ACC_HEAD:
@@ -1545,11 +1548,11 @@ static void player_build_sdk_accessories(const Player *player, PlayerMesh *playe
                 break;
             case KN_ACC_BACK:
                 holder->parent = custom_body ? player_mesh->anchor : player_mesh->upper_body_anchor;
-                holder->position = (vec3) {0.0f, base_y + 2.5f, -1.6f};
+                holder->position = (vec3) {0.0f, base_y + 2.5f, custom_body ? 1.6f : -1.6f};
                 break;
             case KN_ACC_FACE:
                 holder->parent = custom_body ? player_mesh->anchor : player_mesh->body_anchor;
-                holder->position = (vec3) {0.0f, base_y + 4.8f, 1.3f};
+                holder->position = (vec3) {0.0f, base_y + 4.8f, custom_body ? -1.3f : 1.3f};
                 break;
             case KN_ACC_HANDS:
                 holder->parent = &player_mesh->hands_anchor;
@@ -2585,6 +2588,7 @@ void player_meshes_fini(Player *player) {
             fx_mesh_fini(player_mesh->body->meshes[i]);
         }
 
+        free(player_mesh->body->meshes);
         free(player_mesh->body);
     }
 
@@ -2593,6 +2597,7 @@ void player_meshes_fini(Player *player) {
             fx_mesh_fini(player_mesh->head->meshes[i]);
         }
 
+        free(player_mesh->head->meshes);
         free(player_mesh->head);
     }
 
@@ -2613,16 +2618,23 @@ void player_meshes_fini(Player *player) {
             if (arms->flap) fx_mesh_fini(arms->flap);
 
             for (int j = 0; j < 2; j++) {
-                const PlayerArmMesh *arm = j ? arms->left : arms->right;
+                PlayerArmMesh *arm = j ? arms->left : arms->right;
+                if (!arm) continue;
 
                 if (arm->extender) fx_mesh_fini(arm->extender);
 
                 if (arm->upper) fx_mesh_fini(arm->upper);
                 if (arm->joint) fx_mesh_fini(arm->joint);
 
-                for (size_t k = 0; k < arm->lower->mesh_count; k++) {
-                    fx_mesh_fini(arm->lower->meshes[k]);
+                if (arm->lower) {
+                    for (size_t k = 0; k < arm->lower->mesh_count; k++) {
+                        fx_mesh_fini(arm->lower->meshes[k]);
+                    }
+                    free(arm->lower->meshes);
+                    free(arm->lower);
                 }
+
+                free(arm);
             }
 
             free(arms);
@@ -2639,6 +2651,7 @@ void player_meshes_fini(Player *player) {
             fx_mesh_fini(leg->meshes[j]);
         }
 
+        free(leg->meshes);
         free(leg);
     }
 
@@ -2649,8 +2662,12 @@ void player_meshes_fini(Player *player) {
         fx_mesh_fini(leg->upper);
         fx_mesh_fini(leg->joint);
 
-        for (size_t j = 0; j < leg->lower->mesh_count; j++) {
-            fx_mesh_fini(leg->lower->meshes[j]);
+        if (leg->lower) {
+            for (size_t j = 0; j < leg->lower->mesh_count; j++) {
+                fx_mesh_fini(leg->lower->meshes[j]);
+            }
+            free(leg->lower->meshes);
+            free(leg->lower);
         }
 
         free(leg);
