@@ -1495,6 +1495,21 @@ static int player_find_sdk_viewmodel(const Weapon *weapon, const int weapon_id,
     return 0;
 }
 
+// Lookup a runtime SDK third-person world weapon model so remote/F5 avatars do not mount FP viewmodels.
+static int player_find_sdk_world_weapon(const Weapon *weapon, const int weapon_id,
+                                        KnSdkModelInfo *out_info, const uint8_t **out_bytes, size_t *out_len) {
+    if (weapon && weapon->name && weapon->name[0] &&
+        kn_sdk_find_world_weapon(weapon->name, out_info, out_bytes, out_len)) return 1;
+    if (weapon && weapon->src && weapon->src[0] &&
+        kn_sdk_find_world_weapon(weapon->src, out_info, out_bytes, out_len)) return 1;
+    char key_buf[32];
+    snprintf(key_buf, sizeof(key_buf), "weapon_%d", weapon_id);
+    if (kn_sdk_find_world_weapon(key_buf, out_info, out_bytes, out_len)) return 1;
+    snprintf(key_buf, sizeof(key_buf), "%d", weapon_id);
+    if (kn_sdk_find_world_weapon(key_buf, out_info, out_bytes, out_len)) return 1;
+    return 0;
+}
+
 static void player_arm_parts_set_visible(const PlayerArms *arms, const int visible);
 
 int player_has_sdk_viewmodel(const Player *player) {
@@ -1542,6 +1557,9 @@ static void player_build_sdk_accessories(const Player *player, PlayerMesh *playe
                 holder->position = (vec3) {0.0f, 0.0f, 0.0f};
                 break;
         }
+        holder->position.x += info.off_x;
+        holder->position.y += info.off_y;
+        holder->position.z += info.off_z;
 
         char cache_key[96];
         snprintf(cache_key, sizeof(cache_key), "sdk_acc_%d_%d_%u", player->uid, slot, info.generation);
@@ -1854,18 +1872,22 @@ void player_generate_meshes(Player *player, const int render_you) {
                     }
                 }
 
-                // Runtime SDK custom viewmodel override (in-memory GLB/OBJ, no hardcoded skin tables).
+                // Runtime SDK custom weapon override: third-person uses world weapons only so
+                // remote and F5 avatars never mount first-person forearm viewmodels.
                 KnSdkModelInfo sdk_vm;
                 const uint8_t *sdk_vm_bytes = NULL;
                 size_t sdk_vm_len = 0;
-                const int has_sdk_vm = player_find_sdk_viewmodel(weapon, player->loadout[i], &sdk_vm, &sdk_vm_bytes, &sdk_vm_len);
+                const int has_sdk_vm = third_person
+                    ? player_find_sdk_world_weapon(weapon, player->loadout[i], &sdk_vm, &sdk_vm_bytes, &sdk_vm_len)
+                    : player_find_sdk_viewmodel(weapon, player->loadout[i], &sdk_vm, &sdk_vm_bytes, &sdk_vm_len);
 
                 // Nettspend (nettspend.h): the Drank's cup and the Money Spread's cash stack are procedural
                 // whatever the table's src / stream say (below, next to the hose)
                 const NettspendWeapon kn_kind = nettspend_weapon_kind(player->loadout[i]);
                 if (has_sdk_vm) {
                     char vm_key[128];
-                    snprintf(vm_key, sizeof(vm_key), "sdk_vm_%s_%u", sdk_vm.key, sdk_vm.generation);
+                    snprintf(vm_key, sizeof(vm_key), "%s_%s_%u",
+                             third_person ? "sdk_ww" : "sdk_vm", sdk_vm.key, sdk_vm.generation);
                     // Custom SDK viewmodels (such as dual-gun akimbo.glb) already bake both hands into one mesh.
                     const int hands = 1;
                     for (int j = 0; j < hands; j++) {
@@ -1898,7 +1920,8 @@ void player_generate_meshes(Player *player, const int render_you) {
                             weapon_mesh->recenter_y = 1;
                         }
                         arms->weapon_models[j] = weapon_model;
-                        if (weapon_model) {
+                        // Mark third-person OBJ world weapons too so scene.c attaches arms->weapon_right on class models.
+                        if (weapon_model || third_person) {
                             arms->sdk_weapon_model = 1;
                             arms->is_melee_weapon = (unsigned char) (weapon->melee != 0);
                         }

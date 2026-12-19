@@ -200,7 +200,7 @@ static void post_timing_begin(void) {}
 static float bloom_strength_now(void) {
     // rt_world_effects() is reset to 0 after rt_end_viewmodel(), so read rt_mode from render settings directly.
     return rt_cinematic() ? RT_CINE_BLOOM_STRENGTH
-                          : (client_render_settings()->rt_mode > RT_MODE_OFF ? BLOOM_STRENGTH : RASTER_BLOOM_STRENGTH);
+                          : (client_render_settings()->rt_mode > RT_MODE_OFF && rt_supported() ? BLOOM_STRENGTH : RASTER_BLOOM_STRENGTH);
 }
 static int grade_uniforms(const unsigned int program, const int out_w, const int out_h) {
     static GlUniform u_grade_on = GL_UNIFORM_INIT("grade_on");

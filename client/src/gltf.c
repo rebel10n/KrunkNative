@@ -1716,41 +1716,12 @@ int gltf_update_material_texture(const char *mat_name, const unsigned char *rgba
                         if (!mesh || !mesh->material || mesh->material->vtable != &basic_material_vtable) continue;
                         BasicMaterial *bm = (BasicMaterial *) mesh->material;
                         bm->texture = tex;
-                        if (m->emissive_image >= 0) bm->emissive_texture = tex;
+                        if (m->emissive_image >= 0 && m->emissive_image == m->base_image) bm->emissive_texture = tex;
                         bm->gltf_srgb_maps = 1;
                     }
                 }
-            } else if (m->emissive_image >= 0 && m->emissive_image != m->base_image &&
-                       model->textures && (size_t) m->emissive_image < data->images_count) {
-                unsigned int etex = model->textures[m->emissive_image];
-                if (etex && etex != checker && etex != tex) {
-                    int e_already = 0;
-                    for (int u = 0; u < updated_tex_count; u++) {
-                        if (updated_tex[u] == etex) {
-                            e_already = 1;
-                            break;
-                        }
-                    }
-                    if (!e_already) {
-                        const cgltf_sampler *esampler =
-                            m->emissive_sampler >= 0 && (size_t) m->emissive_sampler < data->samplers_count
-                                ? &data->samplers[m->emissive_sampler]
-                                : sampler;
-                        glBindTexture(GL_TEXTURE_2D, etex);
-                        g_active_texture = etex;
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, esampler ? gl_wrap(esampler->wrap_s) : GL_REPEAT);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, esampler ? gl_wrap(esampler->wrap_t) : GL_REPEAT);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, flipped);
-                        glGenerateMipmap(GL_TEXTURE_2D);
-                        if (aniso > 1.0f) glTexParameterf(GL_TEXTURE_2D, GLTF_TEXTURE_MAX_ANISOTROPY, aniso);
-                        if (updated_tex_count < (int) (sizeof(updated_tex) / sizeof(updated_tex[0]))) {
-                            updated_tex[updated_tex_count++] = etex;
-                        }
-                    }
-                }
             }
+            // Leave distinct emissive_image textures intact instead of overwriting them with base-color RGBA.
 
             if (updated_tex_count < (int) (sizeof(updated_tex) / sizeof(updated_tex[0]))) {
                 updated_tex[updated_tex_count++] = tex;

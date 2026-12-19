@@ -97,6 +97,9 @@ typedef struct KnSdkAccessoryInfo {
     size_t face_count;
     size_t byte_len;
     unsigned generation;
+    float off_x;
+    float off_y;
+    float off_z;
 } KnSdkAccessoryInfo;
 
 // Maximum number of runtime-registered static world/scene GLB meshes.
@@ -152,14 +155,21 @@ int kn_sdk_register_class_model(const char *key, const uint8_t *data, size_t len
 int kn_sdk_set_class_model_rot_y(const char *key, float rot_y);
 int kn_sdk_register_viewmodel(const char *weapon_key, const uint8_t *data, size_t len,
                               int format_glb, float scale, float off_x, float off_y, float off_z);
+int kn_sdk_register_world_weapon(const char *weapon_key, const uint8_t *data, size_t len,
+                                 int format_glb, float scale, float off_x, float off_y, float off_z);
 int kn_sdk_set_player_accessory(int player_uid, int slot, const uint8_t *data, size_t len,
                                 int format_glb, float scale);
+int kn_sdk_set_player_accessory_offset(int player_uid, int slot, const uint8_t *data, size_t len,
+                                       int format_glb, float scale,
+                                       float off_x, float off_y, float off_z);
 
 // Registry inspection helpers (used by client renderer and unit tests).
 int kn_sdk_find_class_model(const char *key, KnSdkModelInfo *out_info,
                             const uint8_t **out_bytes, size_t *out_len);
 int kn_sdk_find_viewmodel(const char *weapon_key, KnSdkModelInfo *out_info,
                           const uint8_t **out_bytes, size_t *out_len);
+int kn_sdk_find_world_weapon(const char *weapon_key, KnSdkModelInfo *out_info,
+                             const uint8_t **out_bytes, size_t *out_len);
 int kn_sdk_get_player_accessory(int player_uid, int slot, KnSdkAccessoryInfo *out_info,
                                 const uint8_t **out_bytes, size_t *out_len);
 unsigned kn_sdk_registry_generation(void);

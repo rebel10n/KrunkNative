@@ -114,6 +114,7 @@ export interface KnClientHandle {
   connect(transport: KnClientTransport, target?: string): void;
   registerClassModel(key: string, bytes: Uint8Array | null, opts?: KnModelRegistrationOpts): boolean;
   registerViewmodel(weaponKey: string, bytes: Uint8Array | null, opts?: KnModelRegistrationOpts): boolean;
+  registerWorldWeapon(weaponKey: string, bytes: Uint8Array | null, opts?: KnModelRegistrationOpts): boolean;
   setPlayerAccessory(playerUid: number, slot: AccessorySlot, bytes: Uint8Array | null, opts?: KnModelRegistrationOpts): boolean;
   registerWorldMesh(id: string, bytes: Uint8Array | ArrayBuffer, opts?: KnWorldMeshOpts): boolean;
   removeWorldMesh(id: string): boolean;

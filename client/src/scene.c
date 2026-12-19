@@ -35,6 +35,7 @@ void scene_add_player_mesh(Scene *scene, const PlayerMesh *player_mesh, const si
                 if (!arms || !arms->sdk_weapon_model || arms->is_melee_weapon) continue;
                 for (int k = 0; k < 2; k++) {
                     if (arms->weapon_models[k]) scene_add_gltf(scene, arms->weapon_models[k]);
+                    else if (k == 0 && arms->weapon_right) scene_add_mesh(scene, arms->weapon_right);
                 }
             }
         }

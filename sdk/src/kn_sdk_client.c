@@ -69,9 +69,10 @@ extern FT_Library g_freetype;
 extern FT_Face g_game_font;
 #endif
 
-#define KN_SDK_MAX_CLASS_MODELS 64
-#define KN_SDK_MAX_VIEWMODELS   128
-#define KN_SDK_MAX_ACC_PLAYERS  64
+#define KN_SDK_MAX_CLASS_MODELS  64
+#define KN_SDK_MAX_VIEWMODELS    128
+#define KN_SDK_MAX_WORLD_WEAPONS 128
+#define KN_SDK_MAX_ACC_PLAYERS   64
 #define KN_SDK_MAX_WORLD_MESH_BYTES (64u * 1024u * 1024u)
 
 typedef struct {
@@ -113,6 +114,7 @@ static struct {
 
     SdkModelEntry class_models[KN_SDK_MAX_CLASS_MODELS];
     SdkModelEntry viewmodels[KN_SDK_MAX_VIEWMODELS];
+    SdkModelEntry world_weapons[KN_SDK_MAX_WORLD_WEAPONS];
     SdkPlayerAccEntry player_accs[KN_SDK_MAX_ACC_PLAYERS];
     SdkWorldMeshEntry world_meshes[KN_SDK_MAX_WORLD_MESHES];
 
@@ -329,6 +331,7 @@ static void free_world_mesh_entry(SdkWorldMeshEntry *e) {
 KN_SDK_EXPORT void kn_sdk_client_reset(void) {
     for (int i = 0; i < KN_SDK_MAX_CLASS_MODELS; i++) free_model_entry(&g_sdk.class_models[i]);
     for (int i = 0; i < KN_SDK_MAX_VIEWMODELS; i++) free_model_entry(&g_sdk.viewmodels[i]);
+    for (int i = 0; i < KN_SDK_MAX_WORLD_WEAPONS; i++) free_model_entry(&g_sdk.world_weapons[i]);
     for (int i = 0; i < KN_SDK_MAX_WORLD_MESHES; i++) free_world_mesh_entry(&g_sdk.world_meshes[i]);
     for (int i = 0; i < KN_SDK_MAX_ACC_PLAYERS; i++) {
         for (int s = 0; s < KN_ACC_SLOT_COUNT; s++) {
@@ -1050,8 +1053,17 @@ KN_SDK_EXPORT int kn_sdk_register_viewmodel(const char *weapon_key, const uint8_
                                    off_x, off_y, off_z);
 }
 
-KN_SDK_EXPORT int kn_sdk_set_player_accessory(int player_uid, int slot, const uint8_t *data, size_t len,
-                                              int format_glb, float scale) {
+KN_SDK_EXPORT int kn_sdk_register_world_weapon(const char *weapon_key, const uint8_t *data, size_t len,
+                                               int format_glb, float scale,
+                                               float off_x, float off_y, float off_z) {
+    return register_model_in_table(g_sdk.world_weapons, KN_SDK_MAX_WORLD_WEAPONS,
+                                   weapon_key, data, len, format_glb, scale, 0.0f,
+                                   off_x, off_y, off_z);
+}
+
+KN_SDK_EXPORT int kn_sdk_set_player_accessory_offset(int player_uid, int slot, const uint8_t *data, size_t len,
+                                                     int format_glb, float scale,
+                                                     float off_x, float off_y, float off_z) {
     sdk_init_defaults();
     if (slot < 0 || slot >= KN_ACC_SLOT_COUNT) return 0;
 
@@ -1108,12 +1120,20 @@ KN_SDK_EXPORT int kn_sdk_set_player_accessory(int player_uid, int slot, const ui
     info->active = 1;
     info->format_glb = format_glb ? 1 : 0;
     info->scale = (isfinite(scale) && scale > 0.0f) ? scale : 1.0f;
+    info->off_x = isfinite(off_x) ? off_x : 0.0f;
+    info->off_y = isfinite(off_y) ? off_y : 0.0f;
+    info->off_z = isfinite(off_z) ? off_z : 0.0f;
     info->recenter_y = recenter_y;
     info->vertex_count = verts;
     info->face_count = faces;
     info->byte_len = len;
     info->generation = sdk_next_gen();
     return 1;
+}
+
+KN_SDK_EXPORT int kn_sdk_set_player_accessory(int player_uid, int slot, const uint8_t *data, size_t len,
+                                              int format_glb, float scale) {
+    return kn_sdk_set_player_accessory_offset(player_uid, slot, data, len, format_glb, scale, 0.0f, 0.0f, 0.0f);
 }
 
 static int find_model_in_table(const SdkModelEntry *table, int cap, const char *key,
@@ -1140,6 +1160,12 @@ int kn_sdk_find_class_model(const char *key, KnSdkModelInfo *out_info,
 int kn_sdk_find_viewmodel(const char *weapon_key, KnSdkModelInfo *out_info,
                           const uint8_t **out_bytes, size_t *out_len) {
     return find_model_in_table(g_sdk.viewmodels, KN_SDK_MAX_VIEWMODELS,
+                               weapon_key, out_info, out_bytes, out_len);
+}
+
+int kn_sdk_find_world_weapon(const char *weapon_key, KnSdkModelInfo *out_info,
+                             const uint8_t **out_bytes, size_t *out_len) {
+    return find_model_in_table(g_sdk.world_weapons, KN_SDK_MAX_WORLD_WEAPONS,
                                weapon_key, out_info, out_bytes, out_len);
 }
 

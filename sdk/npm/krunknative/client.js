@@ -137,6 +137,8 @@ function mount(canvas, opts) {
   const frameListeners = new Set();
   const models = new Map();
   const viewmodels = new Map();
+  const worldWeapons = new Map();
+  const accessories = new Map();
   const worldMeshes = new Map();
   let cachedFontBytes = null;
 
@@ -233,13 +235,42 @@ function mount(canvas, opts) {
     }
   };
 
+  const pushWorldWeaponToWasm = (mod, weaponKey, bytes, modelOpts) => {
+    if (!mod || typeof mod._kn_sdk_register_world_weapon !== 'function') return false;
+    const u8 = toUint8Array(bytes);
+    const keyPtr = allocUtf8(mod, weaponKey);
+    const dataPtr = u8 ? allocBytes(mod, u8) : 0;
+    const fmtGlb = (modelOpts && (modelOpts.format === 'glb' || modelOpts.format === 'gltf')) ? 1 : 0;
+    const scale = (modelOpts && typeof modelOpts.scale === 'number') ? modelOpts.scale : 1.0;
+    const offX = (modelOpts && typeof modelOpts.offX === 'number') ? modelOpts.offX : 0.0;
+    const offY = (modelOpts && typeof modelOpts.offY === 'number') ? modelOpts.offY : 0.0;
+    const offZ = (modelOpts && typeof modelOpts.offZ === 'number') ? modelOpts.offZ : 0.0;
+    try {
+      return !!mod._kn_sdk_register_world_weapon(keyPtr, dataPtr, u8 ? u8.byteLength : 0, fmtGlb, scale, offX, offY, offZ);
+    } finally {
+      if (typeof mod._free === 'function') {
+        if (keyPtr) mod._free(keyPtr);
+        if (dataPtr) mod._free(dataPtr);
+      }
+    }
+  };
+
   const pushAccessoryToWasm = (mod, playerUid, slotIdx, bytes, modelOpts) => {
-    if (!mod || typeof mod._kn_sdk_set_player_accessory !== 'function') return false;
+    if (!mod) return false;
+    const hasOffsetFn = typeof mod._kn_sdk_set_player_accessory_offset === 'function';
+    const hasBaseFn = typeof mod._kn_sdk_set_player_accessory === 'function';
+    if (!hasOffsetFn && !hasBaseFn) return false;
     const u8 = toUint8Array(bytes);
     const dataPtr = u8 ? allocBytes(mod, u8) : 0;
     const fmtGlb = (modelOpts && (modelOpts.format === 'glb' || modelOpts.format === 'gltf')) ? 1 : 0;
     const scale = (modelOpts && typeof modelOpts.scale === 'number') ? modelOpts.scale : 1.0;
+    const offX = (modelOpts && typeof modelOpts.offX === 'number') ? modelOpts.offX : 0.0;
+    const offY = (modelOpts && typeof modelOpts.offY === 'number') ? modelOpts.offY : 0.0;
+    const offZ = (modelOpts && typeof modelOpts.offZ === 'number') ? modelOpts.offZ : 0.0;
     try {
+      if (hasOffsetFn) {
+        return !!mod._kn_sdk_set_player_accessory_offset(playerUid | 0, slotIdx | 0, dataPtr, u8 ? u8.byteLength : 0, fmtGlb, scale, offX, offY, offZ);
+      }
       return !!mod._kn_sdk_set_player_accessory(playerUid | 0, slotIdx | 0, dataPtr, u8 ? u8.byteLength : 0, fmtGlb, scale);
     } finally {
       if (dataPtr && typeof mod._free === 'function') mod._free(dataPtr);
@@ -319,6 +350,15 @@ function mount(canvas, opts) {
       if (typeof targetMod._kn_sdk_register_viewmodel === 'function') {
         for (const [k, entry] of viewmodels.entries()) pushViewmodelToWasm(targetMod, k, entry.bytes, entry.opts);
       }
+      if (typeof targetMod._kn_sdk_register_world_weapon === 'function') {
+        for (const [k, entry] of worldWeapons.entries()) pushWorldWeaponToWasm(targetMod, k, entry.bytes, entry.opts);
+      }
+      if (typeof targetMod._kn_sdk_set_player_accessory_offset === 'function' ||
+          typeof targetMod._kn_sdk_set_player_accessory === 'function') {
+        for (const entry of accessories.values()) {
+          pushAccessoryToWasm(targetMod, entry.playerUid, entry.slotIdx, entry.bytes, entry.opts);
+        }
+      }
       if (typeof targetMod._kn_sdk_register_world_mesh === 'function') {
         for (const [id, entry] of worldMeshes.entries()) pushWorldMeshToWasm(targetMod, id, entry.bytes, entry.opts);
       }
@@ -379,6 +419,8 @@ function mount(canvas, opts) {
       frameListeners.clear();
       models.clear();
       viewmodels.clear();
+      worldWeapons.clear();
+      accessories.clear();
       worldMeshes.clear();
       cachedFontBytes = null;
     },
@@ -499,12 +541,28 @@ function mount(canvas, opts) {
       return true;
     },
 
+    registerWorldWeapon(weaponKey, bytes, modelOpts) {
+      if (!bytes) worldWeapons.delete(weaponKey);
+      else worldWeapons.set(weaponKey, { bytes, opts: modelOpts || {} });
+      const mod = getMod();
+      if (mod) {
+        mod.knSdkWorldWeapons = worldWeapons;
+        return pushWorldWeaponToWasm(mod, weaponKey, bytes, modelOpts);
+      }
+      return true;
+    },
+
     setPlayerAccessory(playerUid, slot, bytes, modelOpts) {
       const slotIdx = resolveSlot(slot);
       if (slotIdx < 0) return false;
+      const uid = playerUid | 0;
+      const mapKey = uid + ':' + slotIdx;
+      if (!bytes) accessories.delete(mapKey);
+      else accessories.set(mapKey, { playerUid: uid, slotIdx, bytes, opts: modelOpts || {} });
       const mod = getMod();
       if (mod) {
-        return pushAccessoryToWasm(mod, playerUid, slotIdx, bytes, modelOpts);
+        mod.knSdkAccessories = accessories;
+        return pushAccessoryToWasm(mod, uid, slotIdx, bytes, modelOpts);
       }
       return true;
     },
