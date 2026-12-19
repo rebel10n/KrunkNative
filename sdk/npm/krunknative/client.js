@@ -602,6 +602,28 @@ function mount(canvas, opts) {
       }
     },
 
+    setMaterialPbr(matName, params) {
+      if (typeof matName !== 'string' || !matName || !params || typeof params !== 'object') return 0;
+      const mod = getMod();
+      if (!mod || typeof mod._kn_sdk_client_set_material_pbr !== 'function') return 0;
+      const ptr = allocUtf8(mod, matName);
+      if (!ptr) return 0;
+      try {
+        const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : -1);
+        return mod._kn_sdk_client_set_material_pbr(
+          ptr,
+          num(params.roughness),
+          num(params.metalness),
+          num(params.envIntensity),
+          num(params.normalScale),
+          num(params.aoStrength),
+          num(params.emissiveScale)
+        ) | 0;
+      } finally {
+        if (typeof mod._free === 'function') mod._free(ptr);
+      }
+    },
+
     onCustomEvent(cb) {
       evListeners.add(cb);
       return () => evListeners.delete(cb);

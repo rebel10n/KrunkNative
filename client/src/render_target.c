@@ -197,7 +197,14 @@ static void post_timing_begin(void) {}
 
 // Cinematic (rt.h "Cinematic colour pipeline"): a stronger, wider bloom with a display-luminance knee, and the
 // grade (LUT + vignette) uniforms of the final composite program. grade_uniforms returns 1 when the LUT is bound.
+static float g_sdk_bloom_strength = -1.0f;
+
+void render_target_set_sdk_bloom_strength(const float strength) {
+    g_sdk_bloom_strength = strength;
+}
+
 static float bloom_strength_now(void) {
+    if (g_sdk_bloom_strength >= 0.0f) return g_sdk_bloom_strength;
     // rt_world_effects() is reset to 0 after rt_end_viewmodel(), so read rt_mode from render settings directly.
     return rt_cinematic() ? RT_CINE_BLOOM_STRENGTH
                           : (client_render_settings()->rt_mode > RT_MODE_OFF && rt_supported() ? BLOOM_STRENGTH : RASTER_BLOOM_STRENGTH);

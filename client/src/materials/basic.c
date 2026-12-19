@@ -13,6 +13,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+static struct {
+    float env_map_intensity;
+    float exposure;
+    float normal_scale;
+    float ao_strength;
+} g_sdk_pbr = {0.0f, 1.0f, 1.0f, 1.0f};
+
+void basic_material_set_sdk_pbr(const float env_map_intensity, const float exposure,
+                                const float normal_scale, const float ao_strength) {
+    g_sdk_pbr.env_map_intensity = env_map_intensity >= 0.0f ? env_map_intensity : 0.0f;
+    g_sdk_pbr.exposure = exposure > 0.0f ? exposure : 1.0f;
+    g_sdk_pbr.normal_scale = normal_scale >= 0.0f ? normal_scale : 1.0f;
+    g_sdk_pbr.ao_strength = ao_strength >= 0.0f ? ao_strength : 1.0f;
+}
+
 static unsigned int shader_program = 0; // the Krunker variant (KN_RT 0): every material's program between draws
 static int g_basic_failed; // the Krunker variant did not build: tried once, materials keep program 0
 
@@ -620,15 +635,22 @@ void basic_material_update_uniforms(Material *base) {
 
     gl_uniform_mat3(&u_tex_transform, program, GL_TRUE, transform);
     gl_uniform_1i(&u_tex, program, 0);
-    // v10.0.3 GLB environment reflections: only "if (!material.envMap)" (deob:233666), so a skin env map wins
-    const int scene_env = material->scene_env_intensity > 0.0f && !material->env_map && g_scene_env_texture && g_scene_env_dfg;
+    // v10.0.3 GLB environment reflections: only "if (!material.envMap)" (deob:233666), so a skin env map wins.
+    // In SDK embed mode, standard GLBs without Krunker's proprietary extras.env inherit g_sdk_pbr.env_map_intensity
+    // so PMREM IBL stays active on raster PBR (rtMode=0).
+    float eff_scene_env = material->scene_env_intensity;
+    if (eff_scene_env <= 0.0f && g_sdk_pbr.env_map_intensity > 0.0f && !material->unlit &&
+        (material->metal_rough_texture || material->normal_texture || material->ao_texture || material->gltf_srgb_maps)) {
+        eff_scene_env = g_sdk_pbr.env_map_intensity;
+    }
+    const int scene_env = eff_scene_env > 0.0f && !material->env_map && g_scene_env_texture && g_scene_env_dfg;
     // GLB maps keep GLTFLoader's sRGB for env or PBR metal-rough materials (deob-10.0.3.js:233656-233658, client.h)
     const int gltf_srgb = material->gltf_srgb_maps && (material->env_map || scene_env || material->metal_rough_texture != 0);
     gl_uniform_1i(&u_tex_srgb, program, material->texture_srgb || gltf_srgb);
     gl_uniform_1i(&u_emissive_srgb, program, material->emissive_srgb || gltf_srgb);
     gl_uniform_1i(&u_sprite, program, material->sprite);
     gl_uniform_1i(&u_tone_mapping, program, g_render_lighting.tone_mapping);
-    gl_uniform_1f(&u_tone_mapping_exposure, program, g_render_lighting.tone_mapping_exposure);
+    gl_uniform_1f(&u_tone_mapping_exposure, program, g_render_lighting.tone_mapping_exposure * g_sdk_pbr.exposure);
 
     // liquids: 55.js render() adds delta * 0.003 to liquidVal every frame and re-displaces the
     // vertices every liquidFreq (50) ms; objectAnim off never displaces them (flat)
@@ -745,7 +767,7 @@ void basic_material_update_uniforms(Material *base) {
     if (scene_env) {
         gl_uniform_1i(&u_scene_env_map, program, BASIC_SCENE_ENV_TEXTURE_UNIT);
         gl_uniform_1i(&u_scene_env_dfg, program, BASIC_SCENE_ENV_DFG_TEXTURE_UNIT);
-        gl_uniform_1f(&u_scene_env_intensity, program, material->scene_env_intensity);
+        gl_uniform_1f(&u_scene_env_intensity, program, eff_scene_env);
         glActiveTexture(GL_TEXTURE0 + BASIC_SCENE_ENV_TEXTURE_UNIT);
         glBindTexture(GL_TEXTURE_2D, g_scene_env_texture);
         glActiveTexture(GL_TEXTURE0 + BASIC_SCENE_ENV_DFG_TEXTURE_UNIT);
@@ -772,7 +794,7 @@ void basic_material_update_uniforms(Material *base) {
     gl_uniform_1i(&u_use_ao_map, program, use_ao);
     gl_uniform_1i(&u_ao_in_mr_map, program, ao_in_mr);
     if (use_ao) {
-        gl_uniform_1f(&u_ao_strength, program, material->ao_strength);
+        gl_uniform_1f(&u_ao_strength, program, fminf(2.0f, material->ao_strength * g_sdk_pbr.ao_strength));
         if (ao_separate) {
             // Reuse unit 3 (light_map) when no Krunker lightMap is bound so zero extra samplers are declared.
             gl_uniform_1i(&u_light_map, program, BASIC_LIGHT_MAP_TEXTURE_UNIT);
@@ -845,7 +867,7 @@ void basic_material_update_uniforms(Material *base) {
     gl_uniform_1i(&u_use_normal_map, program, normal_texture != 0);
     if (normal_texture) {
         gl_uniform_1i(&u_normal_map, program, BASIC_NORMAL_TEXTURE_UNIT);
-        gl_uniform_1f(&u_normal_scale, program, normal_scale);
+        gl_uniform_1f(&u_normal_scale, program, normal_scale * g_sdk_pbr.normal_scale);
         glActiveTexture(GL_TEXTURE0 + BASIC_NORMAL_TEXTURE_UNIT);
         glBindTexture(GL_TEXTURE_2D, normal_texture);
         glActiveTexture(GL_TEXTURE0);

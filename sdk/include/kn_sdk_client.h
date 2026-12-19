@@ -62,6 +62,11 @@ typedef struct KnSdkClientSettings {
     int use_damage_overlay;   // 0/1 Krunker blood vignette (defaults to 0 when hide_default_hud)
     int use_damage_overlay_set; // 1 when useDamageOverlay was explicitly set in JSON
     int disable_gamepad;      // 0/1 disable controller polling (disableCons)
+    float env_map_intensity;  // PMREM IBL intensity for standard PBR GLBs (0..4.0; KN_SDK_EMBED default 0.85)
+    float bloom_strength;     // bloom composite weight override (< 0 = engine default; KN_SDK_EMBED default 0.12)
+    float exposure;           // tone-mapping exposure multiplier (0.2..3.0, default 1.0)
+    float normal_scale;       // global normal-map scale multiplier (0..3.0, default 1.0)
+    float ao_strength;        // global occlusion-map strength multiplier (0..2.0, default 1.0)
     char crosshair_json[512]; // raw JSON object string, e.g. "{}"
     char keybinds_json[1024]; // raw JSON object string, e.g. "{}"
 } KnSdkClientSettings;
@@ -208,6 +213,13 @@ int kn_sdk_client_reconnect(void);
 // Returns the count of updated textures (0 if none matched or GL is unavailable).
 int kn_sdk_client_update_gltf_material_texture(const char *mat_name, const unsigned char *rgba,
                                                int width, int height);
+
+// Live-update PBR parameters on loaded GLTF/GLB materials matching mat_name (exact or
+// case-insensitive substring; "*" updates all loaded GLTF materials). Any negative float leaves
+// that parameter unchanged. Returns the count of matched materials updated.
+int kn_sdk_client_set_material_pbr(const char *mat_name, float roughness, float metalness,
+                                   float env_intensity, float normal_scale, float ao_strength,
+                                   float emissive_scale);
 
 #ifdef KRUNKNATIVE_CLIENT
 void kn_sdk_client_bind(void *client);

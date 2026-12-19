@@ -252,6 +252,7 @@ int client_render_hide_weapon_ads(const Client *client);
 // filtering and the saturationn/hue filter; the HUD, overlay and page draw after it at
 // native resolution.
 int render_target_begin(Client *client);
+void render_target_set_sdk_bloom_strength(float strength);
 void render_target_end(Client *client);
 void render_target_fini(void);
 // Size of the last scene target (0 x 0 when the default framebuffer was used).

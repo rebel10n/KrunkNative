@@ -385,6 +385,7 @@ typedef struct {
 
 extern const MaterialVTable basic_material_vtable;
 BasicMaterial *basic_material_init();
+void basic_material_set_sdk_pbr(float env_map_intensity, float exposure, float normal_scale, float ao_strength);
 // 1 once basic.frag's Krunker variant failed to build: every basic material then has program 0 and draws nothing
 int basic_material_failed(void);
 // Picks basic.frag's compile-time variant for this draw (materials/basic.c): scene_render calls it before using

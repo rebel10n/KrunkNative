@@ -62,6 +62,7 @@ EM_JS(void, kn_sdk_js_deliver_custom_event, (const char *channel, const uint8_t 
 #ifdef KRUNKNATIVE_CLIENT
 #include <client.h>
 #include <gltf.h>
+#include <render_settings.h>
 #include <spectate.h>
 #include <third_person.h>
 #include <ui_logic.h>
@@ -177,6 +178,16 @@ static void sdk_init_defaults(void) {
     s->use_damage_overlay = 1;
     s->use_damage_overlay_set = 0;
     s->disable_gamepad = 0;
+#ifdef KN_SDK_EMBED
+    s->env_map_intensity = 0.85f;
+    s->bloom_strength = 0.12f;
+#else
+    s->env_map_intensity = 0.0f;
+    s->bloom_strength = -1.0f;
+#endif
+    s->exposure = 1.0f;
+    s->normal_scale = 1.0f;
+    s->ao_strength = 1.0f;
     snprintf(s->crosshair_json, sizeof(s->crosshair_json), "{}");
     snprintf(s->keybinds_json, sizeof(s->keybinds_json), "{}");
 }
@@ -530,6 +541,8 @@ static void sdk_apply_settings_to_engine(const KnSdkClientSettings *s) {
     const int eff_damage_overlay = s->use_damage_overlay_set ? s->use_damage_overlay : (s->hide_default_hud ? 0 : 1);
     sdk_push_setting_bool("useDamageOverlay", eff_damage_overlay);
     sdk_push_setting_bool("disableCons", s->disable_gamepad);
+    basic_material_set_sdk_pbr(s->env_map_intensity, s->exposure, s->normal_scale, s->ao_strength);
+    render_target_set_sdk_bloom_strength(s->bloom_strength);
 }
 #endif
 
@@ -726,6 +739,18 @@ KN_SDK_EXPORT int kn_sdk_client_apply_settings_json(const char *json) {
         s->disable_gamepad = cJSON_IsTrue(it) ? 1 : 0;
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "disableCons")) && cJSON_IsBool(it))
         s->disable_gamepad = cJSON_IsTrue(it) ? 1 : 0;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "envMapIntensity")) && cJSON_IsNumber(it))
+        s->env_map_intensity = clampf((float) it->valuedouble, 0.0f, 4.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "bloomStrength")) && cJSON_IsNumber(it)) {
+        const float v = (float) it->valuedouble;
+        s->bloom_strength = v < 0.0f ? -1.0f : clampf(v, 0.0f, 2.0f);
+    }
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "exposure")) && cJSON_IsNumber(it))
+        s->exposure = clampf((float) it->valuedouble, 0.2f, 3.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "normalScale")) && cJSON_IsNumber(it))
+        s->normal_scale = clampf((float) it->valuedouble, 0.0f, 3.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "aoStrength")) && cJSON_IsNumber(it))
+        s->ao_strength = clampf((float) it->valuedouble, 0.0f, 2.0f);
 
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "crosshair")) && cJSON_IsObject(it)) {
         char *printed = cJSON_PrintUnformatted(it);
@@ -802,6 +827,11 @@ KN_SDK_EXPORT size_t kn_sdk_client_get_settings_json(char *out, size_t cap) {
                           s->use_damage_overlay_set ? s->use_damage_overlay : (s->hide_default_hud ? 0 : 1));
     cJSON_AddBoolToObject(root, "disableGamepad", s->disable_gamepad);
     cJSON_AddBoolToObject(root, "disableCons", s->disable_gamepad);
+    cJSON_AddNumberToObject(root, "envMapIntensity", s->env_map_intensity);
+    if (s->bloom_strength >= 0.0f) cJSON_AddNumberToObject(root, "bloomStrength", s->bloom_strength);
+    cJSON_AddNumberToObject(root, "exposure", s->exposure);
+    cJSON_AddNumberToObject(root, "normalScale", s->normal_scale);
+    cJSON_AddNumberToObject(root, "aoStrength", s->ao_strength);
 
     cJSON *ch = cJSON_Parse(s->crosshair_json);
     if (!cJSON_IsObject(ch)) {
@@ -1418,6 +1448,18 @@ KN_SDK_EXPORT int kn_sdk_client_update_gltf_material_texture(const char *mat_nam
     if (width <= 0 || width > 2048 || height <= 0 || height > 2048) return 0;
 #ifdef KRUNKNATIVE_CLIENT
     return gltf_update_material_texture(mat_name, rgba, width, height);
+#else
+    return 0;
+#endif
+}
+
+KN_SDK_EXPORT int kn_sdk_client_set_material_pbr(const char *mat_name, float roughness, float metalness,
+                                                 float env_intensity, float normal_scale, float ao_strength,
+                                                 float emissive_scale) {
+    if (!mat_name || !mat_name[0]) return 0;
+#ifdef KRUNKNATIVE_CLIENT
+    return gltf_set_material_pbr(mat_name, roughness, metalness, env_intensity, normal_scale, ao_strength,
+                                 emissive_scale);
 #else
     return 0;
 #endif

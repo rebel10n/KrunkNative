@@ -132,3 +132,6 @@ void gltf_instance_fini(GltfInstance*);
 // Upload a dynamic RGBA texture onto loaded GLTF/GLB materials whose name or base-color
 // texture name matches `mat_name` (exact or case-insensitive substring). Returns updated count.
 int gltf_update_material_texture(const char *mat_name, const unsigned char *rgba, int width, int height);
+int gltf_set_material_pbr(const char *mat_name, float roughness, float metalness,
+                          float env_intensity, float normal_scale, float ao_strength,
+                          float emissive_scale);

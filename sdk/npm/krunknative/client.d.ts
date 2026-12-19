@@ -45,6 +45,11 @@ export interface KnClientSettings {
   useDamageOverlay?: boolean;
   disableGamepad?: boolean;
   disableCons?: boolean;
+  envMapIntensity?: number;
+  bloomStrength?: number;
+  exposure?: number;
+  normalScale?: number;
+  aoStrength?: number;
 }
 
 export interface KnClientTransport {
@@ -128,6 +133,14 @@ export interface KnClientHandle {
   setSpectate(enabled: boolean): boolean;
   setEditorTheme(theme: KnEditorTheme): boolean;
   loadFont(bytesOrUrl: Uint8Array | ArrayBuffer | string): Promise<boolean>;
+  setMaterialPbr(matName: string, params: {
+    roughness?: number;
+    metalness?: number;
+    envIntensity?: number;
+    normalScale?: number;
+    aoStrength?: number;
+    emissiveScale?: number;
+  }): number;
 }
 
 export declare const ACCESSORY_SLOTS: {

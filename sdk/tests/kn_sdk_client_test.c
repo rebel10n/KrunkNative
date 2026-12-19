@@ -407,7 +407,10 @@ static void test_gltf_material_texture_validation(void) {
     assert(kn_sdk_client_update_gltf_material_texture("face", rgba, 4, 2049) == 0);
     // Headless build without KRUNKNATIVE_CLIENT returns 0 cleanly.
     assert(kn_sdk_client_update_gltf_material_texture("face", rgba, 1, 1) == 0);
-    printf("  [ok] gltf material texture update validation\n");
+    assert(kn_sdk_client_set_material_pbr(NULL, 0.5f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f) == 0);
+    assert(kn_sdk_client_set_material_pbr("", 0.5f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f) == 0);
+    assert(kn_sdk_client_set_material_pbr("*", 0.5f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f) == 0);
+    printf("  [ok] gltf material texture + PBR override validation\n");
 }
 
 int main(void) {

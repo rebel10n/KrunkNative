@@ -1744,3 +1744,55 @@ int gltf_update_material_texture(const char *mat_name, const unsigned char *rgba
     free(flipped);
     return updated;
 }
+
+static float gltf_clampf(const float v, const float lo, const float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+int gltf_set_material_pbr(const char *mat_name, const float roughness, const float metalness,
+                          const float env_intensity, const float normal_scale, const float ao_strength,
+                          const float emissive_scale) {
+    if (!mat_name || !mat_name[0]) return 0;
+    const int match_all = strcmp(mat_name, "*") == 0;
+    int updated = 0;
+
+    for (GltfModel *model = g_gltf_models; model; model = model->next) {
+        if (model->shadowed || !model->data || !model->materials) continue;
+        const cgltf_data *data = model->data;
+        for (size_t i = 0; i < model->material_count && i < data->materials_count; i++) {
+            if (!match_all && !gltf_material_matches(&data->materials[i], mat_name)) continue;
+
+            GltfMaterial *m = &model->materials[i];
+            if (roughness >= 0.0f) m->roughness = gltf_clampf(roughness, 0.0f, 1.0f);
+            if (metalness >= 0.0f) m->metallic = gltf_clampf(metalness, 0.0f, 1.0f);
+            if (env_intensity >= 0.0f) m->env = gltf_clampf(env_intensity, 0.0f, 4.0f);
+            if (normal_scale >= 0.0f) m->normal_scale = gltf_clampf(normal_scale, 0.0f, 4.0f);
+            if (ao_strength >= 0.0f) m->ao_strength = gltf_clampf(ao_strength, 0.0f, 2.0f);
+
+            for (GltfInstance *inst = g_gltf_instances; inst; inst = inst->next) {
+                if (inst->model != model || !inst->meshes || !inst->mesh_materials) continue;
+                for (size_t k = 0; k < inst->mesh_count; k++) {
+                    if (inst->mesh_materials[k] != (int) i) continue;
+                    Mesh *mesh = inst->meshes[k];
+                    if (!mesh || !mesh->material || mesh->material->vtable != &basic_material_vtable) continue;
+                    BasicMaterial *bm = (BasicMaterial *) mesh->material;
+                    if (roughness >= 0.0f) bm->roughness_factor = m->roughness;
+                    if (metalness >= 0.0f) bm->metalness_factor = m->metallic;
+                    if (env_intensity >= 0.0f) bm->scene_env_intensity = m->env;
+                    if (normal_scale >= 0.0f) bm->normal_scale = m->normal_scale;
+                    if (ao_strength >= 0.0f) bm->ao_strength = m->ao_strength;
+                    if (emissive_scale >= 0.0f) {
+                        const float es = gltf_clampf(emissive_scale, 0.0f, 8.0f);
+                        bm->emissive.x = m->emissive.x * es;
+                        bm->emissive.y = m->emissive.y * es;
+                        bm->emissive.z = m->emissive.z * es;
+                    }
+                }
+            }
+            updated++;
+        }
+    }
+    return updated;
+}
