@@ -1523,6 +1523,10 @@ int player_has_sdk_viewmodel(const Player *player) {
 static void player_build_sdk_accessories(const Player *player, PlayerMesh *player_mesh, const int third_person) {
     player_mesh->sdk_registry_gen = kn_sdk_registry_generation();
     if (!third_person) return;
+    // Custom class models do not use body_anchor pitch/crouch/bob, so attach head/face/back
+    // slots to player_mesh->anchor and fold leg_height (4.2) into their base Y offset.
+    const int custom_body = player_class_model_replaces_body(player_mesh->class_model);
+    const float base_y = custom_body ? game_constants.leg_height : 0.0f;
     for (int slot = 0; slot < KN_ACC_SLOT_COUNT; slot++) {
         KnSdkAccessoryInfo info;
         const uint8_t *bytes = NULL;
@@ -1536,16 +1540,16 @@ static void player_build_sdk_accessories(const Player *player, PlayerMesh *playe
 
         switch (slot) {
             case KN_ACC_HEAD:
-                holder->parent = player_mesh->body_anchor;
-                holder->position = (vec3) {0.0f, 6.2f, 0.0f};
+                holder->parent = custom_body ? player_mesh->anchor : player_mesh->body_anchor;
+                holder->position = (vec3) {0.0f, base_y + 6.2f, 0.0f};
                 break;
             case KN_ACC_BACK:
-                holder->parent = player_mesh->upper_body_anchor;
-                holder->position = (vec3) {0.0f, 2.5f, -1.6f};
+                holder->parent = custom_body ? player_mesh->anchor : player_mesh->upper_body_anchor;
+                holder->position = (vec3) {0.0f, base_y + 2.5f, -1.6f};
                 break;
             case KN_ACC_FACE:
-                holder->parent = player_mesh->body_anchor;
-                holder->position = (vec3) {0.0f, 4.8f, 1.3f};
+                holder->parent = custom_body ? player_mesh->anchor : player_mesh->body_anchor;
+                holder->position = (vec3) {0.0f, base_y + 4.8f, 1.3f};
                 break;
             case KN_ACC_HANDS:
                 holder->parent = &player_mesh->hands_anchor;
@@ -1930,7 +1934,9 @@ void player_generate_meshes(Player *player, const int render_you) {
                         weapon_mesh->transform.position.z = sdk_vm.off_z;
                         const float vm_scale = sdk_vm.scale != 0.0f ? sdk_vm.scale : 1.0f;
                         weapon_mesh->transform.scale = (vec3) {vm_scale, vm_scale, vm_scale};
+                        // Third-person GLB world weapons point along +Z at the muzzle, while stock Krunker OBJs point along +X.
                         if (weapon->has_rotation) weapon_mesh->transform.rotation = weapon->rotation;
+                        else if (third_person && sdk_vm.format_glb) weapon_mesh->transform.rotation.y = (float) M_PI;
                         else weapon_mesh->transform.rotation.y = (float) M_PI * 0.5f;
                         // Enable melee punch arm animation on SDK melee viewmodels even with hideDefaultWeapon set.
                         if (weapon->melee && render_you && !j) {
