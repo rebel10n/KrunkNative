@@ -190,6 +190,9 @@ int    kn_sdk_client_load_font_memory(const uint8_t *bytes, size_t len);
 int kn_sdk_client_spawn(int class_index);
 int kn_sdk_client_set_spectate(int enabled);
 
+// Request an immediate direct-WS reconnect on web builds (no-op returning 0 on native).
+int kn_sdk_client_reconnect(void);
+
 // Update the base-color RGBA texture of loaded GLTF/GLB materials matching mat_name
 // (exact or case-insensitive substring match against material or base-color texture name).
 // Returns the count of updated textures (0 if none matched or GL is unavailable).

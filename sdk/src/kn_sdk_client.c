@@ -1368,6 +1368,17 @@ KN_SDK_EXPORT int kn_sdk_client_set_spectate(int enabled) {
 #endif
 }
 
+KN_SDK_EXPORT int kn_sdk_client_reconnect(void) {
+#if defined(__EMSCRIPTEN__) && defined(KRUNKNATIVE_CLIENT)
+    sdk_init_defaults();
+    if (!g_sdk.client) return 0;
+    net_web_request_reconnect(g_sdk.client);
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 KN_SDK_EXPORT int kn_sdk_client_update_gltf_material_texture(const char *mat_name, const unsigned char *rgba,
                                                              int width, int height) {
     if (!mat_name || !mat_name[0] || !rgba) return 0;

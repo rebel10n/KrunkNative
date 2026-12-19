@@ -580,5 +580,7 @@ void scene_render(const Scene *scene, Camera *camera) {
 }
 
 void scene_fini(Scene *scene) {
+    if (!scene) return;
+    free(scene->meshes);
     free(scene);
 }
