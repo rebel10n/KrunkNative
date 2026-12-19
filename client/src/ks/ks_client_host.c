@@ -345,10 +345,11 @@ static void player_model_set_visible(const Player *player, const int visible) {
         const PlayerArmMesh *sides[2] = {arms->left, arms->right};
         for (int k = 0; k < 2; k++) {
             if (!sides[k]) continue;
-            mesh_set(sides[k]->extender, visible);
-            mesh_set(sides[k]->upper, visible);
-            mesh_set(sides[k]->joint, visible);
-            color_cube_set(sides[k]->lower, visible);
+            const int arm_vis = visible && !(sides[k]->extender && (kn_sdk_client_hide_default_weapon() || arms->sdk_weapon_model));
+            mesh_set(sides[k]->extender, arm_vis);
+            mesh_set(sides[k]->upper, arm_vis);
+            mesh_set(sides[k]->joint, arm_vis);
+            color_cube_set(sides[k]->lower, arm_vis);
         }
         mesh_set(arms->weapon_left, visible);
         mesh_set(arms->weapon_right, visible);

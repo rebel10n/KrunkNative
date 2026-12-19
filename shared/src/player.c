@@ -1421,10 +1421,10 @@ void player_swap_weapon(Player *player, const int index, const int force_swap, c
     if (player_mesh) {
         for (size_t i = 0; i < player->loadout_size; i++) {
             const PlayerArms *arms = player_mesh->arms[i];
+            if (!arms) continue;
             const int show = i == player->loadout_index;
             const int hide_sdk_fp_arms = player->render_you && !player_mesh->kn_third_person &&
                 (kn_sdk_client_hide_default_weapon() || arms->sdk_weapon_model);
-            const int arm_show = show && !hide_sdk_fp_arms;
 
             if (arms->weapon_right) arms->weapon_right->visible = show;
             if (arms->weapon_left) arms->weapon_left->visible = show;
@@ -1432,6 +1432,8 @@ void player_swap_weapon(Player *player, const int index, const int force_swap, c
 
             for (int j = 0; j < 2; j++) {
                 const PlayerArmMesh *arm = j ? arms->left : arms->right;
+                if (!arm) continue;
+                const int arm_show = show && !(arm->extender && hide_sdk_fp_arms);
 
                 if (arm->extender) arm->extender->visible = arm_show;
 

@@ -226,7 +226,9 @@ static void pose_weapons(Player *player, PlayerMesh *pm, const int hide) {
             if (pm->pose_hidden_slot[i] != player->loadout_index) continue;
             const PlayerArms *arms = held_arms(player);
             // a first-person melee mesh shows only while the knife is in hand (player_update_melee_arms)
-            pm->pose_hidden[i]->visible = arms && arms->melee_pose && pm->pose_hidden[i] == arms->weapon_right ? !!player->can_throw : 1;
+            pm->pose_hidden[i]->visible = arms && arms->melee_pose && pm->pose_hidden[i] == arms->weapon_right
+                ? (arms->sdk_weapon_model ? 1 : !!player->can_throw)
+                : 1;
         }
         pm->pose_hidden_count = 0;
         return;
