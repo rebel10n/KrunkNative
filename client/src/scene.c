@@ -36,6 +36,7 @@ void scene_add_player_mesh(Scene *scene, const PlayerMesh *player_mesh, const si
                 for (int k = 0; k < 2; k++) {
                     if (arms->weapon_models[k]) scene_add_gltf(scene, arms->weapon_models[k]);
                     else if (k == 0 && arms->weapon_right) scene_add_mesh(scene, arms->weapon_right);
+                    else if (k == 1 && arms->weapon_left) scene_add_mesh(scene, arms->weapon_left);
                 }
             }
         }

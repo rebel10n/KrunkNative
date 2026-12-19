@@ -1327,8 +1327,8 @@ void vfx_remote_shot(Client *client, const Player *shooter, const vec3 hit, cons
         spawn_tracer(start, hit, v3_length(v3_sub(hit, start)), trail);
     }
 
-    // Muzzle flash: raster mode (rt_mode == RT_MODE_OFF) spawns a world-space sprite at the remote barrel tip;
-    // RT mode spawns a transient forward point light (rt.h RT_FLASH_*) ahead of the shooter's eye.
+    // Muzzle flash: spawn a world-space sprite at the remote barrel tip when particles are on
+    // (matching local F5 third-person), plus a transient forward point light (rt.h RT_FLASH_*).
     const Weapon *weapon = shooter->weapon;
     if (vfx.settings.muzzle_flash && weapon && !weapon->melee && !weapon_fx(weapon)->no_muzzle) {
         const vec3 eye = {shooter->position.x, shooter->position.y + shooter->height - game_constants.camera_height -
@@ -1336,7 +1336,7 @@ void vfx_remote_shot(Client *client, const Player *shooter, const vec3 hit, cons
         const vec3 to_hit = v3_sub(hit, eye);
         const float length = v3_length(to_hit);
         const vec3 aim = length > 1e-3f ? v3_scale(to_hit, 1.0f / length) : direction_from_angles(shooter->direction.y, shooter->direction.x);
-        if (client_render_settings()->rt_mode == RT_MODE_OFF && vfx.settings.particles) {
+        if (vfx.settings.particles) {
             const VfxWeaponFx *fx = weapon_fx(weapon);
             const int muzzle_count = fx->akimbo ? 2 : 1;
             const int tex = fx->muz_id == 3 ? VFX_TEX_PART_3 : VFX_TEX_PART_2;

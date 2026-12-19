@@ -1895,8 +1895,9 @@ void player_generate_meshes(Player *player, const int render_you) {
                     char vm_key[128];
                     snprintf(vm_key, sizeof(vm_key), "%s_%s_%u",
                              third_person ? "sdk_ww" : "sdk_vm", sdk_vm.key, sdk_vm.generation);
-                    // Custom SDK viewmodels (such as dual-gun akimbo.glb) already bake both hands into one mesh.
-                    const int hands = 1;
+                    // First-person custom SDK viewmodels (such as dual-gun akimbo.glb) bake both hands into one mesh;
+                    // third-person akimbo world weapons mount one mesh per hand.
+                    const int hands = (third_person && weapon->akimbo) ? 2 : 1;
                     for (int j = 0; j < hands; j++) {
                         Mesh *weapon_mesh = NULL;
                         GltfInstance *weapon_model = NULL;
