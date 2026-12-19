@@ -975,7 +975,7 @@ vec3 krunker_scene_env_sample(vec3 dir, float roughness) {
         vec3 d = normalize(dir);
         float u = atan(d.z, d.x) * 0.15915494309189535 + 0.5;
         float v = asin(clamp(d.y, -1.0, 1.0)) * RECIPROCAL_PI + 0.5;
-        float lod = clamp(roughness * 6.0, 0.0, 6.0);
+        float lod = clamp(roughness * roughness * 7.5, 0.0, 7.5);
         return textureLod(scene_env_map, vec2(u, v), lod).rgb;
     }
     float mip;

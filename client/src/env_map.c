@@ -13,13 +13,13 @@
 #define ENV_LEVELS 9   // PMREMGenerator._lodMeshes for a 64 px cube: lodMax 6 - LOD_MIN 4 + 1 + 6 (deob:70799)
 #define ENV_GGX_SAMPLES 256 // the GGX filter's GGX_SAMPLES (deob:70877)
 
-#define PROBE_FACE_SIZE 256
-#define PROBE_EQ_W 512
-#define PROBE_EQ_H 256
-#define PROBE_MIP_LEVELS 8
+#define PROBE_FACE_SIZE 512
+#define PROBE_EQ_W 1024
+#define PROBE_EQ_H 512
+#define PROBE_MIP_LEVELS 9
 
 static unsigned int g_env_texture;   // ENV_LEVELS x ENV_ROWS RGBA16F, linear radiance (unit BASIC_SCENE_ENV_TEXTURE_UNIT)
-static unsigned int g_probe_texture; // 256 x 128 mipmapped RGBA16F equirect probe captured from the 3D scene
+static unsigned int g_probe_texture; // 1024 x 512 mipmapped RGBA16F equirect probe captured from the 3D scene
 static unsigned int g_dfg_texture;   // 16 x 16 RG16F DFG_LUT (unit BASIC_SCENE_ENV_DFG_TEXTURE_UNIT)
 static int g_env_is_equirect;        // 1 when g_probe_texture is active and bound as scene_env_map
 static char g_env_key[128];           // getEnvMap's cache key: top + mid + fog hex (deob:231126); rtSky: sky_physical_key()
@@ -356,7 +356,7 @@ static void probe_sample_bilinear(const unsigned char *face, const int size, flo
     for (int c = 0; c < 3; c++) {
         const float a = (float) p00[c] + ((float) p10[c] - (float) p00[c]) * tx;
         const float b = (float) p01[c] + ((float) p11[c] - (float) p01[c]) * tx;
-        out[c] = env_srgb_decode((a + (b - a) * ty) * inv255);
+        out[c] = (a + (b - a) * ty) * inv255;
     }
 }
 
