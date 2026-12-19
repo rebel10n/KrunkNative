@@ -24,7 +24,10 @@ EM_JS(void, kn_sdk_js_set_pointer_lock, (int want), {
     var canvas = (typeof Module !== 'undefined' && Module.canvas) ? Module.canvas : document.querySelector('canvas');
     if (want) {
         if (canvas && canvas.requestPointerLock) {
-            try { canvas.requestPointerLock(); } catch (e) {}
+            try {
+                var p = canvas.requestPointerLock();
+                if (p && typeof p.catch === 'function') p.catch(function(){});
+            } catch (e) {}
         }
     } else {
         if ((document.pointerLockElement || document.webkitPointerLockElement) && document.exitPointerLock) {

@@ -1866,7 +1866,8 @@ void player_generate_meshes(Player *player, const int render_you) {
                 if (has_sdk_vm) {
                     char vm_key[128];
                     snprintf(vm_key, sizeof(vm_key), "sdk_vm_%s_%u", sdk_vm.key, sdk_vm.generation);
-                    const int hands = weapon->akimbo ? 2 : 1;
+                    // Custom SDK viewmodels (such as dual-gun akimbo.glb) already bake both hands into one mesh.
+                    const int hands = 1;
                     for (int j = 0; j < hands; j++) {
                         Mesh *weapon_mesh = NULL;
                         GltfInstance *weapon_model = NULL;

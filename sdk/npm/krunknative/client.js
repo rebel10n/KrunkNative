@@ -409,7 +409,12 @@ function mount(canvas, opts) {
       }
       if (typeof document === 'undefined') return;
       if (want) {
-        if (canvas.requestPointerLock) canvas.requestPointerLock();
+        if (canvas.requestPointerLock) {
+          try {
+            var p = canvas.requestPointerLock();
+            if (p && typeof p.catch === 'function') p.catch(function(){});
+          } catch (e) {}
+        }
       } else if ((document.pointerLockElement || document.webkitPointerLockElement) === canvas) {
         if (document.exitPointerLock) document.exitPointerLock();
       }
