@@ -2614,6 +2614,7 @@ void game_object_hit(Game*, Object*, Player *dealer, float damage, int thrown_me
 void game_destroy_object(Game*, Object*, Player *by);   // health 0: active = false, destObjs, "do"
 void game_respawn_object(Game*, Object*, int *chain);   // "ro": active again, onRespawn
 void game_set_gate(Game*, Object*, int active);         // "gte"
+int  game_set_gate_by_tag(Game*, const char *id_or_tag, int active); // "gte" for matching PREFAB_GATE objects
 void game_set_checkpoint(Game*, Player*, Object*);      // setCheckPoint ("chp" from the authority)
 void game_check_teleport(Game*, Player*, Object*);      // checkTeleport (client prediction and authority)
 // players.changePosition(player, x, y, z, recon, stopMomentum, dir): recon sends NET_PACKET_POSITION

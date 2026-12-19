@@ -438,6 +438,7 @@ static void map_parse_interface(Object *object, const cJSON *raw_obj, const int 
             object->closeable = (unsigned char) map_has(raw_obj, "cl");
             object->start_closed = (unsigned char) (map_has(raw_obj, "stc") && object->closeable);
             object->team = (unsigned int) map_int(raw_obj, "tm");
+            object->node_tag = map_text(raw_obj, "nt", 70);
             break;
         case PREFAB_DEPOSIT_BOX: // withdraw / deposit: wd == null ? 1000 : parseInt(wd) || 0, then Math.abs
             object->bank = 1;

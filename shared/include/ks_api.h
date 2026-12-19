@@ -282,7 +282,8 @@ enum { KS_API_SIDE_CLIENT = 1, KS_API_SIDE_SERVER = 2, KS_API_SIDE_BOTH = 3 };
     X(OBJECTS_GETBYINTERFACE, "OBJECTS.getByInterface", "getByInterface", KS_API_OBJECTS, FN, B, OBJARR) \
     X(LIVE_OBJECTS_ADDASSET, "LIVE_OBJECTS.addAsset", "addAsset", KS_API_LIVE_OBJECTS, FN, S, OBJ) \
     X(HOST, "HOST", "HOST", -1, NS, B, ANY) \
-    X(HOST_EMIT, "HOST.emit", "emit", KS_API_HOST, FN, B, BOOL)
+    X(HOST_EMIT, "HOST.emit", "emit", KS_API_HOST, FN, B, BOOL) \
+    X(SCENE_SETGATE, "SCENE.setGate", "setGate", KS_API_SCENE, FN, S, BOOL)
 
 typedef enum {
 #define KS_API_X_ENUM(id, path, name, parent, kind, sides, ret) KS_API_##id,

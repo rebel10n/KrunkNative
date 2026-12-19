@@ -261,6 +261,32 @@ void game_set_gate(Game *game, Object *object, const int active) {
     send_object_state(game, map_object_uid(game, object), NET_OBJECT_GATE, object->active); // "gte"
 }
 
+static int gate_raw_matches(const cJSON *raw, const char *key, const char *target) {
+    const cJSON *item = raw ? cJSON_GetObjectItem(raw, key) : NULL;
+    return cJSON_IsString(item) && item->valuestring && strcmp(item->valuestring, target) == 0;
+}
+
+int game_set_gate_by_tag(Game *game, const char *id_or_tag, const int active) {
+    if (!game || !game->map || !id_or_tag || !id_or_tag[0]) return 0;
+    const int on = active ? 1 : 0;
+    int matched = 0;
+    for (size_t i = 0; i < game->map->object_count; i++) {
+        Object *object = game->map->objects[i];
+        if (!object || !object->gate) continue;
+        const int hit =
+            (object->node_tag && strcmp(object->node_tag, id_or_tag) == 0) ||
+            gate_raw_matches(object->raw, "id", id_or_tag) ||
+            gate_raw_matches(object->raw, "name", id_or_tag) ||
+            gate_raw_matches(object->raw, "tag", id_or_tag) ||
+            gate_raw_matches(object->raw, "nt", id_or_tag) ||
+            gate_raw_matches(object->raw, "param", id_or_tag);
+        if (!hit) continue;
+        game_set_gate(game, object, on);
+        matched++;
+    }
+    return matched;
+}
+
 // The health branch of players.shoot / melee and projectiles.js, then the hit events (v7.1.4: the
 // damage needs a positive amount and no blocking waitTimer; a projectile also needs its owner).
 void game_object_hit(Game *game, Object *object, Player *dealer, const float damage, const int thrown_melee, const int kind) {

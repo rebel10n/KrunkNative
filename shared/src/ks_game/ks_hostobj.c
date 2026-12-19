@@ -1532,6 +1532,29 @@ static KsValue api_objects_by_interface(KsScript *s, void *u, const KsValue *arg
 
 // TRIGGERS.execute(id, playerID) (server, v10 L183717): every object with interface `id` runs its
 // trigger for that player (a missing player id: the trigger runs without a source).
+static int gate_active_arg(const KsValue v)
+{
+    if (v.tag == KS_BOOL) return v.as.b != 0;
+    if (v.tag == KS_NUM) return v.as.num != 0.0 && !isnan(v.as.num);
+    if (v.tag == KS_NULL || v.tag == KS_UNDEF) return 0;
+    return 1;
+}
+
+// SCENE.setGate(idOrTag, active) (server): update collision and broadcast NET_OBJECT_GATE for matching PREFAB_GATE objects.
+static KsValue api_scene_set_gate(KsScript *s, void *u, const KsValue *args, int argc)
+{
+    KsGame *kg = u;
+    Game *game = api_game(u);
+    if (!kg || kg->side != KS_SIDE_SERVER || !game || !game->map || !game_is_authority(game) || argc < 2) {
+        return ks_bool(0);
+    }
+    char tag[128];
+    ks_to_string(s, args[0], tag, sizeof(tag));
+    if (!tag[0]) return ks_bool(0);
+    const int matched = game_set_gate_by_tag(game, tag, gate_active_arg(args[1]));
+    return ks_bool(matched > 0);
+}
+
 static KsValue api_trigger_execute(KsScript *s, void *u, const KsValue *args, int argc)
 {
     Game *game = api_game(u);
@@ -1668,6 +1691,7 @@ void ks_hostobj_api_fill(KsApiImpl *api, const KsSide side)
     api[KS_API_OBJECTS_GETPATHNODES].fn = api_path_nodes;
     api[KS_API_NFT_HASWALLET].fn = api_false;
     if (side == KS_SIDE_SERVER) {
+        api[KS_API_SCENE_SETGATE].fn = api_scene_set_gate;
         api[KS_API_TRIGGERS_EXECUTE].fn = api_trigger_execute;
         api[KS_API_LIVE_OBJECTS_ADDCUBE].fn = api_undefined; // runtime blocks: the official-lobby "lo" packets (not in this tree; krunkscript-gaps.md)
         api[KS_API_PLATFORM_ISCLIENT].fn = api_false;

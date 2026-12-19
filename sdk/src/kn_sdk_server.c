@@ -719,6 +719,22 @@ static KsValue sdk_ks_network_broadcast(KsScript *ks, void *user, const KsValue 
     return sdk_ks_emit_common(ks, user, args, argc, 0);
 }
 
+static KsValue sdk_ks_scene_set_gate(KsScript *ks, void *user, const KsValue *args, int argc) {
+    KnSdkServer *s = (KnSdkServer *) user;
+    if (!s || !g_server || !g_server->game.map || !game_is_authority(&g_server->game) || argc < 2) {
+        return ks_bool(0);
+    }
+    char tag[128];
+    ks_to_string(ks, args[0], tag, sizeof(tag));
+    if (!tag[0]) return ks_bool(0);
+    const KsValue active_val = args[1];
+    int active = 1;
+    if (active_val.tag == KS_BOOL) active = active_val.as.b != 0;
+    else if (active_val.tag == KS_NUM) active = active_val.as.num != 0.0 && !isnan(active_val.as.num);
+    else if (active_val.tag == KS_NULL || active_val.tag == KS_UNDEF) active = 0;
+    return ks_bool(game_set_gate_by_tag(&g_server->game, tag, active) > 0);
+}
+
 static KsApiImpl g_sdk_ks_api[KS_API_COUNT];
 static pthread_once_t g_sdk_ks_api_once = PTHREAD_ONCE_INIT;
 
@@ -726,6 +742,7 @@ static void sdk_ks_api_init_once(void) {
     memset(g_sdk_ks_api, 0, sizeof(g_sdk_ks_api));
     g_sdk_ks_api[KS_API_NETWORK_SEND].fn = sdk_ks_network_send;
     g_sdk_ks_api[KS_API_NETWORK_BROADCAST].fn = sdk_ks_network_broadcast;
+    g_sdk_ks_api[KS_API_SCENE_SETGATE].fn = sdk_ks_scene_set_gate;
 #ifdef KS_API_HOST_EMIT
     g_sdk_ks_api[KS_API_HOST_EMIT].fn = sdk_ks_host_emit;
 #else
