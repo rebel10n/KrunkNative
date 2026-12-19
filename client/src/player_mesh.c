@@ -396,6 +396,22 @@ static void player_melee_arms_base_pose(PlayerArms *arms) {
 // and the melee mesh. meleeAnim.lArm always moves the left arm.
 static void player_update_melee_arms(const Player *player, PlayerArms *arms, const float step_anim, const float step_half_rotate) {
     const float *ma = player->melee_anim;
+    if (arms->sdk_weapon_model) {
+        if (arms->weapon_right) {
+            const float r_arm = ma[MELEE_ANIM_R_ARM];
+            const float l_arm = ma[MELEE_ANIM_L_ARM];
+            const float arm_e = ma[MELEE_ANIM_ARM_E];
+            arms->weapon_right->visible = 1;
+            arms->weapon_right->transform.position = arms->melee_position;
+            arms->weapon_right->transform.rotation = arms->melee_rotation;
+            // Apply subtle sway and punch deltas without tilting a pre-baked melee GLB off its guard pose.
+            arms->weapon_right->transform.position.z += arm_e * 0.25f + (r_arm + l_arm) * 0.22f - step_anim * 0.6f;
+            arms->weapon_right->transform.position.y += (r_arm + l_arm) * 0.05f;
+            arms->weapon_right->transform.rotation.x += (r_arm + l_arm) * 0.04f;
+            arms->weapon_right->transform.rotation.y += (r_arm - l_arm) * 0.06f;
+        }
+        return;
+    }
     player_melee_arms_base_pose(arms);
 
     // weaponGeos[i] back to its hold every frame (position xP/yP/zP, rotation yR/zR; the skin's sxOff & co)
@@ -1895,12 +1911,17 @@ void player_generate_meshes(Player *player, const int render_you) {
                         // Enable melee punch arm animation on SDK melee viewmodels even with hideDefaultWeapon set.
                         if (weapon->melee && render_you && !j) {
                             arms->melee_pose = 1;
-                            player_melee_arms_base_pose(arms);
                             arms->melee_position = weapon_mesh->transform.position;
                             arms->melee_rotation = weapon_mesh->transform.rotation;
-                            weapon_mesh->transform.parent = &arms->right->pivot;
+                            if (arms->sdk_weapon_model) {
+                                // Keep pre-baked SDK melee GLBs (such as fists.glb) parented to anchor with no base tilt.
+                                weapon_mesh->transform.parent = &arms->anchor;
+                            } else {
+                                player_melee_arms_base_pose(arms);
+                                weapon_mesh->transform.parent = &arms->right->pivot;
+                            }
                         } else if (weapon->melee && render_you && j) {
-                            weapon_mesh->transform.parent = &arms->left->pivot;
+                            weapon_mesh->transform.parent = arms->sdk_weapon_model ? &arms->anchor : &arms->left->pivot;
                         } else {
                             weapon_mesh->transform.parent = &arms->anchor;
                         }
@@ -2129,16 +2150,19 @@ static void player_arms_set_visible(const PlayerArms *arms, const int visible) {
     if (arms->weapon_left) arms->weapon_left->visible = visible;
     if (arms->attachment) arms->attachment->visible = visible;
 
+    const int hide_sdk_fp_arms = kn_sdk_client_hide_default_weapon() || arms->sdk_weapon_model;
     for (int j = 0; j < 2; j++) {
         const PlayerArmMesh *arm = j ? arms->left : arms->right;
         if (!arm) continue;
+        // arm->extender only exists on first-person builds; leave third-person block arms untouched.
+        const int part_visible = visible && !(arm->extender && hide_sdk_fp_arms);
 
-        if (arm->extender) arm->extender->visible = visible;
-        if (arm->upper) arm->upper->visible = visible;
-        if (arm->joint) arm->joint->visible = visible;
+        if (arm->extender) arm->extender->visible = part_visible;
+        if (arm->upper) arm->upper->visible = part_visible;
+        if (arm->joint) arm->joint->visible = part_visible;
 
         for (size_t k = 0; arm->lower && k < arm->lower->mesh_count; k++) {
-            arm->lower->meshes[k]->visible = visible;
+            arm->lower->meshes[k]->visible = part_visible;
         }
     }
 }

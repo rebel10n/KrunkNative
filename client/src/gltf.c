@@ -1633,6 +1633,14 @@ int gltf_update_material_texture(const char *mat_name, const unsigned char *rgba
     }
 #endif
 
+    const size_t row_bytes = (size_t) width * 4;
+    unsigned char *flipped = malloc(row_bytes * (size_t) height);
+    if (!flipped) return 0;
+    for (int y = 0; y < height; y++) {
+        // Match gltf_decode_image() bottom-row-first upload for GLTF top-left UVs (1.0f - uv[1]).
+        memcpy(flipped + (size_t) (height - 1 - y) * row_bytes, rgba + (size_t) y * row_bytes, row_bytes);
+    }
+
     const unsigned int checker = texture_checker();
     const float aniso = gltf_max_anisotropy();
     int saved_gl = 0;
@@ -1692,7 +1700,7 @@ int gltf_update_material_texture(const char *mat_name, const unsigned char *rgba
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, sampler ? gl_wrap(sampler->wrap_t) : GL_REPEAT);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, flipped);
             glGenerateMipmap(GL_TEXTURE_2D);
             if (aniso > 1.0f) glTexParameterf(GL_TEXTURE_2D, GLTF_TEXTURE_MAX_ANISOTROPY, aniso);
 
@@ -1722,5 +1730,6 @@ int gltf_update_material_texture(const char *mat_name, const unsigned char *rgba
         g_active_texture = (unsigned int) prev_binding_2d;
         glActiveTexture((GLenum) prev_active_unit);
     }
+    free(flipped);
     return updated;
 }

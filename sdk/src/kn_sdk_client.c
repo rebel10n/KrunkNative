@@ -67,7 +67,7 @@ extern FT_Face g_game_font;
 #endif
 
 #define KN_SDK_MAX_CLASS_MODELS 64
-#define KN_SDK_MAX_VIEWMODELS   64
+#define KN_SDK_MAX_VIEWMODELS   128
 #define KN_SDK_MAX_ACC_PLAYERS  64
 #define KN_SDK_MAX_WORLD_MESH_BYTES (64u * 1024u * 1024u)
 
@@ -501,6 +501,10 @@ static void sdk_apply_settings_to_engine(const KnSdkClientSettings *s) {
     if (s->hide_crosshair) {
         sdk_push_setting_float("crosshairSho", 0.0f);
         sdk_push_setting_float("crosshairShoM", 0.0f);
+        sdk_push_setting_bool("crosshairDot", 0);
+        sdk_push_setting_bool("crosshairDotM", 0);
+        sdk_push_setting_bool("crosshairAlways", 0);
+        sdk_push_setting_bool("crosshairAlwaysM", 0);
     }
     if (s->hide_default_hud) {
         sdk_push_setting_bool("showUI", 0);

@@ -192,11 +192,14 @@ static void post_timing_begin(void) {}
 
 #define BLOOM_LEVELS 6          // half .. 1/64 resolution
 #define BLOOM_STRENGTH 0.5f     // level 0's weight in the composite (tuned on Kanji's neon and Sandstorm's sun, see the doc)
+#define RASTER_BLOOM_STRENGTH 0.22f
 #define BLOOM_RADIUS 1.0f       // the upsample tent's reach in texels of the smaller level
 
 // Cinematic (rt.h "Cinematic colour pipeline"): a stronger, wider bloom with a display-luminance knee, and the
 // grade (LUT + vignette) uniforms of the final composite program. grade_uniforms returns 1 when the LUT is bound.
-static float bloom_strength_now(void) { return rt_cinematic() ? RT_CINE_BLOOM_STRENGTH : BLOOM_STRENGTH; }
+static float bloom_strength_now(void) {
+    return rt_cinematic() ? RT_CINE_BLOOM_STRENGTH : (rt_world_effects() != 0 ? BLOOM_STRENGTH : RASTER_BLOOM_STRENGTH);
+}
 static int grade_uniforms(const unsigned int program, const int out_w, const int out_h) {
     static GlUniform u_grade_on = GL_UNIFORM_INIT("grade_on");
     static GlUniform u_grade_lut = GL_UNIFORM_INIT("grade_lut");

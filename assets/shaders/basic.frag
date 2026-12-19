@@ -719,10 +719,10 @@ vec3 krunker_ambient_irradiance(vec3 normal) {
     if ((rt_effects & 64) == 0 || sky_ambient_mode == 0) {
         if (hemi_enabled) {
             float hemi_t = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
-            vec3 hemi_sky = vec3(0.9373, 0.8863, 1.0);      // #efe2ff
-            vec3 hemi_ground = vec3(0.2275, 0.1137, 0.2588); // #3a1d42
+            vec3 hemi_sky = vec3(0.9373, 0.8863, 1.0);   // #efe2ff
+            vec3 hemi_ground = vec3(0.46, 0.36, 0.50);
             vec3 hemi = mix(hemi_ground, hemi_sky, hemi_t);
-            return flat_ambient * mix(vec3(1.0), hemi * 1.15, 0.65);
+            return flat_ambient * mix(vec3(1.0), hemi * 1.15, 0.45);
         }
         return flat_ambient;
     }
@@ -1058,13 +1058,16 @@ const float RT_BLOOM_WEIGHT_MAX = 4.0; // rt.h RT_BLOOM_WEIGHT_MAX
 const float RT_CINE_SPEC_BLOOM = 0.35; // rt.h RT_CINE_SPEC_BLOOM
 float krunker_bloom_weight(vec3 color, vec3 emissive, float fog_amount) {
     float over = max(max(max(color.r, color.g), color.b) - 1.0, 0.0);
-    float glow = smoothstep(0.25, 1.0, max(max(emissive.r, emissive.g), emissive.b));
+    float emissive_max = max(max(emissive.r, emissive.g), emissive.b);
+    float glow = rt_filmic ? smoothstep(0.25, 1.0, emissive_max) : smoothstep(0.50, 1.35, emissive_max);
     // Capped (a glint never outweighs a sign) and scrubbed: an unbounded weight from one hot specular texel spread by
     // the bloom chain into a screen-sized blob, and a NaN would poison every mip of the chain.
     // Cinematic's low bloom knee would make every hot specular highlight (a gun's sun glint) glow like a light:
     // there non-emissive over-brightness blooms at RT_CINE_SPEC_BLOOM, so mostly emissives and the sun bloom
     if (rt_cine) over *= RT_CINE_SPEC_BLOOM;
-    float w = (min(over, RT_BLOOM_WEIGHT_MAX) + glow) * (1.0 - fog_amount) * rt_bloom_scale;
+    // Raster mode highlights are not filmic-compressed, so cap over-brightness lower to reduce glare.
+    float capped_over = rt_filmic ? min(over, RT_BLOOM_WEIGHT_MAX) : min(over * 0.45, 1.25);
+    float w = (capped_over + glow) * (1.0 - fog_amount) * rt_bloom_scale;
     return isnan(w) || isinf(w) ? 0.0 : w;
 }
 
