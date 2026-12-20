@@ -980,8 +980,20 @@
           onError: function (err) {
             state.errorCount++;
             try {
-              var msg = err && (err.message || err.url || String(err)) || 'error';
-              state.recentErrors.push(String(msg).slice(0, 180));
+              var detail = '';
+              if (err && typeof err === 'object') {
+                var e = err.error;
+                var emsg = (e && (e.message || (typeof e.status !== 'undefined' ? 'status ' + e.status : ''))) ||
+                  err.message || (e ? String(e) : '');
+                var parts = [];
+                if (err.stage) parts.push('[' + err.stage + ']');
+                if (err.url) parts.push(err.url);
+                if (emsg && emsg !== err.url) parts.push(emsg);
+                detail = parts.join(' ') || String(err);
+              } else {
+                detail = err ? String(err) : 'error';
+              }
+              state.recentErrors.push(detail.slice(0, 220));
               if (state.recentErrors.length > 10) state.recentErrors.shift();
             } catch (e) {}
           }
