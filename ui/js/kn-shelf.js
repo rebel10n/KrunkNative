@@ -139,12 +139,13 @@
   } : {
     'krunker-io_728x90': {
       revSlot: 'leaderboard-1', width: 728, height: 90, menuOnly: true,
-      boxId: 'krunker-io_728x90',
+      boxId: 'aContainer', boxInset: 10,
       ancestors: ['aHider', 'aHolder'],
-      fallback: { bottom: 20, centerX: true }
+      fallback: { bottom: 30, centerX: true }
     },
     'krunker-io_300x250_5': {
       revSlot: 'left-rail-1', width: 300, height: 250, menuOnly: true,
+      minViewportWidth: 1480,
       boxId: 'topRightAdHolder',
       ancestors: ['aHider', 'aHolder', 'topRightAdHolder'],
       fallback: { top: 80, right: 328 }
@@ -213,7 +214,7 @@
     if (state.overlay && state.overlay.isConnected) return state.overlay;
     var layer = document.createElement('div');
     layer.setAttribute('data-kn-s', '1');
-    layer.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:21;overflow:hidden;margin:0;padding:0;background:transparent;';
+    layer.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:15;overflow:hidden;margin:0;padding:0;background:transparent;';
     (document.body || document.documentElement).appendChild(layer);
     state.overlay = layer;
     return layer;
@@ -246,6 +247,7 @@
     var def = SLOT_DEFS[slotId];
     var el = document.getElementById(slotId);
     if (!def || !el) return false;
+    if (def.minViewportWidth && window.innerWidth < def.minViewportWidth) return false;
     if (def.menuOnly && isModalOpen()) return false;
     if (def.skipIfVisible) {
       var skipEl = document.getElementById(def.skipIfVisible);
@@ -308,11 +310,18 @@
     if (boxEl && boxEl.isConnected) {
       var r = boxEl.getBoundingClientRect();
       if (r.width >= 20 && r.height >= 20) {
-        wrapper.style.left = Math.round(r.left) + 'px';
-        wrapper.style.top = Math.round(r.top) + 'px';
-        wrapper.style.width = Math.round(r.width) + 'px';
-        wrapper.style.height = Math.round(r.height) + 'px';
-        applyHostScale(host, def, r.width / def.width, r.height / def.height);
+        var inset = 0;
+        if (def.boxInset) {
+          var bm = getUiBaseMetrics();
+          inset = def.boxInset * bm.scale;
+        }
+        var bw = Math.max(20, r.width - inset * 2);
+        var bh = Math.max(20, r.height - inset * 2);
+        wrapper.style.left = Math.round(r.left + inset) + 'px';
+        wrapper.style.top = Math.round(r.top + inset) + 'px';
+        wrapper.style.width = Math.round(bw) + 'px';
+        wrapper.style.height = Math.round(bh) + 'px';
+        applyHostScale(host, def, bw / def.width, bh / def.height);
         return;
       }
     }
@@ -379,7 +388,6 @@
       '<html lang="en"><head>' +
       '<meta charset="utf-8" />' +
       '<meta name="viewport" content="width=device-width, initial-scale=1.0" />' +
-      '<meta name="color-scheme" content="dark" />' +
       '<meta name="robots" content="noindex, nofollow" />' +
       '<base target="_blank" />' +
       '<link rel="preconnect" href="https://js.rev.iq" crossorigin />' +
@@ -421,11 +429,18 @@
       'var pa=g.pubads&&g.pubads();if(!pa||!pa.addEventListener)return;' +
       'if(!REWARDED_ONLY){pa.addEventListener("rewardedSlotReady",function(e){if(e&&typeof e.makeRewardedVisible==="function")e.makeRewardedVisible=function(){return true;};});}' +
       'pa.addEventListener("slotRenderEnded",function(e){' +
-      'if(!e)return;' +
-      'if(e.isEmpty){if(++retries<=2){setTimeout(function(){try{pa.refresh([e.slot]);}catch(err){}},4000);}else{emit("empty",{reason:"unfilled"});}return;}' +
+      'if(!e||!e.slot||REWARDED_ONLY)return;' +
+      'var sw=document.getElementById("v-wrap");' +
+      'var sid=typeof e.slot.getSlotElementId==="function"?e.slot.getSlotElementId():"";' +
+      'var st=sid?document.getElementById(sid):null;' +
+      'if(!sw||!st||!sw.contains(st))return;' +
       'var w=Array.isArray(e.size)?e.size[0]:0;' +
-      'if(MAX_W&&w>MAX_W){emit("empty",{reason:"oversized"});return;}' +
-      'markPlaying("gpt");muteMedia(document);' +
+      'var tooWide=MAX_W>0&&w>MAX_W+40;' +
+      'if(e.isEmpty||tooWide){' +
+      'if(tooWide){emit("empty",{reason:"too-wide"});return;}' +
+      'if(!notified&&++retries<=2){setTimeout(function(){try{if(!notified)pa.refresh([e.slot]);}catch(err){}},3500);}else if(!notified){emit("empty",{reason:"unfilled"});}return;' +
+      '}' +
+      'retries=0;markPlaying("gpt");muteMedia(document);' +
       '});' +
       '});' +
       'document.addEventListener("DOMContentLoaded",function(){muteMedia(document);});' +
@@ -476,17 +491,15 @@
     if (data.state === 'playing') {
       entry.filled = true;
       entry.status = 'filled';
+      entry.lastReason = data.kind || 'playing';
       if (entry.wrapper) {
         entry.wrapper.style.opacity = '1';
         entry.wrapper.style.pointerEvents = 'auto';
       }
       clearEntryTimer(entry);
     } else if (data.state === 'empty' || data.state === 'error') {
-      entry.filled = false;
-      if (entry.wrapper) {
-        entry.wrapper.style.opacity = '0';
-        entry.wrapper.style.pointerEvents = 'none';
-      }
+      if (entry.filled) return;
+      entry.lastReason = data.reason || data.state;
       clearEntryTimer(entry);
       if (entry.def.fallbackSlot && !entry.usedFallback) {
         entry.usedFallback = true;
@@ -522,11 +535,11 @@
           module: vendorBase + 'hw.mjs',
           options: [{
             wisp: wispUrl,
-            webTransport: true,
+            webTransport: false,
             wasmUrl: vendorBase + 'ht.wasm',
             wasmSimdUrl: vendorBase + 'hts.wasm'
           }],
-          webTransport: true,
+          webTransport: false,
           transparentDomains: TRANSPARENT_DOMAINS
         }
       }).then(function (transport) {
@@ -622,12 +635,12 @@
 
     var wrapper = document.createElement('div');
     wrapper.setAttribute('data-kn-cell', '1');
-    wrapper.style.pointerEvents = 'none';
-    wrapper.style.opacity = '0';
-    wrapper.style.transition = 'opacity 180ms ease';
+    wrapper.style.pointerEvents = 'auto';
+    wrapper.style.opacity = '1';
     wrapper.style.overflow = 'hidden';
     wrapper.style.borderRadius = '6px';
     wrapper.style.background = 'transparent';
+    wrapper.style.colorScheme = 'normal';
     wrapper.style.display = 'block';
 
     var host = document.createElement('div');
@@ -749,6 +762,7 @@
         revSlot: e.activeRevSlot,
         status: e.status,
         filled: e.filled,
+        lastReason: e.lastReason || null,
         visible: e.wrapper ? e.wrapper.style.display !== 'none' : false,
         usedFallback: e.usedFallback
       };
