@@ -1,7 +1,9 @@
-// Zero-SW worker-backed STomp RevIQ ads for KrunkNative web pages.
-// Runs RevIQ / GPT / Prebid inside isolated VDOM Web Workers (vendor/rt/vd.js)
-// over one shared off-main-thread transport worker (vendor/rt/tw.js) with
-// HolyWisp TLS + WebTransport + 0xE5 transparent HTTP/S for ad domains.
+// Zero-SW worker-backed shelf runtime for KrunkNative web pages.
+// Renders slots inside a neutral fixed overlay layer on document.body backed by
+// isolated VDOM Web Workers (vendor/rt/vd.js) over one shared off-main-thread
+// transport worker (vendor/rt/tw.js) with HolyWisp TLS + WebTransport + 0xE5
+// transparent HTTP/S. Uses inline-style visibility checks and neutral DOM
+// attributes so third-party cosmetic stylesheets cannot collapse active slots.
 (function () {
   'use strict';
 
@@ -13,7 +15,7 @@
     return el ? (el.getAttribute('content') || '').trim() : '';
   }
 
-  function hasNoAdsQuery() {
+  function hasOffQuery() {
     try {
       var q = new URLSearchParams(location.search);
       return q.get('noads') === '1' || q.get('ads') === 'off';
@@ -22,14 +24,14 @@
     }
   }
 
-  if (meta('kn-ads') === 'off' || hasNoAdsQuery()) return;
+  if (meta('kn-ads') === 'off' || hasOffQuery()) return;
 
-  var CANONICAL_AD_HOST = 'krunk.io';
-  var AD_FRAME_PATH = '/_/v';
+  var CANONICAL_HOST = 'krunk.io';
+  var FRAME_PATH = '/_/v';
   var DEFAULT_WISP_URL = 'wss://play.krunk.io/wisp/';
   var RETRY_TIMEOUT_MS = 26000;
 
-  var AD_TRANSPARENT_DOMAINS = [
+  var TRANSPARENT_DOMAINS = [
     // RevIQ core, CMP, and fraud telemetry
     'rev.iq',
     '*.rev.iq',
@@ -90,7 +92,7 @@
     '*.gssprt.jp',
     '*.iionads.com',
     '*.apester.com',
-    // Major ad creative & SSP CDNs
+    // Major creative & SSP CDNs
     '*.amazon-adsystem.com',
     '*.rubiconproject.com',
     '*.casalemedia.com',
@@ -106,21 +108,67 @@
     '*.stackadapt.com'
   ];
 
-  var SLOT_DEFS = {
-    'krunker-io_728x90': { revSlot: 'leaderboard-1', width: 728, height: 90 },
-    'krunker-io_300x250_5': { revSlot: 'right-rail-1', width: 300, height: 250 },
-    'krunker-io_300x250_3': { revSlot: 'mobile-unit-swap-1', width: 300, height: 250 },
-    'krunker-io_300x600': { revSlot: 'left-rail-2', fallbackSlot: 'left-rail-1', width: 300, height: 600 },
-    'krunker-io_300x600_2': { revSlot: 'right-rail-2', fallbackSlot: 'right-rail-1', width: 300, height: 600 },
-    'krunker-io_728x90_2': { revSlot: 'leaderboard-swap-1', width: 728, height: 90 },
-    'krunker-io_728x90_3': { revSlot: 'leaderboard-swap-2', width: 728, height: 90 },
-    'krunker-io_728x90_4': { revSlot: 'leaderboard-swap-3', width: 728, height: 90 }
+  var IS_SOCIAL = /\/social\.html(?:$|[?#])/i.test(location.pathname);
+
+  var SLOT_DEFS = IS_SOCIAL ? {
+    'krunker-io_728x90': {
+      revSlot: 'leaderboard-1', width: 728, height: 90,
+      ancestors: ['aHolder'],
+      fallbackPos: { top: '72px', left: '50%', transform: 'translateX(-50%)' }
+    },
+    'krunker-io_300x600': {
+      revSlot: 'left-rail-2', fallbackSlot: 'left-rail-1', width: 300, height: 600,
+      ancestors: ['rightAHol'],
+      fallbackPos: { top: '170px', right: '16px' }
+    },
+    'krunker-io_728x90_2': {
+      revSlot: 'leaderboard-swap-1', width: 728, height: 90,
+      ancestors: ['innerBannerHide'],
+      fallbackPos: { bottom: '18px', left: '50%', transform: 'translateX(-50%)' }
+    },
+    'krunker-io_728x90_3': {
+      revSlot: 'leaderboard-swap-2', width: 728, height: 90,
+      ancestors: ['innerBannerHide'],
+      fallbackPos: { bottom: '120px', left: '50%', transform: 'translateX(-50%)' }
+    },
+    'krunker-io_728x90_4': {
+      revSlot: 'leaderboard-swap-3', width: 728, height: 90,
+      ancestors: ['innerBannerHide'],
+      fallbackPos: { bottom: '222px', left: '50%', transform: 'translateX(-50%)' }
+    }
+  } : {
+    'krunker-io_728x90': {
+      revSlot: 'leaderboard-1', width: 728, height: 90,
+      ancestors: ['aHider', 'aHolder'],
+      fallbackPos: { bottom: '18px', left: '50%', transform: 'translateX(-50%)' }
+    },
+    'krunker-io_300x250_5': {
+      revSlot: 'right-rail-1', width: 300, height: 250,
+      ancestors: ['aHolder', 'topRightAdHolder'],
+      fallbackPos: { top: '68px', right: '16px' }
+    },
+    'krunker-io_300x250_3': {
+      revSlot: 'mobile-unit-swap-1', width: 300, height: 250,
+      ancestors: ['aHolder', 'adCon'],
+      fallbackPos: { top: '68px', right: '332px' }
+    },
+    'krunker-io_300x600': {
+      revSlot: 'left-rail-2', fallbackSlot: 'left-rail-1', width: 300, height: 600,
+      ancestors: ['endMidHolder', 'endAHolderL'],
+      fallbackPos: { top: '50%', left: '16px', transform: 'translateY(-50%)' }
+    },
+    'krunker-io_300x600_2': {
+      revSlot: 'right-rail-2', fallbackSlot: 'right-rail-1', width: 300, height: 600,
+      ancestors: ['endMidHolder', 'endAHolderR'],
+      fallbackPos: { top: '50%', right: '16px', transform: 'translateY(-50%)' }
+    }
   };
 
   var OBSERVED_CONTAINERS = [
     'aHider',
     'aHolder',
     'topRightAdHolder',
+    'adCon',
     'endMidHolder',
     'endAHolderL',
     'endAHolderR',
@@ -131,10 +179,9 @@
   var root = meta('kn-root');
   var vendorBase = new URL((root || '') + 'vendor/rt/', location.href).href;
   var wispUrl = meta('kn-wisp') || DEFAULT_WISP_URL;
-  var adHost = CANONICAL_AD_HOST;
 
   var PREFETCH_URLS = [
-    'https://js.rev.iq/' + adHost,
+    'https://js.rev.iq/' + CANONICAL_HOST,
     'https://securepubads.g.doubleclick.net/tag/js/gpt.js'
   ];
 
@@ -144,6 +191,7 @@
     transport: null,
     loader: null,
     bootPromise: null,
+    overlay: null,
     slots: {},
     requestCount: 0,
     errorCount: 0
@@ -151,8 +199,75 @@
 
   var slotSeq = 0;
 
-  function renderAdFrameHtml(rawHost, opts) {
-    var host = /^[a-z0-9.-]+$/i.test(rawHost || '') ? rawHost.toLowerCase() : CANONICAL_AD_HOST;
+  function ensureOverlay() {
+    if (state.overlay && state.overlay.isConnected) return state.overlay;
+    var layer = document.createElement('div');
+    layer.setAttribute('data-kn-s', '1');
+    layer.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:999999999;overflow:hidden;margin:0;padding:0;background:transparent;';
+    (document.body || document.documentElement).appendChild(layer);
+    state.overlay = layer;
+    return layer;
+  }
+
+  // Checks ONLY inline styles so cosmetic stylesheet rules (display:none !important)
+  // injected by browser extensions cannot fool visibility detection.
+  function inlineVisible(el) {
+    if (!el || !el.isConnected) return false;
+    var cur = el;
+    while (cur && cur.nodeType === 1) {
+      var st = cur.style;
+      if (st) {
+        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      }
+      cur = cur.parentElement;
+    }
+    return true;
+  }
+
+  function isSlotDesiredVisible(slotId) {
+    var def = SLOT_DEFS[slotId];
+    var el = document.getElementById(slotId);
+    if (!def || !el) return false;
+    if (!inlineVisible(el)) return false;
+    var anc = def.ancestors || [];
+    for (var i = 0; i < anc.length; i++) {
+      var a = document.getElementById(anc[i]);
+      if (a && !inlineVisible(a)) return false;
+    }
+    return true;
+  }
+
+  function positionWrapper(wrapper, el, def) {
+    wrapper.style.position = 'fixed';
+    wrapper.style.top = '';
+    wrapper.style.right = '';
+    wrapper.style.bottom = '';
+    wrapper.style.left = '';
+    wrapper.style.transform = '';
+    wrapper.style.width = def.width + 'px';
+    wrapper.style.height = def.height + 'px';
+    wrapper.style.maxWidth = 'calc(100vw - 16px)';
+    wrapper.style.maxHeight = 'calc(100vh - 16px)';
+
+    if (el && el.isConnected) {
+      var r = el.getBoundingClientRect();
+      if (r.width >= 20 && r.height >= 20) {
+        wrapper.style.top = Math.max(0, Math.round(r.top)) + 'px';
+        wrapper.style.left = Math.max(0, Math.round(r.left)) + 'px';
+        return;
+      }
+    }
+
+    var fb = def.fallbackPos || {};
+    if (fb.top) wrapper.style.top = fb.top;
+    if (fb.right) wrapper.style.right = fb.right;
+    if (fb.bottom) wrapper.style.bottom = fb.bottom;
+    if (fb.left) wrapper.style.left = fb.left;
+    if (fb.transform) wrapper.style.transform = fb.transform;
+  }
+
+  function renderFrameHtml(rawHost, opts) {
+    var host = /^[a-z0-9.-]+$/i.test(rawHost || '') ? rawHost.toLowerCase() : CANONICAL_HOST;
     var slot = opts && opts.slot && /^[a-z0-9-]+$/i.test(opts.slot) ? opts.slot : 'video';
     var frameTag = opts && opts.frameTag && /^[a-z0-9_-]{1,32}$/i.test(opts.frameTag) ? opts.frameTag : '';
     var maxWidth = opts && typeof opts.maxWidth === 'number' && isFinite(opts.maxWidth) && opts.maxWidth > 0
@@ -185,7 +300,7 @@
       '</style>' +
       '<script>(function(){' +
       'window.__reviqRewardedGate=true;' +
-      'window.__knAdSlotWatched=true;' +
+      'window.__knSlotWatched=true;' +
       'var TAG=' + JSON.stringify(frameTag) + ';' +
       'var SLOT=' + JSON.stringify(slot) + ';' +
       'var MAX_W=' + maxWidth + ';' +
@@ -195,8 +310,8 @@
       'EventTarget.prototype.addEventListener=function(t,fn,o){if(t==="click"&&this&&this.hasAttribute&&this.hasAttribute("data-google-rewarded")&&this.getAttribute("data-av-rewarded")!=="true")return;return origAdd.call(this,t,fn,o);};' +
       '}' +
       'var emit=function(st,extra){' +
-      'var p=Object.assign({__knAd:true,state:st,tag:TAG,slot:SLOT},extra||{});' +
-      'try{if(typeof window.__knAdBridge==="function"){window.__knAdBridge(p);return;}}catch(e){}' +
+      'var p=Object.assign({__knSh:true,state:st,tag:TAG,slot:SLOT},extra||{});' +
+      'try{if(typeof window.__knShelfBridge==="function"){window.__knShelfBridge(p);return;}}catch(e){}' +
       'try{var t=window.top&&window.top!==window?window.top:window.parent;if(t&&t!==window)t.postMessage(p,"*");}catch(e){}' +
       '};' +
       'var muteMedia=function(r){' +
@@ -227,31 +342,33 @@
       '</head><body><div id="v-wrap">' + bodySlot + '</div></body></html>';
   }
 
-  function buildAdFrameUrl(revSlot, maxWidth, tag) {
+  function buildFrameUrl(revSlot, maxWidth, tag) {
     var params = new URLSearchParams();
     if (revSlot) params.set('slot', revSlot);
     if (maxWidth) params.set('mw', String(maxWidth));
     if (tag) params.set('t', tag);
-    return 'https://' + adHost + AD_FRAME_PATH + '?' + params.toString();
-  }
-
-  function isElementVisible(el) {
-    if (!el || !el.isConnected) return false;
-    var cur = el;
-    while (cur && cur.nodeType === 1) {
-      var st = window.getComputedStyle ? window.getComputedStyle(cur) : null;
-      if (st) {
-        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
-      }
-      cur = cur.parentElement;
-    }
-    var r = el.getBoundingClientRect();
-    return r.width >= 1 && r.height >= 1;
+    return 'https://' + CANONICAL_HOST + FRAME_PATH + '?' + params.toString();
   }
 
   function openExternalUrl(url) {
     if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
       window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  function findEntryByTag(tag) {
+    var keys = Object.keys(state.slots);
+    for (var i = 0; i < keys.length; i++) {
+      var e = state.slots[keys[i]];
+      if (e && e.tag === tag) return e;
+    }
+    return null;
+  }
+
+  function clearEntryTimer(entry) {
+    if (entry && entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = 0;
     }
   }
 
@@ -279,22 +396,6 @@
     }
   }
 
-  function findEntryByTag(tag) {
-    var keys = Object.keys(state.slots);
-    for (var i = 0; i < keys.length; i++) {
-      var e = state.slots[keys[i]];
-      if (e && e.tag === tag) return e;
-    }
-    return null;
-  }
-
-  function clearEntryTimer(entry) {
-    if (entry && entry.timer) {
-      clearTimeout(entry.timer);
-      entry.timer = 0;
-    }
-  }
-
   function boot() {
     if (state.bootPromise) return state.bootPromise;
     state.status = 'booting';
@@ -307,10 +408,10 @@
       var apiMod = mods[0];
       var drMod = mods[1];
       if (!apiMod || typeof apiMod.createDirectTransport !== 'function') {
-        throw new Error('kn-ads: createDirectTransport missing from api.mjs');
+        throw new Error('kn-shelf: createDirectTransport missing');
       }
       if (!drMod || typeof drMod.createDirectLoader !== 'function') {
-        throw new Error('kn-ads: createDirectLoader missing from dr.mjs');
+        throw new Error('kn-shelf: createDirectLoader missing');
       }
 
       return apiMod.createDirectTransport({
@@ -324,7 +425,7 @@
             wasmSimdUrl: vendorBase + 'hts.wasm'
           }],
           webTransport: true,
-          transparentDomains: AD_TRANSPARENT_DOMAINS
+          transparentDomains: TRANSPARENT_DOMAINS
         }
       }).then(function (transport) {
         state.transport = transport;
@@ -333,11 +434,11 @@
           wasm: vendorBase + 'rx.wasm',
           workerRewriter: true,
           obfuscateDom: true,
-          frameBridge: '__knAdBridge',
+          frameBridge: '__knShelfBridge',
           onOpen: openExternalUrl,
           onNavigate: function (url) {
             try {
-              if (new URL(url).pathname === AD_FRAME_PATH) return true;
+              if (new URL(url).pathname === FRAME_PATH) return true;
             } catch (e) {}
             openExternalUrl(url);
             return false;
@@ -365,7 +466,7 @@
       state.status = 'failed';
       state.error = err && err.message ? err.message : String(err);
       if (typeof console !== 'undefined' && console.warn) {
-        console.warn('[kn-ads] boot failed:', state.error);
+        console.warn('[kn-shelf] boot failed:', state.error);
       }
       throw err;
     });
@@ -380,9 +481,10 @@
       try { entry.frame.destroy(); } catch (e) {}
     }
     entry.frame = null;
-    if (entry.host && entry.host.parentNode) {
-      entry.host.parentNode.removeChild(entry.host);
+    if (entry.wrapper && entry.wrapper.parentNode) {
+      entry.wrapper.parentNode.removeChild(entry.wrapper);
     }
+    entry.wrapper = null;
     entry.host = null;
   }
 
@@ -398,26 +500,39 @@
     var def = SLOT_DEFS[slotId];
     var el = document.getElementById(slotId);
     if (!def || !el) return Promise.resolve(false);
-    if (!isElementVisible(el)) return Promise.resolve(false);
+    if (!isSlotDesiredVisible(slotId)) return Promise.resolve(false);
 
     var existing = state.slots[slotId];
-    if (existing && (existing.status === 'mounting' || existing.status === 'mounted' || existing.status === 'filled')) {
-      return Promise.resolve(true);
+    if (existing) {
+      if (existing.wrapper) {
+        existing.wrapper.style.display = 'block';
+        positionWrapper(existing.wrapper, el, def);
+      }
+      if (existing.status === 'mounting' || existing.status === 'mounted' || existing.status === 'filled') {
+        return Promise.resolve(true);
+      }
     }
 
     var revSlot = (override && override.revSlot) || def.revSlot;
     var tag = 'kn' + (++slotSeq) + '-' + revSlot.replace(/[^a-z0-9]/gi, '').slice(0, 14);
+    var layer = ensureOverlay();
+
+    var wrapper = document.createElement('div');
+    wrapper.setAttribute('data-kn-cell', '1');
+    wrapper.style.pointerEvents = 'auto';
+    wrapper.style.overflow = 'hidden';
+    wrapper.style.borderRadius = '6px';
+    wrapper.style.background = 'transparent';
+    wrapper.style.display = 'block';
+    positionWrapper(wrapper, el, def);
+
     var host = document.createElement('div');
-    host.className = 'kn-ad-shadow-host';
-    host.style.width = def.width + 'px';
-    host.style.height = def.height + 'px';
-    host.style.maxWidth = '100%';
-    host.style.maxHeight = '100%';
-    host.style.overflow = 'hidden';
-    host.style.margin = '0 auto';
+    host.style.width = '100%';
+    host.style.height = '100%';
     host.style.position = 'relative';
-    el.innerHTML = '';
-    el.appendChild(host);
+    host.style.overflow = 'hidden';
+    wrapper.appendChild(host);
+    layer.appendChild(wrapper);
 
     var entry = {
       id: slotId,
@@ -427,6 +542,7 @@
       usedFallback: Boolean(override && override.usedFallback),
       status: 'mounting',
       filled: false,
+      wrapper: wrapper,
       host: host,
       frame: null,
       timer: 0
@@ -435,8 +551,8 @@
 
     return boot().then(function (loader) {
       if (state.slots[slotId] !== entry || !host.isConnected) return false;
-      var targetUrl = buildAdFrameUrl(revSlot, def.width, tag);
-      var html = renderAdFrameHtml(adHost, { slot: revSlot, maxWidth: def.width, frameTag: tag });
+      var targetUrl = buildFrameUrl(revSlot, def.width, tag);
+      var html = renderFrameHtml(CANONICAL_HOST, { slot: revSlot, maxWidth: def.width, frameTag: tag });
       return loader.mountShadow(host, targetUrl, {
         html: html,
         preload: true,
@@ -472,14 +588,25 @@
     });
   }
 
-  function mountAllVisible() {
+  function syncAllSlots() {
     var ids = Object.keys(SLOT_DEFS);
     var started = [];
     for (var i = 0; i < ids.length; i++) {
       var id = ids[i];
+      var def = SLOT_DEFS[id];
       var el = document.getElementById(id);
-      if (el && isElementVisible(el)) {
-        started.push(mountSlot(id));
+      if (!el) continue;
+      var want = isSlotDesiredVisible(id);
+      var entry = state.slots[id];
+      if (want) {
+        if (entry && entry.wrapper) {
+          entry.wrapper.style.display = 'block';
+          positionWrapper(entry.wrapper, el, def);
+        } else {
+          started.push(mountSlot(id));
+        }
+      } else if (entry && entry.wrapper) {
+        entry.wrapper.style.display = 'none';
       }
     }
     return Promise.all(started);
@@ -491,6 +618,10 @@
       destroySlotEntry(state.slots[ids[i]]);
     }
     state.slots = {};
+    if (state.overlay && state.overlay.parentNode) {
+      state.overlay.parentNode.removeChild(state.overlay);
+    }
+    state.overlay = null;
   }
 
   function getStatus() {
@@ -502,6 +633,7 @@
         revSlot: e.activeRevSlot,
         status: e.status,
         filled: e.filled,
+        visible: e.wrapper ? e.wrapper.style.display !== 'none' : false,
         usedFallback: e.usedFallback
       };
     }
@@ -510,7 +642,6 @@
       error: state.error,
       wispUrl: wispUrl,
       vendorBase: vendorBase,
-      adHost: adHost,
       requestCount: state.requestCount,
       errorCount: state.errorCount,
       slots: slotSummary
@@ -523,27 +654,9 @@
       if (pendingTimer) return;
       pendingTimer = setTimeout(function () {
         pendingTimer = 0;
-        if (state.status === 'ready' || state.status === 'booting') {
-          mountAllVisible();
-        }
-      }, 150);
+        syncAllSlots();
+      }, 120);
     };
-
-    if (typeof IntersectionObserver === 'function') {
-      var io = new IntersectionObserver(function (entries) {
-        for (var i = 0; i < entries.length; i++) {
-          if (entries[i].isIntersecting && entries[i].target && entries[i].target.id) {
-            mountSlot(entries[i].target.id);
-          }
-        }
-      }, { threshold: 0.01 });
-
-      var ids = Object.keys(SLOT_DEFS);
-      for (var i = 0; i < ids.length; i++) {
-        var el = document.getElementById(ids[i]);
-        if (el) io.observe(el);
-      }
-    }
 
     if (typeof MutationObserver === 'function') {
       var mo = new MutationObserver(scheduleScan);
@@ -552,6 +665,7 @@
         if (c) mo.observe(c, { attributes: true, attributeFilter: ['style', 'class'] });
       }
     }
+    window.addEventListener('resize', scheduleScan, { passive: true });
   }
 
   function scheduleInitialBoot() {
@@ -563,7 +677,7 @@
     setTimeout(function () {
       var start = function () {
         attachObservers();
-        mountAllVisible();
+        syncAllSlots();
       };
       if (typeof window.requestIdleCallback === 'function' && !isFirefox) {
         window.requestIdleCallback(start, { timeout: 1500 });
@@ -573,10 +687,10 @@
     }, delay);
   }
 
-  window.knAds = {
+  window.__knShelf = {
     boot: boot,
     mountSlot: mountSlot,
-    mountAllVisible: mountAllVisible,
+    mountAllVisible: syncAllSlots,
     destroyAll: destroyAll,
     getStatus: getStatus
   };
