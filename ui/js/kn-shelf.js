@@ -207,7 +207,8 @@
     overlay: null,
     slots: {},
     requestCount: 0,
-    errorCount: 0
+    errorCount: 0,
+    recentErrors: []
   };
 
   var slotSeq = 0;
@@ -216,7 +217,7 @@
     if (state.overlay && state.overlay.isConnected) return state.overlay;
     var layer = document.createElement('div');
     layer.setAttribute('data-kn-s', '1');
-    layer.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:15;overflow:hidden;margin:0;padding:0;background:transparent;';
+    layer.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:25;overflow:hidden;margin:0;padding:0;background:transparent;';
     (document.body || document.documentElement).appendChild(layer);
     state.overlay = layer;
     return layer;
@@ -224,13 +225,15 @@
 
   // Checks ONLY inline styles so cosmetic stylesheet rules (display:none !important)
   // injected by browser extensions cannot fool visibility detection.
-  function inlineVisible(el) {
+  function inlineVisible(el, ignoreId) {
     if (!el || !el.isConnected) return false;
     var cur = el;
     while (cur && cur.nodeType === 1) {
-      var st = cur.style;
-      if (st) {
-        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      if (!ignoreId || cur.id !== ignoreId) {
+        var st = cur.style;
+        if (st) {
+          if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+        }
       }
       cur = cur.parentElement;
     }
@@ -291,18 +294,29 @@
     return until;
   }
 
+  function isMenuFallbackVisible() {
+    var menu = document.getElementById('menuHolder');
+    if (menu && !inlineVisible(menu)) return false;
+    var inGame = document.getElementById('inGameUI');
+    if (inGame && inlineVisible(inGame)) return false;
+    return Boolean(menu);
+  }
+
   function isSlotDesiredVisible(slotId) {
     if (isAdFree()) return false;
     var def = SLOT_DEFS[slotId];
-    var el = document.getElementById(slotId);
-    if (!def || !el) return false;
+    if (!def) return false;
     if (def.minViewportWidth && window.innerWidth < def.minViewportWidth) return false;
     if (def.menuOnly && isModalOpen()) return false;
     if (def.skipIfVisible) {
       var skipEl = document.getElementById(def.skipIfVisible);
       if (skipEl && inlineVisible(skipEl)) return false;
     }
-    if (!inlineVisible(el)) return false;
+    var el = document.getElementById(slotId);
+    if (!el) {
+      return Boolean(def.menuOnly && isMenuFallbackVisible());
+    }
+    if (!inlineVisible(el, def.revealBoxOnFill)) return false;
     var anc = def.ancestors || [];
     for (var i = 0; i < anc.length; i++) {
       var a = document.getElementById(anc[i]);
@@ -936,8 +950,13 @@
           onRequest: function () {
             state.requestCount++;
           },
-          onError: function () {
+          onError: function (err) {
             state.errorCount++;
+            try {
+              var msg = err && (err.message || err.url || String(err)) || 'error';
+              state.recentErrors.push(String(msg).slice(0, 180));
+              if (state.recentErrors.length > 10) state.recentErrors.shift();
+            } catch (e) {}
           }
         });
       });
@@ -987,9 +1006,10 @@
 
   function mountSlot(slotId, override) {
     var def = SLOT_DEFS[slotId];
-    var el = document.getElementById(slotId);
-    if (!def || !el) return Promise.resolve(false);
+    if (!def) return Promise.resolve(false);
     if (!isSlotDesiredVisible(slotId)) return Promise.resolve(false);
+    var el = document.getElementById(slotId);
+    if (!el && !def.menuOnly) return Promise.resolve(false);
 
     var existing = state.slots[slotId];
     if (existing) {
@@ -1013,8 +1033,8 @@
 
     var wrapper = document.createElement('div');
     wrapper.setAttribute('data-kn-cell', '1');
-    wrapper.style.pointerEvents = 'none';
-    wrapper.style.opacity = '0.01';
+    wrapper.style.pointerEvents = def.revealBoxOnFill ? 'none' : 'auto';
+    wrapper.style.opacity = '1';
     wrapper.style.overflow = 'hidden';
     wrapper.style.borderRadius = '6px';
     wrapper.style.background = 'transparent';
@@ -1098,7 +1118,7 @@
       var id = ids[i];
       var def = SLOT_DEFS[id];
       var el = document.getElementById(id);
-      if (!el) continue;
+      if (!el && !def.menuOnly) continue;
       var want = isSlotDesiredVisible(id);
       var entry = state.slots[id];
       if (want) {
@@ -1179,6 +1199,7 @@
       vendorBase: vendorBase,
       requestCount: state.requestCount,
       errorCount: state.errorCount,
+      recentErrors: state.recentErrors.slice(),
       analytics: {
         id: gaState.id,
         mode: gaState.mode,
