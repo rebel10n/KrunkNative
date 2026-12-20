@@ -55,6 +55,7 @@ copy_file "lowerer.wasm"           "lowerer.wasm"
 copy_file "scopedCss.wasm"         "scopedCss.wasm"
 copy_file "vdomCore.wasm"          "vdomCore.wasm"
 copy_file "js2wasm.wasm"           "js2wasm.wasm"
+copy_file "brotliDec.wasm"         "brotliDec.wasm"
 
-echo "synced 12 files from $SRC -> $OUT"
+echo "synced 13 files from $SRC -> $OUT"
 ls -lh "$OUT"

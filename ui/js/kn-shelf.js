@@ -536,6 +536,7 @@
           wasm: vendorBase + 'rx.wasm',
           workerRewriter: true,
           obfuscateDom: true,
+          useEdgeBundle: false,
           frameBridge: '__knShelfBridge',
           onOpen: openExternalUrl,
           onNavigate: function (url) {
@@ -660,6 +661,7 @@
       return loader.mountShadow(host, targetUrl, {
         html: html,
         preload: true,
+        useEdgeBundle: false,
         workerUrl: vendorBase + 'vd.js',
         isolation: 'ad'
       }).then(function (frame) {

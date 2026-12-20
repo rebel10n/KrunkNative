@@ -465,13 +465,19 @@ def main():
 
     values = {"kn-build": build, "kn-asset-base": asset_base, "kn-config": CONFIG_FILE if config else "",
               "kn-brain": args.brain, "kn-knet": args.knet, "kn-wisp": args.wisp, "kn-bridge": args.bridge, "kn-rtc": args.rtc, "kn-wt": args.wt}
+    shelf_path = os.path.join(args.out, "js", "kn-shelf.js")
+    if os.path.isfile(shelf_path):
+        with open(shelf_path, "rb") as f:
+            shelf_ver = hashlib.sha256(f.read()).hexdigest()[:8]
+    else:
+        shelf_ver = build[:8]
     pages = 0
     for path in game_pages(args.out):
         with open(path, encoding="utf-8") as f:
             page = f.read()
         for knob in KNOBS:
             page = set_meta(page, knob, page_value(page, path, args.out, knob, values[knob]))
-        page = re.sub(r'js/kn-shelf\.js(?:\?v=[a-zA-Z0-9_-]+)?', 'js/kn-shelf.js?v=%s' % build[:8], page)
+        page = re.sub(r'js/kn-shelf\.js(?:\?v=[a-zA-Z0-9_-]+)?', 'js/kn-shelf.js?v=%s' % shelf_ver, page)
         with open(path, "w", encoding="utf-8") as f:
             f.write(page)
         pages += 1
