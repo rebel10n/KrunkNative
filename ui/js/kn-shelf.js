@@ -29,7 +29,7 @@
   var CANONICAL_HOST = 'fracit.al';
   var FRAME_PATH = '/_/v';
   var DEFAULT_WISP_URL = 'wss://play.krunk.io/wisp/';
-  var RETRY_TIMEOUT_MS = 12000;
+  var RETRY_TIMEOUT_MS = 22000;
 
   var TRANSPARENT_DOMAINS = [
     // RevIQ core, CMP, and fraud telemetry
@@ -138,7 +138,7 @@
     }
   } : {
     'krunker-io_728x90': {
-      revSlot: 'leaderboard-swap-1', fallbackSlot: 'leaderboard-1', width: 728, height: 90, menuOnly: true,
+      revSlot: 'leaderboard-swap-1', fallbackSlots: ['leaderboard-1', 'leaderboard-swap-2'], width: 728, height: 90, menuOnly: true,
       boxId: 'aContainer',
       ancestors: ['aHider', 'aHolder'],
       fallback: { bottom: 12, centerX: true }
@@ -151,7 +151,7 @@
       fallback: { top: 80, right: 328 }
     },
     'krunker-io_300x250_3': {
-      revSlot: 'mobile-unit-swap-1', fallbackSlot: 'right-rail-1', width: 300, height: 250, menuOnly: true,
+      revSlot: 'mobile-unit-swap-1', fallbackSlots: ['right-rail-1', 'left-rail-1'], width: 300, height: 250, menuOnly: true,
       minViewportWidth: 1100,
       boxId: 'adCon',
       revealBoxOnFill: 'adCon',
@@ -461,7 +461,8 @@
       'html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;color-scheme:dark;background:transparent;color:#e5e5e5;font-family:system-ui,-apple-system,sans-serif}' +
       '#v-wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;border-radius:6px}' +
       '#v-wrap>div{width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden}' +
-      '#v-wrap iframe,#v-wrap video{max-width:100%;max-height:100%;border:0;background:transparent}' +
+      '#v-wrap iframe,#v-wrap video{max-width:100%;max-height:100%;border:0;background:transparent;opacity:0;transition:opacity .15s ease}' +
+      '#v-wrap.kn-live iframe,#v-wrap.kn-live video{opacity:1}' +
       '[data-dev-placeholder]{display:none!important}' +
       '</style>' +
       '<script>(function(){' +
@@ -492,7 +493,7 @@
       'stopVisPoll();' +
       'visTimer=setInterval(function(){if(!activeSlot){stopVisPoll();return;}emit("rewarded-visible",{visible:adOnScreen()});},450);' +
       '};' +
-      'var markPlaying=function(kind){if(notified)return;notified=true;emit("playing",{kind:kind||"display"});};' +
+      'var markPlaying=function(kind){if(notified)return;notified=true;try{var w=document.getElementById("v-wrap");if(w)w.classList.add("kn-live");}catch(e){}emit("playing",{kind:kind||"display"});};' +
       'var hasOnlyBrokenBanner=function(root){' +
       'try{' +
       'var docs=[],queue=[{node:root,depth:0}],seen=[root],crossOrigin=false,visibleFrame=false;' +
@@ -570,11 +571,12 @@
       'var w=Array.isArray(e.size)?e.size[0]:0;' +
       'var tooWide=MAX_W>0&&w>MAX_W+40;' +
       'if(e.isEmpty||tooWide){' +
+      'try{sw.classList.remove("kn-live");}catch(err){}' +
       'if(tooWide){emit("empty",{reason:"too-wide"});return;}' +
-      'if(!notified&&++retries<=1){setTimeout(function(){try{if(!notified)pa.refresh([e.slot]);}catch(err){}},1800);}else if(!notified){emit("empty",{reason:"unfilled"});}return;' +
+      'if(!notified&&++retries<=2){setTimeout(function(){try{if(!notified)pa.refresh([e.slot]);}catch(err){}},2500);}else if(!notified){emit("empty",{reason:"unfilled"});}return;' +
       '}' +
       'retries=0;markPlaying("gpt");muteMedia(document);' +
-      'if(creativeRetries<2){setTimeout(function(){if(creativeRetries>=2)return;var wrap=document.getElementById("v-wrap");if(wrap&&hasOnlyBrokenBanner(wrap)){creativeRetries++;try{pa.refresh([e.slot]);}catch(err){}}},4200);}' +
+      'if(creativeRetries<2){setTimeout(function(){if(creativeRetries>=2)return;var wrap=document.getElementById("v-wrap");if(wrap&&hasOnlyBrokenBanner(wrap)){creativeRetries++;try{wrap.classList.remove("kn-live");}catch(err){}notified=false;try{pa.refresh([e.slot]);}catch(err){}}},4200);}' +
       '});' +
       '});' +
       'document.addEventListener("DOMContentLoaded",function(){muteMedia(document);});' +
@@ -850,6 +852,40 @@
     }
   }
 
+  function getFallbackList(def) {
+    if (!def) return [];
+    if (Array.isArray(def.fallbackSlots) && def.fallbackSlots.length > 0) return def.fallbackSlots;
+    return def.fallbackSlot ? [def.fallbackSlot] : [];
+  }
+
+  function advanceOrMarkEmpty(entry) {
+    var fallbacks = getFallbackList(entry.def);
+    if (entry.fallbackIdx < fallbacks.length) {
+      entry.activeRevSlot = fallbacks[entry.fallbackIdx];
+      entry.fallbackIdx++;
+      remountSlot(entry.id);
+      return;
+    }
+    entry.status = 'empty';
+    revealEntryBox(entry, false);
+    if (entry.wrapper) {
+      setWrapperShown(entry.wrapper, false);
+      entry.wrapper.style.opacity = '0';
+      entry.wrapper.style.pointerEvents = 'none';
+    }
+    if ((entry.recoveryCycle || 0) < 2) {
+      var nextCycle = (entry.recoveryCycle || 0) + 1;
+      clearEntryTimer(entry);
+      entry.timer = setTimeout(function () {
+        if (state.slots[entry.id] !== entry || entry.filled) return;
+        if (!isSlotDesiredVisible(entry.id)) return;
+        destroySlotEntry(entry);
+        delete state.slots[entry.id];
+        mountSlot(entry.id, { revSlot: entry.def.revSlot, fallbackIdx: 0, recoveryCycle: nextCycle });
+      }, 35000);
+    }
+  }
+
   function handleFrameMessage(data, frame) {
     if (!data || typeof data !== 'object') return;
     var tag = typeof data.tag === 'string' ? data.tag : '';
@@ -877,24 +913,15 @@
         entry.wrapper.style.opacity = '1';
         entry.wrapper.style.pointerEvents = 'auto';
       }
+      if (entry.host) {
+        entry.host.style.opacity = '1';
+      }
       clearEntryTimer(entry);
     } else if (data.state === 'empty' || data.state === 'error') {
       if (entry.filled) return;
       entry.lastReason = data.reason || data.state;
       clearEntryTimer(entry);
-      if (entry.def.fallbackSlot && !entry.usedFallback) {
-        entry.usedFallback = true;
-        entry.activeRevSlot = entry.def.fallbackSlot;
-        remountSlot(entry.id);
-      } else {
-        entry.status = 'empty';
-        revealEntryBox(entry, false);
-        if (entry.wrapper) {
-          setWrapperShown(entry.wrapper, false);
-          entry.wrapper.style.opacity = '0';
-          entry.wrapper.style.pointerEvents = 'none';
-        }
-      }
+      advanceOrMarkEmpty(entry);
     }
   }
 
@@ -1001,7 +1028,11 @@
     if (!entry) return Promise.resolve(false);
     destroySlotEntry(entry);
     delete state.slots[slotId];
-    return mountSlot(slotId, { revSlot: entry.activeRevSlot, usedFallback: entry.usedFallback });
+    return mountSlot(slotId, {
+      revSlot: entry.activeRevSlot,
+      fallbackIdx: entry.fallbackIdx,
+      recoveryCycle: entry.recoveryCycle
+    });
   }
 
   function mountSlot(slotId, override) {
@@ -1046,6 +1077,9 @@
     host.style.height = def.height + 'px';
     host.style.position = 'relative';
     host.style.overflow = 'hidden';
+    host.style.opacity = '0';
+    host.style.transition = 'opacity 0.15s ease';
+    host.style.background = 'transparent';
     positionWrapper(wrapper, host, el, def);
     wrapper.appendChild(host);
     layer.appendChild(wrapper);
@@ -1055,7 +1089,8 @@
       def: def,
       tag: tag,
       activeRevSlot: revSlot,
-      usedFallback: Boolean(override && override.usedFallback),
+      fallbackIdx: override && typeof override.fallbackIdx === 'number' ? override.fallbackIdx : 0,
+      recoveryCycle: override && typeof override.recoveryCycle === 'number' ? override.recoveryCycle : 0,
       status: 'mounting',
       filled: false,
       wrapper: wrapper,
@@ -1086,19 +1121,7 @@
         entry.status = 'mounted';
         entry.timer = setTimeout(function () {
           if (state.slots[slotId] !== entry || entry.filled) return;
-          if (entry.def.fallbackSlot && !entry.usedFallback) {
-            entry.usedFallback = true;
-            entry.activeRevSlot = entry.def.fallbackSlot;
-            remountSlot(entry.id);
-          } else {
-            entry.status = 'empty';
-            revealEntryBox(entry, false);
-            if (entry.wrapper) {
-              setWrapperShown(entry.wrapper, false);
-              entry.wrapper.style.opacity = '0';
-              entry.wrapper.style.pointerEvents = 'none';
-            }
-          }
+          advanceOrMarkEmpty(entry);
         }, RETRY_TIMEOUT_MS);
         return true;
       });
@@ -1189,7 +1212,7 @@
         filled: e.filled,
         lastReason: e.lastReason || null,
         visible: e.wrapper ? e.wrapper.style.display !== 'none' : false,
-        usedFallback: e.usedFallback
+        usedFallback: e.fallbackIdx > 0
       };
     }
     return {
