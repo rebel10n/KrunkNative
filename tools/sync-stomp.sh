@@ -43,16 +43,18 @@ copy_file() {
     esac
 }
 
-copy_file "controller.mjs"        "api.mjs"
-copy_file "direct.mjs"            "dr.mjs"
-copy_file "holywisp.mjs"          "hw.mjs"
-copy_file "transportWorker.js"    "tw.js"
-copy_file "vdomWorker.js"         "vd.js"
-copy_file "core.wasm"             "rx.wasm"
-copy_file "vdomCore.wasm"         "vc.wasm"
-copy_file "scopedCss.wasm"        "sc.wasm"
-copy_file "holywisp_tls.wasm"     "ht.wasm"
+copy_file "controller.mjs"         "api.mjs"
+copy_file "direct.mjs"             "dr.mjs"
+copy_file "holywisp.mjs"           "hw.mjs"
+copy_file "transportWorker.js"     "tw.js"
+copy_file "vdomWorker.js"          "vd.js"
+copy_file "core.wasm"              "rx.wasm"
+copy_file "holywisp_tls.wasm"      "ht.wasm"
 copy_file "holywisp_tls.simd.wasm" "hts.wasm"
+copy_file "lowerer.wasm"           "lowerer.wasm"
+copy_file "scopedCss.wasm"         "scopedCss.wasm"
+copy_file "vdomCore.wasm"          "vdomCore.wasm"
+copy_file "js2wasm.wasm"           "js2wasm.wasm"
 
-echo "synced 10 files from $SRC -> $OUT"
+echo "synced 12 files from $SRC -> $OUT"
 ls -lh "$OUT"

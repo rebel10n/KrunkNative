@@ -26,7 +26,7 @@
 
   if (meta('kn-ads') === 'off' || hasOffQuery()) return;
 
-  var CANONICAL_HOST = 'krunk.io';
+  var CANONICAL_HOST = 'fracit.al';
   var FRAME_PATH = '/_/v';
   var DEFAULT_WISP_URL = 'wss://play.krunk.io/wisp/';
   var RETRY_TIMEOUT_MS = 26000;
@@ -138,27 +138,30 @@
     }
   } : {
     'krunker-io_728x90': {
-      revSlot: 'leaderboard-1', width: 728, height: 90,
+      revSlot: 'leaderboard-1', width: 728, height: 90, menuOnly: true,
       ancestors: ['aHider', 'aHolder'],
-      fallbackPos: { bottom: '18px', left: '50%', transform: 'translateX(-50%)' }
+      fallbackPos: { bottom: '20px', left: '50%', transform: 'translateX(-50%)' }
     },
     'krunker-io_300x250_5': {
-      revSlot: 'right-rail-1', width: 300, height: 250,
-      ancestors: ['aHolder', 'topRightAdHolder'],
-      fallbackPos: { top: '68px', right: '16px' }
+      revSlot: 'left-rail-1', width: 300, height: 250, menuOnly: true,
+      ancestors: ['aHider', 'aHolder', 'topRightAdHolder'],
+      fallbackPos: { top: '80px', right: '328px' }
     },
     'krunker-io_300x250_3': {
-      revSlot: 'mobile-unit-swap-1', width: 300, height: 250,
-      ancestors: ['aHolder', 'adCon'],
-      fallbackPos: { top: '68px', right: '332px' }
+      revSlot: 'right-rail-1', width: 300, height: 250, menuOnly: true,
+      skipIfVisible: 'homeStoreAd',
+      ancestors: ['aHider', 'aHolder', 'adCon'],
+      fallbackPos: { top: '80px', right: '20px' }
     },
     'krunker-io_300x600': {
       revSlot: 'left-rail-2', fallbackSlot: 'left-rail-1', width: 300, height: 600,
+      flankTarget: 'endTabbedView', flankSide: 'left',
       ancestors: ['endMidHolder', 'endAHolderL'],
       fallbackPos: { top: '50%', left: '16px', transform: 'translateY(-50%)' }
     },
     'krunker-io_300x600_2': {
       revSlot: 'right-rail-2', fallbackSlot: 'right-rail-1', width: 300, height: 600,
+      flankTarget: 'endTabbedView', flankSide: 'right',
       ancestors: ['endMidHolder', 'endAHolderR'],
       fallbackPos: { top: '50%', right: '16px', transform: 'translateY(-50%)' }
     }
@@ -169,6 +172,9 @@
     'aHolder',
     'topRightAdHolder',
     'adCon',
+    'homeStoreAd',
+    'windowHolder',
+    'popupHolder',
     'endMidHolder',
     'endAHolderL',
     'endAHolderR',
@@ -203,7 +209,7 @@
     if (state.overlay && state.overlay.isConnected) return state.overlay;
     var layer = document.createElement('div');
     layer.setAttribute('data-kn-s', '1');
-    layer.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:999999999;overflow:hidden;margin:0;padding:0;background:transparent;';
+    layer.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:21;overflow:hidden;margin:0;padding:0;background:transparent;';
     (document.body || document.documentElement).appendChild(layer);
     state.overlay = layer;
     return layer;
@@ -224,10 +230,23 @@
     return true;
   }
 
+  function isModalOpen() {
+    var wh = document.getElementById('windowHolder');
+    if (wh && (wh.style.display === 'block' || wh.style.display === 'flex')) return true;
+    var ph = document.getElementById('popupHolder');
+    if (ph && (ph.style.display === 'block' || ph.style.display === 'flex')) return true;
+    return false;
+  }
+
   function isSlotDesiredVisible(slotId) {
     var def = SLOT_DEFS[slotId];
     var el = document.getElementById(slotId);
     if (!def || !el) return false;
+    if (def.menuOnly && isModalOpen()) return false;
+    if (def.skipIfVisible) {
+      var skipEl = document.getElementById(def.skipIfVisible);
+      if (skipEl && inlineVisible(skipEl)) return false;
+    }
     if (!inlineVisible(el)) return false;
     var anc = def.ancestors || [];
     for (var i = 0; i < anc.length; i++) {
@@ -255,6 +274,22 @@
         wrapper.style.top = Math.max(0, Math.round(r.top)) + 'px';
         wrapper.style.left = Math.max(0, Math.round(r.left)) + 'px';
         return;
+      }
+    }
+
+    if (def.flankTarget) {
+      var ft = document.getElementById(def.flankTarget);
+      if (ft && ft.isConnected) {
+        var fr = ft.getBoundingClientRect();
+        if (fr.width >= 20 && fr.height >= 20) {
+          wrapper.style.top = Math.max(20, Math.round(fr.top)) + 'px';
+          if (def.flankSide === 'left') {
+            wrapper.style.left = Math.max(8, Math.round(fr.left - def.width - 18)) + 'px';
+          } else {
+            wrapper.style.left = Math.min(Math.max(8, window.innerWidth - def.width - 8), Math.round(fr.right + 18)) + 'px';
+          }
+          return;
+        }
       }
     }
 
@@ -295,7 +330,7 @@
       'html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent;color:#e5e5e5;font-family:system-ui,-apple-system,sans-serif}' +
       '#v-wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;border-radius:6px}' +
       '#v-wrap>div{width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden}' +
-      '#v-wrap iframe,#v-wrap video{max-width:100%;max-height:100%}' +
+      '#v-wrap iframe,#v-wrap video,#v-wrap img,#v-wrap ins{width:100%;height:100%;max-width:100%;max-height:100%;object-fit:contain;border:0}' +
       '[data-dev-placeholder]{display:none!important}' +
       '</style>' +
       '<script>(function(){' +
@@ -382,9 +417,17 @@
     if (data.state === 'playing') {
       entry.filled = true;
       entry.status = 'filled';
+      if (entry.wrapper) {
+        entry.wrapper.style.opacity = '1';
+        entry.wrapper.style.pointerEvents = 'auto';
+      }
       clearEntryTimer(entry);
     } else if (data.state === 'empty' || data.state === 'error') {
       entry.filled = false;
+      if (entry.wrapper) {
+        entry.wrapper.style.opacity = '0';
+        entry.wrapper.style.pointerEvents = 'none';
+      }
       clearEntryTimer(entry);
       if (entry.def.fallbackSlot && !entry.usedFallback) {
         entry.usedFallback = true;
@@ -519,7 +562,9 @@
 
     var wrapper = document.createElement('div');
     wrapper.setAttribute('data-kn-cell', '1');
-    wrapper.style.pointerEvents = 'auto';
+    wrapper.style.pointerEvents = 'none';
+    wrapper.style.opacity = '0';
+    wrapper.style.transition = 'opacity 180ms ease';
     wrapper.style.overflow = 'hidden';
     wrapper.style.borderRadius = '6px';
     wrapper.style.background = 'transparent';
@@ -590,7 +635,7 @@
 
   function syncAllSlots() {
     var ids = Object.keys(SLOT_DEFS);
-    var started = [];
+    var toMount = [];
     for (var i = 0; i < ids.length; i++) {
       var id = ids[i];
       var def = SLOT_DEFS[id];
@@ -603,11 +648,21 @@
           entry.wrapper.style.display = 'block';
           positionWrapper(entry.wrapper, el, def);
         } else {
-          started.push(mountSlot(id));
+          toMount.push(id);
         }
       } else if (entry && entry.wrapper) {
         entry.wrapper.style.display = 'none';
       }
+    }
+    var started = [];
+    for (var k = 0; k < toMount.length; k++) {
+      (function (slotId, delayMs) {
+        started.push(new Promise(function (resolve) {
+          setTimeout(function () {
+            mountSlot(slotId).then(resolve, function () { resolve(false); });
+          }, delayMs);
+        }));
+      })(toMount[k], k * 250);
     }
     return Promise.all(started);
   }
@@ -670,21 +725,33 @@
 
   function scheduleInitialBoot() {
     var isFirefox = /firefox/i.test(navigator.userAgent || '');
-    var lowSpec = (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4) ||
-      (navigator.deviceMemory && navigator.deviceMemory <= 4);
-    var delay = isFirefox || lowSpec ? 1200 : 400;
+    var startAt = Date.now();
+    var loadFiredAt = document.readyState === 'complete' ? Date.now() : 0;
+    if (!loadFiredAt) {
+      window.addEventListener('load', function () { loadFiredAt = Date.now(); }, { once: true });
+    }
 
-    setTimeout(function () {
-      var start = function () {
-        attachObservers();
-        syncAllSlots();
-      };
-      if (typeof window.requestIdleCallback === 'function' && !isFirefox) {
-        window.requestIdleCallback(start, { timeout: 1500 });
-      } else {
-        start();
+    var begin = function () {
+      attachObservers();
+      syncAllSlots();
+    };
+
+    var waitForGame = function () {
+      var wasmReady = Boolean(window.__krunknative_wasm_ready);
+      var loadSettled = Boolean(loadFiredAt && (Date.now() - loadFiredAt) >= 1500);
+      var timedOut = (Date.now() - startAt) >= 4000;
+      if (wasmReady || loadSettled || timedOut) {
+        if (typeof window.requestIdleCallback === 'function' && !isFirefox) {
+          window.requestIdleCallback(begin, { timeout: 1500 });
+        } else {
+          begin();
+        }
+        return;
       }
-    }, delay);
+      setTimeout(waitForGame, 250);
+    };
+
+    setTimeout(waitForGame, 250);
   }
 
   window.__knShelf = {
