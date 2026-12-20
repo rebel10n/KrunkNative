@@ -471,6 +471,7 @@ def main():
             page = f.read()
         for knob in KNOBS:
             page = set_meta(page, knob, page_value(page, path, args.out, knob, values[knob]))
+        page = re.sub(r'js/kn-shelf\.js(?:\?v=[a-zA-Z0-9_-]+)?', 'js/kn-shelf.js?v=%s' % build[:8], page)
         with open(path, "w", encoding="utf-8") as f:
             f.write(page)
         pages += 1

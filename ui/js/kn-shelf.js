@@ -114,60 +114,64 @@
     'krunker-io_728x90': {
       revSlot: 'leaderboard-1', width: 728, height: 90,
       ancestors: ['aHolder'],
-      fallbackPos: { top: '72px', left: '50%', transform: 'translateX(-50%)' }
+      fallback: { top: 72, centerX: true }
     },
     'krunker-io_300x600': {
       revSlot: 'left-rail-2', fallbackSlot: 'left-rail-1', width: 300, height: 600,
       ancestors: ['rightAHol'],
-      fallbackPos: { top: '170px', right: '16px' }
+      fallback: { top: 170, right: 16 }
     },
     'krunker-io_728x90_2': {
       revSlot: 'leaderboard-swap-1', width: 728, height: 90,
       ancestors: ['innerBannerHide'],
-      fallbackPos: { bottom: '18px', left: '50%', transform: 'translateX(-50%)' }
+      fallback: { bottom: 18, centerX: true }
     },
     'krunker-io_728x90_3': {
       revSlot: 'leaderboard-swap-2', width: 728, height: 90,
       ancestors: ['innerBannerHide'],
-      fallbackPos: { bottom: '120px', left: '50%', transform: 'translateX(-50%)' }
+      fallback: { bottom: 120, centerX: true }
     },
     'krunker-io_728x90_4': {
       revSlot: 'leaderboard-swap-3', width: 728, height: 90,
       ancestors: ['innerBannerHide'],
-      fallbackPos: { bottom: '222px', left: '50%', transform: 'translateX(-50%)' }
+      fallback: { bottom: 222, centerX: true }
     }
   } : {
     'krunker-io_728x90': {
       revSlot: 'leaderboard-1', width: 728, height: 90, menuOnly: true,
+      boxId: 'krunker-io_728x90',
       ancestors: ['aHider', 'aHolder'],
-      fallbackPos: { bottom: '20px', left: '50%', transform: 'translateX(-50%)' }
+      fallback: { bottom: 20, centerX: true }
     },
     'krunker-io_300x250_5': {
       revSlot: 'left-rail-1', width: 300, height: 250, menuOnly: true,
+      boxId: 'topRightAdHolder',
       ancestors: ['aHider', 'aHolder', 'topRightAdHolder'],
-      fallbackPos: { top: '80px', right: '328px' }
+      fallback: { top: 80, right: 328 }
     },
     'krunker-io_300x250_3': {
       revSlot: 'right-rail-1', width: 300, height: 250, menuOnly: true,
+      boxId: 'adCon',
       skipIfVisible: 'homeStoreAd',
       ancestors: ['aHider', 'aHolder', 'adCon'],
-      fallbackPos: { top: '80px', right: '20px' }
+      fallback: { top: 80, right: 20 }
     },
     'krunker-io_300x600': {
       revSlot: 'left-rail-2', fallbackSlot: 'left-rail-1', width: 300, height: 600,
       flankTarget: 'endTabbedView', flankSide: 'left',
       ancestors: ['endMidHolder', 'endAHolderL'],
-      fallbackPos: { top: '50%', left: '16px', transform: 'translateY(-50%)' }
+      fallback: { centerY: true, left: 16 }
     },
     'krunker-io_300x600_2': {
       revSlot: 'right-rail-2', fallbackSlot: 'right-rail-1', width: 300, height: 600,
       flankTarget: 'endTabbedView', flankSide: 'right',
       ancestors: ['endMidHolder', 'endAHolderR'],
-      fallbackPos: { top: '50%', right: '16px', transform: 'translateY(-50%)' }
+      fallback: { centerY: true, right: 16 }
     }
   };
 
   var OBSERVED_CONTAINERS = [
+    'uiBase',
     'aHider',
     'aHolder',
     'topRightAdHolder',
@@ -256,49 +260,104 @@
     return true;
   }
 
-  function positionWrapper(wrapper, el, def) {
+  function getUiBaseMetrics() {
+    var uiBase = document.getElementById('uiBase');
+    var scale = 1;
+    var rect = {
+      left: 0,
+      top: 0,
+      right: window.innerWidth,
+      bottom: window.innerHeight,
+      width: window.innerWidth,
+      height: window.innerHeight
+    };
+    if (uiBase && uiBase.isConnected) {
+      var r = uiBase.getBoundingClientRect();
+      if (r.width >= 20 && r.height >= 20) rect = r;
+      if (uiBase.offsetWidth > 0 && r.width > 0) {
+        var raw = r.width / uiBase.offsetWidth;
+        if (isFinite(raw) && raw > 0) {
+          scale = Math.max(0.3, Math.min(2.0, raw));
+        }
+      }
+    }
+    return { scale: scale, rect: rect };
+  }
+
+  function applyHostScale(host, def, sx, sy) {
+    if (!host) return;
+    host.style.width = def.width + 'px';
+    host.style.height = def.height + 'px';
+    host.style.transformOrigin = 'top left';
+    host.style.transform = (Math.abs(sx - 1) > 0.002 || Math.abs(sy - 1) > 0.002)
+      ? 'scale(' + sx.toFixed(4) + ',' + sy.toFixed(4) + ')'
+      : '';
+  }
+
+  function positionWrapper(wrapper, host, el, def) {
     wrapper.style.position = 'fixed';
     wrapper.style.top = '';
     wrapper.style.right = '';
     wrapper.style.bottom = '';
     wrapper.style.left = '';
     wrapper.style.transform = '';
-    wrapper.style.width = def.width + 'px';
-    wrapper.style.height = def.height + 'px';
-    wrapper.style.maxWidth = 'calc(100vw - 16px)';
-    wrapper.style.maxHeight = 'calc(100vh - 16px)';
+    wrapper.style.maxWidth = '';
+    wrapper.style.maxHeight = '';
 
-    if (el && el.isConnected) {
-      var r = el.getBoundingClientRect();
+    var boxEl = (def.boxId && document.getElementById(def.boxId)) || el;
+    if (boxEl && boxEl.isConnected) {
+      var r = boxEl.getBoundingClientRect();
       if (r.width >= 20 && r.height >= 20) {
-        wrapper.style.top = Math.max(0, Math.round(r.top)) + 'px';
-        wrapper.style.left = Math.max(0, Math.round(r.left)) + 'px';
+        wrapper.style.left = Math.round(r.left) + 'px';
+        wrapper.style.top = Math.round(r.top) + 'px';
+        wrapper.style.width = Math.round(r.width) + 'px';
+        wrapper.style.height = Math.round(r.height) + 'px';
+        applyHostScale(host, def, r.width / def.width, r.height / def.height);
         return;
       }
     }
+
+    var m = getUiBaseMetrics();
+    var s = m.scale;
+    var br = m.rect;
+    var w = Math.round(def.width * s);
+    var h = Math.round(def.height * s);
+    wrapper.style.width = w + 'px';
+    wrapper.style.height = h + 'px';
+    applyHostScale(host, def, s, s);
 
     if (def.flankTarget) {
       var ft = document.getElementById(def.flankTarget);
       if (ft && ft.isConnected) {
         var fr = ft.getBoundingClientRect();
         if (fr.width >= 20 && fr.height >= 20) {
-          wrapper.style.top = Math.max(20, Math.round(fr.top)) + 'px';
+          wrapper.style.top = Math.max(8, Math.round(fr.top)) + 'px';
           if (def.flankSide === 'left') {
-            wrapper.style.left = Math.max(8, Math.round(fr.left - def.width - 18)) + 'px';
+            wrapper.style.left = Math.max(8, Math.round(fr.left - (def.width + 18) * s)) + 'px';
           } else {
-            wrapper.style.left = Math.min(Math.max(8, window.innerWidth - def.width - 8), Math.round(fr.right + 18)) + 'px';
+            wrapper.style.left = Math.min(Math.max(8, window.innerWidth - w - 8), Math.round(fr.right + 18 * s)) + 'px';
           }
           return;
         }
       }
     }
 
-    var fb = def.fallbackPos || {};
-    if (fb.top) wrapper.style.top = fb.top;
-    if (fb.right) wrapper.style.right = fb.right;
-    if (fb.bottom) wrapper.style.bottom = fb.bottom;
-    if (fb.left) wrapper.style.left = fb.left;
-    if (fb.transform) wrapper.style.transform = fb.transform;
+    var fb = def.fallback || {};
+    if (fb.centerX) {
+      wrapper.style.left = Math.round(br.left + (br.width - w) * 0.5) + 'px';
+    } else if (typeof fb.left === 'number') {
+      wrapper.style.left = Math.round(br.left + fb.left * s) + 'px';
+    } else if (typeof fb.right === 'number') {
+      wrapper.style.left = Math.round(br.right - w - fb.right * s) + 'px';
+    }
+
+    if (fb.centerY) {
+      wrapper.style.top = Math.round(br.top + (br.height - h) * 0.5) + 'px';
+    } else if (typeof fb.top === 'number') {
+      wrapper.style.top = Math.round(br.top + fb.top * s) + 'px';
+    } else if (typeof fb.bottom === 'number') {
+      wrapper.style.top = Math.round(br.bottom - h - fb.bottom * s) + 'px';
+    }
   }
 
   function renderFrameHtml(rawHost, opts) {
@@ -549,7 +608,7 @@
     if (existing) {
       if (existing.wrapper) {
         existing.wrapper.style.display = 'block';
-        positionWrapper(existing.wrapper, el, def);
+        positionWrapper(existing.wrapper, existing.host, el, def);
       }
       if (existing.status === 'mounting' || existing.status === 'mounted' || existing.status === 'filled') {
         return Promise.resolve(true);
@@ -569,13 +628,13 @@
     wrapper.style.borderRadius = '6px';
     wrapper.style.background = 'transparent';
     wrapper.style.display = 'block';
-    positionWrapper(wrapper, el, def);
 
     var host = document.createElement('div');
-    host.style.width = '100%';
-    host.style.height = '100%';
+    host.style.width = def.width + 'px';
+    host.style.height = def.height + 'px';
     host.style.position = 'relative';
     host.style.overflow = 'hidden';
+    positionWrapper(wrapper, host, el, def);
     wrapper.appendChild(host);
     layer.appendChild(wrapper);
 
@@ -646,7 +705,7 @@
       if (want) {
         if (entry && entry.wrapper) {
           entry.wrapper.style.display = 'block';
-          positionWrapper(entry.wrapper, el, def);
+          positionWrapper(entry.wrapper, entry.host, el, def);
         } else {
           toMount.push(id);
         }
@@ -718,6 +777,13 @@
       for (var j = 0; j < OBSERVED_CONTAINERS.length; j++) {
         var c = document.getElementById(OBSERVED_CONTAINERS[j]);
         if (c) mo.observe(c, { attributes: true, attributeFilter: ['style', 'class'] });
+      }
+    }
+    if (typeof ResizeObserver === 'function') {
+      var uiBase = document.getElementById('uiBase');
+      if (uiBase) {
+        var ro = new ResizeObserver(scheduleScan);
+        ro.observe(uiBase);
       }
     }
     window.addEventListener('resize', scheduleScan, { passive: true });
