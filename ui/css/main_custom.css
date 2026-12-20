@@ -2,3 +2,32 @@
 	PUT ALL YOUR main.css CHANGES INTO HERE
 	This allows the main.css file to update without your changes breaking new additions
  */
+
+#aHolder {
+	top: calc(100% - 102px) !important;
+}
+
+#aContainer {
+	padding: 0 !important;
+	margin: 0 !important;
+	min-width: 728px !important;
+	min-height: 90px !important;
+	max-width: 728px !important;
+	max-height: 90px !important;
+	background-color: transparent !important;
+	border-radius: 6px;
+}
+
+#endAContainer {
+	padding: 0 !important;
+	margin: 0 !important;
+	background-color: transparent !important;
+	border-radius: 6px;
+}
+
+#adCon,
+#topRightAdHolder {
+	padding: 0 !important;
+	margin: 0 !important;
+}
+
