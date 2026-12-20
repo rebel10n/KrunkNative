@@ -152,7 +152,7 @@
     },
     'krunker-io_300x250_3': {
       revSlot: 'mobile-unit-swap-1', fallbackSlots: ['right-rail-1', 'left-rail-1'], width: 300, height: 250, menuOnly: true,
-      minViewportWidth: 1100,
+      minViewportWidth: 960,
       boxId: 'adCon',
       revealBoxOnFill: 'adCon',
       skipIfVisible: 'homeStoreAd',
@@ -215,6 +215,7 @@
 
   function ensureOverlay() {
     if (state.overlay && state.overlay.isConnected) return state.overlay;
+    try { document.documentElement.style.colorScheme = 'dark'; } catch (e) {}
     var layer = document.createElement('div');
     layer.setAttribute('data-kn-s', '1');
     layer.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:25;overflow:hidden;margin:0;padding:0;background:transparent;';
@@ -461,8 +462,7 @@
       'html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;color-scheme:dark;background:transparent;color:#e5e5e5;font-family:system-ui,-apple-system,sans-serif}' +
       '#v-wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;border-radius:6px}' +
       '#v-wrap>div{width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden}' +
-      '#v-wrap iframe,#v-wrap video{max-width:100%;max-height:100%;border:0;background:transparent;opacity:0;transition:opacity .15s ease}' +
-      '#v-wrap.kn-live iframe,#v-wrap.kn-live video{opacity:1}' +
+      '#v-wrap iframe,#v-wrap video{max-width:100%;max-height:100%;border:0;background:transparent}' +
       '[data-dev-placeholder]{display:none!important}' +
       '</style>' +
       '<script>(function(){' +
@@ -1064,8 +1064,8 @@
 
     var wrapper = document.createElement('div');
     wrapper.setAttribute('data-kn-cell', '1');
-    wrapper.style.pointerEvents = def.revealBoxOnFill ? 'none' : 'auto';
-    wrapper.style.opacity = '1';
+    wrapper.style.pointerEvents = 'none';
+    wrapper.style.opacity = '0.01';
     wrapper.style.overflow = 'hidden';
     wrapper.style.borderRadius = '6px';
     wrapper.style.background = 'transparent';
@@ -1077,8 +1077,6 @@
     host.style.height = def.height + 'px';
     host.style.position = 'relative';
     host.style.overflow = 'hidden';
-    host.style.opacity = '0';
-    host.style.transition = 'opacity 0.15s ease';
     host.style.background = 'transparent';
     positionWrapper(wrapper, host, el, def);
     wrapper.appendChild(host);

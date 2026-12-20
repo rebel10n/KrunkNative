@@ -3,6 +3,10 @@
 	This allows the main.css file to update without your changes breaking new additions
  */
 
+html {
+	color-scheme: dark;
+}
+
 #aHolder {
 	top: calc(100% - 102px) !important;
 }
