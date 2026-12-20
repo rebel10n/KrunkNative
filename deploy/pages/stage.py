@@ -46,7 +46,7 @@ import asset_shards
 import ga
 
 CLIENT_FILES = ("client.js", "client.wasm", "client.data")
-KNOBS = ("kn-build", "kn-asset-base", "kn-config", "kn-brain", "kn-knet", "kn-bridge", "kn-rtc", "kn-wt")
+KNOBS = ("kn-build", "kn-asset-base", "kn-config", "kn-brain", "kn-knet", "kn-wisp", "kn-bridge", "kn-rtc", "kn-wt")
 CONFIG_FILE = "kn-config.json"
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 URL_RE = re.compile(r"^https?://[^\s\"'<>]+/$")
@@ -389,7 +389,10 @@ def minify_html(src):
 
 
 def minify_public_assets(root, include_html=True, html_only=False):
-    for d, _ds, fs in os.walk(root):
+    for d, dirs, fs in os.walk(root):
+        # Leave pre-minified vendored STomp ES modules/workers untouched.
+        if os.path.basename(d) == "vendor" and "rt" in dirs:
+            dirs.remove("rt")
         for name in fs:
             path = os.path.join(d, name)
             low = name.lower()
@@ -423,6 +426,7 @@ def main():
     ap.add_argument("--asset-base", default="")
     ap.add_argument("--brain", default="")
     ap.add_argument("--knet", default="https://play.krunk.io/knet/", help='holyWisp 0-byte raw UDP /knet/ endpoint; "off" = disabled')
+    ap.add_argument("--wisp", default="wss://play.krunk.io/wisp/", help='holyWisp Wisp v2 endpoint for worker-backed ads; "off" = disabled')
     ap.add_argument("--bridge", default="", help='legacy WebSocket URL; "" = same origin')
     ap.add_argument("--rtc", default="off", help='WebRTC gateway signaling URL (net-bridge/rtc); "off" = no WebRTC (no rtc.json fetch)')
     ap.add_argument("--wt", default="off", help='WebTransport relay URL; "off" = WebSocket only (no wt.json fetch)')
@@ -460,7 +464,7 @@ def main():
         os.rename(os.path.join(args.out, name), os.path.join(args.out, "%s.%s.%s" % (stem, build, ext)))
 
     values = {"kn-build": build, "kn-asset-base": asset_base, "kn-config": CONFIG_FILE if config else "",
-              "kn-brain": args.brain, "kn-knet": args.knet, "kn-bridge": args.bridge, "kn-rtc": args.rtc, "kn-wt": args.wt}
+              "kn-brain": args.brain, "kn-knet": args.knet, "kn-wisp": args.wisp, "kn-bridge": args.bridge, "kn-rtc": args.rtc, "kn-wt": args.wt}
     pages = 0
     for path in game_pages(args.out):
         with open(path, encoding="utf-8") as f:
@@ -483,11 +487,13 @@ def main():
             for name in CLIENT_FILES:
                 stem, ext = name.split(".", 1)
                 f.write("/%s.%s.%s\n  Cache-Control: public, max-age=31536000, immutable\n" % (stem, build, ext))
-        # Anything still asking this origin for /assets/ (an old page, a relative URL) goes to
-        # the asset origin; 302 so the target can move.
+            f.write("/vendor/rt/*\n  Cache-Control: public, max-age=604800\n  Cross-Origin-Resource-Policy: same-origin\n")
+        # Redirect /ads.txt to RevIQ and anything asking for /assets/ to the asset origin.
+        redirects = ["/ads.txt https://rev.iq/krunk.io/ads.txt 302\n"]
         if asset_base:
-            with open(os.path.join(args.out, "_redirects"), "w") as f:
-                f.write("/assets/* %sassets/:splat 302\n" % asset_base)
+            redirects.append("/assets/* %sassets/:splat 302\n" % asset_base)
+        with open(os.path.join(args.out, "_redirects"), "w") as f:
+            f.writelines(redirects)
     elif args.target == "github":
         if args.cname:
             with open(os.path.join(args.out, "CNAME"), "w") as f:

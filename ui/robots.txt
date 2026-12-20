@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+Disallow: /vendor/rt/
+
+Sitemap: https://krunk.io/sitemap.xml
