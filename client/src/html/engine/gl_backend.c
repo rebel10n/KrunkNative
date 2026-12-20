@@ -2256,7 +2256,9 @@ GlBackend *glb_create(void) {
 
     glGenTextures(1, &b->gradient_tex);
     glBindTexture(GL_TEXTURE_2D, b->gradient_tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLB_GRADIENT_W, GLB_GRADIENT_ROWS, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    uint8_t *grad_zero = calloc((size_t) GLB_GRADIENT_W * (size_t) GLB_GRADIENT_ROWS * 4u, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLB_GRADIENT_W, GLB_GRADIENT_ROWS, 0, GL_RGBA, GL_UNSIGNED_BYTE, grad_zero);
+    free(grad_zero);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);

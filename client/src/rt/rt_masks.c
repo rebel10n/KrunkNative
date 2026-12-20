@@ -347,6 +347,14 @@ static int file_exists(const char *path) {
     return file != NULL;
 }
 
+static int file_exists_local(const char *path) {
+    char swapped[1024];
+    const char *real = file_redirect(path, swapped, sizeof(swapped));
+    FILE *file = fopen(real, "rb");
+    if (file) fclose(file);
+    return file != NULL;
+}
+
 static const char *key_base(const char *model_key) { // "weapons/weapon_2" -> "weapon_2"
     const char *slash = strrchr(model_key, '/');
     return slash ? slash + 1 : model_key;
@@ -632,7 +640,7 @@ unsigned int rt_mask_texture(const char *model_key) {
     char key[320];
     snprintf(key, sizeof(key), "%s_mr", model_key);
     char *path = cosmetic_asset_path("textures", key, "png");
-    if (path && file_exists(path)) texture = load_texture(path);
+    if (path && file_exists_local(path)) texture = load_texture(path);
     free(path);
     // 2. built from the base texture
     if (!texture) {

@@ -44,8 +44,10 @@ static int table_ensure(RtTable *table, const int rows) {
     }
     if (!table->texture) glGenTextures(1, &table->texture);
     glBindTexture(GL_TEXTURE_2D, table->texture);
-    if (table->integer) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32UI, RT_TEX_WIDTH, alloc, 0, GL_RGBA_INTEGER, GL_UNSIGNED_INT, NULL);
-    else glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, RT_TEX_WIDTH, alloc, 0, GL_RGBA, GL_FLOAT, NULL);
+    void *zero = calloc((size_t) RT_TEX_WIDTH * (size_t) alloc * 4u, 4u);
+    if (table->integer) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32UI, RT_TEX_WIDTH, alloc, 0, GL_RGBA_INTEGER, GL_UNSIGNED_INT, zero);
+    else glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, RT_TEX_WIDTH, alloc, 0, GL_RGBA, GL_FLOAT, zero);
+    free(zero);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -424,7 +426,8 @@ void rt_gpu_upload_emissive(RtEmissiveTable *table, const RtEmissiveLight *light
     if (!table->texture) {
         glGenTextures(1, &table->texture);
         glBindTexture(GL_TEXTURE_2D, table->texture);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, RT_EMISSIVE_MAX * RT_EMISSIVE_TEXELS, 1, 0, GL_RGBA, GL_FLOAT, NULL);
+        memset(data, 0, sizeof(data));
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, RT_EMISSIVE_MAX * RT_EMISSIVE_TEXELS, 1, 0, GL_RGBA, GL_FLOAT, data);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);

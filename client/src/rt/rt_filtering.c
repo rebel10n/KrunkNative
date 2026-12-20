@@ -87,8 +87,10 @@ static void apply_new(void) {
         int min_filter = GL_NEAREST;
         glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &min_filter);
         if (min_filter == GL_NEAREST || min_filter == GL_LINEAR) {
+            while (glGetError() != GL_NO_ERROR) {}
             glGenerateMipmap(GL_TEXTURE_2D); // complete the chain (prefab.c's composites have none)
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            if (glGetError() == GL_NO_ERROR)
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
         }
         if (g_filter.max_anisotropy > 0.0f) glTexParameterf(GL_TEXTURE_2D, RT_GL_TEXTURE_MAX_ANISOTROPY, g_filter.max_anisotropy);
         g_filter.items[g_filter.count++] = (RtFiltered) {texture, min_filter};

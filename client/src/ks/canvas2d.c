@@ -1618,12 +1618,19 @@ static int gl_init(Canvas2D *c) {
     glGenTextures(1, &c->atlas_tex);
     glBindTexture(GL_TEXTURE_2D, c->atlas_tex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, C2D_GLYPH_ATLAS_SIZE, C2D_GLYPH_ATLAS_SIZE, 0, GL_RED, GL_UNSIGNED_BYTE, NULL);
+    if (c->atlas) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, C2D_GLYPH_ATLAS_SIZE, C2D_GLYPH_ATLAS_SIZE, 0, GL_RED, GL_UNSIGNED_BYTE, c->atlas);
+        c->atlas_dirty_y0 = C2D_GLYPH_ATLAS_SIZE;
+        c->atlas_dirty_y1 = 0;
+    } else {
+        unsigned char *zero = calloc((size_t) C2D_GLYPH_ATLAS_SIZE * C2D_GLYPH_ATLAS_SIZE, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, C2D_GLYPH_ATLAS_SIZE, C2D_GLYPH_ATLAS_SIZE, 0, GL_RED, GL_UNSIGNED_BYTE, zero);
+        free(zero);
+    }
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    if (c->atlas) c->atlas_dirty_y0 = 0, c->atlas_dirty_y1 = C2D_GLYPH_ATLAS_SIZE; // whole CPU copy
 
     int max_samples = 0;
     glGetIntegerv(GL_MAX_SAMPLES, &max_samples);
