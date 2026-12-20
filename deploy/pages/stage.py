@@ -488,6 +488,7 @@ def main():
                 stem, ext = name.split(".", 1)
                 f.write("/%s.%s.%s\n  Cache-Control: public, max-age=31536000, immutable\n" % (stem, build, ext))
             f.write("/vendor/rt/*\n  Cache-Control: public, max-age=604800\n  Cross-Origin-Resource-Policy: same-origin\n")
+            f.write("/sitemap.xml\n  Content-Type: application/xml; charset=utf-8\n")
         # Redirect /ads.txt to RevIQ and anything asking for /assets/ to the asset origin.
         redirects = ["/ads.txt https://rev.iq/krunk.io/ads.txt 302\n"]
         if asset_base:

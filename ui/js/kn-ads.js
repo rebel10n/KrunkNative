@@ -190,6 +190,10 @@
       'var SLOT=' + JSON.stringify(slot) + ';' +
       'var MAX_W=' + maxWidth + ';' +
       'var REWARDED_ONLY=' + JSON.stringify(rewardedOnly) + ';' +
+      'if(!REWARDED_ONLY){' +
+      'var origAdd=EventTarget.prototype.addEventListener;' +
+      'EventTarget.prototype.addEventListener=function(t,fn,o){if(t==="click"&&this&&this.hasAttribute&&this.hasAttribute("data-google-rewarded")&&this.getAttribute("data-av-rewarded")!=="true")return;return origAdd.call(this,t,fn,o);};' +
+      '}' +
       'var emit=function(st,extra){' +
       'var p=Object.assign({__knAd:true,state:st,tag:TAG,slot:SLOT},extra||{});' +
       'try{if(typeof window.__knAdBridge==="function"){window.__knAdBridge(p);return;}}catch(e){}' +
@@ -204,7 +208,9 @@
       'window.__knRevErr=function(){emit("empty",{reason:"rev-error"});};' +
       'var g=(window.googletag=window.googletag||{});g.cmd=g.cmd||[];' +
       'g.cmd.push(function(){' +
+      'if(!REWARDED_ONLY&&typeof g.defineOutOfPageSlot==="function"){var origOOP=g.defineOutOfPageSlot;var fmt=g.enums&&g.enums.OutOfPageFormat||{};g.defineOutOfPageSlot=function(path,id){if(id===fmt.REWARDED||id===fmt.INTERSTITIAL||id===fmt.WEB_INTERSTITIAL||/rewarded|interstitial/i.test(String(id||"")))return null;return origOOP.apply(g,arguments);};}' +
       'var pa=g.pubads&&g.pubads();if(!pa||!pa.addEventListener)return;' +
+      'if(!REWARDED_ONLY){pa.addEventListener("rewardedSlotReady",function(e){if(e&&typeof e.makeRewardedVisible==="function")e.makeRewardedVisible=function(){return true;};});}' +
       'pa.addEventListener("slotRenderEnded",function(e){' +
       'if(!e)return;' +
       'if(e.isEmpty){if(++retries<=2){setTimeout(function(){try{pa.refresh([e.slot]);}catch(err){}},4000);}else{emit("empty",{reason:"unfilled"});}return;}' +
