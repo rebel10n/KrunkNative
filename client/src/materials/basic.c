@@ -250,7 +250,7 @@ int basic_lights_list(BasicLight *out, const int max, const int lighting) {
     for (int i = 0; i < (overridden ? g_lights_override_count : BASIC_MAX_LIGHTS) && lighting > 0 && count < max; i++) {
         const BasicLight *light = overridden ? &g_lights_override[i] : &g_lights[i];
         if ((!overridden && !g_lights_used[i]) || !light->visible) continue;
-        if (light->type == BASIC_LIGHT_RECT && lighting != 3) continue; // as basic_upload_lights
+        if (light->type == BASIC_LIGHT_RECT && lighting < 2) continue; // as basic_upload_lights
         out[count++] = *light;
     }
     return count;
@@ -474,7 +474,7 @@ static void basic_upload_lights(const unsigned int program, const int lighting) 
     for (int i = 0; i < (overridden ? g_lights_override_count : BASIC_MAX_LIGHTS) && lighting > 0; i++) {
         const BasicLight *light = overridden ? &g_lights_override[i] : &g_lights[i];
         if ((!overridden && !g_lights_used[i]) || !light->visible) continue;
-        if (light->type == BASIC_LIGHT_RECT && lighting != 3) continue; // only MeshStandardMaterial takes rect-area lights
+        if (light->type == BASIC_LIGHT_RECT && lighting < 2) continue; // rect-area diffuse fill at High lighting and above
 
         const float s = light->type == BASIC_LIGHT_RECT ? 1.0f : scale;
         vec3 direction = basic_vec3_normalize((vec3) {light->position.x - light->target.x, light->position.y - light->target.y, light->position.z - light->target.z});
@@ -639,8 +639,11 @@ void basic_material_update_uniforms(Material *base) {
     // In SDK embed mode, standard GLBs without Krunker's proprietary extras.env inherit g_sdk_pbr.env_map_intensity
     // so PMREM IBL stays active on raster PBR (rtMode=0).
     float eff_scene_env = material->scene_env_intensity;
+    // Drop the texture-only gate for PBR materials so untextured GLB metals reflect the PMREM environment map.
+    // Default BasicMaterial map cubes leave both metalness_factor and roughness_factor at 0.
     if (!material->scene_env_override && eff_scene_env <= 0.0f && g_sdk_pbr.env_map_intensity > 0.0f && !material->unlit &&
-        (material->metal_rough_texture || material->normal_texture || material->ao_texture || material->gltf_srgb_maps)) {
+        (material->metal_rough_texture || material->normal_texture || material->ao_texture || material->gltf_srgb_maps ||
+         material->metalness_factor > 0.0f || material->roughness_factor > 0.0f)) {
         eff_scene_env = g_sdk_pbr.env_map_intensity;
     }
     const int scene_env = eff_scene_env > 0.0f && !material->env_map && g_scene_env_texture && g_scene_env_dfg;

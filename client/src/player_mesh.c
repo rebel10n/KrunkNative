@@ -2481,6 +2481,16 @@ void player_update_meshes(Player *player, const int is_preview) {
         const int sdk_hide_arms = kn_sdk_client_hide_default_weapon() || player_has_sdk_viewmodel(player);
         player_arm_parts_set_visible(player_mesh->arms[player->loadout_index],
                                      settings->show_hands && !scoped_out && !sdk_hide_arms);
+    } else if (player->render_you && third_person && player->loadout_index >= 0 && player->loadout_index < player->loadout_size) {
+        const PlayerArms *tp_arms = player_mesh->arms[player->loadout_index];
+        if (tp_arms) {
+            const int scoped_out = player->weapon->scope && aim_val_mlt >= 1.0f;
+            const int hide_default = kn_sdk_client_hide_default_weapon() && !player_has_sdk_viewmodel(player);
+            const int show_gun = kn_sdk_client_show_viewmodel() && !hide_default && !scoped_out;
+            if (tp_arms->weapon_right) tp_arms->weapon_right->visible = show_gun;
+            if (tp_arms->weapon_left) tp_arms->weapon_left->visible = show_gun;
+            if (tp_arms->attachment) tp_arms->attachment->visible = show_gun;
+        }
     }
 
     // 1.5 * -stepHalfRotate * (renderYou && !thirdPerson ? 0 : 1): other players' (and a third-person
@@ -2523,6 +2533,15 @@ void player_update_meshes(Player *player, const int is_preview) {
     const float aim_z_origin = current_skin && current_skin->z_org ? current_skin->z_org : player->weapon->origin.z;
     arm_anchor->position.z = weapon_offset.z - (weapon_offset.z - aim_z_origin) * aim_val +
         player->recoil_tween[3] + player->bob_anim.z * anim_mlt + player->recoil_anim * player->weapon->recoil_z * recoil_z_mlt;
+
+    if (player->render_you && !third_person) {
+        const float vm_drop = 1.0f - kn_sdk_client_viewmodel_raise_factor();
+        if (vm_drop > 0.0001f) {
+            arm_anchor->position.y -= vm_drop * 2.4f;
+            arm_anchor->position.z += vm_drop * 0.6f;
+            arm_anchor->rotation.x -= vm_drop * 0.58f;
+        }
+    }
 
 
     if (!player->render_you || third_person) {

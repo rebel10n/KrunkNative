@@ -685,6 +685,9 @@ void player_reset_feel(Player *player) {
 #define MOVEMENT_QUAD_SIZE 150.0f         // config.quadSize: the collision grid cell (MapManager)
 #define MOVEMENT_PAD_MIN_HALF_HEIGHT 3.0f // addPad: h = max(sy, 3) around the pad's y
 #define MOVEMENT_CYLINDER_STEP_EPSILON 0.00001f // cylinder step-up (v3.1.1: only when config.isComp)
+#define MOVEMENT_LEDGE_EPSILON 0.05f // coyote tolerance on rotated elevated slabs/steps when not jumping up
+#define MOVEMENT_EDGE_EPSILON 0.001f // float32-safe edge comparison for unrotated AABB push-out
+#define MOVEMENT_ROULETTE_LAUNCH_BOOST 1.6f // matches OG ROULETTE_LAUNCH_BOOST on spinning cylinder launch
 
 static const ClassConfig *movement_class(const Player *player) {
     const Game *game = player->game;
@@ -809,7 +812,22 @@ void player_movement_spawn(Player *player) {
 // used fixed 5 x 1 x 5 half extents) and a cylinder's radius is min(sx, sz) / 2.
 typedef struct {
     float x, z, w, l, bottom, top;
+    float yaw, cos_y, sin_y;
+    int rotated;
 } MovementBox;
+
+static inline void movement_box_to_local(const MovementBox *box, const float wx, const float wz, float *lx, float *lz) {
+    const float dx = wx - box->x;
+    const float dz = wz - box->z;
+    // World -> local inverse of KrunkNative rotateY (mesh.c, gltf.c).
+    *lx = dx * box->cos_y - dz * box->sin_y;
+    *lz = dx * box->sin_y + dz * box->cos_y;
+}
+
+static inline void movement_box_dir_to_world(const MovementBox *box, const float lx, const float lz, float *wx, float *wz) {
+    *wx = lx * box->cos_y + lz * box->sin_y;
+    *wz = -lx * box->sin_y + lz * box->cos_y;
+}
 
 static void movement_box(const Object *object, MovementBox *box) {
     box->x = object->position.x;
@@ -831,6 +849,10 @@ static void movement_box(const Object *object, MovementBox *box) {
         box->bottom = object->position.y;
         box->top = object->position.y + size.y;
     }
+    box->yaw = (object->collision_type != COLLISION_TYPE_CYLINDER) ? object->rotation.y : 0.0f;
+    box->rotated = fabsf(box->yaw) > 1e-4f;
+    box->cos_y = box->rotated ? cosf(box->yaw) : 1.0f;
+    box->sin_y = box->rotated ? sinf(box->yaw) : 0.0f;
 }
 
 static float movement_border(const Player *player, const Object *object) {
@@ -843,7 +865,9 @@ static float movement_border(const Player *player, const Object *object) {
 // borderH above a border (disableB or not).
 static int movement_in_cell(const int cell[3], const MovementBox *box, const Object *object) {
     const float half_h = (box->top - box->bottom) * 0.5f, centre_y = (box->top + box->bottom) * 0.5f;
-    const float ex = box->w + game_constants.player_scale + 0.1f, ez = box->l + game_constants.player_scale + 0.1f;
+    const float world_w = box->rotated ? fabsf(box->cos_y) * box->w + fabsf(box->sin_y) * box->l : box->w;
+    const float world_l = box->rotated ? fabsf(box->sin_y) * box->w + fabsf(box->cos_y) * box->l : box->l;
+    const float ex = world_w + game_constants.player_scale + 0.1f, ez = world_l + game_constants.player_scale + 0.1f;
     const float ey = half_h + game_constants.player_height + 0.1f;
     const float border = object->is_border ? game_constants.border_height : 0.0f;
     return cell[0] >= (int) floorf((box->x - ex) / MOVEMENT_QUAD_SIZE) && cell[0] <= (int) floorf((box->x + ex) / MOVEMENT_QUAD_SIZE) &&
@@ -852,22 +876,42 @@ static int movement_in_cell(const int cell[3], const MovementBox *box, const Obj
 }
 
 // collidesE(obj, scale + hbS, collPad): an inclusive box test for every kind of object
-// (cylinders too), reaching borderH above a border.
+// (cylinders too), reaching borderH above a border. Rotated boxes use exact circle-vs-OBB.
 static int movement_collides_padded(const Player *player, const Object *object, const MovementBox *box, const float pad) {
     const float s = player->scale + movement_pad_w(player);
     const vec3 p = player->position;
+    if (box->rotated) {
+        if (!(p.y <= box->top + movement_border(player, object) && p.y + movement_pad_h(player) + player->height >= box->bottom)) return 0;
+        float lx, lz;
+        movement_box_to_local(box, p.x, p.z, &lx, &lz);
+        const float cx = MAX(-box->w, MIN(box->w, lx));
+        const float cz = MAX(-box->l, MIN(box->l, lz));
+        const float dx = lx - cx, dz = lz - cz;
+        const float r = s + pad;
+        return dx * dx + dz * dz <= r * r;
+    }
     return p.x - s <= box->x + box->w + pad && p.x + s >= box->x - box->w - pad &&
            p.z - s <= box->z + box->l + pad && p.z + s >= box->z - box->l - pad &&
            p.y <= box->top + movement_border(player, object) && p.y + movement_pad_h(player) + player->height >= box->bottom;
 }
 
-// collides(obj): cylinders by distance (no border, no hbH), boxes strictly inside sideways.
+// collides(obj): cylinders by distance (no border, no hbH), rotated boxes by circle-vs-OBB,
+// unrotated boxes strictly inside sideways.
 static int movement_collides(const Player *player, const Object *object, const MovementBox *box) {
     const float s = player->scale + movement_pad_w(player);
     const vec3 p = player->position;
     if (object->collision_type == COLLISION_TYPE_CYLINDER) {
         if (!(p.y <= box->top && p.y + player->height >= box->bottom)) return 0;
         return hypotf(p.x - box->x, p.z - box->z) <= box->w + s;
+    }
+    if (box->rotated) {
+        if (!(p.y <= box->top + movement_border(player, object) && p.y + movement_pad_h(player) + player->height >= box->bottom)) return 0;
+        float lx, lz;
+        movement_box_to_local(box, p.x, p.z, &lx, &lz);
+        const float cx = MAX(-box->w, MIN(box->w, lx));
+        const float cz = MAX(-box->l, MIN(box->l, lz));
+        const float dx = lx - cx, dz = lz - cz;
+        return dx * dx + dz * dz < s * s;
     }
     return p.x - s < box->x + box->w && p.x + s > box->x - box->w && p.z - s < box->z + box->l && p.z + s > box->z - box->l &&
            p.y <= box->top + movement_border(player, object) && p.y + movement_pad_h(player) + player->height >= box->bottom;
@@ -876,8 +920,10 @@ static int movement_collides(const Player *player, const Object *object, const M
 void player_object_movement_bounds(const Object *object, vec3 *min, vec3 *max) {
     MovementBox box;
     movement_box(object, &box);
-    *min = (vec3) {box.x - box.w, box.bottom, box.z - box.l};
-    *max = (vec3) {box.x + box.w, box.top, box.z + box.l};
+    const float world_w = box.rotated ? fabsf(box.cos_y) * box.w + fabsf(box.sin_y) * box.l : box.w;
+    const float world_l = box.rotated ? fabsf(box.sin_y) * box.w + fabsf(box.cos_y) * box.l : box.l;
+    *min = (vec3) {box.x - world_w, box.bottom, box.z - world_l};
+    *max = (vec3) {box.x + world_w, box.top, box.z + world_l};
 }
 
 void player_movement_bounds(const Player *player, vec3 *min, vec3 *max) {
@@ -988,7 +1034,7 @@ void player_do_map_collisions(Player *player, const Input *input, const float mo
         (int) floorf(player->position.y / MOVEMENT_QUAD_SIZE),
         (int) floorf(player->position.z / MOVEMENT_QUAD_SIZE),
     };
-    int has_ramp_height = 0, side_pushed = 0;
+    int has_ramp_height = 0;
     float max_ramp_height = 0.0f;
 
     world_player_tris(player);        // WP-B: the tris (cpx) capsule pass before the objects (player.js:1337-1350)
@@ -1158,7 +1204,19 @@ void player_do_map_collisions(Player *player, const Input *input, const float mo
             // (v3.1.1: only blocks built wallJumpable), higher than climbHeight above the feet.
             if (!object->ramp && object->collision_type != COLLISION_TYPE_CYLINDER && !can_jump && player->position.y < top &&
                 top - player->position.y > game_constants.climb_height && (object->wall_jumpable || movement_stalker(player))) { // v10: the stalker any wall (v10:169909)
-                if (player->last_position.x - s >= box.x + box.w - game_constants.collision_padding) {
+                if (box.rotated) {
+                    float lx, lz;
+                    movement_box_to_local(&box, player->last_position.x, player->last_position.z, &lx, &lz);
+                    if (lx - s >= box.w - game_constants.collision_padding) {
+                        player->on_wall = 1;
+                    } else if (lx + s <= -box.w + game_constants.collision_padding) {
+                        player->on_wall = 2;
+                    } else if (lz - s >= box.l - game_constants.collision_padding) {
+                        player->on_wall = 3;
+                    } else if (lz + s <= -box.l + game_constants.collision_padding) {
+                        player->on_wall = 4;
+                    }
+                } else if (player->last_position.x - s >= box.x + box.w - game_constants.collision_padding) {
                     player->on_wall = 1;
                 } else if (player->last_position.x + s <= box.x - box.w + game_constants.collision_padding) {
                     player->on_wall = 2;
@@ -1245,30 +1303,41 @@ void player_do_map_collisions(Player *player, const Input *input, const float mo
                     y_collision = 1;
                 } else {
                     const float direction = atan2f(player->position.z - box.z, player->position.x - box.x);
+                    const float nx = cosf(direction);
+                    const float nz = sinf(direction);
 
-                    player->position.x = box.x + (box.w + s) * cosf(direction);
-                    player->position.z = box.z + (box.w + s) * sinf(direction);
+                    player->position.x = box.x + (box.w + s) * nx;
+                    player->position.z = box.z + (box.w + s) * nz;
 
-                    // a second side push in the same tick (another cylinder) stops the player
-                    if (side_pushed) {
-                        player->velocity.x = 0.0f;
-                        player->velocity.z = 0.0f;
+                    // Project out only the velocity component moving into the cylinder so players slide smoothly.
+                    const float vn = player->velocity.x * nx + player->velocity.z * nz;
+                    if (vn < 0.0f) {
+                        player->velocity.x -= vn * nx;
+                        player->velocity.z -= vn * nz;
                     }
-                    side_pushed = 1;
                 }
 
                 if (y_collision) {
-                    const float direction = atan2f(player->position.z - box.z, player->position.x - box.x) - object->spin * delta * game_constants.disk_spin;
-                    const float distance = hypotf(player->position.x - box.x, player->position.z - box.z);
+                    const float angle_delta = object->spin * delta * game_constants.disk_spin;
+                    if (angle_delta != 0.0f) {
+                        const float direction = atan2f(player->position.z - box.z, player->position.x - box.x) - angle_delta;
+                        const float distance = hypotf(player->position.x - box.x, player->position.z - box.z);
 
-                    const float old_x = player->position.x;
-                    const float old_z = player->position.z;
+                        const float old_x = player->position.x;
+                        const float old_z = player->position.z;
 
-                    player->position.x = box.x + distance * cosf(direction);
-                    player->position.z = box.z + distance * sinf(direction);
+                        player->position.x = box.x + distance * cosf(direction);
+                        player->position.z = box.z + distance * sinf(direction);
 
-                    player->x_vel_cylinder = player->position.x - old_x;
-                    player->z_vel_cylinder = player->position.z - old_z;
+                        // Rotate yaw alongside position so the camera turns with the spinning surface.
+                        player->direction.y += angle_delta;
+
+                        player->x_vel_cylinder = player->position.x - old_x;
+                        player->z_vel_cylinder = player->position.z - old_z;
+                    } else {
+                        player->x_vel_cylinder = 0.0f;
+                        player->z_vel_cylinder = 0.0f;
+                    }
                 }
 
                 continue;
@@ -1279,8 +1348,9 @@ void player_do_map_collisions(Player *player, const Input *input, const float mo
                 !border && player->position.y < top && top - player->position.y <= game_constants.climb_height &&
                 player->last_position.y < top && can_jump
             ) {
-                player->position.y += dt * 0.03f;
-                if (player->position.y > top) player->position.y = top;
+                const float step = fmaxf(dt, 0.0f) * 0.03f;
+                player->position.y += step;
+                if (player->position.y > top || top - player->position.y <= MOVEMENT_EDGE_EPSILON) player->position.y = top;
 
                 movement_set_on_ground(player);
                 player->on_terrain = 0;
@@ -1291,16 +1361,72 @@ void player_do_map_collisions(Player *player, const Input *input, const float mo
                 if (!player->was_on_pad) player->velocity.y = 0.0f;
                 movement_set_on_ground(player);
                 player->on_terrain = 0;
-            } else if (player->last_position.x - s >= box.x + box.w - 0.00001f) {
+            } else if (box.rotated) {
+                // Ledge tolerance: grazing a rotated pit rim or step within 0.05f of its top while not
+                // jumping upward lands on top instead of pushing sideways off the rim.
+                if (player->last_position.y >= top + border - MOVEMENT_LEDGE_EPSILON && player->velocity.y <= 0.0f) {
+                    player->position.y = top + border;
+                    player_reset_step(player, recon);
+                    if (!player->was_on_pad) player->velocity.y = 0.0f;
+                    movement_set_on_ground(player);
+                    player->on_terrain = 0;
+                } else if (player->last_position.y + player->height + pad_h <= bottom) {
+                    player->stop_crouch = 1;
+                    player->position.y = bottom - (player->was_stop_crouch && game->config.head_clip_fix ? player->height_old : player->height) - pad_w;
+                    if (!player->was_on_pad) player->velocity.y = 0.0f;
+                } else if (game->config.head_clip_fix && player->last_position.y + player->height_old + pad_h <= bottom) {
+                    player->stop_crouch = 1;
+                    player->position.y = bottom - player->height - pad_w;
+                    if (!player->was_on_pad) player->velocity.y = 0.0f;
+                } else {
+                    float lx, lz;
+                    movement_box_to_local(&box, player->position.x, player->position.z, &lx, &lz);
+                    const float cx = MAX(-box.w, MIN(box.w, lx));
+                    const float cz = MAX(-box.l, MIN(box.l, lz));
+                    const float dx = lx - cx, dz = lz - cz;
+                    const float dist_sq = dx * dx + dz * dz;
+                    float lnx = 0.0f, lnz = 0.0f, push = 0.0f;
+                    if (dist_sq > 1e-10f) {
+                        const float dist = sqrtf(dist_sq);
+                        lnx = dx / dist;
+                        lnz = dz / dist;
+                        push = s - dist;
+                    } else {
+                        // Circle center is inside the OBB: push out along the minimum penetration axis.
+                        const float pen_px = box.w - lx;
+                        const float pen_nx = box.w + lx;
+                        const float pen_pz = box.l - lz;
+                        const float pen_nz = box.l + lz;
+                        float min_pen = pen_px;
+                        lnx = 1.0f;
+                        lnz = 0.0f;
+                        if (pen_nx < min_pen) { min_pen = pen_nx; lnx = -1.0f; lnz = 0.0f; }
+                        if (pen_pz < min_pen) { min_pen = pen_pz; lnx = 0.0f; lnz = 1.0f; }
+                        if (pen_nz < min_pen) { min_pen = pen_nz; lnx = 0.0f; lnz = -1.0f; }
+                        push = min_pen + s;
+                    }
+                    if (push > 0.0f) {
+                        float wnx, wnz;
+                        movement_box_dir_to_world(&box, lnx, lnz, &wnx, &wnz);
+                        player->position.x += wnx * push;
+                        player->position.z += wnz * push;
+                        const float vn = player->velocity.x * wnx + player->velocity.z * wnz;
+                        if (vn < 0.0f) {
+                            player->velocity.x -= vn * wnx;
+                            player->velocity.z -= vn * wnz;
+                        }
+                    }
+                }
+            } else if (player->last_position.x - s >= box.x + box.w - MOVEMENT_EDGE_EPSILON) {
                 player->position.x = box.x + box.w + s;
                 player->velocity.x = 0.0f;
-            } else if (player->last_position.x + s <= box.x - box.w + 0.00001f) {
+            } else if (player->last_position.x + s <= box.x - box.w + MOVEMENT_EDGE_EPSILON) {
                 player->position.x = box.x - box.w - s;
                 player->velocity.x = 0.0f;
-            } else if (player->last_position.z - s >= box.z + box.l - 0.00001f) {
+            } else if (player->last_position.z - s >= box.z + box.l - MOVEMENT_EDGE_EPSILON) {
                 player->position.z = box.z + box.l + s;
                 player->velocity.z = 0.0f;
-            } else if (player->last_position.z + s <= box.z - box.l + 0.00001f) {
+            } else if (player->last_position.z + s <= box.z - box.l + MOVEMENT_EDGE_EPSILON) {
                 player->position.z = box.z - box.l - s;
                 player->velocity.z = 0.0f;
             } else if (player->last_position.y + player->height + pad_h <= bottom) {
@@ -2480,12 +2606,12 @@ void player_proc_input(Player *player, const Input *raw_input, const int recon, 
 
         if (!contact) {
             if (player->x_vel_cylinder) {
-                player->velocity.x += player->x_vel_cylinder * 0.07f;
+                player->velocity.x += player->x_vel_cylinder * 0.07f * MOVEMENT_ROULETTE_LAUNCH_BOOST;
                 player->x_vel_cylinder = 0.0f;
             }
 
             if (player->z_vel_cylinder) {
-                player->velocity.z += player->z_vel_cylinder * 0.07f;
+                player->velocity.z += player->z_vel_cylinder * 0.07f * MOVEMENT_ROULETTE_LAUNCH_BOOST;
                 player->z_vel_cylinder = 0.0f;
             }
         }
@@ -3172,6 +3298,21 @@ static int combat_can_damage(const Player *dealer, const Player *victim) {
 
 int player_can_damage(const Player *dealer, const Player *victim) { return combat_can_damage(dealer, victim); }
 
+// Local-frame yaw-OBB ray test matching KrunkNative rotateY convention (mesh.c, gltf.c).
+static float line_in_object_box(const vec3 origin, const vec3 dir, const Object *object) {
+    const vec3 size = object_box_size(object);
+    if (object->collision_type != COLLISION_TYPE_CYLINDER && fabsf(object->rotation.y) > 1e-4f) {
+        const float cos_y = cosf(object->rotation.y);
+        const float sin_y = sinf(object->rotation.y);
+        const float dx = origin.x - object->position.x;
+        const float dz = origin.z - object->position.z;
+        const vec3 lo = {dx * cos_y - dz * sin_y, origin.y, dx * sin_y + dz * cos_y};
+        const vec3 ld = {dir.x * cos_y - dir.z * sin_y, dir.y, dir.x * sin_y + dir.z * cos_y};
+        return line_in_rect(lo, ld, (vec3) {0.0f, object->position.y, 0.0f}, size);
+    }
+    return line_in_rect(origin, dir, object->position, size);
+}
+
 // lineInRect against every shootable object and (authority only) every other living player's
 // hitbox: x/z +-(scale + hitboxPadW), y from the feet to adjustedHeight + hitboxPadH (v7.1.4:
 // game hitBoxPad 0.6, 0.1 in Ranked, + class hbS / hbH; v3.1.1 padded by mode.hitBoxPad || 1).
@@ -3218,7 +3359,7 @@ static void combat_trace(Player *shooter, const vec3 origin, const vec3 dir, con
 
             // v10.0.3: an entity part is its yawed box (rayVsPart), its own nd rider's shot passes (deob-10.0.3.js:195986-195989, :196604-196607)
             float t;
-            if (!game->ks || !ks_entities_object_ray(game, object, shooter, origin, dir, &t)) t = line_in_rect(origin, dir, object->position, object_box_size(object));
+            if (!game->ks || !ks_entities_object_ray(game, object, shooter, origin, dir, &t)) t = line_in_object_box(origin, dir, object);
             if (t <= 0.0f || t > 1.0f) continue;
 
             hit_list_push(hits, (Hit) {object, NULL, t});
@@ -3338,7 +3479,7 @@ int game_raycast(Game *game, const vec3 origin, vec3 dir, const float range, con
             const Object *object = game->map->objects[i];
             if (!game_object_shootable(object)) continue;
             if (object->dyn && !(flags & GAME_RAY_DYNAMIC)) continue;
-            const float t = line_in_rect(origin, seg, object->position, object_box_size(object));
+            const float t = line_in_object_box(origin, seg, object);
             if (t <= 0.0f || t > 1.0f || t >= best) continue;
             best = t;
             kind = GAME_RAY_OBJECT;
@@ -3385,9 +3526,21 @@ int game_raycast(Game *game, const vec3 origin, vec3 dir, const float range, con
         out->normal = (vec3) {0.0f, 1.0f, 0.0f};
     } else if (kind == GAME_RAY_OBJECT) {
         const vec3 size = object_box_size(object_hit);
-        const vec3 lo = {object_hit->position.x - size.x * 0.5f, object_hit->position.y, object_hit->position.z - size.z * 0.5f};
-        const vec3 hi = {object_hit->position.x + size.x * 0.5f, object_hit->position.y + size.y, object_hit->position.z + size.z * 0.5f};
-        out->normal = ray_box_normal(out->point, lo, hi);
+        if (object_hit->collision_type != COLLISION_TYPE_CYLINDER && fabsf(object_hit->rotation.y) > 1e-4f) {
+            const float cos_y = cosf(object_hit->rotation.y);
+            const float sin_y = sinf(object_hit->rotation.y);
+            const float dx = out->point.x - object_hit->position.x;
+            const float dz = out->point.z - object_hit->position.z;
+            const vec3 lp = {dx * cos_y - dz * sin_y, out->point.y, dx * sin_y + dz * cos_y};
+            const vec3 lo = {-size.x * 0.5f, object_hit->position.y, -size.z * 0.5f};
+            const vec3 hi = {size.x * 0.5f, object_hit->position.y + size.y, size.z * 0.5f};
+            const vec3 ln = ray_box_normal(lp, lo, hi);
+            out->normal = (vec3) {ln.x * cos_y + ln.z * sin_y, ln.y, -ln.x * sin_y + ln.z * cos_y};
+        } else {
+            const vec3 lo = {object_hit->position.x - size.x * 0.5f, object_hit->position.y, object_hit->position.z - size.z * 0.5f};
+            const vec3 hi = {object_hit->position.x + size.x * 0.5f, object_hit->position.y + size.y, object_hit->position.z + size.z * 0.5f};
+            out->normal = ray_box_normal(out->point, lo, hi);
+        }
     } else {
         const float half = player_hit->scale > 0.0f ? player_hit->scale : 2.45f;
         const float height = player_hit->height > 0.0f ? player_hit->height : 11.0f;
@@ -4243,7 +4396,7 @@ static void combat_try_grapple(Player *player, const int fire) {
         for (size_t i = 0; game->map && i < game->map->object_count; i++) {
             const Object *object = game->map->objects[i];
             if (!combat_object_shootable(object) || object->no_grapple) continue;
-            const float t = line_in_rect(origin, dir, object->position, object_box_size(object));
+            const float t = line_in_object_box(origin, dir, object);
             if (t > 0.0f && t <= 1.0f && t < best) best = t;
         }
     }

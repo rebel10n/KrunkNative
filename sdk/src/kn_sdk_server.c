@@ -47,6 +47,7 @@ typedef struct {
     unsigned char server_closed:1;
     unsigned char client_closed:1;
     int fd;
+    int last_uid;
     SdkQueue rx; // client -> server
     SdkQueue tx; // server -> client
 } SdkLink;
@@ -294,6 +295,12 @@ static int sdk_loopback_send(int fd, uint8_t type, const void *payload, uint16_t
     return (int) (3u + length);
 }
 
+static void sdk_ks_server_host_event_cb(const char *channel, const uint8_t *payload, size_t len, void *user) {
+    KnSdkServer *s = (KnSdkServer *) user;
+    if (!s || s != g_sdk || !channel) return;
+    kn_sdk_emit_host_event(s, -1, channel, payload, len);
+}
+
 // ------------------------------------------------------------------ lifecycle
 
 KnSdkServer *kn_sdk_server_create(const KnSdkServerConfig *cfg) {
@@ -361,6 +368,7 @@ KnSdkServer *kn_sdk_server_create(const KnSdkServerConfig *cfg) {
     g_server->game.load_in_timer = 0.0f;
     if (g_server->game.bots && !cfg->enable_bots) g_server->game.bots->quota = 0;
     ks_server_round_init();
+    ks_server_set_host_event_cb(sdk_ks_server_host_event_cb, s);
     accounts_init();
     // accounts_init() resets max_players from g_gs_config; restore the SDK instance's configured cap.
     g_server->config.max_players = s->max_players;
@@ -390,6 +398,7 @@ void kn_sdk_server_destroy(KnSdkServer *s) {
     accounts_shutdown();
     demo_rec_stop();
     while (g_server->client_count) net_remove_client(&g_server->clients[0]);
+    ks_server_set_host_event_cb(NULL, NULL);
     ks_server_shutdown();
     pthread_mutex_unlock(&g_server->lock);
 
@@ -468,12 +477,38 @@ void kn_sdk_server_step(KnSdkServer *s, double dt_s) {
     s->clock_s += dt_s;
     const float now = (float) (s->clock_s - s->started_at);
 
+    KnSdkEvent uid_evs[KN_SDK_MAX_CLIENTS];
+    int uid_ev_count = 0;
+
     pthread_mutex_lock(&g_server->lock);
     g_server->config.max_players = s->max_players;
     net_poll_clients();
     server_core_tick(now, (float) dt_s, s->clock_s);
     g_server->config.max_players = s->max_players;
+    // Re-emit playerJoin whenever a client spawns or switches player uid so host bridges
+    // keep staff keys in sync with ks_server_host.c's player->uid sender string.
+    for (int i = 0; i < KN_SDK_MAX_CLIENTS && uid_ev_count < KN_SDK_MAX_CLIENTS; i++) {
+        SdkLink *link = &s->links[i];
+        if (!link->used || !link->added || link->client_closed || link->server_closed) continue;
+        for (size_t c = 0; c < g_server->client_count; c++) {
+            const ClientConnection *cc = &g_server->clients[c];
+            if (cc->fd != link->fd) continue;
+            const int cur_uid = cc->player ? cc->player->uid : cc->id;
+            if (cur_uid >= 0 && cur_uid != link->last_uid) {
+                link->last_uid = cur_uid;
+                KnSdkEvent ev = {.type = KN_EV_PLAYER_JOIN};
+                ev.data.player.uid = cur_uid;
+                ev.data.player.client_fd = link->fd;
+                uid_evs[uid_ev_count++] = ev;
+            }
+            break;
+        }
+    }
     pthread_mutex_unlock(&g_server->lock);
+
+    for (int i = 0; i < uid_ev_count; i++) {
+        sdk_emit(s, &uid_evs[i]);
+    }
 }
 
 // ------------------------------------------------------------------ virtual clients
@@ -506,8 +541,12 @@ int kn_sdk_server_client_connect(KnSdkServer *s, const char *remote_ip) {
             pthread_mutex_unlock(&g_server->lock);
             return -1;
         }
-        const int joined_uid = g_server->client_count > 0 && g_server->clients[g_server->client_count - 1].player
-                                   ? g_server->clients[g_server->client_count - 1].player->uid : -1;
+        const int joined_uid = g_server->client_count > 0
+                                   ? (g_server->clients[g_server->client_count - 1].player
+                                          ? g_server->clients[g_server->client_count - 1].player->uid
+                                          : g_server->clients[g_server->client_count - 1].id)
+                                   : -1;
+        link->last_uid = joined_uid;
         pthread_mutex_unlock(&g_server->lock);
 
         KnSdkEvent ev = {.type = KN_EV_PLAYER_JOIN};
@@ -525,12 +564,38 @@ int kn_sdk_server_client_uid(KnSdkServer *s, int fd) {
     int uid = -1;
     for (size_t i = 0; i < g_server->client_count; i++) {
         if (g_server->clients[i].fd == fd) {
-            uid = g_server->clients[i].player ? g_server->clients[i].player->uid : -1;
+            uid = g_server->clients[i].player ? g_server->clients[i].player->uid : g_server->clients[i].id;
             break;
         }
     }
     pthread_mutex_unlock(&g_server->lock);
     return uid;
+}
+
+int kn_sdk_server_client_set_staff(KnSdkServer *s, int fd, int is_staff) {
+    if (!s || s != g_sdk || fd < 0) return 0;
+    int found = 0;
+    pthread_mutex_lock(&g_server->lock);
+    for (size_t i = 0; i < g_server->client_count; i++) {
+        ClientConnection *cc = &g_server->clients[i];
+        if (cc->fd != fd) continue;
+        cc->host_staff = is_staff ? 1 : 0;
+        cc->host_staff_synced_uid = -1;
+        const int cur_uid = cc->player ? cc->player->uid : cc->id;
+        KsScript *ks = s->ks ? s->ks : ks_game_script(&g_server->game);
+        if (ks && cur_uid >= 0 && ks_script_has_hook(ks, "hostSetStaff")) {
+            char staff_arg[32];
+            snprintf(staff_arg, sizeof(staff_arg), "%d|%d", cur_uid, is_staff ? 1 : 0);
+            KsValue staff_val = ks_str(ks, staff_arg, strlen(staff_arg));
+            if (ks_script_call_hook(ks, "hostSetStaff", &staff_val, 1) == 0) {
+                cc->host_staff_synced_uid = is_staff ? cur_uid : -1;
+            }
+        }
+        found = 1;
+        break;
+    }
+    pthread_mutex_unlock(&g_server->lock);
+    return found;
 }
 
 void kn_sdk_server_client_disconnect(KnSdkServer *s, int fd) {
@@ -585,10 +650,20 @@ int kn_sdk_set_player_flags(KnSdkServer *s, int uid, uint32_t flags) {
     pthread_mutex_lock(&g_server->lock);
     Player *p = game_find_player(&g_server->game, uid);
     if (p) {
-        p->noclip = (unsigned char) ((flags & KN_PFLAG_NOCLIP) != 0);
+        const unsigned char next_noclip = (unsigned char) ((flags & KN_PFLAG_NOCLIP) != 0);
+        p->noclip = next_noclip;
         p->frozen = (unsigned char) ((flags & KN_PFLAG_FROZEN) != 0);
         p->lock_shooting = (unsigned char) ((flags & KN_PFLAG_LOCK_SHOOTING) != 0);
         p->lock_melee = (unsigned char) ((flags & KN_PFLAG_LOCK_MELEE) != 0);
+        for (size_t i = 0; i < g_server->client_count; i++) {
+            ClientConnection *client = &g_server->clients[i];
+            if (client->player != p) continue;
+            client->keep.set |= PLAYER_KEEP_NOCLIP;
+            client->keep.noclip = next_noclip;
+            const NetCheatPacket packet = {.flag = (uint8_t) NET_CHEAT_NOCLIP, .on = next_noclip};
+            net_send_packet(client->fd, NET_PACKET_CHEAT, &packet, sizeof(packet));
+            break;
+        }
     }
     pthread_mutex_unlock(&g_server->lock);
     return p != NULL;

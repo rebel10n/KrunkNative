@@ -1075,10 +1075,9 @@ float krunker_bloom_weight(vec3 color, vec3 emissive, float fog_amount) {
 // below) at RT_CINE_EXPOSURE on top of the preset's exposure, for maps whose own curve is None / Linear. Deeper
 // blacks, a soft highlight roll-off and the film-like saturation the flat Krunker curve lacks.
 const float RT_CINE_CURVE_EXPOSURE = 1.05; // rt.h RT_CINE_EXPOSURE
-vec3 krunker_cine_curve(vec3 color) {
+vec3 krunker_aces_filmic(vec3 x) {
     const mat3 aces_input = mat3(vec3(0.59719, 0.07600, 0.02840), vec3(0.35458, 0.90834, 0.13383), vec3(0.04823, 0.01566, 0.83777));
     const mat3 aces_output = mat3(vec3(1.60475, -0.10208, -0.00327), vec3(-0.53108, 1.10813, -0.07276), vec3(-0.07367, -0.00605, 1.07602));
-    vec3 x = color * RT_CINE_CURVE_EXPOSURE;
     vec3 c = aces_input * (x / 0.6);
     vec3 a = c * (c + 0.0245786) - 0.000090537;
     vec3 b = c * (0.983729 * c + 0.4329510) + 0.238081;
@@ -1088,6 +1087,60 @@ vec3 krunker_cine_curve(vec3 color) {
     float m = max(max(x.r, x.g), x.b);
     vec3 hue_kept = m > 1e-4 ? x * (max(max(per_channel.r, per_channel.g), per_channel.b) / m) : per_channel;
     return clamp(mix(per_channel, hue_kept, 0.6), 0.0, 1.0);
+}
+
+vec3 krunker_cine_curve(vec3 color) {
+    return krunker_aces_filmic(color * RT_CINE_CURVE_EXPOSURE);
+}
+
+// Three.js AgXToneMapping (default contrast polynomial, linear Rec.2020 working gamut, no 0.6 pre-scale).
+vec3 agx_default_contrast_approx(vec3 x) {
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return + 15.5 * x4 * x2
+           - 40.14 * x4 * x
+           + 31.96 * x4
+           - 6.868 * x2 * x
+           + 0.4298 * x2
+           + 0.1191 * x
+           - 0.00232;
+}
+
+vec3 krunker_agx_tone_map(vec3 color) {
+    const mat3 linear_srgb_to_rec2020 = mat3(
+        vec3(0.6274, 0.0691, 0.0164),
+        vec3(0.3293, 0.9195, 0.0880),
+        vec3(0.0433, 0.0113, 0.8956)
+    );
+    const mat3 linear_rec2020_to_srgb = mat3(
+        vec3(1.6605, -0.1246, -0.0182),
+        vec3(-0.5876, 1.1329, -0.1006),
+        vec3(-0.0728, -0.0083, 1.1187)
+    );
+    const mat3 agx_inset = mat3(
+        vec3(0.856627153315983, 0.137318972929847, 0.11189821299995),
+        vec3(0.0951212405381588, 0.761241990602591, 0.0767994186031903),
+        vec3(0.0482516061458583, 0.101439036467562, 0.811302368396859)
+    );
+    const mat3 agx_outset = mat3(
+        vec3(1.1271005818144368, -0.1413297634984383, -0.14132976349843826),
+        vec3(-0.11060664309660323, 1.157823702216272, -0.11060664309660294),
+        vec3(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405)
+    );
+    const float agx_min_ev = -12.47393;
+    const float agx_max_ev = 4.026069;
+
+    color = linear_srgb_to_rec2020 * color;
+    color = agx_inset * color;
+    color = max(color, vec3(1e-10));
+    color = log2(color);
+    color = (color - agx_min_ev) / (agx_max_ev - agx_min_ev);
+    color = clamp(color, 0.0, 1.0);
+    color = agx_default_contrast_approx(color);
+    color = agx_outset * color;
+    color = pow(max(vec3(0.0), color), vec3(2.2));
+    color = linear_rec2020_to_srgb * color;
+    return clamp(color, 0.0, 1.0);
 }
 
 // three.js r150 tonemapping_pars_fragment (renderer.toneMapping, toneMappingExposure)
@@ -1106,14 +1159,10 @@ vec3 krunker_tone_map(vec3 color) {
         return pow((color * (6.2 * color + 0.5)) / (color * (6.2 * color + 1.7) + 0.06), vec3(2.2));
     }
     if (tone_mapping == 4) {
-        const mat3 aces_input = mat3(vec3(0.59719, 0.07600, 0.02840), vec3(0.35458, 0.90834, 0.13383), vec3(0.04823, 0.01566, 0.83777));
-        const mat3 aces_output = mat3(vec3(1.60475, -0.10208, -0.00327), vec3(-0.53108, 1.10813, -0.07276), vec3(-0.07367, -0.00605, 1.07602));
-        color *= tone_mapping_exposure / 0.6;
-        color = aces_input * color;
-        vec3 a = color * (color + 0.0245786) - 0.000090537;
-        vec3 b = color * (0.983729 * color + 0.4329510) + 0.238081;
-        color = aces_output * (a / b);
-        return clamp(color, 0.0, 1.0);
+        return krunker_aces_filmic(color * tone_mapping_exposure);
+    }
+    if (tone_mapping == 5) {
+        return krunker_agx_tone_map(color * tone_mapping_exposure);
     }
     return color;
 }
@@ -1473,9 +1522,9 @@ void main() {
             }
             pbr_active = true;
             pbr_alpha = roughness * roughness;
-            // Box Office classes: the sun / point lights are analytic points, so a near-mirror class gives a GGX peak in
-            // the thousands; floor the alpha of the direct lobe (roughness 0.12) like Filament's minimum roughness.
-            if (rt_mat_active && !rt_water_on) pbr_alpha = max(pbr_alpha, 0.0144); // water / glass keep their sharp sun glint
+            // The sun and point lights are analytic points, so near-mirror roughness gives a GGX peak in the
+            // thousands; floor the alpha of the direct lobe (roughness 0.12) like Filament's minimum roughness.
+            if (!rt_water_on) pbr_alpha = max(pbr_alpha, 0.0144); // water / glass keep their sharp sun glint
             vec3 metal_f0 = rt_mat_active ? max(albedo, vec3(rt_mat_f0)) : albedo;
             pbr_f0 = mix(vec3(0.04), metal_f0, metalness);
             diffuse = albedo * (1.0 - metalness);

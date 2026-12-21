@@ -156,6 +156,10 @@ void spectate_end(Client *client) {
     spectate_render_end(client);
     g_spect.active = 0;
     g_spect.target_uid = -1;
+    if (!client->me) {
+        client->in_game = 0;
+        client->spawn_requested = 0;
+    }
     client->camera.zoom = 1.0f;
     KN_LOG_DEBUG1("[spectate] stopped spectating\n");
 }

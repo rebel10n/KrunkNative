@@ -174,12 +174,14 @@ typedef struct {
     char id[64];
     char cache_key[96];
     unsigned generation;
+    uint32_t transform_gen;
     int cast_shadow;
     GltfInstance *inst;
 } SdkMountedWorldMesh;
 
 static SdkMountedWorldMesh g_sdk_world_meshes[KN_SDK_MAX_WORLD_MESHES];
 static unsigned g_sdk_world_mesh_gen = 0;
+static unsigned g_sdk_world_mesh_transform_gen = 0;
 static int g_sdk_world_probe_pending = 0;
 
 static void sdk_world_mesh_unmount(Client *client, SdkMountedWorldMesh *e) {
@@ -259,6 +261,7 @@ static void sdk_world_meshes_sync(Client *client) {
             snprintf(dst->id, sizeof(dst->id), "%s", info.id);
             snprintf(dst->cache_key, sizeof(dst->cache_key), "%s", cache_key);
             dst->generation = info.generation;
+            dst->transform_gen = info.transform_gen;
             dst->cast_shadow = info.cast_shadow;
             dst->inst = inst;
             g_sdk_world_probe_pending = 1;
@@ -268,6 +271,31 @@ static void sdk_world_meshes_sync(Client *client) {
             env_map_clear_probe();
         }
         shadow_mark_dirty();
+    }
+
+    const unsigned tgen = kn_sdk_world_mesh_transform_generation();
+    if (tgen != g_sdk_world_mesh_transform_gen) {
+        g_sdk_world_mesh_transform_gen = tgen;
+        const int count = kn_sdk_world_mesh_count();
+        int any_shadow_dirty = 0;
+        for (int j = 0; j < count; j++) {
+            KnSdkWorldMeshInfo info;
+            if (!kn_sdk_world_mesh_at(j, &info, NULL, NULL)) continue;
+            for (int i = 0; i < KN_SDK_MAX_WORLD_MESHES; i++) {
+                SdkMountedWorldMesh *m = &g_sdk_world_meshes[i];
+                if (!m->used || !m->inst) continue;
+                if (!strcmp(m->id, info.id) && m->generation == info.generation &&
+                    m->transform_gen != info.transform_gen) {
+                    m->inst->root.position = (vec3) {info.px, info.py, info.pz};
+                    m->inst->root.rotation = (vec3) {info.rx, info.ry, info.rz};
+                    m->inst->root.scale = (vec3) {info.sx, info.sy, info.sz};
+                    m->transform_gen = info.transform_gen;
+                    if (m->cast_shadow) any_shadow_dirty = 1;
+                    break;
+                }
+            }
+        }
+        if (any_shadow_dirty) shadow_mark_dirty();
     }
 
     const double now_s = gltf_clock();
@@ -3116,6 +3144,7 @@ static void client_tick_game(Client *client, const float now, const float frame_
     int input_sampled = 0;
     g_look_unsampled = 0;
     third_person_frame(client); // KrunkNative third person: the local model's mode, the re-ask after INIT
+    kn_sdk_client_tick_pending_spawn(client);
     if (client->me && client->me->active) {
         Input input = {0};
         vec2 mouse_delta = {0};
@@ -3298,6 +3327,10 @@ static void client_tick_game(Client *client, const float now, const float frame_
             const float yaw = g_look.y - client->me->direction.y;
             client->camera.rotation.y += yaw - 2.0f * (float) M_PI * roundf(yaw / (2.0f * (float) M_PI));
         }
+        const vec3 recon_off = client_recon_visual_offset(client, MIN(delta, game_constants.max_delta));
+        client->camera.position.x += recon_off.x;
+        client->camera.position.y += recon_off.y;
+        client->camera.position.z += recon_off.z;
     }
     menu_view_camera(client, delta); // no active player: pre-spawn menu camera / death chase cam
     ks_client_camera(client); // KrunkScript GAME.CAMERA: a detached camera replaces the pose
@@ -3402,7 +3435,7 @@ static void client_tick_game(Client *client, const float now, const float frame_
         // hidden, camera pulled into the head); never a viewmodel. So is the class camera's third-person
         // model (thirdPerson, a camera offset, a camType but FPS: layer 0, generateMeshes deob-10.0.3.js:194102).
         const int sdk_hide_default_weapon = kn_sdk_client_hide_default_weapon() && !player_has_sdk_viewmodel(client->me);
-        const int viewmodel = !sdk_hide_default_weapon && ui_controls_weapon_visible(client) && !client_render_hide_weapon_ads(client) && !third_person_view(client) &&
+        const int viewmodel = !sdk_hide_default_weapon && (ui_controls_weapon_visible(client) || kn_sdk_client_viewmodel_anim_visible()) && !client_render_hide_weapon_ads(client) && !third_person_view(client) &&
                               !class_camera_draws_own_model(client);
         third_person_note_frame(tp_own_model, viewmodel);
         if (viewmodel) {

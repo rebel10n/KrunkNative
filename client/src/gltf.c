@@ -62,6 +62,7 @@ typedef struct {
     // dynamic (morph targets or skin): the CPU data an instance re-evaluates
     int dynamic;
     vertex *base;             // positions + UVs
+    float *base_normals;      // vertex_count * 3 rest-pose normals for CPU skinning
     size_t vertex_count;
     unsigned int *indices;    // the index list (rt.h: every instance geometry's geometry_set_triangles)
     float *morph;             // morph_count * vertex_count * 3 position deltas
@@ -89,6 +90,7 @@ struct GltfModel {
 struct GltfInstanceNode {
     MeshTransform transform;
     float t[3], r[4], s[3];   // current TRS
+    float blend_t[3], blend_r[4], blend_s[3]; // snapshot for clip crossfade
     float *weights;           // morph weights of the node's mesh (instance-owned)
     int weight_count;
     float local[16];          // row-major local and model-root matrices (skins)
@@ -100,7 +102,9 @@ struct GltfDynamicPrimitive {
     const GltfPrimitive *primitive;
     Mesh *mesh;
     unsigned int vbo;
+    unsigned int normal_vbo;
     vertex *scratch;
+    float *normal_scratch;
 };
 
 static GltfModel *g_gltf_models;
@@ -471,12 +475,31 @@ static void load_materials(GltfModel *model) {
     }
 }
 
-// KHR_texture_transform of the base colour texture, baked into the UVs: uv' = T * R * S * uv
+// KHR_texture_transform baked into the single vertex UV set: uv' = T * R * S * uv.
+// Picks the base/diffuse transform first, then falls back to secondary PBR maps
+// (normal, metallic-roughness, emissive, occlusion) when the base texture has none.
 static void apply_texture_transform(const cgltf_texture_transform *t, float *u, float *v) {
     const float su = *u * t->scale[0], sv = *v * t->scale[1];
     const float c = cosf(t->rotation), s = sinf(t->rotation);
     *u = c * su + s * sv + t->offset[0];
     *v = -s * su + c * sv + t->offset[1];
+}
+
+static const cgltf_texture_transform *material_uv_transform(const cgltf_material *m) {
+    if (!m) return NULL;
+    if (m->has_pbr_metallic_roughness && m->pbr_metallic_roughness.base_color_texture.has_transform)
+        return &m->pbr_metallic_roughness.base_color_texture.transform;
+    if (m->has_pbr_specular_glossiness && m->pbr_specular_glossiness.diffuse_texture.has_transform)
+        return &m->pbr_specular_glossiness.diffuse_texture.transform;
+    if (m->normal_texture.has_transform)
+        return &m->normal_texture.transform;
+    if (m->has_pbr_metallic_roughness && m->pbr_metallic_roughness.metallic_roughness_texture.has_transform)
+        return &m->pbr_metallic_roughness.metallic_roughness_texture.transform;
+    if (m->emissive_texture.has_transform)
+        return &m->emissive_texture.transform;
+    if (m->occlusion_texture.has_transform)
+        return &m->occlusion_texture.transform;
+    return NULL;
 }
 
 // attribute 2 = basic.vert v_color (BasicMaterial.use_vertex_color), in the bound VAO
@@ -523,9 +546,7 @@ static int load_primitive(GltfModel *model, const cgltf_node *node, const cgltf_
     vertex *vertices = calloc(count, sizeof(vertex));
     if (!vertices) return 0;
 
-    const cgltf_texture_transform *uv_transform = NULL;
-    if (prim->material && prim->material->has_pbr_metallic_roughness && prim->material->pbr_metallic_roughness.base_color_texture.has_transform)
-        uv_transform = &prim->material->pbr_metallic_roughness.base_color_texture.transform;
+    const cgltf_texture_transform *uv_transform = material_uv_transform(prim->material);
 
     for (size_t i = 0; i < count; i++) {
         float p[3] = {0}, uv[2] = {0};
@@ -560,7 +581,7 @@ static int load_primitive(GltfModel *model, const cgltf_node *node, const cgltf_
         glGenBuffers(1, &out->normal_vbo);
         glBindBuffer(GL_ARRAY_BUFFER, out->normal_vbo);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) (count * 3 * sizeof(float)), normals, GL_STATIC_DRAW);
-        free(normals);
+        out->base_normals = normals;
     }
 
     // morph targets (positions only)
@@ -620,7 +641,7 @@ static int load_primitive(GltfModel *model, const cgltf_node *node, const cgltf_
         glGenBuffers(1, &out->ebo);
         glBindVertexArray(0);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, out->ebo);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr) (index_count * sizeof(unsigned int)), indices, GL_STATIC_DRAW);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr) (index_count * sizeof(unsigned int)), out->indices, GL_STATIC_DRAW);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     } else {
         Geometry *geometry = calloc(1, sizeof(Geometry));
@@ -943,6 +964,7 @@ void gltf_model_evict(const char *cache_key) {
             if (pr->color_vbo) glDeleteBuffers(1, &pr->color_vbo);
             if (pr->normal_vbo) glDeleteBuffers(1, &pr->normal_vbo);
             free(pr->base);
+            free(pr->base_normals);
             free(pr->indices);
             free(pr->morph);
             free(pr->joints);
@@ -1126,9 +1148,8 @@ static Mesh *instance_mesh(const GltfModel *model, const GltfPrimitive *prim, Ge
         else if (m->env > 0.0f) material->scene_env_intensity = m->env < 4.0f ? m->env : 4.0f;
     }
     material->use_vertex_color = prim->color_vbo != 0; // three.js GLTFLoader: vertexColors with COLOR_0
-    // Skinned/morph primitives deform positions in dynamic_upload() without updating normal_vbo,
-    // so only static GLB primitives shade with interpolated vertex normals.
-    material->use_vertex_normal = !prim->dynamic && prim->normal_vbo != 0;
+    // Dynamic primitives update normal_vbo alongside positions during CPU skinning.
+    material->use_vertex_normal = prim->normal_vbo != 0;
     Mesh *mesh = mesh_init(geometry, (Material *) material);
     if (!mesh) material_fini((Material *) material);
     return mesh;
@@ -1175,6 +1196,40 @@ static void dynamic_upload(GltfInstance *instance, GltfDynamicPrimitive *d) {
                     total += w;
                 }
                 if (total > 0.0f) d->scratch[i].position = (vec3) {out[0] / total, out[1] / total, out[2] / total};
+            }
+            if (prim->base_normals && d->normal_scratch && d->normal_vbo) {
+                for (size_t i = 0; i < count; i++) {
+                    const float *n = &prim->base_normals[i * 3];
+                    float nx = 0.0f, ny = 0.0f, nz = 0.0f, total = 0.0f;
+                    for (int k = 0; k < GLTF_MAX_JOINT_INFLUENCES; k++) {
+                        const float w = prim->weights[i * 4 + k];
+                        const unsigned short j = prim->joints[i * 4 + k];
+                        if (w == 0.0f || j >= skin->joints_count) continue;
+                        const float *m = &joint[j * 16];
+                        nx += w * (m[0] * n[0] + m[1] * n[1] + m[2] * n[2]);
+                        ny += w * (m[4] * n[0] + m[5] * n[1] + m[6] * n[2]);
+                        nz += w * (m[8] * n[0] + m[9] * n[1] + m[10] * n[2]);
+                        total += w;
+                    }
+                    if (total > 0.0f) {
+                        const float len = sqrtf(nx * nx + ny * ny + nz * nz);
+                        if (len > 1e-6f) {
+                            d->normal_scratch[i * 3] = nx / len;
+                            d->normal_scratch[i * 3 + 1] = ny / len;
+                            d->normal_scratch[i * 3 + 2] = nz / len;
+                        } else {
+                            d->normal_scratch[i * 3] = 0.0f;
+                            d->normal_scratch[i * 3 + 1] = 1.0f;
+                            d->normal_scratch[i * 3 + 2] = 0.0f;
+                        }
+                    } else {
+                        d->normal_scratch[i * 3] = n[0];
+                        d->normal_scratch[i * 3 + 1] = n[1];
+                        d->normal_scratch[i * 3 + 2] = n[2];
+                    }
+                }
+                glBindBuffer(GL_ARRAY_BUFFER, d->normal_vbo);
+                glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr) (count * 3 * sizeof(float)), d->normal_scratch);
             }
         }
         free(joint);
@@ -1259,7 +1314,20 @@ GltfInstance *gltf_instance_create(GltfModel *model, const float time_scale) {
             glEnableVertexAttribArray(0);
             glEnableVertexAttribArray(1);
             bind_color_attribute(prim->color_vbo);
-            bind_normal_attribute(prim->normal_vbo);
+            if (prim->base_normals) {
+                d->normal_scratch = malloc(prim->vertex_count * 3 * sizeof(float));
+                if (d->normal_scratch) {
+                    memcpy(d->normal_scratch, prim->base_normals, prim->vertex_count * 3 * sizeof(float));
+                    glGenBuffers(1, &d->normal_vbo);
+                    glBindBuffer(GL_ARRAY_BUFFER, d->normal_vbo);
+                    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) (prim->vertex_count * 3 * sizeof(float)), d->normal_scratch, GL_DYNAMIC_DRAW);
+                    bind_normal_attribute(d->normal_vbo);
+                } else {
+                    bind_normal_attribute(prim->normal_vbo);
+                }
+            } else {
+                bind_normal_attribute(prim->normal_vbo);
+            }
             glBindVertexArray(0);
             geometry->ebo = prim->ebo;
             geometry->index_count = prim->index_count;
@@ -1443,6 +1511,37 @@ void gltf_instance_update(GltfInstance *instance, const double now) {
         }
     }
 
+    if (instance->blend_active) {
+        instance->blend_time += (float) (dt > 0.0 ? dt : 0.0);
+        float u = instance->blend_duration > 0.0f ? instance->blend_time / instance->blend_duration : 1.0f;
+        if (u > 1.0f) u = 1.0f;
+        const float w = u * u * (3.0f - 2.0f * u);
+        for (size_t n = 0; n < data->nodes_count; n++) {
+            GltfInstanceNode *node = &instance->nodes[n];
+            for (int k = 0; k < 3; k++) {
+                node->t[k] = node->blend_t[k] + (node->t[k] - node->blend_t[k]) * w;
+                node->s[k] = node->blend_s[k] + (node->s[k] - node->blend_s[k]) * w;
+            }
+            float b0 = node->blend_r[0], b1 = node->blend_r[1], b2 = node->blend_r[2], b3 = node->blend_r[3];
+            float t0 = node->r[0], t1 = node->r[1], t2 = node->r[2], t3 = node->r[3];
+            if (b0 * t0 + b1 * t1 + b2 * t2 + b3 * t3 < 0.0f) {
+                t0 = -t0; t1 = -t1; t2 = -t2; t3 = -t3;
+            }
+            float r0 = b0 + (t0 - b0) * w;
+            float r1 = b1 + (t1 - b1) * w;
+            float r2 = b2 + (t2 - b2) * w;
+            float r3 = b3 + (t3 - b3) * w;
+            const float rlen = sqrtf(r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3);
+            if (rlen > 1e-6f) {
+                node->r[0] = r0 / rlen;
+                node->r[1] = r1 / rlen;
+                node->r[2] = r2 / rlen;
+                node->r[3] = r3 / rlen;
+            }
+        }
+        if (u >= 1.0f) instance->blend_active = 0;
+    }
+
     for (size_t n = 0; n < data->nodes_count; n++) node_apply(&instance->nodes[n]);
     for (size_t i = 0; i < instance->dynamic_count; i++) dynamic_upload(instance, &instance->dynamic[i]);
 }
@@ -1484,6 +1583,20 @@ int gltf_instance_has_clip(const GltfInstance *instance, const char *clip) {
     return 0;
 }
 
+static void gltf_snapshot_blend(GltfInstance *instance, const float duration) {
+    if (!instance || !instance->nodes || !instance->model || !instance->model->data) return;
+    const size_t count = instance->model->data->nodes_count;
+    for (size_t n = 0; n < count; n++) {
+        GltfInstanceNode *node = &instance->nodes[n];
+        memcpy(node->blend_t, node->t, sizeof(node->blend_t));
+        memcpy(node->blend_r, node->r, sizeof(node->blend_r));
+        memcpy(node->blend_s, node->s, sizeof(node->blend_s));
+    }
+    instance->blend_active = 1;
+    instance->blend_time = 0.0f;
+    instance->blend_duration = duration;
+}
+
 void gltf_instance_play_clip(GltfInstance *instance, const char *clip, const int reps) {
     if (!instance || !clip || !instance->model || !instance->model->data) return;
     const cgltf_data *data = instance->model->data;
@@ -1503,6 +1616,7 @@ void gltf_instance_play_clip(GltfInstance *instance, const char *clip, const int
         instance->clip_mode = GLTF_CLIPS_LOOP;
         instance->clip_reps = 0;
     }
+    if (instance->last_now >= 0.0) gltf_snapshot_blend(instance, 0.18f);
     instance->clip = index;
     instance->clip_start = instance->time;
 }
@@ -1597,7 +1711,9 @@ void gltf_instance_fini(GltfInstance *instance) {
             d->mesh->geometry = NULL;
         }
         glDeleteBuffers(1, &d->vbo);
+        if (d->normal_vbo) glDeleteBuffers(1, &d->normal_vbo);
         free(d->scratch);
+        free(d->normal_scratch);
     }
     for (size_t i = 0; i < instance->mesh_count; i++) mesh_fini(instance->meshes[i]);
     if (instance->nodes && instance->model && instance->model->data)

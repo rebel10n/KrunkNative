@@ -125,6 +125,14 @@ static int map_spatial_object_span(const Object *object, ObjCellSpan *span) {
         bottom = object->position.y;
         top = object->position.y + size.y;
     }
+    if (object->collision_type != COLLISION_TYPE_CYLINDER && fabsf(object->rotation.y) > 1e-4f) {
+        const float ac = fabsf(cosf(object->rotation.y));
+        const float as = fabsf(sinf(object->rotation.y));
+        const float rbw = ac * bw + as * bl;
+        const float rbl = as * bw + ac * bl;
+        bw = rbw;
+        bl = rbl;
+    }
     if (!isfinite(bx) || !isfinite(bz) || !isfinite(bw) || !isfinite(bl) || !isfinite(bottom) || !isfinite(top)) return 0;
 
     const float half_h = (top - bottom) * 0.5f;
@@ -241,15 +249,27 @@ static int map_spatial_rebuild(Map *map, MapSpatial *sp) {
             const float hz = fabsf(size.z) * 0.5f;
             const float y0 = object->position.y;
             const float y1 = object->position.y + size.y;
+            const int rotated = object->collision_type != COLLISION_TYPE_CYLINDER && fabsf(object->rotation.y) > 1e-4f;
+            const float cos_y = rotated ? cosf(object->rotation.y) : 1.0f;
+            const float sin_y = rotated ? sinf(object->rotation.y) : 0.0f;
+            const float world_hx = rotated ? fabsf(cos_y) * hx + fabsf(sin_y) * hz : hx;
+            const float world_hz = rotated ? fabsf(sin_y) * hx + fabsf(cos_y) * hz : hz;
             MapShootableBox *box = &sp->shootables[sp->shootable_count++];
-            box->min_x = object->position.x - hx;
-            box->max_x = object->position.x + hx;
+            box->min_x = object->position.x - world_hx;
+            box->max_x = object->position.x + world_hx;
             box->min_y = fminf(y0, y1);
             box->max_y = fmaxf(y0, y1);
-            box->min_z = object->position.z - hz;
-            box->max_z = object->position.z + hz;
+            box->min_z = object->position.z - world_hz;
+            box->max_z = object->position.z + world_hz;
+            box->center_x = object->position.x;
+            box->center_z = object->position.z;
+            box->half_x = hx;
+            box->half_z = hz;
+            box->cos_y = cos_y;
+            box->sin_y = sin_y;
             box->object_index = (int32_t) i;
             box->flags = sflags;
+            box->rotated = (uint8_t) rotated;
         }
 
         // 3. 3D collision grid (not complex_coll, collision_type != NONE; active checked at query time)

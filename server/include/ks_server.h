@@ -29,3 +29,7 @@ int ks_server_peer_v7(const ClientConnection*);
 
 // Test hook: the wall clock (ms) of the script's TIME.now and rate-limit windows; NULL = real.
 void ks_server_set_clock(double (*now_ms)(void));
+
+// Host bridge callback invoked when server KrunkScript broadcasts on "host:event".
+typedef void (*KsServerHostEventCb)(const char *channel, const uint8_t *payload, size_t len, void *user);
+void ks_server_set_host_event_cb(KsServerHostEventCb cb, void *user);

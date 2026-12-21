@@ -360,6 +360,32 @@ static void probe_sample_bilinear(const unsigned char *face, const int size, flo
     }
 }
 
+static void probe_sample_bilinear_f(const float *face, const int size, float nx, float ny, float out[3]) {
+    float fx = (nx * 0.5f + 0.5f) * (float) size - 0.5f;
+    float fy = (ny * 0.5f + 0.5f) * (float) size - 0.5f;
+    if (fx < 0.0f) fx = 0.0f;
+    if (fy < 0.0f) fy = 0.0f;
+    if (fx > (float) (size - 1)) fx = (float) (size - 1);
+    if (fy > (float) (size - 1)) fy = (float) (size - 1);
+    const int x0 = (int) fx, y0 = (int) fy;
+    const int x1 = x0 + 1 < size ? x0 + 1 : x0;
+    const int y1 = y0 + 1 < size ? y0 + 1 : y0;
+    const float tx = fx - (float) x0, ty = fy - (float) y0;
+    const float *p00 = face + (y0 * size + x0) * 4;
+    const float *p10 = face + (y0 * size + x1) * 4;
+    const float *p01 = face + (y1 * size + x0) * 4;
+    const float *p11 = face + (y1 * size + x1) * 4;
+    for (int c = 0; c < 3; c++) {
+        const float v00 = isfinite(p00[c]) && p00[c] > 0.0f ? (p00[c] > 65504.0f ? 65504.0f : p00[c]) : 0.0f;
+        const float v10 = isfinite(p10[c]) && p10[c] > 0.0f ? (p10[c] > 65504.0f ? 65504.0f : p10[c]) : 0.0f;
+        const float v01 = isfinite(p01[c]) && p01[c] > 0.0f ? (p01[c] > 65504.0f ? 65504.0f : p01[c]) : 0.0f;
+        const float v11 = isfinite(p11[c]) && p11[c] > 0.0f ? (p11[c] > 65504.0f ? 65504.0f : p11[c]) : 0.0f;
+        const float a = v00 + (v10 - v00) * tx;
+        const float b = v01 + (v11 - v01) * tx;
+        out[c] = a + (b - a) * ty;
+    }
+}
+
 static void probe_sample_cube(const unsigned char *faces, const int size, const float dx, const float dy, const float dz, float out[3]) {
     const float ax = fabsf(dx), ay = fabsf(dy), az = fabsf(dz);
     const size_t stride = (size_t) size * (size_t) size * 4;
@@ -379,6 +405,25 @@ static void probe_sample_cube(const unsigned char *faces, const int size, const 
     probe_sample_bilinear(faces + (size_t) face * stride, size, nx, ny, out);
 }
 
+static void probe_sample_cube_f(const float *faces, const int size, const float dx, const float dy, const float dz, float out[3]) {
+    const float ax = fabsf(dx), ay = fabsf(dy), az = fabsf(dz);
+    const size_t stride = (size_t) size * (size_t) size * 4;
+    int face = 5;
+    float nx = 0.0f, ny = 0.0f;
+    // Matches camera.c rotate_x(-rx) * rotate_y(-ry) * rotate_z(-rz) for each face rotation in k_face_rot.
+    if (ax >= ay && ax >= az) {
+        if (dx >= 0.0f) { face = 0; nx = dz / ax;  ny = dy / ax; }
+        else            { face = 1; nx = -dz / ax; ny = dy / ax; }
+    } else if (ay >= az) {
+        if (dy >= 0.0f) { face = 2; nx = dx / ay;  ny = dz / ay; }
+        else            { face = 3; nx = dx / ay;  ny = -dz / ay; }
+    } else {
+        if (dz >= 0.0f) { face = 4; nx = -dx / az; ny = dy / az; }
+        else            { face = 5; nx = dx / az;  ny = dy / az; }
+    }
+    probe_sample_bilinear_f(faces + (size_t) face * stride, size, nx, ny, out);
+}
+
 int env_map_capture_probe(const Scene *scene, const vec3 pos) {
     if (!scene || scene->mesh_count == 0) return 0;
 
@@ -390,13 +435,15 @@ int env_map_capture_probe(const Scene *scene, const vec3 pos) {
     while (glGetError() != GL_NO_ERROR) {}
 
     unsigned int fbo = 0, color_tex = 0, depth_rb = 0;
+    int use_hdr = 1;
     glGenTextures(1, &color_tex);
     glBindTexture(GL_TEXTURE_2D, color_tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, PROBE_FACE_SIZE, PROBE_FACE_SIZE, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    // Prefer RGBA16F so emissive highlights > 1.0 stay intact in the reflection probe.
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, PROBE_FACE_SIZE, PROBE_FACE_SIZE, 0, GL_RGBA, GL_HALF_FLOAT, NULL);
 
     glGenRenderbuffers(1, &depth_rb);
     glBindRenderbuffer(GL_RENDERBUFFER, depth_rb);
@@ -406,6 +453,14 @@ int env_map_capture_probe(const Scene *scene, const vec3 pos) {
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_tex, 0);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth_rb);
+
+    if (glGetError() != GL_NO_ERROR || glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        while (glGetError() != GL_NO_ERROR) {}
+        use_hdr = 0;
+        glBindTexture(GL_TEXTURE_2D, color_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, PROBE_FACE_SIZE, PROBE_FACE_SIZE, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_tex, 0);
+    }
 
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
         glBindFramebuffer(GL_FRAMEBUFFER, (unsigned int) prev_draw_fbo);
@@ -418,12 +473,16 @@ int env_map_capture_probe(const Scene *scene, const vec3 pos) {
         return 0;
     }
 
-    const size_t face_bytes = (size_t) PROBE_FACE_SIZE * (size_t) PROBE_FACE_SIZE * 4;
-    unsigned char *faces = malloc(face_bytes * 6);
+    const size_t face_pixels = (size_t) PROBE_FACE_SIZE * (size_t) PROBE_FACE_SIZE * 4;
+    const size_t face_bytes = use_hdr ? face_pixels * sizeof(float) : face_pixels;
+    float *faces_f = use_hdr ? malloc(face_bytes * 6) : NULL;
+    unsigned char *faces_u8 = !use_hdr ? malloc(face_bytes * 6) : NULL;
     float *mip_a = malloc((size_t) PROBE_EQ_W * (size_t) PROBE_EQ_H * 4 * sizeof(float));
-    float *mip_b = malloc((size_t) PROBE_EQ_W * (size_t) PROBE_EQ_H * 4 * sizeof(float));
-    if (!faces || !mip_a || !mip_b) {
-        free(faces);
+    // mip_b only ever holds level 1 (half res) and smaller downsampled mips.
+    float *mip_b = malloc((size_t) (PROBE_EQ_W / 2) * (size_t) (PROBE_EQ_H / 2) * 4 * sizeof(float));
+    if ((!faces_f && !faces_u8) || !mip_a || !mip_b) {
+        free(faces_f);
+        free(faces_u8);
         free(mip_a);
         free(mip_b);
         glBindFramebuffer(GL_FRAMEBUFFER, (unsigned int) prev_draw_fbo);
@@ -477,7 +536,42 @@ int env_map_capture_probe(const Scene *scene, const vec3 pos) {
         cam.far = 600.0f;
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         scene_render(scene, &cam);
-        glReadPixels(0, 0, PROBE_FACE_SIZE, PROBE_FACE_SIZE, GL_RGBA, GL_UNSIGNED_BYTE, faces + (size_t) f * face_bytes);
+        if (use_hdr) {
+            glReadPixels(0, 0, PROBE_FACE_SIZE, PROBE_FACE_SIZE, GL_RGBA, GL_FLOAT, faces_f + (size_t) f * face_pixels);
+            if (f == 0 && glGetError() != GL_NO_ERROR) {
+                // Float readback unsupported on this context; re-render into RGBA8 fallback.
+                while (glGetError() != GL_NO_ERROR) {}
+                use_hdr = 0;
+                free(faces_f);
+                faces_f = NULL;
+                faces_u8 = malloc(face_pixels * 6);
+                if (!faces_u8) {
+                    camera_set_jitter(prev_jx, prev_jy);
+                    scene_set_frustum_culling(1);
+                    free(mip_a);
+                    free(mip_b);
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, (unsigned int) prev_read_fbo);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (unsigned int) prev_draw_fbo);
+                    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+                    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+                    glDeleteFramebuffers(1, &fbo);
+                    glDeleteRenderbuffers(1, &depth_rb);
+                    glDeleteTextures(1, &color_tex);
+                    g_env_is_equirect = prev_equirect;
+                    basic_material_set_scene_env(prev_env, g_dfg_texture);
+                    return 0;
+                }
+                glBindTexture(GL_TEXTURE_2D, color_tex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, PROBE_FACE_SIZE, PROBE_FACE_SIZE, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_tex, 0);
+                glBindTexture(GL_TEXTURE_2D, 0);
+                g_active_texture = 0;
+                f = -1;
+                continue;
+            }
+        } else {
+            glReadPixels(0, 0, PROBE_FACE_SIZE, PROBE_FACE_SIZE, GL_RGBA, GL_UNSIGNED_BYTE, faces_u8 + (size_t) f * face_pixels);
+        }
     }
 
     camera_set_jitter(prev_jx, prev_jy);
@@ -491,7 +585,7 @@ int env_map_capture_probe(const Scene *scene, const vec3 pos) {
     glDeleteRenderbuffers(1, &depth_rb);
     glDeleteTextures(1, &color_tex);
 
-    // Project the 6 cube faces into a 256x128 equirectangular level 0 map.
+    // Project the 6 cube faces into a 1024x512 equirectangular level 0 map.
     float avg_up[3] = {0.0f, 0.0f, 0.0f};
     int avg_up_n = 0;
     for (int y = 0; y < PROBE_EQ_H; y++) {
@@ -505,7 +599,8 @@ int env_map_capture_probe(const Scene *scene, const vec3 pos) {
             const float dy = se;
             const float dz = ce * sinf(azim);
             float rgb[3];
-            probe_sample_cube(faces, PROBE_FACE_SIZE, dx, dy, dz, rgb);
+            if (use_hdr) probe_sample_cube_f(faces_f, PROBE_FACE_SIZE, dx, dy, dz, rgb);
+            else probe_sample_cube(faces_u8, PROBE_FACE_SIZE, dx, dy, dz, rgb);
             float *dst = mip_a + ((size_t) y * PROBE_EQ_W + (size_t) x) * 4;
             dst[0] = rgb[0];
             dst[1] = rgb[1];
@@ -519,7 +614,8 @@ int env_map_capture_probe(const Scene *scene, const vec3 pos) {
             }
         }
     }
-    free(faces);
+    free(faces_f);
+    free(faces_u8);
 
     glActiveTexture(GL_TEXTURE0 + BASIC_SCENE_ENV_TEXTURE_UNIT);
     if (!g_probe_texture) glGenTextures(1, &g_probe_texture);

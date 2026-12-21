@@ -94,10 +94,13 @@ typedef struct {
 
 static struct {
     int initialized;
+    int pending_spawn;
+    int pending_spawn_class;
     int input_focus;      // 1 = canvas gameplay input active, 0 = host UI modal active
     int pointer_locked;   // current pointer lock state
     unsigned registry_gen;
     unsigned world_mesh_gen;
+    unsigned world_mesh_transform_gen;
 
     KnSdkClientSettings settings;
 
@@ -133,6 +136,7 @@ static void sdk_init_defaults(void) {
     g_sdk.pointer_locked = 0;
     if (g_sdk.registry_gen == 0) g_sdk.registry_gen = 1;
     if (g_sdk.world_mesh_gen == 0) g_sdk.world_mesh_gen = 1;
+    if (g_sdk.world_mesh_transform_gen == 0) g_sdk.world_mesh_transform_gen = 1;
 
     KnSdkClientSettings *s = &g_sdk.settings;
     s->fov = 90.0f;
@@ -324,6 +328,12 @@ static unsigned sdk_next_world_mesh_gen(void) {
     return g_sdk.world_mesh_gen;
 }
 
+static unsigned sdk_next_world_mesh_transform_gen(void) {
+    g_sdk.world_mesh_transform_gen++;
+    if (g_sdk.world_mesh_transform_gen == 0) g_sdk.world_mesh_transform_gen = 1;
+    return g_sdk.world_mesh_transform_gen;
+}
+
 static void free_model_entry(SdkModelEntry *e) {
     if (!e) return;
     free(e->bytes);
@@ -358,6 +368,8 @@ KN_SDK_EXPORT void kn_sdk_client_reset(void) {
     if (g_sdk.registry_gen == 0) g_sdk.registry_gen = 1;
     g_sdk.world_mesh_gen++;
     if (g_sdk.world_mesh_gen == 0) g_sdk.world_mesh_gen = 1;
+    g_sdk.world_mesh_transform_gen++;
+    if (g_sdk.world_mesh_transform_gen == 0) g_sdk.world_mesh_transform_gen = 1;
     sdk_init_defaults();
 }
 
@@ -534,7 +546,7 @@ static void sdk_apply_settings_to_engine(const KnSdkClientSettings *s) {
         ui_bhop_set_bind("");
     }
 
-    third_person_set_sdk(g_sdk.client, s->third_person, s->third_person_dist);
+    third_person_set_sdk(g_sdk.client, s->third_person, s->third_person_dist, s->third_person_shoulder);
 
     sdk_push_setting_bool("wallLean", s->wall_lean);
     sdk_push_setting_float("weaponBob", s->weapon_bob);
@@ -704,8 +716,14 @@ KN_SDK_EXPORT int kn_sdk_client_apply_settings_json(const char *json) {
         s->master_volume = clampf((float) it->valuedouble, 0.0f, 1.0f);
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "sfxVolume")) && cJSON_IsNumber(it))
         s->sfx_volume = clampf((float) it->valuedouble, 0.0f, 1.0f);
+    const int prev_show_viewmodel = s->show_viewmodel;
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "showViewmodel")) && cJSON_IsBool(it))
         s->show_viewmodel = cJSON_IsTrue(it) ? 1 : 0;
+#ifdef KRUNKNATIVE_CLIENT
+    if (s->show_viewmodel && !prev_show_viewmodel && g_sdk.client && g_sdk.client->me) {
+        player_trigger_swap_anim(g_sdk.client->me);
+    }
+#endif
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "leftHanded")) && cJSON_IsBool(it))
         s->left_handed = cJSON_IsTrue(it) ? 1 : 0;
     const int prev_hide_default_weapon = s->hide_default_weapon;
@@ -723,6 +741,8 @@ KN_SDK_EXPORT int kn_sdk_client_apply_settings_json(const char *json) {
         s->third_person = cJSON_IsTrue(it) ? 1 : 0;
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "thirdPersonDist")) && cJSON_IsNumber(it))
         s->third_person_dist = clampf((float) it->valuedouble, 0.0f, 64.0f);
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "thirdPersonShoulder")) && cJSON_IsBool(it))
+        s->third_person_shoulder = cJSON_IsTrue(it) ? 1 : 0;
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "wallLean")) && cJSON_IsBool(it))
         s->wall_lean = cJSON_IsTrue(it) ? 1 : 0;
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "weaponBob")) && cJSON_IsNumber(it))
@@ -821,6 +841,7 @@ KN_SDK_EXPORT size_t kn_sdk_client_get_settings_json(char *out, size_t cap) {
     cJSON_AddNumberToObject(root, "bhopMode", s->bhop_mode >= 0 ? s->bhop_mode : 0);
     cJSON_AddBoolToObject(root, "thirdPerson", s->third_person);
     if (s->third_person_dist >= 0.0f) cJSON_AddNumberToObject(root, "thirdPersonDist", s->third_person_dist);
+    cJSON_AddBoolToObject(root, "thirdPersonShoulder", s->third_person_shoulder);
     cJSON_AddBoolToObject(root, "wallLean", s->wall_lean);
     cJSON_AddNumberToObject(root, "weaponBob", s->weapon_bob);
     cJSON_AddNumberToObject(root, "weaponLean", s->weapon_lean);
@@ -890,6 +911,46 @@ KN_SDK_EXPORT int kn_sdk_client_hide_crosshair(void) {
 KN_SDK_EXPORT int kn_sdk_client_hide_default_weapon(void) {
     sdk_init_defaults();
     return g_sdk.settings.hide_default_weapon;
+}
+
+KN_SDK_EXPORT int kn_sdk_client_show_viewmodel(void) {
+    sdk_init_defaults();
+    return g_sdk.settings.show_viewmodel;
+}
+
+static float sdk_vm_t = 0.0f;
+static double sdk_vm_last_clock = 0.0;
+
+static void sdk_vm_step(void) {
+    sdk_init_defaults();
+    const double now = gltf_clock();
+    float dt = 0.0f;
+    if (sdk_vm_last_clock > 0.0 && now > sdk_vm_last_clock) {
+        dt = (float) (now - sdk_vm_last_clock);
+        if (dt > 0.05f) dt = 0.05f;
+    }
+    sdk_vm_last_clock = now;
+    if (g_sdk.settings.show_viewmodel) {
+        sdk_vm_t += dt * (1.0f / 0.22f);
+        if (sdk_vm_t > 1.0f) sdk_vm_t = 1.0f;
+    } else {
+        sdk_vm_t -= dt * (1.0f / 0.18f);
+        if (sdk_vm_t < 0.0f) sdk_vm_t = 0.0f;
+    }
+}
+
+KN_SDK_EXPORT float kn_sdk_client_viewmodel_raise_factor(void) {
+    sdk_vm_step();
+    if (g_sdk.settings.show_viewmodel) {
+        const float inv = 1.0f - sdk_vm_t;
+        return 1.0f - inv * inv * inv;
+    }
+    return sdk_vm_t * sdk_vm_t * (3.0f - 2.0f * sdk_vm_t);
+}
+
+KN_SDK_EXPORT int kn_sdk_client_viewmodel_anim_visible(void) {
+    sdk_vm_step();
+    return (sdk_vm_t > 0.001f || g_sdk.settings.show_viewmodel) ? 1 : 0;
 }
 
 void kn_sdk_client_set_custom_event_cb(KnSdkCustomEventCb cb, void *user) {
@@ -1285,7 +1346,34 @@ KN_SDK_EXPORT int kn_sdk_register_world_mesh(const char *id, const uint8_t *data
     info->receive_shadow = receive_shadow ? 1 : 0;
     info->byte_len = len;
     info->generation = sdk_next_world_mesh_gen();
+    info->transform_gen = sdk_next_world_mesh_transform_gen();
     return 1;
+}
+
+KN_SDK_EXPORT int kn_sdk_set_world_mesh_transform(const char *id,
+                                                  float px, float py, float pz,
+                                                  float rx, float ry, float rz,
+                                                  float sx, float sy, float sz) {
+    sdk_init_defaults();
+    if (!id || !*id) return 0;
+    for (int i = 0; i < KN_SDK_MAX_WORLD_MESHES; i++) {
+        if (g_sdk.world_meshes[i].used && !strcmp(g_sdk.world_meshes[i].info.id, id)) {
+            KnSdkWorldMeshInfo *info = &g_sdk.world_meshes[i].info;
+            info->px = isfinite(px) ? px : 0.0f;
+            info->py = isfinite(py) ? py : 0.0f;
+            info->pz = isfinite(pz) ? pz : 0.0f;
+            info->rx = isfinite(rx) ? rx : 0.0f;
+            info->ry = isfinite(ry) ? ry : 0.0f;
+            info->rz = isfinite(rz) ? rz : 0.0f;
+            info->sx = (isfinite(sx) && sx != 0.0f) ? sx : 1.0f;
+            info->sy = (isfinite(sy) && sy != 0.0f) ? sy : 1.0f;
+            info->sz = (isfinite(sz) && sz != 0.0f) ? sz : 1.0f;
+            // Bump only transform_gen so callers do not evict or reload the GLB.
+            info->transform_gen = sdk_next_world_mesh_transform_gen();
+            return 1;
+        }
+    }
+    return 0;
 }
 
 KN_SDK_EXPORT int kn_sdk_remove_world_mesh(const char *id) {
@@ -1316,6 +1404,11 @@ KN_SDK_EXPORT void kn_sdk_clear_world_meshes(void) {
 KN_SDK_EXPORT unsigned kn_sdk_world_mesh_generation(void) {
     sdk_init_defaults();
     return g_sdk.world_mesh_gen;
+}
+
+KN_SDK_EXPORT unsigned kn_sdk_world_mesh_transform_generation(void) {
+    sdk_init_defaults();
+    return g_sdk.world_mesh_transform_gen;
 }
 
 KN_SDK_EXPORT int kn_sdk_world_mesh_count(void) {
@@ -1419,9 +1512,15 @@ KN_SDK_EXPORT int kn_sdk_client_load_font_memory(const uint8_t *bytes, size_t le
 KN_SDK_EXPORT int kn_sdk_client_spawn(int class_index) {
     sdk_init_defaults();
 #ifdef KRUNKNATIVE_CLIENT
+    g_sdk.pending_spawn = 1;
+    g_sdk.pending_spawn_class = class_index;
     if (!g_sdk.client) return 0;
     if (class_index >= 0) g_sdk.client->menu_class_index = class_index;
     spectate_set_requested(0);
+    if (!g_sdk.client->me) {
+        g_sdk.client->in_game = 0;
+        g_sdk.client->spawn_requested = 0;
+    }
     kn_sdk_client_set_input_focus(1);
     client_enter_game(g_sdk.client);
     return 1;
@@ -1435,8 +1534,10 @@ KN_SDK_EXPORT int kn_sdk_client_set_spectate(int enabled) {
     sdk_init_defaults();
 #ifdef KRUNKNATIVE_CLIENT
     if (!g_sdk.client) return 0;
+    if (enabled) g_sdk.pending_spawn = 0;
     spectate_set_requested(enabled ? 1 : 0);
     if (enabled) {
+        ks_client_camera_attach();
         kn_sdk_client_set_input_focus(1);
         client_enter_game(g_sdk.client);
         if (!spectate_active()) spectate_begin(g_sdk.client);
@@ -1449,6 +1550,26 @@ KN_SDK_EXPORT int kn_sdk_client_set_spectate(int enabled) {
     return 1;
 #endif
 }
+
+#ifdef KRUNKNATIVE_CLIENT
+void kn_sdk_client_tick_pending_spawn(void *client_ptr) {
+    Client *client = (Client *) client_ptr;
+    if (!client || !g_sdk.pending_spawn) return;
+    if (client->me && client->me->active) {
+        g_sdk.pending_spawn = 0;
+        return;
+    }
+    if (spectate_active() || spectate_requested()) {
+        g_sdk.pending_spawn = 0;
+        return;
+    }
+    if (client->game.ready && !client->spawn_requested) {
+        if (g_sdk.pending_spawn_class >= 0) client->menu_class_index = g_sdk.pending_spawn_class;
+        if (!client->me) client->in_game = 0;
+        client_enter_game(client);
+    }
+}
+#endif
 
 KN_SDK_EXPORT int kn_sdk_client_reconnect(void) {
 #if defined(__EMSCRIPTEN__) && defined(KRUNKNATIVE_CLIENT)

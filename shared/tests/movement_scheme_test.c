@@ -5,6 +5,7 @@
 // The fixture is shared/tests/maps/ramp_fix.json: an 800 x 800 floor (top y 0) and a 20 x 6 x 20 ramp
 // (direction 0) at the origin. Run from the repository root: ./<build>/movement_scheme_test
 #include <world.h>
+#include <map_spatial.h>
 #include <game_config.h>
 #include <ruleset.h> // rules_weapon
 #include <math.h>
@@ -420,6 +421,206 @@ static void test_mode_physics(void) {
           "impulseMlt 3: a miss pushes the shooter 3 x physPow %.3f (push %.4f, at impulseMlt 1 %.4f)", power, three, one);
 }
 
+int player_collides(Player *player, const Object *object, float pad); // shared/src/player.c
+
+static void test_rotated_obb(void) {
+    printf("rotated OBB collision, raycast (fallback + map_spatial), cylinder slide...\n");
+    const float yaw = (float) M_PI * 0.25f;
+    const float cy = cosf(yaw), sy = sinf(yaw);
+
+    // Build a 45-degree rotated PREFAB_CUBE centered at (0, 0, 0), full size 20 x 20 x 10.
+    // Half extents: w = 10, l = 5.
+    Object cube;
+    memset(&cube, 0, sizeof(cube));
+    cube.active = 1;
+    cube.prefab = PREFAB_CUBE;
+    cube.collision_type = COLLISION_TYPE_BOX;
+    cube.position = (vec3) {0.0f, 0.0f, 0.0f};
+    cube.scale = (vec3) {20.0f, 20.0f, 10.0f};
+    cube.rotation = (vec3) {0.0f, yaw, 0.0f};
+
+    // Tight world-XZ bounds check
+    vec3 bmin, bmax;
+    player_object_movement_bounds(&cube, &bmin, &bmax);
+    const float exp_hw = fabsf(cy) * 10.0f + fabsf(sy) * 5.0f;
+    CHECK(fabsf(bmax.x - exp_hw) < 1e-3f && fabsf(bmax.z - exp_hw) < 1e-3f,
+          "OBB world bounds match rotated half-extents (got %.4f, %.4f exp %.4f)", bmax.x, bmax.z, exp_hw);
+
+    // Setup a minimal Game with <16 objects (fallback path)
+    Game game;
+    game_on_mode(&game, "{\"movSch\":0}", MODE_ID_FFA);
+    Object *objs_small[1] = {&cube};
+    Map *orig_map = game.map;
+    Map test_map;
+    memset(&test_map, 0, sizeof(test_map));
+    test_map.objects = objs_small;
+    test_map.object_count = 1;
+    game.map = &test_map;
+
+    Player *p = add_player(&game, 1, 0.0f, 50.0f, 50.0f);
+    const float s = p->scale;
+
+    // 1. Point in empty corner of rotated world AABB (outside true OBB) must NOT collide.
+    // Local (+10, -5) rotated by +45deg is world (7.07 - 3.53, -7.07 - 3.53) = (3.53, -10.6).
+    // Empty AABB corner is at world (exp_hw - 0.5, exp_hw - 0.5) = (10.1, 10.1).
+    p->position = (vec3) {10.1f, 0.0f, 10.1f};
+    CHECK(!player_collides(p, &cube, 0.0f), "empty corner of rotated AABB does not collide");
+
+    // 2. Raycast fallback path: ray along +Z at x=9.5 from z=0 misses rotated OBB even though inside world AABB.
+    GameRayHit hit;
+    CHECK(!game_raycast(&game, (vec3) {9.5f, 10.0f, 0.0f}, (vec3) {0.0f, 0.0f, 1.0f}, 30.0f, NULL, 0, &hit),
+          "fallback raycast misses empty corner of rotated AABB");
+
+    // 3. Raycast fallback path: ray from local +Z normal toward origin hits at distance 30 - 5 = 25.
+    // Local +Z axis in world space is (sy, 0, cy).
+    const vec3 n_world = {sy, 0.0f, cy};
+    const vec3 ray_origin = {n_world.x * 30.0f, 10.0f, n_world.z * 30.0f};
+    const vec3 ray_dir = {-n_world.x, 0.0f, -n_world.z};
+    CHECK(game_raycast(&game, ray_origin, ray_dir, 60.0f, NULL, 0, &hit), "fallback raycast hits rotated OBB face");
+    CHECK(fabsf(hit.dist - 25.0f) < 1e-2f, "fallback raycast hit dist 25 (got %.4f)", hit.dist);
+    CHECK(fabsf(hit.normal.x - n_world.x) < 1e-2f && fabsf(hit.normal.z - n_world.z) < 1e-2f,
+          "fallback raycast normal matches rotated face (got %.3f,%.3f exp %.3f,%.3f)",
+          hit.normal.x, hit.normal.z, n_world.x, n_world.z);
+
+    // 4. Spatial path (>16 objects) produces the exact same miss and hit.
+    Object dummies[18];
+    Object *objs_big[19];
+    memset(dummies, 0, sizeof(dummies));
+    objs_big[0] = &cube;
+    for (int i = 0; i < 18; i++) {
+        dummies[i].active = 1;
+        dummies[i].prefab = PREFAB_CUBE;
+        dummies[i].collision_type = COLLISION_TYPE_BOX;
+        dummies[i].position = (vec3) {500.0f + (float) i * 40.0f, 0.0f, 500.0f};
+        dummies[i].scale = (vec3) {10.0f, 10.0f, 10.0f};
+        objs_big[i + 1] = &dummies[i];
+    }
+    test_map.objects = objs_big;
+    test_map.object_count = 19;
+    map_spatial_invalidate(&test_map);
+    CHECK(!game_raycast(&game, (vec3) {9.5f, 10.0f, 0.0f}, (vec3) {0.0f, 0.0f, 1.0f}, 30.0f, NULL, 0, &hit),
+          "spatial raycast misses empty corner of rotated AABB");
+    CHECK(game_raycast(&game, ray_origin, ray_dir, 60.0f, NULL, 0, &hit), "spatial raycast hits rotated OBB face");
+    CHECK(fabsf(hit.dist - 25.0f) < 1e-2f, "spatial raycast hit dist 25 (got %.4f)", hit.dist);
+    CHECK(fabsf(hit.normal.x - n_world.x) < 1e-2f && fabsf(hit.normal.z - n_world.z) < 1e-2f,
+          "spatial raycast normal matches rotated face (got %.3f,%.3f exp %.3f,%.3f)",
+          hit.normal.x, hit.normal.z, n_world.x, n_world.z);
+
+    // 5. Diagonal slide along the 45-degree face: velocity partially into face projects cleanly onto tangent.
+    const vec3 t_world = {cy, 0.0f, -sy}; // local +X tangent
+    Object floor_obj;
+    memset(&floor_obj, 0, sizeof(floor_obj));
+    floor_obj.active = 1;
+    floor_obj.prefab = PREFAB_CUBE;
+    floor_obj.collision_type = COLLISION_TYPE_BOX;
+    floor_obj.position = (vec3) {0.0f, -10.0f, 0.0f};
+    floor_obj.scale = (vec3) {400.0f, 10.0f, 400.0f};
+    Object *objs_slide[2] = {&floor_obj, &cube};
+    test_map.objects = objs_slide;
+    test_map.object_count = 2;
+    map_spatial_free(&test_map);
+    p->on_ground = 1;
+    p->position = (vec3) {n_world.x * (5.0f + s + 0.5f), 0.0f, n_world.z * (5.0f + s + 0.5f)};
+    p->last_position = p->position;
+    p->velocity = (vec3) {t_world.x * 0.1f - n_world.x * 0.1f, 0.0f, t_world.z * 0.1f - n_world.z * 0.1f};
+    tick(p, K_NONE, 0.0f, 0.0f, 0, 0);
+    const float vn_after = p->velocity.x * n_world.x + p->velocity.z * n_world.z;
+    const float vt_after = p->velocity.x * t_world.x + p->velocity.z * t_world.z;
+    CHECK(fabsf(vn_after) < 1e-4f, "OBB slide removes normal velocity component (got %.5f)", vn_after);
+    CHECK(vt_after > 0.05f, "OBB slide preserves tangent velocity component (got %.5f)", vt_after);
+    CHECK(!player_collides(p, &cube, 0.0f), "OBB slide pushes player cleanly outside wall");
+
+    // 6. Two cylinders in same tick do not zero both velocity components on 2nd hit.
+    Object cyl1, cyl2;
+    memset(&cyl1, 0, sizeof(cyl1));
+    memset(&cyl2, 0, sizeof(cyl2));
+    cyl1.active = cyl2.active = 1;
+    cyl1.prefab = cyl2.prefab = PREFAB_CYLINDER;
+    cyl1.collision_type = cyl2.collision_type = COLLISION_TYPE_CYLINDER;
+    cyl1.scale = cyl2.scale = (vec3) {10.0f, 20.0f, 10.0f}; // radius 5
+    cyl1.position = (vec3) {0.0f, 0.0f, 0.0f};
+    cyl2.position = (vec3) {0.0f, 0.0f, 4.0f};
+    Object *cyls[3] = {&floor_obj, &cyl1, &cyl2};
+    test_map.objects = cyls;
+    test_map.object_count = 3;
+    p->on_ground = 1;
+    p->position = (vec3) {5.0f + s + 0.5f, 0.0f, 2.0f};
+    p->last_position = p->position;
+    p->velocity = (vec3) {-0.1f, 0.0f, 0.1f};
+    tick(p, K_NONE, 0.0f, 0.0f, 0, 0);
+    CHECK(fabsf(p->velocity.x) + fabsf(p->velocity.z) > 0.01f,
+          "2nd cylinder hit slides instead of zeroing both axes (vx=%.4f vz=%.4f)", p->velocity.x, p->velocity.z);
+
+    // 7. Rotated elevated slab rim within 0.05f ledge tolerance while not jumping upward:
+    // player stays on top instead of being pushed sideways off the rim.
+    Object slab;
+    memset(&slab, 0, sizeof(slab));
+    slab.active = 1;
+    slab.prefab = PREFAB_CUBE;
+    slab.collision_type = COLLISION_TYPE_BOX;
+    slab.position = (vec3) {0.0f, 0.0f, 0.0f};
+    slab.scale = (vec3) {20.0f, 10.0f, 20.0f}; // top = 10.0f
+    slab.rotation = (vec3) {0.0f, (float) M_PI / 4.0f, 0.0f};
+    Object *slab_objs[2] = {&floor_obj, &slab};
+    test_map.objects = slab_objs;
+    test_map.object_count = 2;
+    map_spatial_free(&test_map);
+    const float rim_start_x = 10.0f * cosf((float) M_PI / 4.0f) + 0.2f;
+    const float rim_start_z = -10.0f * sinf((float) M_PI / 4.0f) - 0.2f;
+    p->on_ground = 1;
+    p->position = (vec3) {rim_start_x, 9.97f, rim_start_z};
+    p->last_position = p->position;
+    p->velocity = (vec3) {0.0f, 0.0f, 0.0f};
+    p->direction = (vec2) {0.0f, 0.0f};
+    {
+        extern void player_do_map_collisions(Player *player, const Input *input, const float move_dir, const int can_jump, const float delta, const int recon);
+        const Input in = {.seq = p->input_seq + 1, .move_dir = K_NONE, .delta = 1.0f / 60.0f, .x_dir = 0.0f, .y_dir = 0.0f};
+        player_do_map_collisions(p, &in, 0.0f, 0, 1.0f / 60.0f, 0);
+    }
+    CHECK(fabsf(p->position.y - 10.0f) < 1e-4f,
+          "rotated slab ledge lands cleanly on top (y=%.4f)", p->position.y);
+    CHECK(fabsf(p->position.x - rim_start_x) < 1e-4f && fabsf(p->position.z - rim_start_z) < 1e-4f,
+          "rotated slab ledge causes no sideways ejection (dx=%.4f dz=%.4f)",
+          p->position.x - rim_start_x, p->position.z - rim_start_z);
+
+    // 8. Spinning cylinder carries both position and yaw (direction.y).
+    Object spin_cyl;
+    memset(&spin_cyl, 0, sizeof(spin_cyl));
+    spin_cyl.active = 1;
+    spin_cyl.prefab = PREFAB_CYLINDER;
+    spin_cyl.collision_type = COLLISION_TYPE_CYLINDER;
+    spin_cyl.position = (vec3) {0.0f, 0.0f, 0.0f};
+    spin_cyl.scale = (vec3) {40.0f, 5.0f, 40.0f}; // radius 20, top 5
+    spin_cyl.spin = 10.0f;
+    Object *spin_objs[2] = {&floor_obj, &spin_cyl};
+    test_map.objects = spin_objs;
+    test_map.object_count = 2;
+    map_spatial_free(&test_map);
+    const float spin_dt = 0.05f;
+    const float start_x = 0.0f, start_z = -10.0f;
+    p->on_ground = 1;
+    p->position = (vec3) {start_x, 5.0f, start_z};
+    p->last_position = p->position;
+    p->velocity = (vec3) {0.0f, 0.0f, 0.0f};
+    p->direction = (vec2) {0.0f, 0.0f};
+    p->x_vel_cylinder = 0.0f;
+    p->z_vel_cylinder = 0.0f;
+    {
+        extern void player_do_map_collisions(Player *player, const Input *input, const float move_dir, const int can_jump, const float delta, const int recon);
+        const Input in = {.seq = p->input_seq + 1, .move_dir = K_NONE, .delta = spin_dt, .x_dir = 0.0f, .y_dir = 0.0f};
+        player_do_map_collisions(p, &in, 0.0f, 1, spin_dt, 0);
+    }
+    const float expected_angle = spin_cyl.spin * spin_dt * game_constants.disk_spin;
+    CHECK(fabsf(p->direction.y - expected_angle) < 1e-4f,
+          "spinning cylinder rotates yaw alongside position (yaw=%.5f expected=%.5f)", p->direction.y, expected_angle);
+    CHECK(p->position.x < -0.5f && fabsf(hypotf(p->position.x, p->position.z) - 10.0f) < 1e-3f,
+          "spinning cylinder carries position CCW at constant radius (x=%.4f z=%.4f)", p->position.x, p->position.z);
+    CHECK(fabsf(p->x_vel_cylinder - (p->position.x - start_x)) < 1e-5f,
+          "spinning cylinder records x_vel_cylinder (got %.5f)", p->x_vel_cylinder);
+
+    game.map = orig_map;
+}
+
 int main(void) {
     if (load_json_file("shared/tests/maps/ramp_fix.json", &g_map)) {
         printf("Failed to load shared/tests/maps/ramp_fix.json (run from the repository root)\n");
@@ -435,6 +636,7 @@ int main(void) {
     test_mmorpg();
     test_send_vals();
     test_mode_physics();
+    test_rotated_obb();
     printf("movement_scheme_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

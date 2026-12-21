@@ -818,10 +818,14 @@ static void lobby_exec_cmd(KnHwLobby *lobby, KnSdkServer *s, KnHwCmd *cmd) {
         case KN_CMD_KNET_CONNECT: {
             const char *ip = json_get_str(req, "remoteIp");
             if (!ip || !*ip) ip = "127.0.0.1";
+            int is_staff = json_get_bool(req, "isStaff", 0);
             int fd = kn_sdk_server_client_connect(s, ip);
             if (fd < 0) {
                 snprintf(cmd->err, sizeof(cmd->err), "lobby client table full");
                 break;
+            }
+            if (is_staff) {
+                (void)kn_sdk_server_client_set_staff(s, fd, 1);
             }
             int uid = kn_sdk_server_client_uid(s, fd);
             char buf[96];

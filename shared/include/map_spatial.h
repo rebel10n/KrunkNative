@@ -24,8 +24,12 @@ typedef struct {
 typedef struct {
     float min_x, min_y, min_z;
     float max_x, max_y, max_z;
+    float center_x, center_z;
+    float half_x, half_z;
+    float cos_y, sin_y;
     int32_t object_index;
     uint8_t flags;
+    uint8_t rotated;
 } MapShootableBox;
 
 typedef struct MapSpatial_t {
@@ -86,18 +90,45 @@ static inline int map_spatial_cell_next(MapSpatialCellIter *it, int32_t *out_ind
     return 0;
 }
 
-// Exact line_in_rect parity test on a precomputed MapShootableBox AABB.
+// Exact line_in_rect parity test on a precomputed MapShootableBox (local-frame OBB when rotated).
 static inline float map_spatial_ray_box(const vec3 origin, const vec3 dir, const MapShootableBox *b) {
-    if ((dir.x > 0.0f && b->max_x < origin.x) || (dir.x < 0.0f && b->min_x > origin.x) ||
-        (dir.y > 0.0f && b->max_y < origin.y) || (dir.y < 0.0f && b->min_y > origin.y) ||
-        (dir.z > 0.0f && b->max_z < origin.z) || (dir.z < 0.0f && b->min_z > origin.z)) return -1.0f;
+    float ox, oy, oz, rdx, rdy, rdz;
+    float min_x, max_x, min_z, max_z;
+    if (b->rotated) {
+        const float dx = origin.x - b->center_x;
+        const float dz = origin.z - b->center_z;
+        // World -> local inverse of KrunkNative rotateY (mesh.c, gltf.c).
+        ox = dx * b->cos_y - dz * b->sin_y;
+        oz = dx * b->sin_y + dz * b->cos_y;
+        rdx = dir.x * b->cos_y - dir.z * b->sin_y;
+        rdz = dir.x * b->sin_y + dir.z * b->cos_y;
+        min_x = -b->half_x;
+        max_x = b->half_x;
+        min_z = -b->half_z;
+        max_z = b->half_z;
+    } else {
+        ox = origin.x;
+        oz = origin.z;
+        rdx = dir.x;
+        rdz = dir.z;
+        min_x = b->min_x;
+        max_x = b->max_x;
+        min_z = b->min_z;
+        max_z = b->max_z;
+    }
+    oy = origin.y;
+    rdy = dir.y;
 
-    const float tx1 = (b->min_x - origin.x) / dir.x;
-    const float tx2 = (b->max_x - origin.x) / dir.x;
-    const float ty1 = (b->min_y - origin.y) / dir.y;
-    const float ty2 = (b->max_y - origin.y) / dir.y;
-    const float tz1 = (b->min_z - origin.z) / dir.z;
-    const float tz2 = (b->max_z - origin.z) / dir.z;
+    if ((rdx > 0.0f && max_x < ox) || (rdx < 0.0f && min_x > ox) ||
+        (rdy > 0.0f && b->max_y < oy) || (rdy < 0.0f && b->min_y > oy) ||
+        (rdz > 0.0f && max_z < oz) || (rdz < 0.0f && min_z > oz)) return -1.0f;
+
+    const float tx1 = (min_x - ox) / rdx;
+    const float tx2 = (max_x - ox) / rdx;
+    const float ty1 = (b->min_y - oy) / rdy;
+    const float ty2 = (b->max_y - oy) / rdy;
+    const float tz1 = (min_z - oz) / rdz;
+    const float tz2 = (max_z - oz) / rdz;
 
     const float tmin = MAX(MAX(MIN(tx1, tx2), MIN(ty1, ty2)), MIN(tz1, tz2));
     const float tmax = MIN(MIN(MAX(tx1, tx2), MAX(ty1, ty2)), MAX(tz1, tz2));

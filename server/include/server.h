@@ -294,6 +294,9 @@ typedef struct {
     // Per-viewer delta state baselines for NET_PACKET_STATE_DELTA (patch 8+ peers).
     NetStateBaseline state_baselines[NET_STATE_BASELINE_MAX];
     uint32_t state_sync_tick;
+    // Host-verified staff flag (set by SDK host bridge) and last uid synced to hostSetStaff.
+    unsigned char host_staff;
+    int host_staff_synced_uid;
 } ClientConnection;
 
 typedef struct {

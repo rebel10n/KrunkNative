@@ -55,6 +55,7 @@ typedef struct KnSdkClientSettings {
     int bhop_mode;            // -1 = unset, 0..5 = UI_BHOP_* mode
     int third_person;         // 0/1 SDK native third-person camera toggle
     float third_person_dist;  // < 0 = default shoulder distance (14), >= 0 = custom distance (0..42.8)
+    int third_person_shoulder; // 0 = centered unarmed, 1 = over-the-shoulder armed
     int wall_lean;            // 0/1 wall-slide camera roll (wallLean)
     float weapon_bob;         // viewmodel bob multiplier (weaponBob)
     float weapon_lean;        // viewmodel lean multiplier (weaponLean)
@@ -120,6 +121,7 @@ typedef struct KnSdkWorldMeshInfo {
     int receive_shadow;
     size_t byte_len;
     unsigned generation;
+    uint32_t transform_gen;
 } KnSdkWorldMeshInfo;
 
 // Callbacks for host integrations (native C or JS/WASM bridge).
@@ -147,6 +149,9 @@ void   kn_sdk_client_get_settings(KnSdkClientSettings *out);
 int    kn_sdk_client_hide_default_hud(void);
 int    kn_sdk_client_hide_crosshair(void);
 int    kn_sdk_client_hide_default_weapon(void);
+int    kn_sdk_client_show_viewmodel(void);
+float  kn_sdk_client_viewmodel_raise_factor(void);
+int    kn_sdk_client_viewmodel_anim_visible(void);
 
 // Custom events over KNW1 binary framing.
 void kn_sdk_client_set_custom_event_cb(KnSdkCustomEventCb cb, void *user);
@@ -186,9 +191,14 @@ int kn_sdk_register_world_mesh(const char *id, const uint8_t *data, size_t len,
                                float rx, float ry, float rz,
                                float sx, float sy, float sz,
                                int cast_shadow, int receive_shadow);
+int kn_sdk_set_world_mesh_transform(const char *id,
+                                    float px, float py, float pz,
+                                    float rx, float ry, float rz,
+                                    float sx, float sy, float sz);
 int kn_sdk_remove_world_mesh(const char *id);
 void kn_sdk_clear_world_meshes(void);
 unsigned kn_sdk_world_mesh_generation(void);
+unsigned kn_sdk_world_mesh_transform_generation(void);
 int kn_sdk_world_mesh_count(void);
 int kn_sdk_world_mesh_at(int idx, KnSdkWorldMeshInfo *out_info,
                          const uint8_t **out_bytes, size_t *out_len);
@@ -228,6 +238,7 @@ int kn_sdk_client_recapture_env_probe(float x, float y, float z);
 
 #ifdef KRUNKNATIVE_CLIENT
 void kn_sdk_client_bind(void *client);
+void kn_sdk_client_tick_pending_spawn(void *client);
 #endif
 
 #ifdef __cplusplus

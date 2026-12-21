@@ -57,6 +57,9 @@ typedef struct GltfInstance {
     int clip_reps;     // GLTF_CLIPS_ONCE repetitions
     double clip_start; // `time` when that clip started
     double last_now;   // gltf_instance_update's previous `now`, < 0 before the first call
+    int blend_active;
+    float blend_time;
+    float blend_duration;
     struct GltfInstance *next;
 } GltfInstance;
 

@@ -38,6 +38,7 @@ export interface KnClientSettings {
   bhopMode?: 0 | 1 | 2 | 3 | 4 | 5;
   thirdPerson?: boolean;
   thirdPersonDist?: number;
+  thirdPersonShoulder?: boolean;
   wallLean?: boolean;
   weaponBob?: number;
   weaponLean?: number;
@@ -123,6 +124,7 @@ export interface KnClientHandle {
   registerWorldWeapon(weaponKey: string, bytes: Uint8Array | null, opts?: KnModelRegistrationOpts): boolean;
   setPlayerAccessory(playerUid: number, slot: AccessorySlot, bytes: Uint8Array | null, opts?: KnModelRegistrationOpts): boolean;
   registerWorldMesh(id: string, bytes: Uint8Array | ArrayBuffer, opts?: KnWorldMeshOpts): boolean;
+  setWorldMeshTransform(id: string, transform: Pick<KnWorldMeshOpts, 'pos' | 'rot' | 'scale'>): boolean;
   removeWorldMesh(id: string): boolean;
   clearWorldMeshes(): void;
   onCustomEvent(cb: (channel: string, payload: Uint8Array) => void): () => void;

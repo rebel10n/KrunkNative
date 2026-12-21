@@ -21,6 +21,8 @@ static struct {
     int own_model, viewmodel; // the last frame's passes (third_person_note_frame)
     int sdk_on;     // SDK embed host forced third-person on
     float sdk_dist; // SDK embed distance (<= 0 uses default TP_OFFSET_Z = 14)
+    int sdk_shoulder; // 1 = armed over-the-shoulder, 0 = unarmed centered
+    float shoulder_blend; // smoothed 0..1 blend between centered and over-the-shoulder
 } g_tp = {.built = -1, .sdk_dist = -1.0f};
 
 static void tp_send(Client *client, const int on) {
@@ -56,15 +58,17 @@ void third_person_toggle(Client *client) {
     else third_person_request(client);
 }
 
-void third_person_set_sdk(Client *client, const int enabled, const float dist) {
+void third_person_set_sdk(Client *client, const int enabled, const float dist, const int shoulder) {
     (void) client;
     g_tp.sdk_on = enabled ? 1 : 0;
     g_tp.sdk_dist = dist;
+    g_tp.sdk_shoulder = shoulder ? 1 : 0;
     if (!g_tp.sdk_on) {
         g_tp.wanted = 0;
         g_tp.granted = 0;
         g_tp.reask = 0;
         g_tp.cancelled = 0;
+        g_tp.shoulder_blend = 0.0f;
     }
 }
 
@@ -124,8 +128,9 @@ void third_person_frame(Client *client) {
         return;
     }
     const int mode = tp_wanted(client);
-    if (g_tp.built_for == me && g_tp.built == mode) return;
-    if (g_tp.built_for == me && g_tp.built != -1) {
+    const int mesh_mismatch = ((const PlayerMesh *) me->mesh)->kn_third_person != mode;
+    if (g_tp.built_for == me && g_tp.built == mode && !mesh_mismatch) return;
+    if ((g_tp.built_for == me && g_tp.built != -1) || mesh_mismatch) {
         // the model changes: rebuild the local player's meshes (the same path as a loadout change); KrunkNative's own
         // rebuild, so a v10.0.3 class model keeps its asset (player_class_model.h)
         player_class_model_keep(me);
@@ -148,9 +153,18 @@ static vec3 tp_eye(const Player *me) {
 static vec3 tp_offset(const Client *client) {
     // a prop: camera.position.set(0, 0, iîiïìïi) in the look frame (:221701)
     if (prop_hunt_me(client)) return (vec3) {0.0f, 0.0f, prop_hunt_camera_distance()};
-    if (g_tp.sdk_on && g_tp.sdk_dist >= 0.0f) {
-        const float s = fminf(1.0f, g_tp.sdk_dist / TP_OFFSET_Z);
-        return (vec3) {TP_OFFSET_X * s, TP_OFFSET_Y * s, g_tp.sdk_dist};
+    if (g_tp.sdk_on) {
+        const float d = g_tp.sdk_dist > 0.0f ? fmaxf(g_tp.sdk_dist, 4.5f) : 15.0f;
+        const float base_len = hypotf(hypotf(TP_OFFSET_X, TP_OFFSET_Y), TP_OFFSET_Z);
+        const float s = base_len > 0.0f ? d / base_len : 0.0f;
+        const vec3 centered = {0.0f, 1.5f, d};
+        const vec3 shoulder = {TP_OFFSET_X * s, TP_OFFSET_Y * s, TP_OFFSET_Z * s};
+        const float b = g_tp.shoulder_blend;
+        return (vec3) {
+            centered.x + (shoulder.x - centered.x) * b,
+            centered.y + (shoulder.y - centered.y) * b,
+            centered.z + (shoulder.z - centered.z) * b,
+        };
     }
     return (vec3) {TP_OFFSET_X, TP_OFFSET_Y, TP_OFFSET_Z};
 }
@@ -160,6 +174,8 @@ void third_person_apply_camera(Client *client, const vec2 view, const float delt
         g_tp.keep = 0.0f;
         return;
     }
+    const float target_b = g_tp.sdk_shoulder ? 1.0f : 0.0f;
+    g_tp.shoulder_blend += (target_b - g_tp.shoulder_blend) * (1.0f - expf(-10.0f * fminf(delta, 0.1f)));
     const Player *me = client->me;
     const vec3 eye = tp_eye(me);
     // camera_feel_apply's recoil / landing bob / shake ride on top of the view look
@@ -170,7 +186,7 @@ void third_person_apply_camera(Client *client, const vec2 view, const float delt
     const float keep = third_person_camera_spot(&client->game, eye, pitch, yaw, tp_offset(client), &spot);
     // pulled in at once (never inside a wall), eased back out once the wall is gone
     if (keep < g_tp.keep || g_tp.keep <= 0.0f) g_tp.keep = keep;
-    else g_tp.keep += (keep - g_tp.keep) * fminf(1.0f, TP_EASE_OUT * fminf(delta, 0.1f) * 1000.0f);
+    else g_tp.keep += (keep - g_tp.keep) * (1.0f - expf(-TP_EASE_OUT_RATE * fminf(delta, 0.1f)));
     const float k = keep > 0.0f ? g_tp.keep / keep : 0.0f;
 
     client->camera.position = (vec3) {eye.x + (spot.x - eye.x) * k, eye.y + (spot.y - eye.y) * k, eye.z + (spot.z - eye.z) * k};

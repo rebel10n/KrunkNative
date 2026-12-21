@@ -135,6 +135,7 @@ void kn_sdk_server_step(KnSdkServer *s, double dt_s);
 // Returns virtual client fd (>= 0) on success, -1 if full.
 int kn_sdk_server_client_connect(KnSdkServer *s, const char *remote_ip);
 int kn_sdk_server_client_uid(KnSdkServer *s, int fd);
+int kn_sdk_server_client_set_staff(KnSdkServer *s, int fd, int is_staff);
 void kn_sdk_server_client_disconnect(KnSdkServer *s, int fd);
 int kn_sdk_server_client_push_rx(KnSdkServer *s, int fd, const uint8_t *data, size_t len);
 // Pops up to `cap` bytes from the client's outbound TX queue. Returns bytes read (0 = empty, -1 = closed).

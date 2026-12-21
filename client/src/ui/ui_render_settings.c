@@ -341,7 +341,7 @@ static void apply_no_video_skins(Client *client) {
 }
 
 static void apply_render_dist(Client *client) {
-    if (client && g_rs.render_dist > 0.0f) client->camera.far = g_rs.render_dist * 60.0f;
+    if (client && g_rs.render_dist > 0.0f) client->camera.far = fmaxf(3000.0f, g_rs.render_dist * 60.0f);
 }
 
 #ifndef __EMSCRIPTEN__

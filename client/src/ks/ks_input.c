@@ -230,6 +230,7 @@ static KsValue in_enable_default(KsScript *s, void *u, const KsValue *a, int n) 
 
 int ks_input_camera_detached(void) { return g_ksc.loaded && g_in.detached; }
 int ks_client_camera_detached(void) { return ks_input_camera_detached(); }
+void ks_client_camera_attach(void) { g_in.detached = 0; }
 
 // The camera is CONTROLS.object (position, rotation) > pchObjc > RENDER.camera, the class camera's chain
 // (client/include/class_camera.h). The client script's update runs after the game loop's camera block in

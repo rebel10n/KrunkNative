@@ -41,11 +41,18 @@ typedef struct {
     double last_at;
 } DelayQueue;
 
+// Visual-only reconciliation smoothing constants. Physics and network state always keep the
+// exact authoritative me->position returned by net_reconcile.
+#define RECON_VISUAL_MIN_ERROR 0.01f
+#define RECON_VISUAL_MAX_ERROR 4.0f
+#define RECON_VISUAL_DECAY_RATE 18.0f
+
 static struct {
     int loaded;
     float delay, jitter; // seconds
     int log;
     DelayQueue in, out;
+    vec3 visual_offset;
 } g_recon;
 
 static void recon_load_env(void) {
@@ -133,6 +140,36 @@ void client_recon_reset(Client *client) {
     client->net_batch_count = 0;
     client->net_batch_time = 0.0f;
     client->net_next_input_seq = 0;
+    g_recon.visual_offset = (vec3) {0.0f, 0.0f, 0.0f};
+}
+
+// Decays the visual-only reconciliation error offset toward zero using an exponential curve.
+// Never mutates authoritative player position.
+void client_recon_visual_decay(const float dt) {
+    if (!isfinite(dt) || dt <= 0.0f) return;
+    const float factor = expf(-RECON_VISUAL_DECAY_RATE * dt);
+    g_recon.visual_offset.x *= factor;
+    g_recon.visual_offset.y *= factor;
+    g_recon.visual_offset.z *= factor;
+    const float mag = sqrtf(
+        g_recon.visual_offset.x * g_recon.visual_offset.x +
+        g_recon.visual_offset.y * g_recon.visual_offset.y +
+        g_recon.visual_offset.z * g_recon.visual_offset.z
+    );
+    if (mag < RECON_VISUAL_MIN_ERROR) {
+        g_recon.visual_offset = (vec3) {0.0f, 0.0f, 0.0f};
+    }
+}
+
+// Returns the current visual-only offset to add to camera/render position so small recon
+// corrections smooth out without teleporting the screen.
+vec3 client_recon_visual_offset(const Client *client, const float dt) {
+    if (!client || client->game.is_local || !client->me || !client->me->active) {
+        g_recon.visual_offset = (vec3) {0.0f, 0.0f, 0.0f};
+        return g_recon.visual_offset;
+    }
+    client_recon_visual_decay(dt);
+    return g_recon.visual_offset;
 }
 
 // v7.1.4 SETTINGS.tmp.netRate: Settings > General > Network Rate (select index 0-5, default 3 =
@@ -297,19 +334,46 @@ void client_recon_apply(Client *client, const NetReconPacket *packet) {
     const vec3 predicted = me->position;
     const int predicted_active = me->active;
     // KrunkScript DEFAULT.disablePrediction (Game.noPred): the snap applies, nothing is replayed
-    if (ks_client_no_prediction()) client->net_pending_count = 0;
+    const int no_pred = ks_client_no_prediction();
+    if (no_pred) client->net_pending_count = 0;
     const size_t before = client->net_pending_count;
     const int move_lock = client->game.move_lock || mode_input_locked(me);
     client->net_pending_count = net_reconcile(me, packet, client->net_pending_inputs, client->net_pending_count, move_lock);
     client->net_recon_count++;
 
     // what the snap + replay moved us (0 when the prediction ran the server's physics): the sync trace's corrections
-    const float error = predicted_active && me->active ? sqrtf(powf(me->position.x - predicted.x, 2.0f) + powf(me->position.y - predicted.y, 2.0f) +
-                                                               powf(me->position.z - predicted.z, 2.0f))
-                                                       : 0.0f;
+    const vec3 reconciled = me->position;
+    const float dx = reconciled.x - predicted.x;
+    const float dy = reconciled.y - predicted.y;
+    const float dz = reconciled.z - predicted.z;
+    const float error = predicted_active && me->active ? sqrtf(dx * dx + dy * dy + dz * dz) : 0.0f;
     if (error > client->net_recon_error_peak) client->net_recon_error_peak = error;
     if (error > NET_RECON_CORRECTION_EPS) client->net_recon_corrections++;
 
+    // Keep exact authoritative me->position from net_reconcile so client/server drift is
+    // corrected immediately in physics/network state; absorb only small jitter into the
+    // visual-only camera offset so the screen does not snap.
+    if (predicted_active && me->active) {
+        if (error >= RECON_VISUAL_MAX_ERROR) {
+            g_recon.visual_offset = (vec3) {0.0f, 0.0f, 0.0f};
+        } else if (error > RECON_VISUAL_MIN_ERROR) {
+            vec3 off = {
+                g_recon.visual_offset.x - dx,
+                g_recon.visual_offset.y - dy,
+                g_recon.visual_offset.z - dz,
+            };
+            const float mag = sqrtf(off.x * off.x + off.y * off.y + off.z * off.z);
+            if (mag > RECON_VISUAL_MAX_ERROR) {
+                const float scale = RECON_VISUAL_MAX_ERROR / mag;
+                off.x *= scale;
+                off.y *= scale;
+                off.z *= scale;
+            }
+            g_recon.visual_offset = off;
+        }
+    } else {
+        g_recon.visual_offset = (vec3) {0.0f, 0.0f, 0.0f};
+    }
     if (g_recon.log) {
         KN_LOG_VERBOSE2("[recon] #%u ack %d replayed %zu/%zu error %.4f pos %.3f %.3f %.3f noclip %d\n", client->net_recon_count,
                (int) packet->ack_seq, client->net_pending_count, before, error, me->position.x, me->position.y, me->position.z,

@@ -43,6 +43,8 @@ int  ks_client_pointer_free(void);
 int  ks_client_input_unlocked(void);
 // CAMERA.detach (game.detachedCam) until CAMERA.attach: the script poses the camera (class_camera.c).
 int  ks_client_camera_detached(void);
+// Clear any active KrunkScript camera detach (same path as GAME.CAMERA.attach()).
+void ks_client_camera_attach(void);
 
 // ---- events
 void ks_client_player_spawned(Client*, const Player*);              // onPlayerSpawn (any player)

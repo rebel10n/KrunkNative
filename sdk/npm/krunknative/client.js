@@ -613,6 +613,48 @@ function mount(canvas, opts) {
       return true;
     },
 
+    setWorldMeshTransform(id, wmOpts) {
+      if (typeof id !== 'string' || !id || !wmOpts || typeof wmOpts !== 'object') return false;
+      const entry = worldMeshes.get(id);
+      if (entry) {
+        const next = Object.assign({}, entry.opts);
+        if (Array.isArray(wmOpts.pos)) next.pos = wmOpts.pos.slice(0, 3);
+        if (Array.isArray(wmOpts.rot)) next.rot = wmOpts.rot.slice(0, 3);
+        if (typeof wmOpts.scale === 'number' || Array.isArray(wmOpts.scale)) {
+          next.scale = Array.isArray(wmOpts.scale) ? wmOpts.scale.slice(0, 3) : wmOpts.scale;
+        }
+        entry.opts = next;
+      }
+      const mod = getMod();
+      if (!mod || typeof mod._kn_sdk_set_world_mesh_transform !== 'function') return !!entry;
+      const idPtr = allocUtf8(mod, id);
+      if (!idPtr) return false;
+      const cur = entry ? entry.opts : wmOpts;
+      const pos = Array.isArray(cur.pos) ? cur.pos : null;
+      const rot = Array.isArray(cur.rot) ? cur.rot : null;
+      const px = pos && typeof pos[0] === 'number' ? pos[0] : 0.0;
+      const py = pos && typeof pos[1] === 'number' ? pos[1] : 0.0;
+      const pz = pos && typeof pos[2] === 'number' ? pos[2] : 0.0;
+      const rx = rot && typeof rot[0] === 'number' ? rot[0] : 0.0;
+      const ry = rot && typeof rot[1] === 'number' ? rot[1] : 0.0;
+      const rz = rot && typeof rot[2] === 'number' ? rot[2] : 0.0;
+      let sx = 1.0;
+      let sy = 1.0;
+      let sz = 1.0;
+      if (typeof cur.scale === 'number') {
+        sx = sy = sz = cur.scale;
+      } else if (Array.isArray(cur.scale)) {
+        if (typeof cur.scale[0] === 'number') sx = cur.scale[0];
+        if (typeof cur.scale[1] === 'number') sy = cur.scale[1];
+        if (typeof cur.scale[2] === 'number') sz = cur.scale[2];
+      }
+      try {
+        return !!mod._kn_sdk_set_world_mesh_transform(idPtr, px, py, pz, rx, ry, rz, sx, sy, sz);
+      } finally {
+        if (typeof mod._free === 'function') mod._free(idPtr);
+      }
+    },
+
     removeWorldMesh(id) {
       if (typeof id !== 'string' || !id) return false;
       const existed = worldMeshes.delete(id);

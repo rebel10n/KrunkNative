@@ -46,6 +46,8 @@ static KN_SERVER_TLS KsConn *g_conns;
 static KN_SERVER_TLS size_t g_conn_count, g_conn_cap;
 static KN_SERVER_TLS uint16_t g_msg_seq;
 static KN_SERVER_TLS double (*g_clock)(void);
+static KN_SERVER_TLS KsServerHostEventCb g_host_event_cb;
+static KN_SERVER_TLS void *g_host_event_user;
 
 static double now_ms(void)
 {
@@ -55,6 +57,12 @@ static double now_ms(void)
 void ks_server_set_clock(double (*clock)(void))
 {
     g_clock = clock;
+}
+
+void ks_server_set_host_event_cb(KsServerHostEventCb cb, void *user)
+{
+    g_host_event_cb = cb;
+    g_host_event_user = user;
 }
 
 static KsConn *conn_find(const int id)
@@ -215,6 +223,27 @@ static KsValue net_send(KsScript *s, void *user, const KsValue *args, int argc)
 static KsValue net_broadcast(KsScript *s, void *user, const KsValue *args, int argc)
 {
     (void) user;
+    if (g_host_event_cb && argc >= 2) {
+        char ch[64];
+        size_t ch_len = 0;
+        const char *ch_str = ks_str_utf8(ARG(0), &ch_len);
+        if (!ch_str) {
+            ks_to_string(s, ARG(0), ch, sizeof(ch));
+            ch_str = ch;
+        }
+        if (strcmp(ch_str, "host:event") == 0) {
+            size_t plen = 0;
+            const char *pstr = ks_str_utf8(ARG(1), &plen);
+            if (pstr && plen > 0) {
+                g_host_event_cb(ch_str, (const uint8_t *) pstr, plen, g_host_event_user);
+            } else {
+                char pbuf[2048];
+                ks_to_string(s, ARG(1), pbuf, sizeof(pbuf));
+                size_t blen = strlen(pbuf);
+                if (blen > 0) g_host_event_cb(ch_str, (const uint8_t *) pbuf, blen, g_host_event_user);
+            }
+        }
+    }
     if (!ks_game_rate(game_of(s), "c_broad", 10, 0)) return ks_bool(0);
     static KN_SERVER_TLS uint8_t body[KS_NET_MAX_BODY];
     const int len = encode(s, ARG(0), ARG(1), body);
@@ -248,8 +277,17 @@ void ks_server_on_script_msg(ClientConnection *client, const NetPacket *packet)
     const size_t json = ks_json_length_prefixed(s, data);
     if (json == (size_t) -1 || json > KS_NET_JSON_MAX) return;
 
+    const int sender_uid = client->player ? client->player->uid : client->id;
     char sender[24];
-    snprintf(sender, sizeof(sender), "%d", client->player ? client->player->uid : client->id);
+    snprintf(sender, sizeof(sender), "%d", sender_uid);
+    if (client->host_staff && client->host_staff_synced_uid != sender_uid && ks_script_has_hook(s, "hostSetStaff")) {
+        char staff_arg[32];
+        snprintf(staff_arg, sizeof(staff_arg), "%d|1", sender_uid);
+        KsValue staff_val = ks_str(s, staff_arg, strlen(staff_arg));
+        if (ks_script_call_hook(s, "hostSetStaff", &staff_val, 1) == 0) {
+            client->host_staff_synced_uid = sender_uid;
+        }
+    }
     KsValue args[3] = {ks_str(s, id, strlen(id)), data, ks_str(s, sender, strlen(sender))};
     ks_game_call(game, "onNetworkMessage", args, 3);
 }

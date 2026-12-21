@@ -32,9 +32,9 @@
 #define TP_OFFSET_X 5.0f      // config.thrdPX: right
 #define TP_OFFSET_Y 2.0f      // config.thrdPY: up
 #define TP_OFFSET_Z 14.0f     // config.thrdPZ: back
-#define TP_WALL_GAP 1.0f      // the camera stays this far in front of what it was pulled in by
-#define TP_EASE_OUT 0.012f    // per ms: the pulled-in camera eases back out (in: at once)
-#define TP_MODEL_MIN_DIST 3.0f // pulled in closer than this (backed into a corner): the own model is not drawn
+#define TP_WALL_GAP 0.194f    // the camera stays this far in front of what it was pulled in by (TS 0.03 * 11 / 1.7)
+#define TP_EASE_OUT_RATE 8.0f // per sec: exponential ease-out rate (TS 1 - exp(-8 * dt))
+#define TP_MODEL_MIN_DIST 3.88f // pulled in closer than this (backed into a corner): the own model is not drawn (TS 0.6 * 11 / 1.7)
 
 // The camera spot for an eye and a look (pitch, yaw), pulled in front of solid geometry.
 // Returns the distance kept from the eye (0..|offset|); pure, for tests.
@@ -45,7 +45,7 @@ void third_person_request(Client*);
 void third_person_first_person(Client*);
 void third_person_toggle(Client*);
 // SDK embed host control: drive third-person directly (dist <= 0 uses default shoulder offset).
-void third_person_set_sdk(Client*, int enabled, float dist);
+void third_person_set_sdk(Client*, int enabled, float dist, int shoulder);
 // NET_PACKET_CHEAT NET_CHEAT_THIRD_PERSON from the server.
 void third_person_on_grant(Client*, int on);
 // New connection / round (INIT): the grant is the server's per round; a wanted camera asks again.

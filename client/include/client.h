@@ -1215,6 +1215,8 @@ void client_recon_apply(Client*, const NetReconPacket*);          // "l": snap +
 void client_recon_move_vals(Client*, const void *body, size_t length); // NET_EXT_PLAYER_MOVE_VALS: the next RECON's scheme sendVals
 int  client_recon_delay_inbound(Client*, const NetPacket*);       // KRUNKNATIVE_NET_DELAY_MS: 1 = held
 void client_recon_drain_delayed(Client*, void (*)(Client*, const NetPacket*));
+void client_recon_visual_decay(float dt);                         // exponential decay of visual-only recon offset
+vec3 client_recon_visual_offset(const Client*, float dt);         // visual-only camera offset; never mutates me->position
 void client_game_events_tick(Client*); // per frame: death delay -> menu, HUD bridge
 void client_game_events_reset(Client*); // new session / INIT: forget round and death state
 double client_death_clock(const Client*); // the death delay's clock (s): the HUD frame clock (GLFW in play)

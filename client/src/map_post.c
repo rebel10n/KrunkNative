@@ -219,7 +219,8 @@ static void post_lights(const Map *map) {
         const Object *object = map->objects[object_index++];
         const int prefab = object->prefab;
         if (prefab != PREFAB_POINT_LIGHT && prefab != PREFAB_SPOT_LIGHT && prefab != PREFAB_DIRECTIONAL_LIGHT && prefab != PREFAB_RECTAREA_LIGHT) continue;
-        if ((prefab == PREFAB_DIRECTIONAL_LIGHT || prefab == PREFAB_RECTAREA_LIGHT) && settings->lighting != 3) continue;
+        if (prefab == PREFAB_DIRECTIONAL_LIGHT && settings->lighting != 3) continue;
+        if (prefab == PREFAB_RECTAREA_LIGHT && settings->lighting < 2) continue;
         if (g_light_handle_count >= BASIC_MAX_LIGHTS) break;
 
         // colr || "#f2f8fc" (map.js resolves "ci" into "c" first)
