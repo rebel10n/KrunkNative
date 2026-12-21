@@ -1563,9 +1563,13 @@ void kn_sdk_client_tick_pending_spawn(void *client_ptr) {
         g_sdk.pending_spawn = 0;
         return;
     }
-    if (client->game.ready && !client->spawn_requested) {
+    if (client->game.ready) {
+        if (client->spawn_requested && glfwGetTime() - client->spawn_requested_at < 2.5) return;
         if (g_sdk.pending_spawn_class >= 0) client->menu_class_index = g_sdk.pending_spawn_class;
-        if (!client->me) client->in_game = 0;
+        if (!client->me) {
+            client->in_game = 0;
+            client->spawn_requested = 0;
+        }
         client_enter_game(client);
     }
 }
