@@ -496,45 +496,79 @@ void player_class_model_update(Player *player, PlayerClassModel *m, MeshTransfor
     }
     if (!m->gltf) return;
 
-    // players.update (:191184-191187): the frame's own move picks the looping clip, with fallbacks for custom GLBs.
+    // players.update (:191184-191187): smoothed locomotion hysteresis + procedural crouch overlay.
+    const double now = gltf_clock();
+    float dt = m->last_clock > 0.0 ? (float) (now - m->last_clock) : (1.0f / 60.0f);
+    if (dt < 1e-4f) dt = 1e-4f;
+    if (dt > 0.1f) dt = 0.1f;
+    m->last_clock = now;
     const vec3 p = player->position;
-    float moved = 0.0f;
     float horiz_moved = 0.0f;
     if (m->has_last) {
-        const float dx = p.x - m->last_position.x, dy = p.y - m->last_position.y, dz = p.z - m->last_position.z;
+        const float dx = p.x - m->last_position.x, dz = p.z - m->last_position.z;
         horiz_moved = sqrtf(dx * dx + dz * dz);
-        moved = sqrtf(dx * dx + dy * dy + dz * dz);
     }
     m->last_position = p;
     m->has_last = 1;
+    const float vel_speed = hypotf(player->velocity.x, player->velocity.z);
+    const float inst_speed = vel_speed > 0.05f ? vel_speed : horiz_moved / dt;
+    m->smooth_speed += (inst_speed - m->smooth_speed) * (1.0f - expf(-12.0f * dt));
+    m->smooth_crouch += (player->crouch_val - m->smooth_crouch) * (1.0f - expf(-14.0f * dt));
+    m->smooth_sit += (m->sit_target - m->smooth_sit) * (1.0f - expf(-10.0f * dt));
+    gltf_instance_set_crouch(m->gltf, m->smooth_crouch);
+    gltf_instance_set_sit(m->gltf, m->smooth_sit);
     // Skip locomotion clip selection while a one-shot clip (emote/action) is active.
     // gltf_instance_play_clip also guards against interrupting it when reps == 0.
     if (player->uid != -1 && player->active && m->has_anims && !gltf_instance_clip_running(m->gltf)) {
-        if (player->crouch_val != 0.0f) {
-            static const char *const k_crouch[] = {"Crouch", "Idle"};
-            class_play_any(m, k_crouch, 2, 0);
+        if (m->smooth_sit > 0.15f) {
+            m->loco_state = 0;
+            static const char *const k_sit_idle[] = {"Idle"};
+            class_play_any(m, k_sit_idle, 1, 0);
         } else if (!player->on_ground) {
-            if (horiz_moved > CLASS_MOVE_STEP) {
-                static const char *const k_jump_run[] = {"Jump run start", "Jump idle start", "Jump", "Move", "Run Boost", "Walk", "Idle"};
-                class_play_any(m, k_jump_run, 7, 0);
+            m->loco_state = 3;
+            if (m->smooth_speed > 8.0f) {
+                static const char *const k_jump_run[] = {"Jump run middle", "Jump run start", "Jump", "Idle"};
+                class_play_any(m, k_jump_run, 4, 0);
             } else {
-                static const char *const k_jump_idle[] = {"Jump idle start", "Jump run start", "Jump", "Idle"};
+                static const char *const k_jump_idle[] = {"Jump idle middle", "Jump idle start", "Jump", "Idle"};
                 class_play_any(m, k_jump_idle, 4, 0);
             }
-        } else if (moved > CLASS_MOVE_STEP) {
-            if (horiz_moved > 0.65f) {
-                static const char *const k_run[] = {"Move", "Run Boost", "Walk", "Idle"};
-                class_play_any(m, k_run, 4, 0);
+        } else if (m->smooth_crouch > 0.15f) {
+            if (m->loco_state == 0 && m->smooth_speed > 2.2f) m->loco_state = 1;
+            else if (m->loco_state != 0 && m->smooth_speed < 1.1f) m->loco_state = 0;
+            else if (m->loco_state > 1) m->loco_state = m->smooth_speed > 1.8f ? 1 : 0;
+            if (m->loco_state == 1) {
+                static const char *const k_crouch_walk[] = {"Crouch", "Walk", "Idle"};
+                class_play_any(m, k_crouch_walk, 3, 0);
             } else {
-                static const char *const k_walk[] = {"Move", "Walk", "Run Boost", "Idle"};
-                class_play_any(m, k_walk, 4, 0);
+                static const char *const k_crouch_idle[] = {"Crouch", "Idle"};
+                class_play_any(m, k_crouch_idle, 2, 0);
             }
         } else {
-            static const char *const k_idle[] = {"Idle"};
-            class_play_any(m, k_idle, 1, 0);
+            if (m->loco_state == 3) {
+                m->loco_state = m->smooth_speed > 20.0f ? 2 : m->smooth_speed > 2.5f ? 1 : 0;
+            } else if (m->loco_state == 0 && m->smooth_speed > 2.5f) {
+                m->loco_state = 1;
+            } else if (m->loco_state == 1) {
+                if (m->smooth_speed < 1.2f) m->loco_state = 0;
+                else if (m->smooth_speed > 20.0f) m->loco_state = 2;
+            } else if (m->loco_state == 2) {
+                if (m->smooth_speed < 1.2f) m->loco_state = 0;
+                else if (m->smooth_speed < 14.0f) m->loco_state = 1;
+            }
+            if (m->loco_state == 2) {
+                static const char *const k_run[] = {"Run Boost", "Move", "Walk", "Idle"};
+                class_play_any(m, k_run, 4, 0);
+            } else if (m->loco_state == 1) {
+                static const char *const k_walk[] = {"Walk", "Move", "Idle"};
+                class_play_any(m, k_walk, 3, 0);
+            } else {
+                static const char *const k_idle[] = {"Idle"};
+                class_play_any(m, k_idle, 1, 0);
+            }
         }
     }
-    gltf_instance_update(m->gltf, gltf_clock());
+    gltf_instance_update(m->gltf, now);
 }
 
 // ---------------------------------------------------------------- clips, swaps
@@ -557,6 +591,26 @@ MeshTransform *player_class_model_hand_bone(PlayerClassModel *m, const int left)
     return NULL;
 }
 
+MeshTransform *player_class_model_head_bone(PlayerClassModel *m) {
+    if (!player_class_model_replaces_body(m) || !m->gltf) return NULL;
+    static const char *const k_head[] = {"Head", "mixamorig:Head", "head"};
+    for (int i = 0; i < 3; i++) {
+        MeshTransform *bone = gltf_instance_bone(m->gltf, k_head[i]);
+        if (bone) return bone;
+    }
+    return NULL;
+}
+
+MeshTransform *player_class_model_back_bone(PlayerClassModel *m) {
+    if (!player_class_model_replaces_body(m) || !m->gltf) return NULL;
+    static const char *const k_back[] = {"Spine2", "Spine1", "Spine", "mixamorig:Spine2"};
+    for (int i = 0; i < 4; i++) {
+        MeshTransform *bone = gltf_instance_bone(m->gltf, k_back[i]);
+        if (bone) return bone;
+    }
+    return NULL;
+}
+
 static PlayerClassModel *class_drawn(const Player *player) {
     const PlayerMesh *pm = player ? player->mesh : NULL;
     PlayerClassModel *m = pm ? pm->class_model : NULL;
@@ -574,6 +628,14 @@ void player_class_model_play_clip(Player *player, const char *clip, const float 
 void player_class_model_script_clip(const Player *player, const char *clip, const int reps) {
     PlayerClassModel *m = class_drawn(player);
     if (!m) return;
+    if (clip && !strcmp(clip, "__sit__")) {
+        m->sit_target = 1.0f;
+        return;
+    }
+    if (clip && !strcmp(clip, "__stand__")) {
+        m->sit_target = 0.0f;
+        return;
+    }
     if (clip) {
         class_play(m, clip, reps < 0 ? 1 << 30 : reps); // -1: Infinity
     } else {

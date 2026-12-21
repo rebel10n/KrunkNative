@@ -1573,18 +1573,66 @@ static void player_build_sdk_accessories(const Player *player, PlayerMesh *playe
         snprintf(cache_key, sizeof(cache_key), "sdk_acc_%d_%d_%u", player->uid, slot, info.generation);
 
         switch (slot) {
-            case KN_ACC_HEAD:
+            case KN_ACC_HEAD: {
+                MeshTransform *head_bone = custom_body ? player_class_model_head_bone(player_mesh->class_model) : NULL;
+                if (head_bone) {
+                    const vec3 cs = player_mesh->class_model->holder.scale;
+                    const float px = fabsf(cs.x) > 1e-4f ? fabsf(cs.x) : 1.0f;
+                    const float py = fabsf(cs.y) > 1e-4f ? fabsf(cs.y) : 1.0f;
+                    const float pz = fabsf(cs.z) > 1e-4f ? fabsf(cs.z) : 1.0f;
+                    holder->parent = head_bone;
+                    holder->rotation.y = 0.0f;
+                    holder->scale = (vec3) {s / px, s / py, s / pz};
+                    holder->position = (vec3) {info.off_x / px, info.off_y / py, info.off_z / pz};
+                    player_attach_sdk_accessory(cache_key, &info, bytes, len, holder,
+                                                &player_mesh->sdk_accessories[slot],
+                                                &player_mesh->sdk_accessory_models[slot]);
+                    continue;
+                }
                 holder->parent = custom_body ? player_mesh->anchor : player_mesh->body_anchor;
                 holder->position = (vec3) {0.0f, base_y + 6.2f, 0.0f};
                 break;
-            case KN_ACC_BACK:
+            }
+            case KN_ACC_BACK: {
+                MeshTransform *back_bone = custom_body ? player_class_model_back_bone(player_mesh->class_model) : NULL;
+                if (back_bone) {
+                    const vec3 cs = player_mesh->class_model->holder.scale;
+                    const float px = fabsf(cs.x) > 1e-4f ? fabsf(cs.x) : 1.0f;
+                    const float py = fabsf(cs.y) > 1e-4f ? fabsf(cs.y) : 1.0f;
+                    const float pz = fabsf(cs.z) > 1e-4f ? fabsf(cs.z) : 1.0f;
+                    holder->parent = back_bone;
+                    holder->rotation.y = 0.0f;
+                    holder->scale = (vec3) {s / px, s / py, s / pz};
+                    holder->position = (vec3) {info.off_x / px, info.off_y / py, info.off_z / pz};
+                    player_attach_sdk_accessory(cache_key, &info, bytes, len, holder,
+                                                &player_mesh->sdk_accessories[slot],
+                                                &player_mesh->sdk_accessory_models[slot]);
+                    continue;
+                }
                 holder->parent = custom_body ? player_mesh->anchor : player_mesh->upper_body_anchor;
                 holder->position = (vec3) {0.0f, base_y + 2.5f, custom_body ? 1.6f : -1.6f};
                 break;
-            case KN_ACC_FACE:
+            }
+            case KN_ACC_FACE: {
+                MeshTransform *head_bone = custom_body ? player_class_model_head_bone(player_mesh->class_model) : NULL;
+                if (head_bone) {
+                    const vec3 cs = player_mesh->class_model->holder.scale;
+                    const float px = fabsf(cs.x) > 1e-4f ? fabsf(cs.x) : 1.0f;
+                    const float py = fabsf(cs.y) > 1e-4f ? fabsf(cs.y) : 1.0f;
+                    const float pz = fabsf(cs.z) > 1e-4f ? fabsf(cs.z) : 1.0f;
+                    holder->parent = head_bone;
+                    holder->rotation.y = 0.0f;
+                    holder->scale = (vec3) {s / px, s / py, s / pz};
+                    holder->position = (vec3) {info.off_x / px, info.off_y / py, info.off_z / pz};
+                    player_attach_sdk_accessory(cache_key, &info, bytes, len, holder,
+                                                &player_mesh->sdk_accessories[slot],
+                                                &player_mesh->sdk_accessory_models[slot]);
+                    continue;
+                }
                 holder->parent = custom_body ? player_mesh->anchor : player_mesh->body_anchor;
                 holder->position = (vec3) {0.0f, base_y + 4.8f, custom_body ? -1.3f : 1.3f};
                 break;
+            }
             case KN_ACC_HANDS: {
                 MeshTransform *right_bone = custom_body ? player_class_model_hand_bone(player_mesh->class_model, 0) : NULL;
                 MeshTransform *left_bone = custom_body ? player_class_model_hand_bone(player_mesh->class_model, 1) : NULL;

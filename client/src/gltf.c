@@ -1459,6 +1459,95 @@ static float clip_duration(const cgltf_animation *anim) {
     return duration;
 }
 
+static void q_mul_axis(float q[4], const float ax, const float ay, const float az, const float angle) {
+    const float half = angle * 0.5f;
+    const float s = sinf(half);
+    const float bx = ax * s, by = ay * s, bz = az * s, bw = cosf(half);
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    float ox = w * bx + x * bw + y * bz - z * by;
+    float oy = w * by - x * bz + y * bw + z * bx;
+    float oz = w * bz + x * by - y * bx + z * bw;
+    float ow = w * bw - x * bx - y * by - z * bz;
+    const float len = sqrtf(ox * ox + oy * oy + oz * oz + ow * ow);
+    if (len > 1e-6f) {
+        q[0] = ox / len;
+        q[1] = oy / len;
+        q[2] = oz / len;
+        q[3] = ow / len;
+    }
+}
+
+static void gltf_apply_crouch_overlay(GltfInstance *instance) {
+    if (!instance || instance->crouch_val <= 0.001f || !instance->model || !instance->model->data) return;
+    const cgltf_data *data = instance->model->data;
+    const float c = instance->crouch_val;
+    for (size_t n = 0; n < data->nodes_count; n++) {
+        const char *name = data->nodes[n].name;
+        if (!name) continue;
+        GltfInstanceNode *node = &instance->nodes[n];
+        if (!strcmp(name, "Hips")) {
+            node->t[1] -= 0.34f * c;
+            node->t[2] -= 0.08f * c;
+            q_mul_axis(node->r, 1.0f, 0.0f, 0.0f, 0.22f * c);
+        } else if (!strcmp(name, "Spine") || !strcmp(name, "Spine1")) {
+            q_mul_axis(node->r, 1.0f, 0.0f, 0.0f, 0.16f * c);
+        } else if (!strcmp(name, "Neck") || !strcmp(name, "Head")) {
+            q_mul_axis(node->r, 1.0f, 0.0f, 0.0f, -0.14f * c);
+        } else if (!strcmp(name, "LeftUpLeg")) {
+            q_mul_axis(node->r, 1.0f, 0.0f, 0.0f, -0.85f * c);
+            q_mul_axis(node->r, 0.0f, 1.0f, 0.0f, 0.18f * c);
+        } else if (!strcmp(name, "RightUpLeg")) {
+            q_mul_axis(node->r, 1.0f, 0.0f, 0.0f, -0.85f * c);
+            q_mul_axis(node->r, 0.0f, 1.0f, 0.0f, -0.18f * c);
+        } else if (!strcmp(name, "LeftLeg") || !strcmp(name, "RightLeg")) {
+            q_mul_axis(node->r, 1.0f, 0.0f, 0.0f, 1.35f * c);
+        } else if (!strcmp(name, "LeftFoot") || !strcmp(name, "RightFoot")) {
+            q_mul_axis(node->r, 1.0f, 0.0f, 0.0f, -0.45f * c);
+        }
+    }
+}
+
+void gltf_instance_set_crouch(GltfInstance *instance, float crouch) {
+    if (!instance) return;
+    if (crouch < 0.0f) crouch = 0.0f;
+    if (crouch > 1.0f) crouch = 1.0f;
+    instance->crouch_val = crouch;
+}
+
+static void gltf_apply_sit_overlay(GltfInstance *instance) {
+    if (!instance || instance->sit_val <= 0.001f || !instance->model || !instance->model->data) return;
+    const cgltf_data *data = instance->model->data;
+    const float s = instance->sit_val;
+    for (size_t n = 0; n < data->nodes_count; n++) {
+        const char *name = data->nodes[n].name;
+        if (!name) continue;
+        GltfInstanceNode *node = &instance->nodes[n];
+        if (!strcmp(name, "Hips")) {
+            node->t[1] -= 0.42f * s;
+            node->t[2] -= 0.10f * s;
+        } else if (!strcmp(name, "LeftUpLeg")) {
+            q_mul_axis(node->r, 1.0f, 0.0f, 0.0f, -1.52f * s);
+            q_mul_axis(node->r, 0.0f, 1.0f, 0.0f, 0.10f * s);
+        } else if (!strcmp(name, "RightUpLeg")) {
+            q_mul_axis(node->r, 1.0f, 0.0f, 0.0f, -1.52f * s);
+            q_mul_axis(node->r, 0.0f, 1.0f, 0.0f, -0.10f * s);
+        } else if (!strcmp(name, "LeftLeg") || !strcmp(name, "RightLeg")) {
+            q_mul_axis(node->r, 1.0f, 0.0f, 0.0f, 1.52f * s);
+        } else if (!strcmp(name, "LeftArm") || !strcmp(name, "RightArm")) {
+            q_mul_axis(node->r, 1.0f, 0.0f, 0.0f, -0.35f * s);
+        } else if (!strcmp(name, "LeftForeArm") || !strcmp(name, "RightForeArm")) {
+            q_mul_axis(node->r, 1.0f, 0.0f, 0.0f, -0.45f * s);
+        }
+    }
+}
+
+void gltf_instance_set_sit(GltfInstance *instance, float sit) {
+    if (!instance) return;
+    if (sit < 0.0f) sit = 0.0f;
+    if (sit > 1.0f) sit = 1.0f;
+    instance->sit_val = sit;
+}
+
 void gltf_instance_update(GltfInstance *instance, const double now) {
     if (!instance || !instance->model || !instance->model->data) return;
     const cgltf_data *data = instance->model->data;
@@ -1542,6 +1631,9 @@ void gltf_instance_update(GltfInstance *instance, const double now) {
         if (u >= 1.0f) instance->blend_active = 0;
     }
 
+    gltf_apply_crouch_overlay(instance);
+    gltf_apply_sit_overlay(instance);
+
     for (size_t n = 0; n < data->nodes_count; n++) node_apply(&instance->nodes[n]);
     for (size_t i = 0; i < instance->dynamic_count; i++) dynamic_upload(instance, &instance->dynamic[i]);
 }
@@ -1616,7 +1708,7 @@ void gltf_instance_play_clip(GltfInstance *instance, const char *clip, const int
         instance->clip_mode = GLTF_CLIPS_LOOP;
         instance->clip_reps = 0;
     }
-    if (instance->last_now >= 0.0) gltf_snapshot_blend(instance, 0.18f);
+    if (instance->last_now >= 0.0) gltf_snapshot_blend(instance, 0.22f);
     instance->clip = index;
     instance->clip_start = instance->time;
 }

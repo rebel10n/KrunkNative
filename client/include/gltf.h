@@ -60,6 +60,8 @@ typedef struct GltfInstance {
     int blend_active;
     float blend_time;
     float blend_duration;
+    float crouch_val;
+    float sit_val;
     struct GltfInstance *next;
 } GltfInstance;
 
@@ -91,6 +93,8 @@ GltfInstance *gltf_instance_create(GltfModel*, float time_scale);
 // Advance the clips to `now` (seconds, any monotonic clock: the first call starts at 0) and
 // apply them: node transforms, morph weights, skins. Cheap no-op for unanimated models.
 void gltf_instance_update(GltfInstance*, double now);
+void gltf_instance_set_crouch(GltfInstance*, float crouch);
+void gltf_instance_set_sit(GltfInstance*, float sit);
 // The animation clock for gltf_instance_update: glfwGetTime(), or the pinned virtual time of
 // a --render-scenario run (ui_scenario.c), so scenario captures are reproducible.
 double gltf_clock(void);

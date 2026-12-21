@@ -37,6 +37,12 @@ typedef struct PlayerClassModel {
     vec3 last_position;           // oldX / oldY / oldZ of players.update's Move / Idle pick
     char clip[24];                // the clip the GLTF shows: the last playClip that took ("" none; the `models` probe)
     unsigned sdk_gen;             // kn_sdk_client registry generation when built from runtime memory (0 = asset file)
+    double last_clock;
+    float smooth_speed;
+    float smooth_crouch;
+    float sit_target;
+    float smooth_sit;
+    int loco_state;
 } PlayerClassModel;
 
 // generateMeshes' branch for this player. render_you: the local first-person model; third_person: the model is seen
@@ -71,6 +77,8 @@ int player_class_model_spawn_rebuild(const Player*);
 GltfInstance *player_class_model_gltf(const Player*);
 // Hand bone transform on a drawn GLTF class model ("RightHand" / "hand.R" or "LeftHand" / "hand.L"), NULL when absent.
 MeshTransform *player_class_model_hand_bone(PlayerClassModel*, int left);
+MeshTransform *player_class_model_head_bone(PlayerClassModel*);
+MeshTransform *player_class_model_back_bone(PlayerClassModel*);
 // The drawn class model of player `uid` built as `serial` (getAsset's handle, ks_scene.c), NULL once it is gone
 PlayerClassModel *player_class_model_find(const Game*, int uid, unsigned serial);
 // players.playClip's client branch (deob-10.0.3.js:193817-193819): an active player with hasAnims whose model is drawn
