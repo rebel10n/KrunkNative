@@ -357,8 +357,13 @@ void net_web_disconnect(Client *client) {
 // Page `reconnect`: skip the backoff and try again now (no-op while a socket is
 // open/connecting or the embedded server runs).
 void net_web_request_reconnect(Client *client) {
-    if (!client || g_web_socket || net_wt_busy() || client->net_should_quit || client->offline) return;
+    if (!client || net_wt_busy() || client->net_should_quit || client->offline) return;
     g_web_failures = 0;
+    if (g_web_socket) {
+        g_web_switching = 1;
+        emscripten_websocket_close(g_web_socket, 1000, "reconnect");
+        return;
+    }
     net_web_connect(client);
 }
 
