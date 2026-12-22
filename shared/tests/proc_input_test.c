@@ -749,17 +749,19 @@ static const char *v7_tests[] = {
     "v7_pad_on_block_60fps.json", "v7_pad_on_block_144fps.json", // a pad on a block (wasOnPad keeps velocity.y)
     "v7_pad_crouch_60fps.json", "v7_pad_crouch_144fps.json",     // cr: crouching does not halve the push
     "v7_slide_lock_60fps.json", "v7_slide_lock_144fps.json",     // a second landing inside canSlideT (100 ms) does not slide
-    "v7_cylinder_side_60fps.json", "v7_cylinder_side_144fps.json", // two cylinder side pushes in one tick
     "v7_head_clip_60fps.json", "v7_head_clip_144fps.json",       // standing up under a low ceiling
     "v7_head_clip_fix_60fps.json", "v7_head_clip_fix_144fps.json", // ... with headClipFix
     "v7_fall_damage_30fps.json", "v7_fall_damage_60fps.json",    // fallDmg 10 / fallDmgThr 0.1 (authority): landing damage
 };
 
-// v7.1.4 records that v10 deliberately differs from: replayed and printed, not asserted.
-//   v7_delta_zero_60fps.json  0 ms frames ran as 0.1 ms in v7.1.4; v10 runs them as 1 * deltaMlt ms
-//                             (v10:169582), so the trace parts from tick 32 on
+// v7.1.4 records that v10 / KrunkNative deliberately differs from: replayed and printed, not asserted.
+//   v7_delta_zero_60fps.json       0 ms frames ran as 0.1 ms in v7.1.4; v10 runs them as 1 * deltaMlt ms
+//                                  (v10:169582), so the trace parts from tick 32 on
+//   v7_cylinder_side_60fps.json    91118aa45 replaced second-cylinder zero-velocity stop with tangential
+//   v7_cylinder_side_144fps.json   normal velocity projection for smooth cylinder sliding
 static const char *v7_records[] = {
     "v7_delta_zero_60fps.json",
+    "v7_cylinder_side_60fps.json", "v7_cylinder_side_144fps.json",
 };
 
 int main(const int argc, char **argv) {

@@ -1,6 +1,6 @@
 {
   "steps": [
-    "format",
+    "lint",
     "build",
     "test"
   ],

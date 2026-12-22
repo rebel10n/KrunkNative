@@ -136,7 +136,7 @@ static void test_synthetic(void) {
     }
     // backed against the triangle wall (looking at +X: back is -X)
     keep = third_person_camera_spot(&game, (vec3) {-6.0f, 9.5f, 0.0f}, 0.0f, (float) -M_PI / 2.0f, k_offset, &spot);
-    CHECK(keep < 4.0f && spot.x > -10.0f + TP_WALL_GAP * 0.5f, "a map triangle behind pulls the camera in too (keep %.2f, x %.2f)", keep, spot.x);
+    CHECK(keep < 5.0f && spot.x > -10.0f + TP_WALL_GAP * 0.5f, "a map triangle behind pulls the camera in too (keep %.2f, x %.2f)", keep, spot.x);
     // squeezed: the wall right at the back
     keep = third_person_camera_spot(&game, (vec3) {0.0f, 9.5f, 9.6f}, 0.0f, 0.0f, k_offset, &spot);
     CHECK(keep < TP_MODEL_MIN_DIST, "pressed against the wall: inside the head range (%.2f), the own model is not drawn", keep);

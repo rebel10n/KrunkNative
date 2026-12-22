@@ -541,6 +541,15 @@ else ()
 
     link_libraries(cJSON pcg_basic)
 
+    # Shared game/engine core compiled once as a static library instead of recompiled
+    # into every test executable (cuts ~15,000 duplicate Ninja compile steps).
+    add_library(kn_shared STATIC ${SHARED_HEADERS} ${SHARED_SOURCES})
+    target_include_directories(kn_shared PUBLIC shared/include)
+    target_link_libraries(kn_shared PUBLIC cJSON pcg_basic m)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
+        target_link_libraries(kn_shared PUBLIC ws2_32)
+    endif ()
+
     # Headless GPU mode (client/include/headless.h: KRUNKNATIVE_HEADLESS=1 / --headless):
     # an EGL context on a device display, no X11/Wayland window. Linux with libEGL only
     # (libglvnd: NVIDIA's and Mesa's EGL vendors); without it the mode reports itself unavailable.
@@ -746,7 +755,8 @@ else ()
     target_link_libraries(kn_launcher PRIVATE ${CMAKE_DL_LIBS})
 
     # TESTS
-    add_executable(proc_input_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/proc_input_test.c)
+    add_executable(proc_input_test shared/tests/proc_input_test.c)
+    target_link_libraries(proc_input_test PRIVATE kn_shared)
     target_link_libraries(proc_input_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(proc_input_test PRIVATE ws2_32) # shared/src/net.c
@@ -857,7 +867,8 @@ else ()
 
     # config_test (map-logic WP-E): v7.1.4 custom game config against v7's own setupGameConfig /
     # applyConfig results (shared/tests/data/v7/config_cases.json), map config, sync, match votes
-    add_executable(config_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/config_test.c)
+    add_executable(config_test shared/tests/config_test.c)
+    target_link_libraries(config_test PRIVATE kn_shared)
     target_link_libraries(config_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(config_test PRIVATE ws2_32) # shared/src/net.c
@@ -865,7 +876,8 @@ else ()
 
     # host_command_test (Host Game flow): the server_bin line the flow generates (shared/src/host_command.c);
     # --emit prints the lines server/tests/host_command_parse_test.py runs through server_bin
-    add_executable(host_command_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/host_command_test.c)
+    add_executable(host_command_test shared/tests/host_command_test.c)
+    target_link_libraries(host_command_test PRIVATE kn_shared)
     target_link_libraries(host_command_test PRIVATE m)
     add_test(NAME host_command_test COMMAND host_command_test)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
@@ -873,14 +885,16 @@ else ()
     endif ()
 
     # demo_test: the K.P.D demo file (shared/src/demo.c, doc/v10/replays.md): round trip, keyframes, suspect segments
-    add_executable(demo_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/demo_test.c)
+    add_executable(demo_test shared/tests/demo_test.c)
+    target_link_libraries(demo_test PRIVATE kn_shared)
     target_link_libraries(demo_test PRIVATE m)
     add_test(NAME demo_test COMMAND demo_test)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(demo_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
-    add_executable(class_spawn_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/class_spawn_test.c)
+    add_executable(class_spawn_test shared/tests/class_spawn_test.c)
+    target_link_libraries(class_spawn_test PRIVATE kn_shared)
     target_link_libraries(class_spawn_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(class_spawn_test PRIVATE ws2_32) # shared/src/net.c
@@ -891,7 +905,8 @@ else ()
     # charge / hitbox / streak / effect maths
     # weapon_req_test (shared/src/game_config.c game_weapon_req, interact.c random_weapon): the game mode's weapon req
     # (customOnly: a custom game that is not comp or a dev; noComp), the spawn's Grappler and the random pickups' pool
-    add_executable(weapon_req_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/weapon_req_test.c)
+    add_executable(weapon_req_test shared/tests/weapon_req_test.c)
+    target_link_libraries(weapon_req_test PRIVATE kn_shared)
     target_link_libraries(weapon_req_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(weapon_req_test PRIVATE ws2_32) # shared/src/net.c, editor_bus.c
@@ -901,7 +916,8 @@ else ()
     # network_sounds_test: config.networkSounds of v10.0.3 (shared/include/network_sounds.h) against
     # shared/tests/data/v10/networkSounds.json (and deob-10.0.3.js when present), the ids the bundle sends,
     # and every shipped map's trigger / SOUND_EMITTER sounds (the v3.1.1 and v7.1.4 maps among them)
-    add_executable(network_sounds_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/network_sounds_test.c)
+    add_executable(network_sounds_test shared/tests/network_sounds_test.c)
+    target_link_libraries(network_sounds_test PRIVATE kn_shared)
     target_link_libraries(network_sounds_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(network_sounds_test PRIVATE ws2_32) # shared/src/net.c, editor_bus.c
@@ -910,7 +926,8 @@ else ()
 
     # zombies_test (map-logic WP-H): waves, power-ups, machines, perks, finiteAmmo, airdrops
     # junk_test: the Junk wallet's amounts (hundredths, the two-place text, parseFloat's reading; doc/v10/junk.md)
-    add_executable(junk_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/junk_test.c)
+    add_executable(junk_test shared/tests/junk_test.c)
+    target_link_libraries(junk_test PRIVATE kn_shared)
     target_link_libraries(junk_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(junk_test PRIVATE ws2_32) # shared/src/net.c, editor_bus.c
@@ -918,7 +935,8 @@ else ()
     add_test(NAME junk_test COMMAND junk_test)
     # kill_pools_test: the v10.0.3 event kill pools (shared/src/kill_pools.c): getKillReward's weights, dilute / add,
     # the "nothing" share under 100, skin-only contents and endGame's min(kills, 30) draws (doc/v10/kill-pools.md)
-    add_executable(kill_pools_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/kill_pools_test.c)
+    add_executable(kill_pools_test shared/tests/kill_pools_test.c)
+    target_link_libraries(kill_pools_test PRIVATE kn_shared)
     target_link_libraries(kill_pools_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(kill_pools_test PRIVATE ws2_32) # shared/src/net.c, editor_bus.c
@@ -926,13 +944,15 @@ else ()
     add_test(NAME kill_pools_test COMMAND kill_pools_test)
     # live_events_test: v10.0.3 config.events (shared/src/live_events.c): updateEventIndex, getActiveEvent's reveal, the
     # EVENT prefab's toggle, getItemByWeights and endGame's event reward (doc/v10/events.md)
-    add_executable(live_events_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/live_events_test.c)
+    add_executable(live_events_test shared/tests/live_events_test.c)
+    target_link_libraries(live_events_test PRIVATE kn_shared)
     target_link_libraries(live_events_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(live_events_test PRIVATE ws2_32) # shared/src/net.c, editor_bus.c
     endif ()
     add_test(NAME live_events_test COMMAND live_events_test)
-    add_executable(zombies_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/zombies_test.c)
+    add_executable(zombies_test shared/tests/zombies_test.c)
+    target_link_libraries(zombies_test PRIVATE kn_shared)
     target_link_libraries(zombies_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(zombies_test PRIVATE ws2_32) # shared/src/net.c
@@ -955,7 +975,8 @@ else ()
     # krunker_regions_test: the Krunker v10.0.3 region table (shared/src/krunker_regions.c): the dropdown's order,
     #   dedicated-only ids, names, the nearest-region rule (lowest ping, then great circle) and getRegion's ping URL
     foreach (wpb_test weapons_v10_test combat_test charge_grapple_test piss_test nettspend_test ruleset_test hitboxes_test v10_gameplay_test flavor_gameplay_test strike_rules_test strike_economy_test flavor_storage_test krunker_regions_test raid_drops_test raid_wiring_test candy_heist_test skin_stat_test)
-        add_executable(${wpb_test} ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/${wpb_test}.c)
+        add_executable(${wpb_test} shared/tests/${wpb_test}.c)
+        target_link_libraries(${wpb_test} PRIVATE kn_shared)
         target_link_libraries(${wpb_test} PRIVATE m)
         if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
             target_link_libraries(${wpb_test} PRIVATE ws2_32) # shared/src/net.c
@@ -963,42 +984,48 @@ else ()
     endforeach ()
 
     # recon_test: client prediction + server reconciliation over a simulated laggy link
-    add_executable(recon_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/recon_test.c)
+    add_executable(recon_test shared/tests/recon_test.c)
+    target_link_libraries(recon_test PRIVATE kn_shared)
     target_link_libraries(recon_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(recon_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # match_test: combat / kills / score / chat / round end through the shared game hooks
-    add_executable(match_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/match_test.c)
+    add_executable(match_test shared/tests/match_test.c)
+    target_link_libraries(match_test PRIVATE kn_shared)
     target_link_libraries(match_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(match_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # lagcomp_test: v3.1.1 storeState / fetchState lag compensation (hit with, miss without; window, selection)
-    add_executable(lagcomp_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/lagcomp_test.c)
+    add_executable(lagcomp_test shared/tests/lagcomp_test.c)
+    target_link_libraries(lagcomp_test PRIVATE kn_shared)
     target_link_libraries(lagcomp_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(lagcomp_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # input_bank_test: v10.0.7 inputBank (lag-switch bursts capped, honest frames and server stalls untouched)
-    add_executable(input_bank_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/input_bank_test.c)
+    add_executable(input_bank_test shared/tests/input_bank_test.c)
+    target_link_libraries(input_bank_test PRIVATE kn_shared)
     target_link_libraries(input_bank_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(input_bank_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # modes_test: every v3.1.1 game mode (scoring, objectives, picks, lives, win rules) with simulated players
-    add_executable(modes_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/modes_test.c)
+    add_executable(modes_test shared/tests/modes_test.c)
+    target_link_libraries(modes_test PRIVATE kn_shared)
     target_link_libraries(modes_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(modes_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # comp_ranked_test: v7.1.4 ranked rating rules and the comp lobby (lobbyPlayers, canSpawn)
-    add_executable(comp_ranked_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/comp_ranked_test.c)
+    add_executable(comp_ranked_test shared/tests/comp_ranked_test.c)
+    target_link_libraries(comp_ranked_test PRIVATE kn_shared)
     target_link_libraries(comp_ranked_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(comp_ranked_test PRIVATE ws2_32) # shared/src/net.c
@@ -1006,7 +1033,8 @@ else ()
 
     # player_anim_test: v10.0.3 PLAYER_ANIM ("c") from the authority (shared/src/player_anim.c, players.playClip's
     # isServer branch): who gets a Jump / Melee clip of an animated class model (doc/v10/s2c-coverage.md)
-    add_executable(player_anim_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/player_anim_test.c)
+    add_executable(player_anim_test shared/tests/player_anim_test.c)
+    target_link_libraries(player_anim_test PRIVATE kn_shared)
     target_link_libraries(player_anim_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(player_anim_test PRIVATE ws2_32) # shared/src/net.c
@@ -1014,7 +1042,8 @@ else ()
     add_test(NAME player_anim_test COMMAND player_anim_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     # forfeit_test: the ranked team forfeit vote (shared/src/forfeit.c, v10 voteToForfeit)
-    add_executable(forfeit_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/forfeit_test.c)
+    add_executable(forfeit_test shared/tests/forfeit_test.c)
+    target_link_libraries(forfeit_test PRIVATE kn_shared)
     target_link_libraries(forfeit_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(forfeit_test PRIVATE ws2_32) # shared/src/net.c
@@ -1022,28 +1051,32 @@ else ()
 
     # season_test: v7.1.4 seasons, the Battle Pass (levels, daily BPP cap, claims, skips), season
     # badges and the challenge contexts (shared/src/season.c, progression.c)
-    add_executable(season_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/season_test.c)
+    add_executable(season_test shared/tests/season_test.c)
+    target_link_libraries(season_test PRIVATE kn_shared)
     target_link_libraries(season_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(season_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # ai_test: v3.1.1 AI (map BOTs, behaviour, damage, sync, /summon /ais /kill, Traitor ghosts)
-    add_executable(ai_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/ai_test.c)
+    add_executable(ai_test shared/tests/ai_test.c)
+    target_link_libraries(ai_test PRIVATE kn_shared)
     target_link_libraries(ai_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(ai_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # bot_test: Krunker v7.1.4 bot players (shared/src/bots.c) and the bot_* console commands
-    add_executable(bot_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/bot_test.c)
+    add_executable(bot_test shared/tests/bot_test.c)
+    target_link_libraries(bot_test PRIVATE kn_shared)
     target_link_libraries(bot_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(bot_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # bot_chat_test: bot chat (shared/src/bot_chat.c): the filter, templates, gg at match end, the AI hook, rate limits
-    add_executable(bot_chat_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/bot_chat_test.c)
+    add_executable(bot_chat_test shared/tests/bot_chat_test.c)
+    target_link_libraries(bot_chat_test PRIVATE kn_shared)
     target_link_libraries(bot_chat_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(bot_chat_test PRIVATE ws2_32) # shared/src/net.c
@@ -1051,35 +1084,40 @@ else ()
 
     # bot_objective_test: bots play the mode (shared/src/bot_objective.c) on Sandstorm: CTF, Hardpoint,
     # Domination, King of the Hill, Team Defender, Last Man Standing
-    add_executable(bot_objective_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/bot_objective_test.c)
+    add_executable(bot_objective_test shared/tests/bot_objective_test.c)
+    target_link_libraries(bot_objective_test PRIVATE kn_shared)
     target_link_libraries(bot_objective_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(bot_objective_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
     # defuse_test: v10.0.3 Defuse's bomb (shared/src/defuse.c) on Kanji: taking it, planting, interruptions,
     # the beeps, the explosion and defuse wins, a carrier's death, and a bot game that plants
-    add_executable(defuse_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/defuse_test.c)
+    add_executable(defuse_test shared/tests/defuse_test.c)
+    target_link_libraries(defuse_test PRIVATE kn_shared)
     target_link_libraries(defuse_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(defuse_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
     # bot_stuck_test: every rotation map's spawns are routable on the nav grid, and six bots on a
     # fixed list of maps and modes never stay stuck (KN_STUCK_ALL=1: every rotation map and mode)
-    add_executable(bot_stuck_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/bot_stuck_test.c)
+    add_executable(bot_stuck_test shared/tests/bot_stuck_test.c)
+    target_link_libraries(bot_stuck_test PRIVATE kn_shared)
     target_link_libraries(bot_stuck_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(bot_stuck_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
     # map_drop_test: every catalogue map keeps every object its JSON lists (a wall the loader
     # drops is a missing wall); shared/tests/map_drop_test.c. Run from the source root (assets/).
-    add_executable(map_drop_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/map_drop_test.c)
+    add_executable(map_drop_test shared/tests/map_drop_test.c)
+    target_link_libraries(map_drop_test PRIVATE kn_shared)
     target_link_libraries(map_drop_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(map_drop_test PRIVATE ws2_32) # shared/src/net.c, editor_bus.c
     endif ()
     add_test(NAME map_drop_test COMMAND map_drop_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     # map_face_mask_test: the CUBE face switches of a raw "f" field, hex or list (shared/tests/map_face_mask_test.c).
-    add_executable(map_face_mask_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/map_face_mask_test.c)
+    add_executable(map_face_mask_test shared/tests/map_face_mask_test.c)
+    target_link_libraries(map_face_mask_test PRIVATE kn_shared)
     target_link_libraries(map_face_mask_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(map_face_mask_test PRIVATE ws2_32) # shared/src/net.c, editor_bus.c
@@ -1087,14 +1125,16 @@ else ()
     add_test(NAME map_face_mask_test COMMAND map_face_mask_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     # map_vivo_gap_test: the loader's objects around Vivo's wall-top gap (shared/tests/map_vivo_gap_test.c).
     # Run from the source root (assets/).
-    add_executable(map_vivo_gap_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/map_vivo_gap_test.c)
+    add_executable(map_vivo_gap_test shared/tests/map_vivo_gap_test.c)
+    target_link_libraries(map_vivo_gap_test PRIVATE kn_shared)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(map_vivo_gap_test PRIVATE ws2_32) # shared/src/net.c, editor_bus.c
     endif ()
     target_link_libraries(map_vivo_gap_test PRIVATE m)
     add_test(NAME map_vivo_gap_test COMMAND map_vivo_gap_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     # vivo_floor_test: a player on Vivo's wall-top stack (shared/tests/vivo_floor_test.c) is supported at y 37.
-    add_executable(vivo_floor_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/vivo_floor_test.c)
+    add_executable(vivo_floor_test shared/tests/vivo_floor_test.c)
+    target_link_libraries(vivo_floor_test PRIVATE kn_shared)
     target_link_libraries(vivo_floor_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(vivo_floor_test PRIVATE ws2_32) # shared/src/net.c, editor_bus.c
@@ -1103,8 +1143,9 @@ else ()
     # nav_overlay_test (KrunkNative spectate overlay): the NET_EXT_KN_BOT_PATH body
     # (shared/src/bot_path_net.c fill / decode) and the GL-free overlay geometry
     # (client/src/nav_overlay_geom.c: route polyline, goal / target / last-known markers)
-    add_executable(nav_overlay_test ${SHARED_HEADERS} ${SHARED_SOURCES} client/src/nav_overlay_geom.c client/include/nav_overlay_geom.h
-                   client/tests/nav_overlay_test.c)
+    add_executable(nav_overlay_test client/src/nav_overlay_geom.c client/include/nav_overlay_geom.h
+ client/tests/nav_overlay_test.c)
+    target_link_libraries(nav_overlay_test PRIVATE kn_shared)
     target_include_directories(nav_overlay_test PRIVATE client/include)
     target_link_libraries(nav_overlay_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
@@ -1113,8 +1154,9 @@ else ()
     add_test(NAME nav_overlay_test COMMAND nav_overlay_test)
     # ent_bbox_test (Krunker v7.1.4 console ent_bbox): the GL-free movement-box geometry (client/src/ent_bbox_geom.c)
     # against the movement code's own boxes (shared/src/player.c player_object_movement_bounds / player_movement_bounds)
-    add_executable(ent_bbox_test ${SHARED_HEADERS} ${SHARED_SOURCES} client/src/ent_bbox_geom.c client/include/ent_bbox_geom.h
-                   client/tests/ent_bbox_test.c)
+    add_executable(ent_bbox_test client/src/ent_bbox_geom.c client/include/ent_bbox_geom.h
+ client/tests/ent_bbox_test.c)
+    target_link_libraries(ent_bbox_test PRIVATE kn_shared)
     target_include_directories(ent_bbox_test PRIVATE client/include)
     target_link_libraries(ent_bbox_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
@@ -1123,8 +1165,9 @@ else ()
     add_test(NAME ent_bbox_test COMMAND ent_bbox_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     # prize_wheel_test (v10.0.3 map prize wheels): the spinner list, its GameObject and the type 9 prompt
     # (shared/src/map_spinners.c, interact.c) and the GL-free canvas layout (client/src/prize_wheel_geom.c)
-    add_executable(prize_wheel_test ${SHARED_HEADERS} ${SHARED_SOURCES} client/src/prize_wheel_geom.c client/include/prize_wheel_geom.h
-                   client/tests/prize_wheel_test.c)
+    add_executable(prize_wheel_test client/src/prize_wheel_geom.c client/include/prize_wheel_geom.h
+ client/tests/prize_wheel_test.c)
+    target_link_libraries(prize_wheel_test PRIVATE kn_shared)
     target_include_directories(prize_wheel_test PRIVATE client/include)
     target_link_libraries(prize_wheel_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
@@ -1134,7 +1177,8 @@ else ()
 
     # bot_move_test: bot locomotion (shared/src/bot_move.c): slide hop cadence and speed, no head
     # bumps under ceilings, no hops into walls / off ledges, a long run with the full AI
-    add_executable(bot_move_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/bot_move_test.c)
+    add_executable(bot_move_test shared/tests/bot_move_test.c)
+    target_link_libraries(bot_move_test PRIVATE kn_shared)
     target_link_libraries(bot_move_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(bot_move_test PRIVATE ws2_32) # shared/src/net.c
@@ -1142,7 +1186,8 @@ else ()
 
     # target_select_test: player target selectors (shared/src/target_select.c: *, @me, @bots, @team,
     # Joel* ...) and the chat commands over them (god * / ungod * / give * / kick *, permissions)
-    add_executable(target_select_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/target_select_test.c)
+    add_executable(target_select_test shared/tests/target_select_test.c)
+    target_link_libraries(target_select_test PRIVATE kn_shared)
     target_link_libraries(target_select_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(target_select_test PRIVATE ws2_32) # shared/src/net.c
@@ -1150,21 +1195,24 @@ else ()
     add_test(NAME target_select_test COMMAND target_select_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     # navgen_test: the Krunker v7.1.4 generated nav mesh (shared/src/navgen.c) against v7's navgen.ts
-    add_executable(navgen_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/navgen_test.c)
+    add_executable(navgen_test shared/tests/navgen_test.c)
+    target_link_libraries(navgen_test PRIVATE kn_shared)
     target_link_libraries(navgen_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(navgen_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # spawn_test: v3.1.1 getSpawnPoint rules, distinct points for players spawning in one tick
-    add_executable(spawn_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/spawn_test.c)
+    add_executable(spawn_test shared/tests/spawn_test.c)
+    target_link_libraries(spawn_test PRIVATE kn_shared)
     target_link_libraries(spawn_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(spawn_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # sandbox_test: the offline sandbox server (server_sandbox.h) over the loopback transport
-    add_executable(sandbox_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/sandbox_test.c)
+    add_executable(sandbox_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/sandbox_test.c)
+    target_link_libraries(sandbox_test PRIVATE kn_shared)
     target_link_libraries(sandbox_test PRIVATE kn_server_core m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(sandbox_test PRIVATE ws2_32) # shared/src/net.c
@@ -1172,33 +1220,38 @@ else ()
 
     # strike_sandbox_test: Krunker Strike in the offline sandbox, base vs FLAVOR_STRIKE (class pick, movement,
     # Assault Rifle damage / headshot / recoil, the hit test) against FRVR 1.37.2's numbers
-    add_executable(strike_sandbox_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/strike_sandbox_test.c)
+    add_executable(strike_sandbox_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/strike_sandbox_test.c)
+    target_link_libraries(strike_sandbox_test PRIVATE kn_shared)
     target_link_libraries(strike_sandbox_test PRIVATE kn_server_core m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(strike_sandbox_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # social_test (player-viewer WP-E part 2b): v7 chat / voice channels, multi-spray, taunts over the sandbox
-    add_executable(social_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/social_test.c)
+    add_executable(social_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/social_test.c)
+    target_link_libraries(social_test PRIVATE kn_shared)
     target_link_libraries(social_test PRIVATE kn_server_core m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(social_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
     # skin_paint_wire_test (Krunker v10.0.3 paint, NET_PROTOCOL_PATCH 6): a painted owner's skins reach a joiner with their paint
-    add_executable(skin_paint_wire_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/skin_paint_wire_test.c)
+    add_executable(skin_paint_wire_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/skin_paint_wire_test.c)
+    target_link_libraries(skin_paint_wire_test PRIVATE kn_shared)
     target_link_libraries(skin_paint_wire_test PRIVATE kn_server_core m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(skin_paint_wire_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
     # skin_copy_ids_test (v10.0.7 "<copyId>#<index>" slots, NET_EXT_KN_SKIN_COPY_IDS): the copy a slot names gives its paint,
     #   seed, style and wear to a joiner; a gone copy, another index's copy or no packet fall back to the plain-index rule
-    add_executable(skin_copy_ids_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/skin_copy_ids_test.c)
+    add_executable(skin_copy_ids_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/skin_copy_ids_test.c)
+    target_link_libraries(skin_copy_ids_test PRIVATE kn_shared)
     target_link_libraries(skin_copy_ids_test PRIVATE kn_server_core m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(skin_copy_ids_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
     add_test(NAME skin_copy_ids_test COMMAND skin_copy_ids_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-    add_executable(votekick_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/votekick_test.c)
+    add_executable(votekick_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/votekick_test.c)
+    target_link_libraries(votekick_test PRIVATE kn_shared)
     target_link_libraries(votekick_test PRIVATE kn_server_core m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(votekick_test PRIVATE ws2_32) # shared/src/net.c
@@ -1207,7 +1260,8 @@ else ()
     # (requests, the inventories, utrd / utrdc / atrd, the countdown, the settle, cancel / leave) with the brain frames faked
     # skin_counters_test: Krunker v10.0.4 counter skins on the server (server/src/skin_counters_server.c): the bases, countSkinStat
     #   on the worn counter, takeSkinStats (run from the repository root: assets/skins.json)
-    add_executable(skin_counters_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/skin_counters_test.c)
+    add_executable(skin_counters_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/skin_counters_test.c)
+    target_link_libraries(skin_counters_test PRIVATE kn_shared)
     target_link_libraries(skin_counters_test PRIVATE kn_server_core m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(skin_counters_test PRIVATE ws2_32) # shared/src/net.c
@@ -1215,14 +1269,16 @@ else ()
     add_test(NAME skin_counters_test COMMAND skin_counters_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     # skin_owner_test: v10.0.7 getSkins on the server (accounts_owns_skin, store_item_owner_match): the free items, a
     #   developer's every skin, creators / streamers / K.P.D / skin maker items (run from the repository root: assets/skins.json)
-    add_executable(skin_owner_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/skin_owner_test.c)
+    add_executable(skin_owner_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/skin_owner_test.c)
+    target_link_libraries(skin_owner_test PRIVATE kn_shared)
     target_link_libraries(skin_owner_test PRIVATE kn_server_core m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(skin_owner_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
     add_test(NAME skin_owner_test COMMAND skin_owner_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
-    add_executable(trade_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/trade_test.c)
+    add_executable(trade_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/trade_test.c)
+    target_link_libraries(trade_test PRIVATE kn_shared)
     target_link_libraries(trade_test PRIVATE kn_server_core m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(trade_test PRIVATE ws2_32) # shared/src/net.c
@@ -1231,8 +1287,9 @@ else ()
     # object_manager_test: the KrunkNative Object Manager (F1 spawn menu) over the sandbox: extra
     # loadout weapons, pickups at the crosshair, permissions, rate limit, join sync; the Properties
     # tool's fields against the map editor's data model (client/src/editor/editor_model.c, GL-free)
-    add_executable(object_manager_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/object_manager_test.c
-                   client/src/editor/editor_model.c client/src/editor/editor_data.c)
+    add_executable(object_manager_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/object_manager_test.c
+ client/src/editor/editor_model.c client/src/editor/editor_data.c)
+    target_link_libraries(object_manager_test PRIVATE kn_shared)
     target_include_directories(object_manager_test PRIVATE client/src/editor)
     target_link_libraries(object_manager_test PRIVATE kn_server_core m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
@@ -1241,7 +1298,8 @@ else ()
 
     # weapons_audit_test: every v7 weapon through the class loadout, an Object Manager extra slot and
     # a dropped pickup over the sandbox (equip, ADS, fire, ammo, reloads, the special mechanics)
-    add_executable(weapons_audit_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/weapons_audit_test.c)
+    add_executable(weapons_audit_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/weapons_audit_test.c)
+    target_link_libraries(weapons_audit_test PRIVATE kn_shared)
     target_link_libraries(weapons_audit_test PRIVATE kn_server_core m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(weapons_audit_test PRIVATE ws2_32) # shared/src/net.c
@@ -1249,21 +1307,24 @@ else ()
 
     # sandbox_config_test (map-logic WP-E): the offline sandbox plays a map's embedded config, its
     # players count as having an account; GAME_CONFIG / NETWORK_DATA only to protocol-1.3 peers
-    add_executable(sandbox_config_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/sandbox_config_test.c)
+    add_executable(sandbox_config_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/sandbox_config_test.c)
+    target_link_libraries(sandbox_config_test PRIVATE kn_shared)
     target_link_libraries(sandbox_config_test PRIVATE kn_server_core m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(sandbox_config_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # host_command_config_test (Host Game flow): --set gameserver.game.<var> reaches the game (server/src/config.c)
-    add_executable(host_command_config_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/host_command_config_test.c)
+    add_executable(host_command_config_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/host_command_config_test.c)
+    target_link_libraries(host_command_config_test PRIVATE kn_shared)
     target_link_libraries(host_command_config_test PRIVATE kn_server_core m)
     add_test(NAME host_command_config_test COMMAND host_command_config_test)
 
     # published_maps_test: published:<creator>/<name> server maps (server/src/published_maps.c): the
     # spec, v10's checks, the disk cache fallback and gameserver.maps (POSIX: setenv / getpid)
     if (NOT WIN32)
-        add_executable(published_maps_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/published_maps_test.c)
+        add_executable(published_maps_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/published_maps_test.c)
+        target_link_libraries(published_maps_test PRIVATE kn_shared)
         target_link_libraries(published_maps_test PRIVATE kn_server_core m)
         add_test(NAME published_maps_test COMMAND published_maps_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     endif ()
@@ -1272,7 +1333,8 @@ else ()
     endif ()
 
     # ks_server_test: the KrunkScript server host (server/src/ks_server_host.c) over the sandbox
-    add_executable(ks_server_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/ks_server_test.c)
+    add_executable(ks_server_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/ks_server_test.c)
+    target_link_libraries(ks_server_test PRIVATE kn_shared)
     target_link_libraries(ks_server_test PRIVATE kn_server_core m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(ks_server_test PRIVATE ws2_32) # shared/src/net.c
@@ -1280,7 +1342,8 @@ else ()
 
     # ks_storage_test (KrunkScript WP6): GAME.STORAGE / Save / Load Data on the offline store, the
     # kn_brain frames, KR rewards, ADMIN.ban
-    add_executable(ks_storage_test ${SHARED_HEADERS} ${SHARED_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES} server/tests/ks_storage_test.c)
+    add_executable(ks_storage_test ${SERVER_CORE_STANDALONE_SOURCES} server/tests/ks_storage_test.c)
+    target_link_libraries(ks_storage_test PRIVATE kn_shared)
     target_link_libraries(ks_storage_test PRIVATE kn_server_core m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(ks_storage_test PRIVATE ws2_32) # shared/src/net.c
@@ -1288,28 +1351,32 @@ else ()
 
     # triggers_test: the v7.1.4 trigger runtime (WP-C): events, conditions, actions, values, delays, chains,
     # costs, pickups, and every trigger of the v7-format custom maps
-    add_executable(triggers_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/triggers_test.c)
+    add_executable(triggers_test shared/tests/triggers_test.c)
+    target_link_libraries(triggers_test PRIVATE kn_shared)
     target_link_libraries(triggers_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(triggers_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # trigger_authority_test: map triggers / interact fire on an authority game only (is_local or a server)
-    add_executable(trigger_authority_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/trigger_authority_test.c)
+    add_executable(trigger_authority_test shared/tests/trigger_authority_test.c)
+    target_link_libraries(trigger_authority_test PRIVATE kn_shared)
     target_link_libraries(trigger_authority_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(trigger_authority_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # map_catalog_test: every v3.1.1 map (15 official + 21 community) loads, parses and plays
-    add_executable(map_catalog_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/map_catalog_test.c)
+    add_executable(map_catalog_test shared/tests/map_catalog_test.c)
+    target_link_libraries(map_catalog_test PRIVATE kn_shared)
     target_link_libraries(map_catalog_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(map_catalog_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # social_hub_test: the in-process hub's map search with no brain (social.c api_search): cat= as the brain's /api/search
-    add_executable(social_hub_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/social_hub_test.c)
+    add_executable(social_hub_test shared/tests/social_hub_test.c)
+    target_link_libraries(social_hub_test PRIVATE kn_shared)
     target_link_libraries(social_hub_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(social_hub_test PRIVATE ws2_32) # shared/src/net.c
@@ -1323,14 +1390,16 @@ else ()
 
     # strike_maps_test: the Krunker Strike map pool (strike_maps.h): FRVR's seven map files load,
     # validate and play, and the catalogue swaps them in only under FLAVOR_STRIKE
-    add_executable(strike_maps_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/strike_maps_test.c)
+    add_executable(strike_maps_test shared/tests/strike_maps_test.c)
+    target_link_libraries(strike_maps_test PRIVATE kn_shared)
     target_link_libraries(strike_maps_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(strike_maps_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # map_v7_test (map-logic WP-A): the v7.1.4 map schema, prefab table, shims, round trip and validation
-    add_executable(map_v7_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/map_v7_test.c)
+    add_executable(map_v7_test shared/tests/map_v7_test.c)
+    target_link_libraries(map_v7_test PRIVATE kn_shared)
     target_link_libraries(map_v7_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(map_v7_test PRIVATE ws2_32) # shared/src/net.c
@@ -1339,21 +1408,24 @@ else ()
     # map_v10_test: the Krunker v10.0.2 map format (doc/v10/map-format.md), and
     # the v7 dialect on the same input: prefabs 41 / 97 / 98, dyn, mp, shadowNB, archetypes,
     # entities, scripts.shared, botPaths walking, trigger condition 12 / actions 72-74 / 8 actions
-    add_executable(map_v10_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/map_v10_test.c)
+    add_executable(map_v10_test shared/tests/map_v10_test.c)
+    target_link_libraries(map_v10_test PRIVATE kn_shared)
     target_link_libraries(map_v10_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(map_v10_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # world_v7_test (map-logic WP-B): tris, terrain, BR zone, score / check points / resets, zones, PvP, moves, builds
-    add_executable(world_v7_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/world_v7_test.c)
+    add_executable(world_v7_test shared/tests/world_v7_test.c)
+    target_link_libraries(world_v7_test PRIVATE kn_shared)
     target_link_libraries(world_v7_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(world_v7_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # ramp_fix_test (v10.0.3 rampFix, "Solid Ramp Sides"): a flagged ramp's high side blocks a walker
-    add_executable(ramp_fix_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/ramp_fix_test.c)
+    add_executable(ramp_fix_test shared/tests/ramp_fix_test.c)
+    target_link_libraries(ramp_fix_test PRIVATE kn_shared)
     target_link_libraries(ramp_fix_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(ramp_fix_test PRIVATE ws2_32) # shared/src/net.c
@@ -1361,21 +1433,24 @@ else ()
 
     # movement_scheme_test (v10.0.3 class movSch, doc/v10/movement-schemes.md): every movement scheme's motion,
     # SRM's keys, camType 1's fixed offset and the sendVals reconciliation
-    add_executable(movement_scheme_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/movement_scheme_test.c)
+    add_executable(movement_scheme_test shared/tests/movement_scheme_test.c)
+    target_link_libraries(movement_scheme_test PRIVATE kn_shared)
     target_link_libraries(movement_scheme_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(movement_scheme_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # atomic_sign_test: no SIGN collides (v10.0.4 noCol): Atomic object 833 and Site object 995 are walk-through, players at their spots fall
-    add_executable(atomic_sign_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/atomic_sign_test.c)
+    add_executable(atomic_sign_test shared/tests/atomic_sign_test.c)
+    target_link_libraries(atomic_sign_test PRIVATE kn_shared)
     target_link_libraries(atomic_sign_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(atomic_sign_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # player_pose_test (v10.0.3 player.pose, PLAYER_POSE "pz", bodyY, applyFreezeOthers): shared/src/player_pose.c
-    add_executable(player_pose_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/player_pose_test.c)
+    add_executable(player_pose_test shared/tests/player_pose_test.c)
+    target_link_libraries(player_pose_test PRIVATE kn_shared)
     target_link_libraries(player_pose_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(player_pose_test PRIVATE ws2_32) # shared/src/net.c
@@ -1383,14 +1458,16 @@ else ()
     add_test(NAME player_pose_test COMMAND player_pose_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     # ks_game_v1003_test (v10.0.3 KrunkScript): getMatch().started during the countdown, AI.spawn alwaysSync
-    add_executable(ks_game_v1003_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/ks_game_v1003_test.c)
+    add_executable(ks_game_v1003_test shared/tests/ks_game_v1003_test.c)
+    target_link_libraries(ks_game_v1003_test PRIVATE kn_shared)
     target_link_libraries(ks_game_v1003_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(ks_game_v1003_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
     # ai_floor_test (v10.0.3 "walking AI falling through the floor"): a walker stays on a flat floor
-    add_executable(ai_floor_test ${SHARED_HEADERS} ${SHARED_SOURCES} shared/tests/ai_floor_test.c)
+    add_executable(ai_floor_test shared/tests/ai_floor_test.c)
+    target_link_libraries(ai_floor_test PRIVATE kn_shared)
     target_link_libraries(ai_floor_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(ai_floor_test PRIVATE ws2_32) # shared/src/net.c
@@ -1425,8 +1502,9 @@ else ()
 
     # strike_assist_test: Krunker Strike's mobile aim assist / auto-fire core (client/src/strike_assist.c)
     # with FRVR 1.37.2's constants (strike_rules.h)
-    add_executable(strike_assist_test ${SHARED_HEADERS} ${SHARED_SOURCES} client/src/strike_assist.c client/include/strike_assist.h
-                   client/tests/strike_assist_test.c)
+    add_executable(strike_assist_test client/src/strike_assist.c client/include/strike_assist.h
+ client/tests/strike_assist_test.c)
+    target_link_libraries(strike_assist_test PRIVATE kn_shared)
     target_include_directories(strike_assist_test PRIVATE client/include)
     target_link_libraries(strike_assist_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
@@ -1436,8 +1514,9 @@ else ()
 
     # strike_hud_fx_test: Krunker Strike's damage numbers (the three Damage Number Display modes) and the
     # Dynamic crosshair's rules (client/src/ui/strike_hud_fx.c) against FRVR 1.37.2's bundle
-    add_executable(strike_hud_fx_test ${SHARED_HEADERS} ${SHARED_SOURCES} client/src/ui/strike_hud_fx.c client/include/strike_hud_fx.h
-                   client/tests/strike_hud_fx_test.c)
+    add_executable(strike_hud_fx_test client/src/ui/strike_hud_fx.c client/include/strike_hud_fx.h
+ client/tests/strike_hud_fx_test.c)
+    target_link_libraries(strike_hud_fx_test PRIVATE kn_shared)
     target_include_directories(strike_hud_fx_test PRIVATE client/include)
     target_link_libraries(strike_hud_fx_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
@@ -1602,8 +1681,9 @@ else ()
 
     # community_maps_test (client/include/community_maps.h): the Games window's /api/search request,
     # the mode tags, the catalogue match of a row and the map slot (community_maps_core.c)
-    add_executable(community_maps_test ${SHARED_HEADERS} ${SHARED_SOURCES} client/tests/community_maps_test.c
-                   client/src/ui/community_maps_core.c)
+    add_executable(community_maps_test client/tests/community_maps_test.c
+ client/src/ui/community_maps_core.c)
+    target_link_libraries(community_maps_test PRIVATE kn_shared)
     target_include_directories(community_maps_test PRIVATE client/include shared/include)
     target_link_libraries(community_maps_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
@@ -1697,9 +1777,10 @@ else ()
 
     # krunker_sync_test: our prediction (shared physics, the v10 "q" window, krunker_link, net_reconcile)
     # against a double-precision reimplementation of Krunker 10.0.3's procInputs as the official server
-    add_executable(krunker_sync_test ${SHARED_HEADERS} ${SHARED_SOURCES} client/tests/krunker_sync_test.c client/src/net/krunker_link.c client/src/net/krunker_probe.c
-                   client/src/net/krunker_link_world.c client/src/net/krunker_link_lobby.c client/src/net/krunker_link_script.c client/src/net/krunker_link_prophunt.c client/src/net/krunker_link_s2c.c client/src/net/krunker_sounds.c client/src/net/krunker_link_trade.c shared/src/ks/ks_net_official.c
-                   client/src/net/krunker_altcha.c client/src/ui/player_names.c)
+    add_executable(krunker_sync_test client/tests/krunker_sync_test.c client/src/net/krunker_link.c client/src/net/krunker_probe.c
+ client/src/net/krunker_link_world.c client/src/net/krunker_link_lobby.c client/src/net/krunker_link_script.c client/src/net/krunker_link_prophunt.c client/src/net/krunker_link_s2c.c client/src/net/krunker_sounds.c client/src/net/krunker_link_trade.c shared/src/ks/ks_net_official.c
+ client/src/net/krunker_altcha.c client/src/ui/player_names.c)
+    target_link_libraries(krunker_sync_test PRIVATE kn_shared)
     target_include_directories(krunker_sync_test PRIVATE client/include)
     target_link_libraries(krunker_sync_test PRIVATE Threads::Threads m)
     if (WIN32)
@@ -1710,8 +1791,9 @@ else ()
     # plays every map; an official game's map resolution (client/src/net/krunker_map_source.c): inline
     # custom maps, the user cache, GET <API>/maps/<index> past the table. POSIX: mkdtemp, setenv, rmdir.
     if (NOT WIN32)
-        add_executable(krunker_maps_test ${SHARED_HEADERS} ${SHARED_SOURCES} client/tests/krunker_maps_test.c
-                       client/src/net/krunker_map_source.c)
+        add_executable(krunker_maps_test client/tests/krunker_maps_test.c
+ client/src/net/krunker_map_source.c)
+        target_link_libraries(krunker_maps_test PRIVATE kn_shared)
         target_include_directories(krunker_maps_test PRIVATE client/include shared/include)
         target_link_libraries(krunker_maps_test PRIVATE m)
         add_test(NAME krunker_maps_test COMMAND krunker_maps_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -1719,7 +1801,8 @@ else ()
     # seek_filter_test (client/src/ui/seek_filter.c, seek_prefs.h): with no mode picked a seek takes only the
     # public rotation (v10 rotationModes, the shared mode table), never Trade / Parkour / custom / password /
     # hosted lobbies; a picked mode is sought; v10's saved-list parsing and dataQuery dsma / dsmo
-    add_executable(seek_filter_test ${SHARED_HEADERS} ${SHARED_SOURCES} client/tests/seek_filter_test.c client/src/ui/seek_filter.c)
+    add_executable(seek_filter_test client/tests/seek_filter_test.c client/src/ui/seek_filter.c)
+    target_link_libraries(seek_filter_test PRIVATE kn_shared)
     target_include_directories(seek_filter_test PRIVATE client/include shared/include)
     target_link_libraries(seek_filter_test PRIVATE m)
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
@@ -2178,7 +2261,8 @@ else ()
     # the pack's map and is gone after a map change (client/tests/data/mod_pack_test.zip). POSIX.
     if (NOT WIN32)
         add_executable(mod_pack_test client/tests/mod_pack_test.c client/src/mod_pack.c client/src/zip_read.c
-                       client/src/stb_image.c ${SHARED_HEADERS} ${SHARED_SOURCES})
+ client/src/stb_image.c)
+        target_link_libraries(mod_pack_test PRIVATE kn_shared)
         target_include_directories(mod_pack_test PRIVATE client/include)
         target_link_libraries(mod_pack_test PRIVATE cJSON m)
         add_test(NAME mod_pack_test COMMAND mod_pack_test ${CMAKE_SOURCE_DIR})
@@ -2188,7 +2272,8 @@ else ()
     # (client/src/nettspend_audio.c over audio.c on miniaudio's null backend, the mix captured). GL-free. POSIX.
     if (NOT WIN32)
         add_executable(nettspend_audio_test client/tests/nettspend_audio_test.c client/src/nettspend_audio.c
-                       client/src/audio.c client/src/miniaudio.c ${SHARED_HEADERS} ${SHARED_SOURCES})
+ client/src/audio.c client/src/miniaudio.c)
+        target_link_libraries(nettspend_audio_test PRIVATE kn_shared)
         target_include_directories(nettspend_audio_test PRIVATE client/include client/lib)
         # audio.c's voice_chat.h pulls client.h (FreeType / GLFW headers only; the test stubs voice_audio_fini)
         target_link_libraries(nettspend_audio_test PRIVATE cJSON freetype glfw Threads::Threads m ${CMAKE_DL_LIBS})
@@ -2199,21 +2284,24 @@ else ()
     # included) reaches the sounds of its category (client/src/audio.c). GL-free, no audio device.
     if (NOT WIN32)
         add_executable(audio_volume_test client/tests/audio_volume_test.c client/src/audio.c client/src/miniaudio.c
-                       ${SHARED_HEADERS} ${SHARED_SOURCES})
+)
+        target_link_libraries(audio_volume_test PRIVATE kn_shared)
         target_include_directories(audio_volume_test PRIVATE client/include client/lib)
         target_link_libraries(audio_volume_test PRIVATE cJSON freetype glfw Threads::Threads m ${CMAKE_DL_LIBS})
         add_test(NAME audio_volume_test COMMAND audio_volume_test)
         # audio_distance_test: the emitters' Howler distance models (inverse / linear / exponential) against the Web Audio
         # formulas through miniaudio, and audio.c's play3DL loop on the null backend (client/src/audio.c)
         add_executable(audio_distance_test client/tests/audio_distance_test.c client/src/audio.c client/src/miniaudio.c
-                       ${SHARED_HEADERS} ${SHARED_SOURCES})
+)
+        target_link_libraries(audio_distance_test PRIVATE kn_shared)
         target_include_directories(audio_distance_test PRIVATE client/include client/lib)
         target_link_libraries(audio_distance_test PRIVATE cJSON freetype glfw Threads::Threads m ${CMAKE_DL_LIBS})
         add_test(NAME audio_distance_test COMMAND audio_distance_test)
         # audio_fade_test: v10 changeAmbient's custom soundscape and fade (client/src/sound_ambient.c) over audio.c's
         # Howler fades, miniaudio's fader against Web Audio's linear ramp, on the null backend with generated clips
         add_executable(audio_fade_test client/tests/audio_fade_test.c client/src/sound_ambient.c client/src/audio.c
-                       client/src/miniaudio.c ${SHARED_HEADERS} ${SHARED_SOURCES})
+ client/src/miniaudio.c)
+        target_link_libraries(audio_fade_test PRIVATE kn_shared)
         target_include_directories(audio_fade_test PRIVATE client/include client/lib)
         target_link_libraries(audio_fade_test PRIVATE cJSON freetype glfw Threads::Threads m ${CMAKE_DL_LIBS})
         add_test(NAME audio_fade_test COMMAND audio_fade_test)
@@ -2272,14 +2360,15 @@ else ()
     # texture_checker_test: a missing sky texture (sky.c) and a missing map texture (load_texture) both
     # show the shared missing-texture checker (loaders.c texture_checker); headless GL, run from the repo root
     add_executable(texture_checker_test
-        client/tests/texture_checker_test.c
-        client/src/loaders.c
-        client/src/fast_obj.c
-        client/src/sky.c
-        client/src/shader.c
-        client/src/headless.c
-        client/src/stb_image.c
-        ${SHARED_HEADERS} ${SHARED_SOURCES})
+ client/tests/texture_checker_test.c
+ client/src/loaders.c
+ client/src/fast_obj.c
+ client/src/sky.c
+ client/src/shader.c
+ client/src/headless.c
+ client/src/stb_image.c
+)
+    target_link_libraries(texture_checker_test PRIVATE kn_shared)
     target_include_directories(texture_checker_test PRIVATE client/include client/lib)
     target_link_libraries(texture_checker_test PRIVATE freetype glfw Threads::Threads m)
     krunknative_link_gl(texture_checker_test)
@@ -2404,12 +2493,13 @@ else ()
     # sources (assets_path, read_file). Built with `make ui-test`.
     if (KRUNKNATIVE_HTML_ENGINE)
         add_executable(ui_test
-            client/src/html/ui_test.c
-            client/src/shader.c
-            client/src/png_write.c
-            client/src/headless.c
-            ${HTML_ENGINE_SOURCES} ${HTML_ENGINE_HEADERS}
-            ${SHARED_HEADERS} ${SHARED_SOURCES})
+ client/src/html/ui_test.c
+ client/src/shader.c
+ client/src/png_write.c
+ client/src/headless.c
+ ${HTML_ENGINE_SOURCES} ${HTML_ENGINE_HEADERS}
+)
+        target_link_libraries(ui_test PRIVATE kn_shared)
         krunknative_add_html_sources(ui_test ENGINE SOURCES html_ui.c html_dom_core.c)
         target_link_libraries(ui_test PRIVATE lexbor freetype glfw Threads::Threads m)
         krunknative_link_gl(ui_test)
@@ -2423,15 +2513,16 @@ else ()
     # replaying a tools/canvas2d scene into a PNG; tools/canvas2d/run.sh diffs it against
     # headless Chromium's Canvas 2D. Needs only GL, FreeType and the shared sources.
     add_executable(canvas2d_test
-        tools/canvas2d/canvas2d_test.c
-        client/src/ks/canvas2d.c
-        client/src/ks/ks_overlay.c
-        client/src/ks/ks_overlay_scene.c
-        client/src/shader.c
-        client/src/png_write.c
-        client/src/headless.c
-        client/src/stb_image.c
-        ${SHARED_HEADERS} ${SHARED_SOURCES})
+ tools/canvas2d/canvas2d_test.c
+ client/src/ks/canvas2d.c
+ client/src/ks/ks_overlay.c
+ client/src/ks/ks_overlay_scene.c
+ client/src/shader.c
+ client/src/png_write.c
+ client/src/headless.c
+ client/src/stb_image.c
+)
+    target_link_libraries(canvas2d_test PRIVATE kn_shared)
     target_include_directories(canvas2d_test PRIVATE client/include)
     target_link_libraries(canvas2d_test PRIVATE freetype glfw Threads::Threads m)
     krunknative_link_gl(canvas2d_test)
@@ -2444,14 +2535,15 @@ else ()
     # the BILLBOARD surfaces of five maps, the createCanvasAD canvas (headless GL, --headless;
     # run from the repo root).
     add_executable(billboard_ad_test
-        client/tests/billboard_ad_test.c
-        client/src/billboard_ad.c
-        client/src/ks/canvas2d.c
-        client/src/shader.c
-        client/src/png_write.c
-        client/src/headless.c
-        client/src/stb_image.c
-        ${SHARED_HEADERS} ${SHARED_SOURCES})
+ client/tests/billboard_ad_test.c
+ client/src/billboard_ad.c
+ client/src/ks/canvas2d.c
+ client/src/shader.c
+ client/src/png_write.c
+ client/src/headless.c
+ client/src/stb_image.c
+)
+    target_link_libraries(billboard_ad_test PRIVATE kn_shared)
     target_include_directories(billboard_ad_test PRIVATE client/include)
     target_link_libraries(billboard_ad_test PRIVATE freetype glfw Threads::Threads m)
     krunknative_link_gl(billboard_ad_test)
@@ -2498,7 +2590,8 @@ else ()
     # projectiles_render_test: thrown-knife visuals over the owner's "pr" / "pre" sequences (stuck
     # knives keep their end, the throw's charge speed). GL-free: it includes projectiles_render.c and
     # stubs the mesh / scene / loader calls, so the GL target only provides headers.
-    add_executable(projectiles_render_test client/tests/projectiles_render_test.c ${SHARED_HEADERS} ${SHARED_SOURCES})
+    add_executable(projectiles_render_test client/tests/projectiles_render_test.c)
+    target_link_libraries(projectiles_render_test PRIVATE kn_shared)
     target_include_directories(projectiles_render_test PRIVATE client/include client/lib)
     target_link_libraries(projectiles_render_test PRIVATE freetype glfw m)
     krunknative_link_gl(projectiles_render_test)
@@ -2509,7 +2602,8 @@ else ()
     # death_cam_test: the death chase camera (client/src/menu_view.c) stays near the death position
     # and out of solid boxes (walls behind the victim, long frames, Kanji / Sandstorm spawns). GL-free:
     # it includes menu_view.c and stubs spectate_active, the GL target only provides headers.
-    add_executable(death_cam_test client/tests/death_cam_test.c ${SHARED_HEADERS} ${SHARED_SOURCES})
+    add_executable(death_cam_test client/tests/death_cam_test.c)
+    target_link_libraries(death_cam_test PRIVATE kn_shared)
     target_include_directories(death_cam_test PRIVATE client/include client/lib)
     target_link_libraries(death_cam_test PRIVATE freetype glfw m)
     krunknative_link_gl(death_cam_test)
@@ -2538,7 +2632,8 @@ else ()
     # collision pull-in (world_solid_fraction: boxes, map triangles, terrain) on synthetic walls and
     # every Kanji / Sandstorm spawn, the aim correction, the server's `thirdperson` permission.
     # GL-free: it includes third_person_cam.c, the GL target only provides headers.
-    add_executable(third_person_test client/tests/third_person_test.c ${SHARED_HEADERS} ${SHARED_SOURCES})
+    add_executable(third_person_test client/tests/third_person_test.c)
+    target_link_libraries(third_person_test PRIVATE kn_shared)
     target_include_directories(third_person_test PRIVATE client/include client/lib)
     target_link_libraries(third_person_test PRIVATE freetype glfw m)
     krunknative_link_gl(third_person_test)
@@ -2550,7 +2645,8 @@ else ()
     # aimFov, the offset pose (parallel with camRot, lookAt with freeMouse, the Orthographic camera at a world
     # point), the cursor's aim on the 3rd Person / Platformer planes, lockCamP / lckCmYR / yCmLim and a map's
     # config.cls. GL-free: it includes class_camera.c, the GL target only provides headers.
-    add_executable(class_camera_test client/tests/class_camera_test.c ${SHARED_HEADERS} ${SHARED_SOURCES})
+    add_executable(class_camera_test client/tests/class_camera_test.c)
+    target_link_libraries(class_camera_test PRIVATE kn_shared)
     target_include_directories(class_camera_test PRIVATE client/include client/lib)
     target_link_libraries(class_camera_test PRIVATE freetype glfw m)
     krunknative_link_gl(class_camera_test)

@@ -8,6 +8,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#elif !defined(__EMSCRIPTEN__)
+#include <time.h>
+#endif
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -921,9 +926,27 @@ KN_SDK_EXPORT int kn_sdk_client_show_viewmodel(void) {
 static float sdk_vm_t = 0.0f;
 static double sdk_vm_last_clock = 0.0;
 
+static double sdk_monotonic_clock(void) {
+#ifdef KRUNKNATIVE_CLIENT
+    return gltf_clock();
+#elif defined(__EMSCRIPTEN__)
+    return emscripten_get_now() * 0.001;
+#elif defined(_WIN32)
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER now;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (freq.QuadPart > 0) ? ((double) now.QuadPart / (double) freq.QuadPart) : 0.0;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double) ts.tv_sec + (double) ts.tv_nsec * 1e-9;
+#endif
+}
+
 static void sdk_vm_step(void) {
     sdk_init_defaults();
-    const double now = gltf_clock();
+    const double now = sdk_monotonic_clock();
     float dt = 0.0f;
     if (sdk_vm_last_clock > 0.0 && now > sdk_vm_last_clock) {
         dt = (float) (now - sdk_vm_last_clock);

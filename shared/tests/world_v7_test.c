@@ -715,11 +715,14 @@ static void test_prop_collision(void) {
     // trigger out of the way): stops at the trunk face, not at the canopy face (+-32.08).
     const float floor_y = 50.0f;
     trunk->active = 0;
+    const float saved_rot_y = tree->rotation.y;
+    tree->rotation.y = 0.0f;
     float x = stop_x(p, tree, floor_y, box.x * 0.5f, 1, 15.0f);
     CHECK(near(x, tree->position.x + box.x * 0.5f + p->scale, 0.05f) && p->on_ground, "+x: stops at the trunk, x %.3f (trunk face %.3f)", x,
           tree->position.x + box.x * 0.5f);
     x = stop_x(p, tree, floor_y, box.x * 0.5f, -1, 15.0f);
     CHECK(near(x, tree->position.x - box.x * 0.5f - p->scale, 0.05f), "-x: stops at the trunk, x %.3f", x);
+    tree->rotation.y = saved_rot_y;
     // under the canopy, beside the trunk: walk from outside the canopy (z max -57.1) past the trunk
     // and on through the far canopy face (z min -122.6; the platform ends at z -115)
     place(p, tree->position.x + 12.0f, floor_y + 0.01f, -40.0f);

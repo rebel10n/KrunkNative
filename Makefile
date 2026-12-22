@@ -63,13 +63,28 @@ CHECK_GENERATOR = if [ -n "$(GENERATOR)" ] && [ -f "$(1)/CMakeCache.txt" ] && \
 # It runs only when the build dir has no cache yet or the configure line changed (stamp file):
 # re-running `cmake --preset` on every build regenerated the whole build tree each time. Edits to
 # a CMakeLists.txt are still picked up: the generator re-runs CMake by itself when one changes.
-CONFIGURE = $(call CHECK_GENERATOR,$(2)); \
+# Inside read-only sandboxes (e.g. bwrap CI), the host ccache dir may not be writable.
+# Fall back to a worktree-local .ccache and normalize paths with CCACHE_BASEDIR.
+CCACHE_PREP = if command -v ccache >/dev/null 2>&1; then \
+	  kn_cc="$${CCACHE_DIR:-$$HOME/.cache/ccache}"; \
+	  mkdir -p "$$kn_cc" 2>/dev/null || true; \
+	  kn_probe="$$kn_cc/.kn-write-probe-$$$$"; \
+	  if ! ( : > "$$kn_probe" ) 2>/dev/null; then \
+	    export CCACHE_DIR="$(CURDIR)/.ccache"; \
+	    mkdir -p "$$CCACHE_DIR"; \
+	  else \
+	    rm -f "$$kn_probe"; \
+	  fi; \
+	  export CCACHE_BASEDIR="$(CURDIR)" CCACHE_NOHASHDIR=1; \
+	fi
+
+CONFIGURE = $(CCACHE_PREP); $(call CHECK_GENERATOR,$(2)); \
 	kn_line='$(1) $(GEN_FLAG) -DKRUNKNATIVE_HTML_ENGINE=$(HTML_ENGINE) $(CMAKE_FLAGS)'; \
 	if [ ! -f "$(2)/CMakeCache.txt" ] || [ "$$(cat "$(2)/.kn-configure" 2>/dev/null)" != "$$kn_line" ]; then \
 	  $(CMAKE) --preset $(1) $(GEN_FLAG) -DKRUNKNATIVE_HTML_ENGINE=$(HTML_ENGINE) $(CMAKE_FLAGS) && \
 	  printf '%s' "$$kn_line" > "$(2)/.kn-configure"; \
 	fi
-BUILD     = $(CMAKE) --build $(1) --parallel $(JOBS)
+BUILD     = $(CCACHE_PREP); $(CMAKE) --build $(1) --parallel $(JOBS)
 
 # Emscripten: use emcc from PATH, else activate the emsdk checkout in $(EMSDK).
 EMSDK_ACTIVATE = if ! command -v emcc >/dev/null 2>&1; then \
@@ -215,97 +230,97 @@ network: build services ## Coordinator + N dedicated servers from one file (NETW
 
 .PHONY: test
 test: build ## Run the shared movement/collision test (+ the knet transport, official Krunker codec and session translation, content fetch, billboard ad, lag compensation, editor bus, editor model, nav mesh, client update, meshopt, window state and resource pack tests)
-	./$(DEBUG_DIR)/$(TEST_BIN)
-	./$(DEBUG_DIR)/update_test
-	./$(DEBUG_DIR)/asset_fetch_test
-	./$(DEBUG_DIR)/backend_online_test
-	./$(DEBUG_DIR)/knet_test
-	./$(DEBUG_DIR)/server_names_test
-	./$(DEBUG_DIR)/krunker_proto_test
-	./$(DEBUG_DIR)/v10_translate_test
-	./$(DEBUG_DIR)/v10_bridge_test
-	./$(DEBUG_DIR)/krunker_link_test
-	./$(DEBUG_DIR)/krunker_sync_test
-	./$(DEBUG_DIR)/krunker_host_test
-	./$(DEBUG_DIR)/krunker_kio_routes_test
-	./$(DEBUG_DIR)/menu_sources_test
-	./$(DEBUG_DIR)/skin_paint_test
-	./$(DEBUG_DIR)/melee_assets_test
-	./$(DEBUG_DIR)/skin_paint_wire_test
-	./$(DEBUG_DIR)/lagcomp_test
-	./$(DEBUG_DIR)/input_bank_test
-	./$(DEBUG_DIR)/map_v7_test
-	./$(DEBUG_DIR)/map_v10_test
-	./$(DEBUG_DIR)/map_drop_test
-	./$(DEBUG_DIR)/map_vivo_gap_test
-	./$(DEBUG_DIR)/social_hub_test
-	./$(DEBUG_DIR)/world_v7_test
-	./$(DEBUG_DIR)/ramp_fix_test
-	./$(DEBUG_DIR)/atomic_sign_test
-	./$(DEBUG_DIR)/app_url_test
-	./$(DEBUG_DIR)/vfx_debris_test
-	./$(DEBUG_DIR)/market_stats_test
-	./$(DEBUG_DIR)/market_trade_list_test
-	./$(DEBUG_DIR)/follower_counts_test
-	./$(DEBUG_DIR)/ks_game_v1003_test
-	./$(DEBUG_DIR)/ai_floor_test
-	./$(DEBUG_DIR)/triggers_test
-	./$(DEBUG_DIR)/trigger_authority_test
-	./$(DEBUG_DIR)/editor_bus_test
-	./$(DEBUG_DIR)/editor_serialize_test . --golden doc/ref/krunker-v7.1.4/editor/inspector-edits.json --maps assets/maps/official
-	./$(DEBUG_DIR)/weapons_v10_test
-	./$(DEBUG_DIR)/network_sounds_test
-	./$(DEBUG_DIR)/spawn_test
-	./$(DEBUG_DIR)/combat_test
-	./$(DEBUG_DIR)/charge_grapple_test
-	./$(DEBUG_DIR)/piss_test
-	./$(DEBUG_DIR)/nettspend_test
-	./$(DEBUG_DIR)/bot_chat_test
-	./$(DEBUG_DIR)/ruleset_test
-	./$(DEBUG_DIR)/krunker_regions_test
-	./$(DEBUG_DIR)/hitboxes_test
-	./$(DEBUG_DIR)/v10_gameplay_test
-	$(PYTHON) -I tools/strike/gen_rules.py --check
-	./$(DEBUG_DIR)/strike_rules_test
-	./$(DEBUG_DIR)/strike_assist_test
-	./$(DEBUG_DIR)/strike_hud_fx_test
-	./$(DEBUG_DIR)/strike_sandbox_test
-	$(PYTHON) -I tools/strike/gen_economy.py --check
-	./$(DEBUG_DIR)/strike_economy_test
-	./$(DEBUG_DIR)/flavor_gameplay_test
-	./$(DEBUG_DIR)/flavor_storage_test
-	./$(DEBUG_DIR)/strike_maps_test
-	./$(DEBUG_DIR)/projectiles_render_test
-	./$(DEBUG_DIR)/death_cam_test
-	./$(DEBUG_DIR)/third_person_test
-	./$(DEBUG_DIR)/billboard_ad_test --headless
-	env -u DISPLAY -u WAYLAND_DISPLAY ./$(DEBUG_DIR)/texture_checker_test --headless
-	./$(DEBUG_DIR)/zombies_test
-	./$(DEBUG_DIR)/weapon_req_test
-	./$(DEBUG_DIR)/junk_test
-	./$(DEBUG_DIR)/config_test
-	./$(DEBUG_DIR)/comp_ranked_test
-	./$(DEBUG_DIR)/sandbox_config_test
-	./$(DEBUG_DIR)/object_manager_test
-	node --test tools/krunker-local/bridge_counts.test.mjs
-	node --test tools/krunker-local/peer_frames.test.mjs
-	./$(DEBUG_DIR)/weapons_audit_test
-	./$(DEBUG_DIR)/ks_storage_test
-	./$(DEBUG_DIR)/navgen_test
-	./$(DEBUG_DIR)/bot_objective_test
-	./$(DEBUG_DIR)/bot_stuck_test
-	./$(DEBUG_DIR)/bot_move_test
-	./$(DEBUG_DIR)/season_test
-	./$(DEBUG_DIR)/target_select_test
-	./$(DEBUG_DIR)/meshopt_test .
-	./$(DEBUG_DIR)/window_state_test
-	./$(DEBUG_DIR)/gl_driver_env_test
-	./$(DEBUG_DIR)/win_geom_test
-	./$(DEBUG_DIR)/pointer_lock_test
-	./$(DEBUG_DIR)/mod_pack_test .
-	./$(DEBUG_DIR)/nettspend_audio_test $(CURDIR)
-	node --test tools/krunker-local/routes_test.mjs
-	node --test tools/krunker-local/user_scripts_test.mjs
+	@$(PYTHON) -I tools/run_tests_parallel.py $(JOBS) \
+	  "./$(DEBUG_DIR)/$(TEST_BIN)" \
+	  "./$(DEBUG_DIR)/update_test" \
+	  "./$(DEBUG_DIR)/asset_fetch_test" \
+	  "./$(DEBUG_DIR)/backend_online_test" \
+	  "./$(DEBUG_DIR)/knet_test" \
+	  "./$(DEBUG_DIR)/server_names_test" \
+	  "./$(DEBUG_DIR)/krunker_proto_test" \
+	  "./$(DEBUG_DIR)/v10_translate_test" \
+	  "./$(DEBUG_DIR)/v10_bridge_test" \
+	  "./$(DEBUG_DIR)/krunker_link_test" \
+	  "./$(DEBUG_DIR)/krunker_sync_test" \
+	  "./$(DEBUG_DIR)/krunker_host_test" \
+	  "./$(DEBUG_DIR)/krunker_kio_routes_test" \
+	  "./$(DEBUG_DIR)/menu_sources_test" \
+	  "./$(DEBUG_DIR)/skin_paint_test" \
+	  "./$(DEBUG_DIR)/melee_assets_test" \
+	  "./$(DEBUG_DIR)/skin_paint_wire_test" \
+	  "./$(DEBUG_DIR)/lagcomp_test" \
+	  "./$(DEBUG_DIR)/input_bank_test" \
+	  "./$(DEBUG_DIR)/map_v7_test" \
+	  "./$(DEBUG_DIR)/map_v10_test" \
+	  "./$(DEBUG_DIR)/map_drop_test" \
+	  "./$(DEBUG_DIR)/map_vivo_gap_test" \
+	  "./$(DEBUG_DIR)/social_hub_test" \
+	  "./$(DEBUG_DIR)/world_v7_test" \
+	  "./$(DEBUG_DIR)/ramp_fix_test" \
+	  "./$(DEBUG_DIR)/atomic_sign_test" \
+	  "./$(DEBUG_DIR)/app_url_test" \
+	  "./$(DEBUG_DIR)/vfx_debris_test" \
+	  "./$(DEBUG_DIR)/market_stats_test" \
+	  "./$(DEBUG_DIR)/market_trade_list_test" \
+	  "./$(DEBUG_DIR)/follower_counts_test" \
+	  "./$(DEBUG_DIR)/ks_game_v1003_test" \
+	  "./$(DEBUG_DIR)/ai_floor_test" \
+	  "./$(DEBUG_DIR)/triggers_test" \
+	  "./$(DEBUG_DIR)/trigger_authority_test" \
+	  "./$(DEBUG_DIR)/editor_bus_test" \
+	  "./$(DEBUG_DIR)/editor_serialize_test . --golden doc/ref/krunker-v7.1.4/editor/inspector-edits.json --maps assets/maps/official" \
+	  "./$(DEBUG_DIR)/weapons_v10_test" \
+	  "./$(DEBUG_DIR)/network_sounds_test" \
+	  "./$(DEBUG_DIR)/spawn_test" \
+	  "./$(DEBUG_DIR)/combat_test" \
+	  "./$(DEBUG_DIR)/charge_grapple_test" \
+	  "./$(DEBUG_DIR)/piss_test" \
+	  "./$(DEBUG_DIR)/nettspend_test" \
+	  "./$(DEBUG_DIR)/bot_chat_test" \
+	  "./$(DEBUG_DIR)/ruleset_test" \
+	  "./$(DEBUG_DIR)/krunker_regions_test" \
+	  "./$(DEBUG_DIR)/hitboxes_test" \
+	  "./$(DEBUG_DIR)/v10_gameplay_test" \
+	  "$(PYTHON) -I tools/strike/gen_rules.py --check" \
+	  "./$(DEBUG_DIR)/strike_rules_test" \
+	  "./$(DEBUG_DIR)/strike_assist_test" \
+	  "./$(DEBUG_DIR)/strike_hud_fx_test" \
+	  "./$(DEBUG_DIR)/strike_sandbox_test" \
+	  "$(PYTHON) -I tools/strike/gen_economy.py --check" \
+	  "./$(DEBUG_DIR)/strike_economy_test" \
+	  "./$(DEBUG_DIR)/flavor_gameplay_test" \
+	  "./$(DEBUG_DIR)/flavor_storage_test" \
+	  "./$(DEBUG_DIR)/strike_maps_test" \
+	  "./$(DEBUG_DIR)/projectiles_render_test" \
+	  "./$(DEBUG_DIR)/death_cam_test" \
+	  "./$(DEBUG_DIR)/third_person_test" \
+	  "env -u DISPLAY -u WAYLAND_DISPLAY ./$(DEBUG_DIR)/billboard_ad_test --headless && env -u DISPLAY -u WAYLAND_DISPLAY ./$(DEBUG_DIR)/texture_checker_test --headless" \
+	  "./$(DEBUG_DIR)/zombies_test" \
+	  "./$(DEBUG_DIR)/weapon_req_test" \
+	  "./$(DEBUG_DIR)/junk_test" \
+	  "./$(DEBUG_DIR)/config_test" \
+	  "./$(DEBUG_DIR)/comp_ranked_test" \
+	  "./$(DEBUG_DIR)/sandbox_config_test" \
+	  "./$(DEBUG_DIR)/object_manager_test" \
+	  "node --test tools/krunker-local/bridge_counts.test.mjs" \
+	  "node --test tools/krunker-local/peer_frames.test.mjs" \
+	  "./$(DEBUG_DIR)/weapons_audit_test" \
+	  "./$(DEBUG_DIR)/ks_storage_test" \
+	  "./$(DEBUG_DIR)/navgen_test" \
+	  "./$(DEBUG_DIR)/bot_objective_test" \
+	  "./$(DEBUG_DIR)/bot_stuck_test" \
+	  "./$(DEBUG_DIR)/bot_move_test" \
+	  "./$(DEBUG_DIR)/season_test" \
+	  "./$(DEBUG_DIR)/target_select_test" \
+	  "./$(DEBUG_DIR)/meshopt_test ." \
+	  "./$(DEBUG_DIR)/window_state_test" \
+	  "./$(DEBUG_DIR)/gl_driver_env_test" \
+	  "./$(DEBUG_DIR)/win_geom_test" \
+	  "./$(DEBUG_DIR)/pointer_lock_test" \
+	  "./$(DEBUG_DIR)/mod_pack_test ." \
+	  "./$(DEBUG_DIR)/nettspend_audio_test $(CURDIR)" \
+	  "node --test tools/krunker-local/routes_test.mjs" \
+	  "node --test tools/krunker-local/user_scripts_test.mjs"
 	$(MAKE) --no-print-directory html-engine-test-run
 
 # --------------------------------------------------------------------------- html-engine
@@ -318,7 +333,7 @@ html-engine-test: build ## The engine's unit tests (client/src/html/engine/tests
 	$(MAKE) --no-print-directory html-engine-test-run
 
 html-engine-test-run:
-	cd $(DEBUG_DIR) && env -u DISPLAY -u WAYLAND_DISPLAY KRUNKNATIVE_AUDIO_BACKEND=null ctest -L '^html-engine$$' --timeout 300 --output-on-failure
+	cd $(DEBUG_DIR) && env -u DISPLAY -u WAYLAND_DISPLAY KRUNKNATIVE_AUDIO_BACKEND=null ctest -L '^html-engine$$' -j $(JOBS) --timeout 300 --output-on-failure
 
 viewer-diff: build ## Viewer render scenarios vs the v7.1.4 viewer captures (doc/ref/krunker-v7.1.4/viewer, headless; EGL_DEVICE=)
 	EGL_DEVICE=$(or $(EGL_DEVICE),nvidia) tools/kref/viewer-diff.sh $(DEBUG_DIR)

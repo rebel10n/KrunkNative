@@ -67,6 +67,7 @@ int rt_cinematic(void) { return 0; } // rt.h: no Cinematic preset in the tool (b
 int render_target_bloom_active(void) { return 0; } // render_settings.h: no scene target in the tool (basic.c)
 int env_map_sky_up(float rgb[3]) { (void) rgb; return 0; } // env_map.h: no sky ambient in the tool (basic.c)
 int env_map_has_dome(void) { return 0; }
+int env_map_is_equirect(void) { return 0; }
 int sky_physical_active(void) { return 0; } // sky.h: the Box Office rtSky is off in the tool (basic.c)
 void sky_physical_uniforms(unsigned int program, int on) { (void) program; (void) on; }
 void rt_materials_resolve(BasicMaterial *material) { (void) material; } // rt.h material classes: none in the tool (basic.c, gltf.c)
