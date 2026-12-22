@@ -1,6 +1,8 @@
-# Self-hosted CI runners (divide CT 208 `ci`)
+# Self-hosted CI runners (retired; divide CT 208 `ci`)
 
-The Build workflow's Linux jobs (`meta`, `linux`, `web`, `services`) run on KrunkNative's own
+> **Retired:** CT 208 self-hosted GitHub Actions runners (`kn-ci`, `kn-db`) are being retired. Primary CI for `rebel10n/KrunkNative` (slug `krunk`) now runs on `holywisp ci` at https://ci.eli.gift/ (`.holywisp-ci.json`, `AGENTS.md`). Remaining GitHub Actions workflows in `.github/workflows/` run on GitHub-hosted runners only.
+
+The Build workflow's Linux jobs (`meta`, `linux`, `web`, `services`) previously ran on KrunkNative's own
 GitHub Actions runners in divide's CT 208 `ci` (172.16.5.208, Ubuntu 26.04, 28 cores, 64 GB), not on
 GitHub-hosted `ubuntu-latest`. Windows, macOS, iOS, Android and every packaging / deploy workflow
 (client.yml, release.yml, deploy-*.yml) stay GitHub-hosted: their Linux binaries are built on Ubuntu 22.04

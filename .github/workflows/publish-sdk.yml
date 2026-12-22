@@ -54,7 +54,7 @@ jobs:
 
   prebuild-wasm:
     name: Prebuild Emscripten WASM embed
-    runs-on: ${{ fromJSON(vars.KN_LINUX_RUNNER || '["self-hosted", "kn-ci"]') }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Cache emsdk
@@ -85,7 +85,7 @@ jobs:
   publish-nightly:
     name: Verify and Publish krunknative@nightly
     needs: [prebuild-linux, prebuild-wasm]
-    runs-on: ${{ fromJSON(vars.KN_LINUX_RUNNER || '["self-hosted", "kn-ci"]') }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
