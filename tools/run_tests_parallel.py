@@ -27,16 +27,20 @@ def main() -> int:
     cmds = sys.argv[2:]
     t0 = time.monotonic()
     fails = []
+    skipped = 0
     timings = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
         for cmd, rc, out, dt in ex.map(run_one, cmds):
             timings.append((dt, cmd))
-            if rc != 0:
+            if rc == 77:
+                skipped += 1
+            elif rc != 0:
                 fails.append((cmd, rc, out, dt))
                 print(f"FAIL ({rc}, {dt:.2f}s): {cmd}\n{out}", flush=True)
     elapsed = time.monotonic() - t0
     slow = ", ".join(f"{dt:.2f}s {cmd}" for dt, cmd in sorted(timings, reverse=True)[:3])
-    print(f"test suite: {len(cmds) - len(fails)}/{len(cmds)} passed in {elapsed:.2f}s (jobs={jobs}); slowest: {slow}")
+    passed = len(cmds) - len(fails) - skipped
+    print(f"test suite: {passed}/{len(cmds)} passed, {skipped} skipped in {elapsed:.2f}s (jobs={jobs}); slowest: {slow}")
     return 1 if fails else 0
 
 
