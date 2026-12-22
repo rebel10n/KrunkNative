@@ -84,7 +84,10 @@ CONFIGURE = $(CCACHE_PREP); $(call CHECK_GENERATOR,$(2)); \
 	  $(CMAKE) --preset $(1) $(GEN_FLAG) -DKRUNKNATIVE_HTML_ENGINE=$(HTML_ENGINE) $(CMAKE_FLAGS) && \
 	  printf '%s' "$$kn_line" > "$(2)/.kn-configure"; \
 	fi
-BUILD     = $(CCACHE_PREP); $(CMAKE) --build $(1) --parallel $(JOBS)
+BUILD     = $(CCACHE_PREP); \
+	kn_build_extra=''; \
+	if [ -n "$$CI" ] && [ -f "$(1)/build.ninja" ]; then kn_build_extra='-- --quiet'; fi; \
+	$(CMAKE) --build $(1) --parallel $(JOBS) $$kn_build_extra
 
 # Emscripten: use emcc from PATH, else activate the emsdk checkout in $(EMSDK).
 EMSDK_ACTIVATE = if ! command -v emcc >/dev/null 2>&1; then \
@@ -246,7 +249,7 @@ test: build ## Run the shared movement/collision test (+ the knet transport, off
 	  "./$(DEBUG_DIR)/krunker_kio_routes_test" \
 	  "./$(DEBUG_DIR)/menu_sources_test" \
 	  "./$(DEBUG_DIR)/skin_paint_test" \
-	  "./$(DEBUG_DIR)/melee_assets_test" \
+	  "if [ -f assets/models/melee/melee_0.obj ]; then ./$(DEBUG_DIR)/melee_assets_test; else echo 'SKIP: melee_assets_test (local assets absent)'; fi" \
 	  "./$(DEBUG_DIR)/skin_paint_wire_test" \
 	  "./$(DEBUG_DIR)/lagcomp_test" \
 	  "./$(DEBUG_DIR)/input_bank_test" \
@@ -263,7 +266,7 @@ test: build ## Run the shared movement/collision test (+ the knet transport, off
 	  "./$(DEBUG_DIR)/market_stats_test" \
 	  "./$(DEBUG_DIR)/market_trade_list_test" \
 	  "./$(DEBUG_DIR)/follower_counts_test" \
-	  "./$(DEBUG_DIR)/ks_game_v1003_test" \
+	  "if [ -f assets/user-assets/46802/model.glb ]; then ./$(DEBUG_DIR)/ks_game_v1003_test; else echo 'SKIP: ks_game_v1003_test (local assets absent)'; fi" \
 	  "./$(DEBUG_DIR)/ai_floor_test" \
 	  "./$(DEBUG_DIR)/triggers_test" \
 	  "./$(DEBUG_DIR)/trigger_authority_test" \
@@ -294,7 +297,7 @@ test: build ## Run the shared movement/collision test (+ the knet transport, off
 	  "./$(DEBUG_DIR)/projectiles_render_test" \
 	  "./$(DEBUG_DIR)/death_cam_test" \
 	  "./$(DEBUG_DIR)/third_person_test" \
-	  "env -u DISPLAY -u WAYLAND_DISPLAY ./$(DEBUG_DIR)/billboard_ad_test --headless && env -u DISPLAY -u WAYLAND_DISPLAY ./$(DEBUG_DIR)/texture_checker_test --headless" \
+	  "env -u DISPLAY -u WAYLAND_DISPLAY KRUNKNATIVE_EGL_DEVICE=1 ./$(DEBUG_DIR)/billboard_ad_test --headless && env -u DISPLAY -u WAYLAND_DISPLAY KRUNKNATIVE_EGL_DEVICE=1 ./$(DEBUG_DIR)/texture_checker_test --headless" \
 	  "./$(DEBUG_DIR)/zombies_test" \
 	  "./$(DEBUG_DIR)/weapon_req_test" \
 	  "./$(DEBUG_DIR)/junk_test" \
