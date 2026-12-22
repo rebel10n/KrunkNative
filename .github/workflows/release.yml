@@ -17,7 +17,6 @@ name: Release
 # but does not publish.
 on:
   push:
-    branches: [main]
     tags: ["server-v*"]
   workflow_dispatch:
 

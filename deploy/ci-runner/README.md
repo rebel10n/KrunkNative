@@ -1,6 +1,6 @@
 # Self-hosted CI runners (retired; divide CT 208 `ci`)
 
-> **Retired:** CT 208 self-hosted GitHub Actions runners (`kn-ci`, `kn-db`) are being retired. Primary CI for `rebel10n/KrunkNative` (slug `krunk`) now runs on `holywisp ci` at https://ci.eli.gift/ (`.holywisp-ci.json`, `AGENTS.md`). Remaining GitHub Actions workflows in `.github/workflows/` run on GitHub-hosted runners only.
+> **Retired:** CT 208 self-hosted GitHub Actions runners (`kn-ci`, `kn-db`) are retired. All `main` push CI for `rebel10n/KrunkNative` (slug `krunk`) now runs 100% on `holywisp ci` at https://ci.eli.gift/ (`.holywisp-ci.json`, `lint,build,test,cross:all` across `linux-x64`, `windows-x64`, `linux-arm64`, `macos-x64`, `macos-arm64`). Deploys and Cloudflare Pages asset shards run via `holywisp` (`hw_ship`, `hw_deploy`, `hw_cf_pages`). Only 4 GitHub-hosted workflows remain in `.github/workflows/`: `client.yml` (`client-v*` tags and manual dispatch), `release.yml` (`server-v*` tags and manual dispatch), `angle.yml` (manual macOS ANGLE builds), and `publish-sdk.yml` (nightly npm `krunknative@nightly`).
 
 The Build workflow's Linux jobs (`meta`, `linux`, `web`, `services`) previously ran on KrunkNative's own
 GitHub Actions runners in divide's CT 208 `ci` (172.16.5.208, Ubuntu 26.04, 28 cores, 64 GB), not on

@@ -2,11 +2,15 @@
   "steps": [
     "lint",
     "build",
-    "test"
+    "test",
+    "cross:all"
   ],
   "targets": [
     "linux-x64",
-    "windows-x64"
+    "windows-x64",
+    "linux-arm64",
+    "macos-x64",
+    "macos-arm64"
   ],
   "defaultBranch": "main",
   "autoShip": false,
