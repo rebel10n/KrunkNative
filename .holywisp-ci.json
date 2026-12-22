@@ -14,5 +14,10 @@
   ],
   "defaultBranch": "main",
   "autoShip": false,
-  "sandbox": true
+  "sandbox": true,
+  "commands": {
+    "lint": "make lint",
+    "build": "make build",
+    "test": "make test"
+  }
 }
