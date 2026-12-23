@@ -12,16 +12,16 @@
 static int g_started;    // the probe was sent (once per page)
 static int g_on;         // the answer said krunkerRelay: true
 
-// The bridge's health URL: the origin of the endpoint the page talks to (?ws=, the bridge URL or
-// this origin's /native, the same chain as net_web.c's net_web_target_url) with /healthz in place
-// of /native. malloc'd; NULL when it cannot be built.
+// The bridge's health URL: the origin of the configured bridge endpoint (?ws=, krunkNativeWsUrl or
+// krunkNativeBridgeUrl) with /healthz in place of /native. malloc'd; NULL when no bridge is
+// configured or the URL cannot be built.
 static char *healthz_url(void) {
     return (char *) EM_ASM_PTR({
         var base = null; // (no comma-separated declarations: EM_ASM is a macro)
         try { base = new URLSearchParams(location.search).get('ws'); } catch (e) {}
         if (!base && typeof Module !== 'undefined' && Module['krunkNativeWsUrl']) base = Module['krunkNativeWsUrl'];
         if (!base && typeof Module !== 'undefined' && Module['krunkNativeBridgeUrl']) base = Module['krunkNativeBridgeUrl'];
-        if (!base) base = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/native';
+        if (!base) return 0;
         try {
             var s = new URL(base, location.href).href.split('?')[0].split('#')[0];
             if (s.indexOf('wss:') === 0) s = 'https:' + s.slice(4);

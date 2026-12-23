@@ -5275,13 +5275,13 @@ static int hot_adopt(const char *game) {
     if (!body) return 0;
     cJSON *a = cJSON_Parse(body);
     const char *answered = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(a, "gameId"));
-    if (game && (!answered || strcmp(answered, game) != 0)) { // (a brain that sought another lobby for it)
+    const char *region = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(a, "region"));
+    if (game && (!answered || !kn_game_id_matches(game, answered, region))) { // (a brain that sought another lobby for it)
         printf("[mm] hot seek not used: it answered %s, not the lobby %s\n", answered ? answered : "nothing", game);
         cJSON_Delete(a);
         free(body);
         return 0;
     }
-    const char *region = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(a, "region"));
     if (region && region[0]) snprintf(g_region, sizeof(g_region), "%s", region);
     const int account = active_account() && account_session_token()[0];
     printf("[mm] hot seek: %s in %s, answered during startup%s\n", cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(a, "gameId")),
