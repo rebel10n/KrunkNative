@@ -1,0 +1,530 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- Where manifest.json and the launcher / game files live (our own host, rust.krunk.io); install.sh is served next to this page. -->
+    <meta name="kr-files" content="https://rust.krunk.io/download/files/" />
+    <title>Download Krunker</title>
+    <link rel="icon" type="image/png" href="../img/favicon.png" />
+    <style>
+      :root {
+        --bg: #1b0f33;
+        --panel: #2a1a4d;
+        --panel-hi: #34215f;
+        --line: #4b3680;
+        --text: #f4efff;
+        --muted: #b8a9da;
+        --accent: #ffc83d;
+        --accent-ink: #2a1650;
+        --code: #120a24;
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--bg) radial-gradient(circle at 50% -10%, #5b3aa8 0%, var(--bg) 60%) no-repeat;
+        color: var(--text);
+        font: 15px/1.5 system-ui, -apple-system, 'Segoe UI', sans-serif;
+        overflow-x: hidden;
+      }
+      main {
+        max-width: 960px;
+        margin: 0 auto;
+        padding: 40px 16px 64px;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 28px;
+      }
+      header img {
+        height: 44px;
+        width: auto;
+      }
+      header a {
+        color: var(--muted);
+        text-decoration: none;
+        font-weight: 600;
+      }
+      header a:hover {
+        color: var(--text);
+      }
+      h1 {
+        font-size: 30px;
+        margin: 0 0 4px;
+      }
+      .sub {
+        color: var(--muted);
+        margin: 0 0 24px;
+      }
+      .hero {
+        background: var(--panel);
+        border: 2px solid var(--accent);
+        border-radius: 16px;
+        padding: 24px;
+        margin-bottom: 36px;
+      }
+      .hero .tag {
+        color: var(--accent);
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+      .hero .top {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 16px;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .hero .name {
+        font-size: 22px;
+        font-weight: 700;
+      }
+      .meta {
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        background: var(--accent);
+        color: var(--accent-ink);
+        font-weight: 800;
+        text-decoration: none;
+        padding: 12px 22px;
+        border-radius: 10px;
+        white-space: nowrap;
+        border: 1px solid transparent;
+        cursor: pointer;
+        font-size: 15px;
+      }
+      .btn:hover {
+        filter: brightness(1.08);
+      }
+      .btn.ghost {
+        background: transparent;
+        color: var(--text);
+        border-color: var(--line);
+        font-weight: 700;
+      }
+      .btn.ghost:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .cmd {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        margin-top: 8px;
+      }
+      .cmd code {
+        flex: 1;
+        min-width: 0;
+        overflow-x: auto;
+        white-space: nowrap;
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: var(--code);
+        font: 13px/1.4 ui-monospace, Menlo, monospace;
+      }
+      .cmd button {
+        flex: none;
+        padding: 9px 14px;
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        background: var(--panel-hi);
+        color: var(--text);
+        font: 600 13px system-ui, sans-serif;
+        cursor: pointer;
+      }
+      .cmd-label {
+        color: var(--muted);
+        font-size: 13px;
+        margin-top: 18px;
+      }
+      .note {
+        color: var(--muted);
+        font-size: 13px;
+        margin-top: 12px;
+      }
+      h2 {
+        font-size: 16px;
+        margin: 0 0 14px;
+        color: var(--muted);
+        font-weight: 600;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 14px;
+      }
+      .os {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        padding: 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .os.is-you {
+        border-color: var(--accent);
+      }
+      .os h3 {
+        margin: 0;
+        font-size: 19px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .os h3 span {
+        color: var(--accent);
+        font-size: 11px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+      .os .btns {
+        display: grid;
+        gap: 8px;
+      }
+      .os .btn {
+        width: 100%;
+        padding: 10px 14px;
+        font-size: 14px;
+      }
+      .os .btn small {
+        font-weight: 600;
+        opacity: 0.75;
+      }
+      .os .note {
+        margin-top: 0;
+      }
+      .os .cmd {
+        margin-top: 0;
+      }
+      .os .cmd code {
+        font-size: 11px;
+      }
+      details {
+        color: var(--muted);
+        font-size: 13px;
+        margin-top: auto;
+      }
+      details summary {
+        cursor: pointer;
+      }
+      details ul {
+        list-style: none;
+        padding: 0;
+        margin: 8px 0 0;
+        display: grid;
+        gap: 8px;
+      }
+      details li a {
+        color: var(--text);
+        font-weight: 600;
+        text-decoration: none;
+      }
+      details li a:hover {
+        color: var(--accent);
+      }
+      details .sha {
+        font: 11px ui-monospace, Menlo, monospace;
+        overflow-wrap: anywhere;
+        opacity: 0.8;
+      }
+      .empty {
+        color: var(--muted);
+        font-size: 14px;
+      }
+      footer {
+        margin-top: 36px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      footer code {
+        font-family: ui-monospace, Menlo, monospace;
+        font-size: 12px;
+      }
+      @media (max-width: 820px) {
+        .grid {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <img src="data:image/png;base64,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" alt="Krunker" />
+        <a href="../">Play in browser &rarr;</a>
+      </header>
+      <h1>Download Krunker</h1>
+      <p class="sub" id="sub">The launcher installs the game and keeps it up to date.</p>
+      <section id="hero"></section>
+      <h2>All platforms</h2>
+      <section class="grid" id="grid"><div class="empty">Loading&hellip;</div></section>
+      <footer id="foot"></footer>
+    </main>
+    <script>
+      ;(function () {
+        var OS = {
+          macos: {
+            name: 'macOS',
+            arches: { arm64: 'Apple Silicon', x64: 'Intel', universal: 'Universal' },
+            note: 'Unsigned build: the first time, right-click Krunker.app and choose Open. The terminal install does this for you.',
+            cmd: true,
+          },
+          windows: {
+            name: 'Windows',
+            arches: { x64: 'x64', arm64: 'ARM64' },
+            note: 'SmartScreen may warn about an unknown publisher: choose More info, then Run anyway.',
+            cmd: false,
+          },
+          linux: {
+            name: 'Linux',
+            arches: { x64: 'x64', arm64: 'ARM64' },
+            note: 'Needs X11 or XWayland and Vulkan or OpenGL drivers.',
+            cmd: true,
+          },
+          android: {
+            name: 'Android',
+            arches: { universal: 'APK', arm64: 'APK' },
+            note: 'Test build: allow installing apps from your browser when Android asks, then open the APK.',
+            cmd: false,
+          },
+        }
+        var ORDER = ['macos', 'windows', 'linux', 'android']
+        var ARCH_ORDER = { macos: ['arm64', 'x64', 'universal'], windows: ['x64', 'arm64'], linux: ['x64', 'arm64'], android: ['universal', 'arm64'] }
+        function byArch(os) {
+          return function (a, b) {
+            return ARCH_ORDER[os].indexOf(normArch(a.arch)) - ARCH_ORDER[os].indexOf(normArch(b.arch))
+          }
+        }
+        var filesMeta = document.querySelector('meta[name="kr-files"]')
+        var FILES = new URL((filesMeta && filesMeta.content) || './', location.href).href
+        var CMD = 'curl -fsSL ' + new URL('files/install.sh', location.href).href + ' | sh'
+
+        function fmtSize(n) {
+          return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.round(n / 1024) + ' KB'
+        }
+        function normArch(a) {
+          return a === 'x86_64' || a === 'amd64' ? 'x64' : a
+        }
+        function uaGuess() {
+          var ua = navigator.userAgent || ''
+          var p = (navigator.platform || '').toLowerCase()
+          if (/android/i.test(ua)) return { os: 'android', arch: '' }
+          if (/iphone|ipad|ipod/i.test(ua) || (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1)) return { os: 'ios', arch: 'arm64' }
+          if (/windows/i.test(ua)) return { os: 'windows', arch: /arm64|aarch64/i.test(ua) ? 'arm64' : 'x64' }
+          if (/mac os x|macintosh/i.test(ua)) return { os: 'macos', arch: '' }
+          if (/cros/i.test(ua)) return { os: 'linux', arch: /aarch64|arm/i.test(ua + p) ? 'arm64' : 'x64' }
+          if (/linux/i.test(ua)) return { os: 'linux', arch: /aarch64|arm64|armv8/i.test(ua + p) ? 'arm64' : 'x64' }
+          return { os: '', arch: '' }
+        }
+        function detect() {
+          var guess = uaGuess()
+          var uad = navigator.userAgentData
+          if (!uad || !uad.getHighEntropyValues) return Promise.resolve(guess)
+          return uad
+            .getHighEntropyValues(['architecture', 'bitness', 'platform'])
+            .then(function (v) {
+              var plat = (v.platform || uad.platform || '').toLowerCase()
+              var os =
+                plat === 'windows' ? 'windows' : plat === 'macos' ? 'macos' : plat === 'linux' || plat === 'chrome os' || plat === 'chromeos' ? 'linux' : plat === 'android' ? 'android' : plat === 'ios' ? 'ios' : guess.os
+              var arch = v.architecture === 'arm' ? 'arm64' : v.architecture === 'x86' ? 'x64' : guess.arch
+              return { os: os, arch: arch }
+            })
+            .catch(function () {
+              return guess
+            })
+        }
+        function el(tag, cls, text) {
+          var e = document.createElement(tag)
+          if (cls) e.className = cls
+          if (text != null) e.textContent = text
+          return e
+        }
+        function link(f, cls, text) {
+          var a = el('a', cls, text)
+          a.href = new URL(f.file, FILES).href
+          a.setAttribute('download', '')
+          return a
+        }
+        function cmdBox() {
+          var row = el('div', 'cmd')
+          var code = el('code', '', CMD)
+          row.appendChild(code)
+          var b = el('button', '', 'Copy')
+          b.type = 'button'
+          b.onclick = function () {
+            ;(navigator.clipboard ? navigator.clipboard.writeText(CMD) : Promise.reject())
+              .then(function () {
+                b.textContent = 'Copied'
+                setTimeout(function () {
+                  b.textContent = 'Copy'
+                }, 1500)
+              })
+              .catch(function () {
+                var r = document.createRange()
+                r.selectNodeContents(code)
+                var s = getSelection()
+                s.removeAllRanges()
+                s.addRange(r)
+              })
+          }
+          row.appendChild(b)
+          return row
+        }
+        function archLabel(os, arch) {
+          var a = normArch(arch)
+          return (OS[os] && OS[os].arches[a]) || a
+        }
+        function bestFor(list, d) {
+          if (!list.length) return null
+          var a = normArch(d.arch) || (d.os === 'macos' ? 'arm64' : 'x64')
+          return (
+            list.filter(function (f) {
+              return normArch(f.arch) === a
+            })[0] ||
+            list.filter(function (f) {
+              return f.arch === 'universal'
+            })[0] ||
+            list.filter(function (f) {
+              return normArch(f.arch) === 'x64'
+            })[0] ||
+            list[0]
+          )
+        }
+
+        Promise.all([
+          fetch(new URL('manifest.json', FILES).href, { cache: 'no-cache' }).then(function (r) {
+            if (!r.ok) throw new Error('manifest ' + r.status)
+            return r.json()
+          }),
+          detect(),
+        ])
+          .then(function (res) {
+            var m = res[0]
+            var d = res[1]
+            var files = m.files || []
+            document.getElementById('sub').textContent = 'Version ' + m.version + ' · the launcher installs the game and keeps it up to date.'
+            var by = {}
+            ORDER.forEach(function (os) {
+              by[os] = {
+                launchers: files
+                  .filter(function (f) {
+                    return f.os === os && f.kind === 'launcher'
+                  })
+                  .sort(byArch(os)),
+                full: files
+                  .filter(function (f) {
+                    return f.os === os && f.kind !== 'launcher'
+                  })
+                  .sort(byArch(os)),
+                direct: os === 'android',
+              }
+            })
+
+            var hero = document.getElementById('hero')
+            var best = null
+            if (OS[d.os]) {
+              best = bestFor(by[d.os].launchers, d) || bestFor(by[d.os].full, d)
+              if (best) {
+                var card = el('div', 'hero')
+                var top = el('div', 'top')
+                var left = el('div')
+                left.appendChild(el('div', 'tag', 'Recommended for your device'))
+                left.appendChild(el('div', 'name', 'Krunker for ' + OS[d.os].name + (d.os === 'android' ? '' : ' (' + archLabel(d.os, best.arch) + ')')))
+                left.appendChild(el('div', 'meta', (best.kind === 'launcher' ? 'Launcher' : d.os === 'android' ? 'APK' : 'Full package') + ' · ' + fmtSize(best.size)))
+                top.appendChild(left)
+                top.appendChild(link(best, 'btn', 'Download'))
+                card.appendChild(top)
+                if (OS[d.os].cmd) {
+                  card.appendChild(el('div', 'cmd-label', 'Or install from a terminal:'))
+                  card.appendChild(cmdBox())
+                }
+                card.appendChild(el('div', 'note', OS[d.os].note))
+                hero.appendChild(card)
+              }
+            } else if (d.os === 'ios') {
+              var c2 = el('div', 'hero')
+              var t2 = el('div', 'top')
+              t2.appendChild(el('div', 'name', 'No ' + (d.os === 'ios' ? 'iOS' : 'Android') + ' app yet'))
+              var p = el('a', 'btn', 'Play in browser')
+              p.href = '../'
+              t2.appendChild(p)
+              c2.appendChild(t2)
+              hero.appendChild(c2)
+            }
+
+            var grid = document.getElementById('grid')
+            grid.textContent = ''
+            ORDER.slice()
+              .sort(function (a, b) {
+                return (b === d.os) - (a === d.os)
+              })
+              .forEach(function (os) {
+                var g = by[os]
+                var card = el('div', 'os' + (os === d.os ? ' is-you' : ''))
+                var h = el('h3', '', OS[os].name)
+                if (os === d.os) h.appendChild(el('span', '', 'Your system'))
+                card.appendChild(h)
+                var btns = el('div', 'btns')
+                var primary = g.direct ? g.full : g.launchers
+                primary.forEach(function (f) {
+                  var a = link(f, f === best ? 'btn' : 'btn ghost', archLabel(os, f.arch) + ' ')
+                  a.appendChild(el('small', '', fmtSize(f.size)))
+                  btns.appendChild(a)
+                })
+                if (!primary.length) btns.appendChild(el('div', 'empty', g.direct ? 'No build for this version yet.' : 'No launcher for this version yet.'))
+                card.appendChild(btns)
+                if (OS[os].cmd) card.appendChild(cmdBox())
+                card.appendChild(el('div', 'note', OS[os].note))
+                if (!g.direct && (g.full.length || g.launchers.length)) {
+                  var det = el('details')
+                  det.appendChild(el('summary', '', 'Offline packages and checksums'))
+                  var ul = el('ul')
+                  g.full.forEach(function (f) {
+                    var li = el('li')
+                    li.appendChild(link(f, '', 'Full package, ' + archLabel(os, f.arch) + ' · ' + fmtSize(f.size)))
+                    li.appendChild(el('div', 'sha', 'sha256 ' + f.sha256))
+                    ul.appendChild(li)
+                  })
+                  g.launchers.forEach(function (f) {
+                    var li = el('li')
+                    li.appendChild(el('span', '', 'Launcher, ' + archLabel(os, f.arch)))
+                    li.appendChild(el('div', 'sha', 'sha256 ' + f.sha256))
+                    ul.appendChild(li)
+                  })
+                  det.appendChild(ul)
+                  card.appendChild(det)
+                }
+                grid.appendChild(card)
+              })
+
+            var foot = document.getElementById('foot')
+            foot.appendChild(document.createTextNode('Build ' + m.build + '. Detected: ' + (d.os || 'unknown') + (d.arch ? ' / ' + normArch(d.arch) : '') + '. Verify a download with '))
+            foot.appendChild(el('code', '', 'shasum -a 256 <file>'))
+            foot.appendChild(document.createTextNode('.'))
+          })
+          .catch(function (e) {
+            var grid = document.getElementById('grid')
+            grid.textContent = ''
+            grid.appendChild(el('div', 'empty', 'Could not load the download list (' + e.message + ').'))
+          })
+      })()
+    </script>
+  </body>
+</html>
