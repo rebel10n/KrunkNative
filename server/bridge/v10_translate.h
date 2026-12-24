@@ -28,6 +28,7 @@
 
 /* ---- v10 labels (v10Translate.ts V10_OUT / V10_IN) */
 #define V10_OUT_LOAD "load"
+#define V10_OUT_SANDBOX_HOST "sbxh"
 #define V10_OUT_ENTER_GAME "en"
 #define V10_OUT_CHAT_MESSAGE "ct"
 #define V10_OUT_INPUT "q"
@@ -315,6 +316,10 @@ void v10_init_game(V10Out *o, const V10Init *init, const uint8_t *map, size_t ma
  * entities.setup(sharedScript, entSeed), :256976-256979) when has_seed. */
 void v10_init_game_seed(V10Out *o, const V10Init *init, const uint8_t *map, size_t map_len, KrunkerValue config,
                         KrunkerValue network, int ranked, int has_seed, double seed);
+/* Full INIT_GAME builder allowing custom/sandbox host_id (arg 5) and is_official flag (arg 13). */
+void v10_init_game_ex(V10Out *o, const V10Init *init, const uint8_t *map, size_t map_len, KrunkerValue config,
+                      KrunkerValue network, int ranked, int has_seed, double seed, const char *host_id,
+                      int is_official);
 /* The networkData object of the init (snf, tf, sf). */
 KrunkerValue v10_network_value(V10Out *o, const V10Network *net);
 

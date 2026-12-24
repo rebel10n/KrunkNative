@@ -857,6 +857,12 @@ void v10_init_game(V10Out *o, const V10Init *init, const uint8_t *map, size_t ma
 
 void v10_init_game_seed(V10Out *o, const V10Init *init, const uint8_t *map, size_t map_len, KrunkerValue config,
                         KrunkerValue network, int ranked, int has_seed, double seed) {
+    v10_init_game_ex(o, init, map, map_len, config, network, ranked, has_seed, seed, NULL, 1);
+}
+
+void v10_init_game_ex(V10Out *o, const V10Init *init, const uint8_t *map, size_t map_len, KrunkerValue config,
+                      KrunkerValue network, int ranked, int has_seed, double seed, const char *host_id,
+                      int is_official) {
     const int official = v10_official_map_index(map, map_len);
     const int32_t map_index = official >= 0 ? official : init->map_index;
     const KrunkerValue empty = v10_obj(o, NULL, NULL, 0);
@@ -868,10 +874,11 @@ void v10_init_game_seed(V10Out *o, const V10Init *init, const uint8_t *map, size
     const char *const map_keys[5] = {"data", "id", "creator", "info", "accType"};
     const KrunkerValue map_vals[5] = {KRUNKER_V_STRN((const char *)map, map_len), KRUNKER_V_NIL, KRUNKER_V_STR(""), empty, KRUNKER_V_NUM(1)};
     const KrunkerValue map_obj = v10_obj(o, map_keys, map_vals, 5);
+    const KrunkerValue host_val = (host_id && host_id[0]) ? KRUNKER_V_STR(host_id) : KRUNKER_V_NIL;
     const KrunkerValue args[V10_INIT_ARGS] = {
         KRUNKER_V_NUM(map_index), KRUNKER_V_NUM(init->mode_index), KRUNKER_V_NUM(0), KRUNKER_V_NIL, KRUNKER_V_NIL,
-        KRUNKER_V_NIL,            config,                          KRUNKER_V_NIL, KRUNKER_V_NUM(0), official >= 0 ? KRUNKER_V_NIL : map_obj,
-        KRUNKER_V_NIL,                  sync,                              network,       KRUNKER_V_BOOL(1), KRUNKER_V_BOOL(0),
+        host_val,                 config,                          KRUNKER_V_NIL, KRUNKER_V_NUM(0), official >= 0 ? KRUNKER_V_NIL : map_obj,
+        KRUNKER_V_NIL,                  sync,                              network,       KRUNKER_V_BOOL(is_official ? 1 : 0), KRUNKER_V_BOOL(0),
         KRUNKER_V_BOOL(0),              KRUNKER_V_BOOL(ranked),            KRUNKER_V_NIL, KRUNKER_V_NIL,     KRUNKER_V_NIL,
     };
     v10_push(o, V10_IN_INIT_GAME, args, V10_INIT_ARGS);

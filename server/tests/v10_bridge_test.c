@@ -2557,6 +2557,54 @@ int main(void) {
         if (g_client) kn_ws_close(g_client, 1000, "multi done");
         WAIT_FOR(g_client_closed);
         pump(20);
+
+        // Sandbox (?sandbox) session: ?gameId=SBX:abc12 + C2S "sbxh" triggers HELLO and echoes SBX:abc12.
+        {
+            Native sbx_native;
+            memset(&sbx_native, 0, sizeof sbx_native);
+            CHECK(native_start(&sbx_native) == 0, "sandbox native stub listens");
+            V10BridgeConfig scfg = {
+                .bind_host = "127.0.0.1",
+                .listen_port = 0,
+                .native_host = "127.0.0.1",
+                .native_port = sbx_native.port,
+                .native_count = 47,
+                .lobby_id = "VA:1",
+            };
+            V10Bridge *sbridge = v10_bridge_new(g_loop, &scfg);
+            CHECK(sbridge != NULL && v10_bridge_listen(sbridge) == 0, "sandbox bridge listens");
+            const int sport = v10_bridge_port(sbridge);
+            snprintf(murl, sizeof murl, "ws://127.0.0.1:%d/ws?gameId=SBX:abc12", sport);
+            const int sbx_inst_prev = client_count("inst-id");
+            g_client_open = 0;
+            g_client_closed = 0;
+            g_client = kn_ws_connect(g_loop, murl, &CLIENT_CB, &copts, NULL);
+            CHECK(g_client != NULL, "sandbox client connects");
+            WAIT_FOR(g_client_open && sbx_native.accepted == 1);
+            WAIT_FOR(client_count("inst-id") == sbx_inst_prev + 1);
+            KrunkerFrame sinst;
+            CHECK(client_get("inst-id", sbx_inst_prev, &sinst) && sinst.argc == 1 && is_str(&sinst.args[0], "SBX:abc12"),
+                  "sandbox bridge echoes SBX:abc12 in inst-id");
+            krunker_frame_free(&sinst);
+            client_send("sbxh", NULL, 0);
+            WAIT_FOR(sbx_native.n >= 2); /* forwarded addr + HELLO */
+            int saw_hello = 0;
+            for (size_t i = 0; i < sbx_native.n; i++) {
+                if (sbx_native.frames[i].type == NET_PACKET_HELLO) saw_hello = 1;
+            }
+            CHECK(saw_hello, "C2S sbxh triggers native HELLO");
+            if (g_client) kn_ws_close(g_client, 1000, "sandbox done");
+            WAIT_FOR(g_client_closed);
+            pump(20);
+            v10_bridge_free(sbridge);
+            if (sbx_native.cfd >= 0) close(sbx_native.cfd);
+            kn_loop_del_fd(g_loop, sbx_native.lfd);
+            close(sbx_native.lfd);
+            for (size_t i = 0; i < sbx_native.n; i++) free(sbx_native.frames[i].payload);
+            free(sbx_native.frames);
+            kn_buf_free(&sbx_native.in);
+            kn_buf_free(&sbx_native.in2);
+        }
         v10_bridge_free(mbridge);
     }
 

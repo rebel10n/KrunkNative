@@ -81,6 +81,7 @@ typedef struct V10Session {
     int connected;
     int target_port; /* native server TCP port for this session */
     char lobby_id[64]; /* inst-id sent to this client */
+    int is_sandbox;  /* ?sandbox session (SBX:* gameId or C2S "sbxh" host request) */
     char forwarded_addr[V10_FORWARDED_MAX + 1];
     char socket_id[V10_SOCKET_ID_LEN + 1];
     int64_t started_ms;
@@ -730,7 +731,8 @@ static void make_socket_id(char out[V10_SOCKET_ID_LEN + 1], int *ok) {
 
 static void handle_client(V10Session *s, const char *label, const KrunkerValue *args, uint32_t argc) {
     const KrunkerValue *a0 = argc ? &args[0] : NULL;
-    if (!strcmp(label, V10_OUT_LOAD)) {
+    if (!strcmp(label, V10_OUT_LOAD) || !strcmp(label, V10_OUT_SANDBOX_HOST)) {
+        if (!strcmp(label, V10_OUT_SANDBOX_HOST)) s->is_sandbox = 1;
         /* the client is ready: the native server answers with INIT once it has HELLO */
         if (s->hello_sent) return;
         s->hello_sent = 1;
@@ -901,7 +903,8 @@ static void emit_init(V10Session *s) {
     v10_out_init(&o);
     const KrunkerValue config = v10_config_value(&o, s->config_root);
     const KrunkerValue network = v10_network_value(&o, &s->network);
-    v10_init_game_seed(&o, &init, s->map_text, s->map_len, config, network, s->ranked, s->has_ent_seed, s->ent_seed);
+    v10_init_game_ex(&o, &init, s->map_text, s->map_len, config, network, s->ranked, s->has_ent_seed, s->ent_seed,
+                     s->is_sandbox ? s->socket_id : NULL, s->is_sandbox ? 0 : 1);
     send_out(s, &o);
     v10_out_free(&o);
     s->init_sent = 1;
@@ -2195,10 +2198,11 @@ static void route_ws(kn_http_req *req, void *ud) {
                 s->target_port = b->native_port + off;
                 snprintf(s->lobby_id, sizeof s->lobby_id, "%s", gid);
             } else if (strchr(gid, ':') != NULL) {
-                /* Echo a region:room gameId (such as VA:fyz64) as inst-id even when port routing
+                /* Echo a region:room gameId (such as VA:fyz64 or SBX:abc12) as inst-id even when port routing
                  * falls back to native_port, so v10 calls /game-info for the real room instead of
                  * the bridge's default lobby id ("VA:1"). */
                 snprintf(s->lobby_id, sizeof s->lobby_id, "%s", gid);
+                if (!strncasecmp(gid, "SBX:", 4)) s->is_sandbox = 1;
             }
         }
     }
