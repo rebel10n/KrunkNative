@@ -325,6 +325,48 @@ static void test_ladder_hang(void) {
     game_close(&game);
 }
 
+// Candy Heist's server script sets disableShooting = true on every spawn. A bot with its weapon
+// locked must keep roaming / playing the objective instead of stalling in Attack against enemies
+// it cannot hurt.
+static void test_shooting_lock_roams(void) {
+    printf("Running shooting lock roam test...\n");
+    const cJSON *map = catalog_map("candy_heist");
+    Game game;
+    CHECK(map && game_open(&game, map, mode_find("dom")), "candy_heist loads in dom");
+    if (!map || !game.ready) return;
+    BotAssignments a;
+    char *argv[] = {"difficulty=normal", "class=0", "roam=on", "attackTarget=on", "followTarget=on"};
+    bot_parse_assignments(5, argv, &a);
+    CHECK(game_bots_add(&game, &a, NULL, 0.0f) != NULL, "bot 0 added");
+    CHECK(game_bots_add(&game, &a, NULL, 0.0f) != NULL, "bot 1 added");
+    tick(&game, 0.5f);
+    GameBot *b0 = &game.bots->list[0], *b1 = &game.bots->list[1];
+    Player *p0 = b0->player, *p1 = b1->player;
+    CHECK(p0 && p0->active && p1 && p1->active, "both bots spawned");
+    if (p0 && p0->active && p1 && p1->active) {
+        p0->team = 1;
+        p1->team = 2;
+        p0->lock_shooting = 1;
+        p1->lock_shooting = 1;
+        const vec3 start0 = p0->position, start1 = p1->position;
+        float far0 = 0.0f, far1 = 0.0f;
+        int attack_ticks = 0, shots = 0;
+        for (int i = 0; i < 300; i++) { // 10 s at 30 Hz
+            tick(&game, 1.0f / 30.0f);
+            if (b0->state == BOT_STATE_ATTACK || b1->state == BOT_STATE_ATTACK) attack_ticks++;
+            shots += p0->did_shoot + p1->did_shoot;
+            const float d0 = hypotf(p0->position.x - start0.x, p0->position.z - start0.z);
+            const float d1 = hypotf(p1->position.x - start1.x, p1->position.z - start1.z);
+            if (d0 > far0) far0 = d0;
+            if (d1 > far1) far1 = d1;
+        }
+        CHECK(attack_ticks == 0, "shooting-locked bots stay out of Attack (%d ticks)", attack_ticks);
+        CHECK(shots == 0, "shooting-locked bots do not fire (%d shots)", shots);
+        CHECK(far0 > 40.0f && far1 > 40.0f, "shooting-locked bots keep moving (%.1f, %.1f)", far0, far1);
+    }
+    game_close(&game);
+}
+
 int main(void) {
     pcg32_srandom(getenv("KN_BOT_SEED") ? (uint64_t) atoll(getenv("KN_BOT_SEED")) : 42u, 54u);
     const float seconds = getenv("KN_STUCK_SECONDS") ? (float) atof(getenv("KN_STUCK_SECONDS")) : 60.0f;
@@ -350,6 +392,7 @@ int main(void) {
     if (!only) {
         test_cylinder_spawn_on_grid();
         test_ladder_hang();
+        test_shooting_lock_roams();
     }
 
     printf("Running stuck bot test...\n");

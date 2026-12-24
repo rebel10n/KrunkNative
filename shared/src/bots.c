@@ -36,6 +36,7 @@
 //   (only the AI's engage range), scoreOnDeath, head / pet / shoes / wrist (no such v3.1.1 slots).
 #include <bots.h>
 #include <bot_policy.h>
+#include <ks_game.h> // ks_player_allows: skip Attack while a map script locks shooting / melee
 #include <player_anim.h> // the "uai" of a spawn's onPlayerSpawn after its SPAWN
 #include <prop_hunt.h> // Prop Hunt: a bot prop's disguise after its SPAWN
 #include <bot_objective.h>
@@ -1537,9 +1538,15 @@ static void bot_enter_attack(GameBot *bot, const BotProfile *profile, const BotS
 // (sight within the FOV / peripheral band with line of sight, gunfire and footsteps in earshot,
 // whoever hurt us), then every 1 s with a target / 0.5 s without (or at once when hurt) the best
 // known threat is engaged: the current one keeps a 350 score margin, a closer visible one wins.
+static int bot_attack_locked(const Player *self) {
+    const Weapon *w = self ? self->weapon : NULL;
+    if (!w) return 0;
+    return w->melee ? !ks_player_allows(self, KS_PLAYER_CAN_MELEE) : !ks_player_allows(self, KS_PLAYER_CAN_SHOOT);
+}
+
 // Returns the target (NULL: none known).
 static Player *bot_perceive(Game *game, GameBot *bot, Player *self, const BotProfile *profile, const BotSenseProfile *senses, const float distance,
-                            const int hurt, Player *target, const float dt) {
+                            const int hurt, const int attack_locked, Player *target, const float dt) {
     const BotConfig *cfg = &bot->config;
     const BotSenseRules rules = {cfg->target_team, (unsigned char) (bot->type != BOT_TYPE_TFUE || cfg->target_bots), distance};
     bot_sense_update(game, &bot->sense, self, bot->yaw, senses, &rules, hurt, dt);
@@ -1551,7 +1558,7 @@ static Player *bot_perceive(Game *game, GameBot *bot, Player *self, const BotPro
     Player *pick = bot_sense_select(game, &bot->sense, self, &rules, target ? target->uid : -1, bot->ignore_timer > 0.0f ? bot->ignore_uid : -1);
     if (pick && pick != target) {
         target = pick;
-        bot_enter_attack(bot, profile, senses, target, bot_sense_visible(&bot->sense, target->uid));
+        if (!attack_locked) bot_enter_attack(bot, profile, senses, target, bot_sense_visible(&bot->sense, target->uid));
         bot->sees_target = (unsigned char) bot_sense_visible(&bot->sense, target->uid);
     }
     return target;
@@ -1814,8 +1821,9 @@ static void bot_update_nextbot(Game *game, GameBot *bot, Player *self, const flo
     if (target && !bot_is_enemy(bot, self, target)) target = NULL;
 
     // perception (bot_sense.c): the known threats, and the one to engage
+    const int attack_locked = bot_attack_locked(self);
     const int hurt = self->health < bot->last_health;
-    target = bot_perceive(game, bot, self, &profile, &senses, distance, hurt, target, dt);
+    target = bot_perceive(game, bot, self, &profile, &senses, distance, hurt, attack_locked, target, dt);
     bot->last_health = self->health;
 
     // retreat (shouldRetreat): low on health with a threat around
@@ -1826,8 +1834,10 @@ static void bot_update_nextbot(Game *game, GameBot *bot, Player *self, const flo
         bot_pick_hide(game, bot, self);
     }
 
-    if (bot->state == BOT_STATE_ATTACK && !target) bot_set_state(bot, BOT_STATE_HUNT); // lost the enemy
-    if (bot->state == BOT_STATE_IDLE) bot_set_state(bot, target ? BOT_STATE_ATTACK : BOT_STATE_HUNT);
+    // A map script locking shooting / melee (e.g. Candy Heist's onPlayerSpawn) leaves the bot
+    // unable to deal damage; keep roaming / playing the objective instead of holding in Attack.
+    if (bot->state == BOT_STATE_ATTACK && (!target || attack_locked)) bot_set_state(bot, BOT_STATE_HUNT);
+    if (bot->state == BOT_STATE_IDLE) bot_set_state(bot, (target && !attack_locked) ? BOT_STATE_ATTACK : BOT_STATE_HUNT);
 
     switch (bot->state) {
         case BOT_STATE_HIDE: {
@@ -1837,7 +1847,7 @@ static void bot_update_nextbot(Game *game, GameBot *bot, Player *self, const flo
                 // is engaged again. KN bug fixed (the "forgor" report): only the state was set here, the
                 // Hunt below overwrote it, and a bot in Hunt never re-engages the target it already has
                 // (bot_perceive enters Attack on a new pick only), so it roamed off from its attacker
-                if (target) {
+                if (target && !attack_locked) {
                     bot_enter_attack(bot, &profile, &senses, target, bot_sense_visible(&bot->sense, target->uid));
                     bot_attack(game, bot, self, target, &profile, &senses, aim_rate, yaw_tolerance, max_mode, dt, f);
                     return;
@@ -1858,7 +1868,7 @@ static void bot_update_nextbot(Game *game, GameBot *bot, Player *self, const flo
             return;
         }
         case BOT_STATE_ATTACK: {
-            if (!target) break;
+            if (!target || attack_locked) break;
             bot_attack(game, bot, self, target, &profile, &senses, aim_rate, yaw_tolerance, max_mode, dt, f);
             return;
         }
