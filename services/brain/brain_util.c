@@ -215,7 +215,8 @@ cJSON *brain_seek_reply_ex(Brain *b, MmNode *n, const char *game_id, int64_t acc
     cJSON_AddStringToObject(reply, "host", n->public_host);
     cJSON_AddNumberToObject(reply, "port", n->public_port);
     cJSON_AddStringToObject(reply, "clientId", ticket);
-    cJSON_AddStringToObject(reply, "region", n->region);
+    const char *v10_reg = registry_v10_region(n->region);
+    cJSON_AddStringToObject(reply, "region", v10_reg ? v10_reg : n->region);
     /* the lobby's map, as its game-list row names it (the server's own map name): the joining client's loading
      * screen says "Loading <map> ..." from it, and a Quick Play join never holds the game list to read it from */
     const MmLobby *lobby = b->registry ? registry_lobby_find(b->registry, game_id, NULL) : NULL;

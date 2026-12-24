@@ -1008,6 +1008,14 @@ cJSON *registry_lobby_tuple(const Registry *r, const MmLobby *l, int64_t now_ms)
     (void) now_ms;
     cJSON *t = cJSON_Duplicate(l->tuple, 1);
     if (!t) return NULL;
+    cJSON *reg = cJSON_GetArrayItem(t, 1);
+    if (cJSON_IsString(reg)) {
+        const char *v10 = registry_v10_region(reg->valuestring);
+        if (v10 && strcmp(v10, reg->valuestring) != 0) {
+            cJSON *mapped = cJSON_CreateString(v10);
+            if (mapped) cJSON_ReplaceItemInArray(t, 1, mapped);
+        }
+    }
     if (l->draining) {
         cJSON *meta = cJSON_GetArrayItem(t, 4);
         if (cJSON_IsObject(meta) && !cJSON_GetObjectItemCaseSensitive(meta, "draining"))

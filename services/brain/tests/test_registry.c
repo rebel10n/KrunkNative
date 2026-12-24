@@ -77,6 +77,28 @@ static void ping_list_checks(void) {
     const char *host = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(o, "us-nj"));
     CHECK(host && !strcmp(host, "brain.example:6767")); /* no brain.regions entry: the brain's public URL */
 
+    /* registry_lobby_tuple and registry_game_list_pool emit v10 region ("us-nj") for "VA" while keeping gameId */
+    MmNode *va_node = registry_node(p, "ASHBURN1");
+    CHECK(va_node != NULL);
+    if (va_node) {
+        add_lobby(p, va_node, "ASHBURN1:abc", 2, 8, 0, "1.0.0");
+        const MmLobby *l = registry_lobby_find(p, "ASHBURN1:abc", NULL);
+        CHECK(l != NULL);
+        if (l) {
+            cJSON *tup = registry_lobby_tuple(p, l, 1000);
+            CHECK(tup != NULL);
+            CHECK(cJSON_IsString(cJSON_GetArrayItem(tup, 0)) && !strcmp(cJSON_GetArrayItem(tup, 0)->valuestring, "ASHBURN1:abc"));
+            CHECK(cJSON_IsString(cJSON_GetArrayItem(tup, 1)) && !strcmp(cJSON_GetArrayItem(tup, 1)->valuestring, "us-nj"));
+            cJSON_Delete(tup);
+        }
+        int total = 0;
+        cJSON *gl = registry_game_list(p, 1000, &total);
+        CHECK(gl != NULL && cJSON_GetArraySize(gl) == 1);
+        cJSON *first = cJSON_GetArrayItem(gl, 0);
+        CHECK(cJSON_IsString(cJSON_GetArrayItem(first, 1)) && !strcmp(cJSON_GetArrayItem(first, 1)->valuestring, "us-nj"));
+        cJSON_Delete(gl);
+    }
+
     /* brain.regions[] ping_host: by the v10 id, else by the KrunkNative code */
     cJSON *regions = cJSON_Parse("[{\"id\":\"us-nj\",\"ping_host\":\"ny.example:6767\"},{\"id\":\"SV\",\"ping_host\":\"sv.example\"}]");
     cJSON *o2 = registry_ping_list(p, NULL, regions, "http://brain.example:6767", 1);
