@@ -9,6 +9,7 @@
 #include <info_query.h>
 #include <rcon.h>
 #include <bots.h>
+#include <bot_policy.h>
 #include <bot_chat.h>
 #include <ks_server.h> // KrunkScript server host
 #include <director_gate.h> // Krunker Strike director tickets
@@ -175,6 +176,16 @@ static void server_configure_bots(const GsConfig *cfg) {
     game_bots_configure(&g_server->game, &preset);
     game_bots_set_quota(&g_server->game, quota, cfg->bot_quota > 0);
     game_bots_set_quota_grace(&g_server->game, cfg->bot_quota_grace);
+    if (cfg->bot_policy_enabled && cfg->bot_policy_path[0]) {
+        char perr[256] = "";
+        if (bot_policy_load_file(&g_bot_policy, cfg->bot_policy_path, perr, sizeof(perr)) == 0) {
+            server_log("Bot policy loaded: %s", cfg->bot_policy_path);
+        } else {
+            server_log_error("Bot policy load failed (%s): %s; staying on bot_sense_aim", cfg->bot_policy_path, perr);
+        }
+    } else {
+        bot_policy_clear(&g_bot_policy);
+    }
     if (cfg->bot_quota > 0)
         server_log("Bots: fill to %d players while a human plays (none in an empty lobby after %g s), difficulty %g (%s)", quota,
                    (double) cfg->bot_quota_grace, (double) difficulty, cfg->bot_difficulty);

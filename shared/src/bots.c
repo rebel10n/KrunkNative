@@ -35,6 +35,7 @@
 // - Parsed but without effect natively: voiceChat (no clip), noRecoil, spreadMlt, rangeMlt
 //   (only the AI's engage range), scoreOnDeath, head / pet / shoes / wrist (no such v3.1.1 slots).
 #include <bots.h>
+#include <bot_policy.h>
 #include <player_anim.h> // the "uai" of a spawn's onPlayerSpawn after its SPAWN
 #include <prop_hunt.h> // Prop Hunt: a bot prop's disguise after its SPAWN
 #include <bot_objective.h>
@@ -1638,9 +1639,13 @@ static void bot_attack(Game *game, GameBot *bot, Player *self, Player *target, c
         }
     }
 
-    // aim
+    // aim (optional KRBOT1 MLP policy when explicitly enabled; default OFF keeps bot_sense_aim unchanged)
     float want_yaw, want_pitch;
-    bot_sense_aim(&bot->sense, senses, self, target, bot->sees_target, goal, dt, &want_yaw, &want_pitch);
+    if (bot_policy_is_enabled()) {
+        bot_policy_aim(&g_bot_policy, &bot->sense, senses, self, target, bot->sees_target, goal, dt, &want_yaw, &want_pitch);
+    } else {
+        bot_sense_aim(&bot->sense, senses, self, target, bot->sees_target, goal, dt, &want_yaw, &want_pitch);
+    }
     const float slew = max_mode ? aim_rate : senses->track_rate;
     if (aims) {
         f->yaw = bot->yaw = bot_turn_yaw(bot->yaw, want_yaw, slew * dt);

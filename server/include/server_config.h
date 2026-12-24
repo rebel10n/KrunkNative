@@ -129,6 +129,11 @@ typedef struct {
     int bot_quota;
     float bot_quota_grace;
     char bot_difficulty[16];
+    // Optional KRBOT1 C11 policy inference (shared/src/bot_policy.c). Default OFF so live lobbies
+    // keep bot_sense_aim unchanged unless bot_policy_enabled=1 and bot_policy_path points to a
+    // valid 61,776-byte KRBOT1 file.
+    int bot_policy_enabled;
+    char bot_policy_path[GS_STR_LARGE];
     // Bot chat (shared/src/bot_chat.c): bot_chat off = the bots never chat (no gg, no kill comments,
     // no in-character lines, no AI request). Default OFF; server.cfg `bot_chat true` turns it on.
     // bot_chat_ai off = their lines are templates only (never the coordinator's AI gateway, which

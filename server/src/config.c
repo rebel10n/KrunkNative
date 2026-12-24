@@ -80,6 +80,8 @@ void gs_config_defaults(GsConfig *cfg) {
     cfg->bot_chat = 0;            // off by default: no gg, no kill comments, no AI calls
                                   // 1 = bots say gg / comment kills (templates, or kn_brain's AI with bot_chat_ai)
     cfg->bot_chat_ai = 1;
+    cfg->bot_policy_enabled = 0;  // off by default: live lobbies keep bot_sense_aim unchanged
+    cfg->bot_policy_path[0] = '\0';
 }
 
 // ------------------------------------------------------------------ file location
@@ -593,6 +595,8 @@ int gs_config_from_json(GsConfig *cfg, const cJSON *s, char *err, const size_t e
     gs_read_int(s, "bot_quota", &cfg->bot_quota, 0, 16);
     gs_read_float(s, "bot_quota_grace", &cfg->bot_quota_grace, 0.0f, 600.0f);
     gs_read_bool(s, "bot_chat", &cfg->bot_chat);
+    gs_read_bool(s, "bot_policy_enabled", &cfg->bot_policy_enabled);
+    gs_read_str(s, "bot_policy_path", cfg->bot_policy_path, sizeof(cfg->bot_policy_path));
     gs_read_bool(s, "bot_chat_ai", &cfg->bot_chat_ai);
     {
         const cJSON *item = gs_item(s, "bot_difficulty"); // "hard" or 1.8

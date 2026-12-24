@@ -1074,6 +1074,19 @@ else ()
         target_link_libraries(bot_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
+    # Preserve exact non-FMA left-to-right IEEE-754 float32 order matching Rust kr-bots PolicyNet::forward.
+    if (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        set_source_files_properties(shared/src/bot_policy.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    endif ()
+
+    # bot_policy_test: pure C11 KRBOT1 loader, negative tests, AC-01 perception invariant, and parity CLI
+    add_executable(bot_policy_test shared/tests/bot_policy_test.c)
+    target_link_libraries(bot_policy_test PRIVATE kn_shared)
+    target_link_libraries(bot_policy_test PRIVATE m)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
+        target_link_libraries(bot_policy_test PRIVATE ws2_32)
+    endif ()
+
     # bot_chat_test: bot chat (shared/src/bot_chat.c): the filter, templates, gg at match end, the AI hook, rate limits
     add_executable(bot_chat_test shared/tests/bot_chat_test.c)
     target_link_libraries(bot_chat_test PRIVATE kn_shared)
