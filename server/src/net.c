@@ -1160,6 +1160,7 @@ static void net_spawn_client(ClientConnection *client) {
         player->ping = client->ping_ms > 0 ? (float) client->ping_ms : 0.0f; // lag compensation (getStateConst)
         player->custom_values = client->custom_values; // WP-C: custVals survive the map change (v7 never resets them)
         client->player = player;
+        game_bots_record_human_level(&g_server->game, client->acct.account_id > 0 ? client->acct.level : 1, 0.0f);
         game_players_add(&g_server->game, player);
     }
 

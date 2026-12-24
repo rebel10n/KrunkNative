@@ -594,9 +594,10 @@ int gs_config_from_json(GsConfig *cfg, const cJSON *s, char *err, const size_t e
     gs_read_int(s, "bots", &cfg->bots, 0, 16);            // config.botLimit
     gs_read_int(s, "bot_quota", &cfg->bot_quota, 0, 16);
     gs_read_float(s, "bot_quota_grace", &cfg->bot_quota_grace, 0.0f, 600.0f);
-    gs_read_bool(s, "bot_chat", &cfg->bot_chat);
+    gs_read_bool(s, "bot_diversity", &cfg->bot_diversity);
     gs_read_bool(s, "bot_policy_enabled", &cfg->bot_policy_enabled);
     gs_read_str(s, "bot_policy_path", cfg->bot_policy_path, sizeof(cfg->bot_policy_path));
+    gs_read_bool(s, "bot_chat", &cfg->bot_chat);
     gs_read_bool(s, "bot_chat_ai", &cfg->bot_chat_ai);
     {
         const cJSON *item = gs_item(s, "bot_difficulty"); // "hard" or 1.8

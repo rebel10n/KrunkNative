@@ -31,6 +31,32 @@
 static float bs_rand(void) { return ldexpf((float) pcg32_random(), -32); }
 static float bs_rand_range(const float lo, const float hi) { return lo + (hi - lo) * bs_rand(); }
 
+static uint32_t bs_pcg32_next(BotSense *sense) {
+    if (!sense->rng_seeded) {
+        const uint32_t auto_seed = (uint32_t) (((uintptr_t) sense >> 4) ^ 0x9e3779b9u);
+        bot_sense_seed_rng(sense, auto_seed);
+    }
+    const uint64_t oldstate = sense->rng_state;
+    sense->rng_state = oldstate * 6364136223846793005ULL + sense->rng_inc;
+    const uint32_t xorshifted = (uint32_t) (((oldstate >> 18u) ^ oldstate) >> 27u);
+    const uint32_t rot = (uint32_t) (oldstate >> 59u);
+    return (xorshifted >> rot) | (xorshifted << ((-rot) & 31));
+}
+
+static float bs_rand_sense(BotSense *sense) { return ldexpf((float) bs_pcg32_next(sense), -32); }
+static float bs_rand_range_sense(BotSense *sense, const float lo, const float hi) {
+    return lo + (hi - lo) * bs_rand_sense(sense);
+}
+
+void bot_sense_seed_rng(BotSense *sense, const uint32_t seed) {
+    sense->rng_state = 0U;
+    sense->rng_inc = ((uint64_t) seed << 1u) | 1u;
+    sense->rng_seeded = 1;
+    (void) bs_pcg32_next(sense);
+    sense->rng_state += (uint64_t) seed * 2654435761ULL;
+    (void) bs_pcg32_next(sense);
+}
+
 static float bs_d3d(const vec3 a, const vec3 b) {
     const float x = a.x - b.x, y = a.y - b.y, z = a.z - b.z;
     return sqrtf(x * x + y * y + z * z);
@@ -103,28 +129,99 @@ static void bs_threat_init(BotThreat *t, const int uid, const float now) {
 // ---------------------------------------------------------------- profiles
 
 void bot_sense_reset(BotSense *sense) {
+    const uint64_t saved_state = sense->rng_state;
+    const uint64_t saved_inc = sense->rng_inc;
+    const unsigned char saved_seeded = sense->rng_seeded;
     memset(sense, 0, sizeof(*sense));
+    sense->rng_state = saved_state;
+    sense->rng_inc = saved_inc;
+    sense->rng_seeded = saved_seeded;
     for (int i = 0; i < BOT_SENSE_THREATS; i++) sense->threats[i].uid = -1;
     sense->search_uid = -1;
     sense->aim_uid = -1;
 }
 
-BotSenseProfile bot_sense_profile(const float difficulty, const float accuracy) {
+void bot_sense_clamp_profile(BotSenseProfile *p) {
+    p->track_rate = CLAMP(p->track_rate, BOT_SENSE_AIM_YAW_RATE_MIN, BOT_SENSE_AIM_YAW_RATE_MAX);
+    p->aim_pitch_rate = CLAMP(p->aim_pitch_rate, BOT_SENSE_AIM_PITCH_RATE_MIN, BOT_SENSE_AIM_PITCH_RATE_MAX);
+    p->aim_latency_ms = CLAMP(p->aim_latency_ms, 0.0f, BOT_SENSE_AIM_LATENCY_MAX_MS);
+    p->aim_overshoot = CLAMP(p->aim_overshoot, 0.0f, BOT_SENSE_AIM_OVERSHOOT_MAX);
+    p->aim_settle_ms = CLAMP(p->aim_settle_ms, BOT_SENSE_AIM_SETTLE_MS_MIN, BOT_SENSE_AIM_SETTLE_MS_MAX);
+    p->aim_dist_err = CLAMP(p->aim_dist_err, 0.0f, BOT_SENSE_AIM_DIST_ERR_MAX);
+    p->aim_ang_vel_gain = CLAMP(p->aim_ang_vel_gain, 0.0f, BOT_SENSE_AIM_ANG_VEL_GAIN_MAX);
+}
+
+void bot_sense_apply_overrides(BotSenseProfile *p, const float aim_latency_ms, const float aim_overshoot,
+                               const float aim_pitch_rate, const float aim_dist_err) {
+    if (aim_latency_ms >= 0.0f) p->aim_latency_ms = aim_latency_ms;
+    if (aim_overshoot >= 0.0f) p->aim_overshoot = aim_overshoot;
+    if (aim_pitch_rate >= 0.0f) p->aim_pitch_rate = aim_pitch_rate;
+    if (aim_dist_err >= 0.0f) p->aim_dist_err = aim_dist_err;
+    bot_sense_clamp_profile(p);
+}
+
+static float bs_lerp(const float a, const float b, const float t) { return a + (b - a) * t; }
+
+static BotSenseProfile bs_lerp_profile(const BotSenseProfile *a, const BotSenseProfile *b, const float t) {
     BotSenseProfile p;
-    // BOT_PROFILE_PRESETS: skill / reactionTime + attackDelay / aimFocusInitial / aimFocusDecay /
-    // aimFocusInterval, and the KrunkNative senses per tier
+    p.fov_half = bs_lerp(a->fov_half, b->fov_half, t);
+    p.periph_half = bs_lerp(a->periph_half, b->periph_half, t);
+    p.periph_range = bs_lerp(a->periph_range, b->periph_range, t);
+    p.hear_shots = bs_lerp(a->hear_shots, b->hear_shots, t);
+    p.hear_steps = bs_lerp(a->hear_steps, b->hear_steps, t);
+    p.recognize_ms = bs_lerp(a->recognize_ms, b->recognize_ms, t);
+    p.reaction_ms = bs_lerp(a->reaction_ms, b->reaction_ms, t);
+    p.memory_ms = bs_lerp(a->memory_ms, b->memory_ms, t);
+    p.aim_error = bs_lerp(a->aim_error, b->aim_error, t);
+    p.aim_error_locked = bs_lerp(a->aim_error_locked, b->aim_error_locked, t);
+    p.aim_decay = bs_lerp(a->aim_decay, b->aim_decay, t);
+    p.aim_interval_ms = bs_lerp(a->aim_interval_ms, b->aim_interval_ms, t);
+    p.lead = bs_lerp(a->lead, b->lead, t);
+    p.track_rate = bs_lerp(a->track_rate, b->track_rate, t);
+    p.burst_shots = (a->burst_shots == 0 || b->burst_shots == 0)
+                        ? (t >= 0.999f ? b->burst_shots : a->burst_shots)
+                        : (int) lroundf(bs_lerp((float) a->burst_shots, (float) b->burst_shots, t));
+    p.burst_rest_ms = bs_lerp(a->burst_rest_ms, b->burst_rest_ms, t);
+    p.recoil_pull = bs_lerp(a->recoil_pull, b->recoil_pull, t);
+    p.recoil_settle = bs_lerp(a->recoil_settle, b->recoil_settle, t);
+    p.aim_latency_ms = bs_lerp(a->aim_latency_ms, b->aim_latency_ms, t);
+    p.aim_pitch_rate = bs_lerp(a->aim_pitch_rate, b->aim_pitch_rate, t);
+    p.aim_overshoot = bs_lerp(a->aim_overshoot, b->aim_overshoot, t);
+    p.aim_settle_ms = bs_lerp(a->aim_settle_ms, b->aim_settle_ms, t);
+    p.aim_dist_err = bs_lerp(a->aim_dist_err, b->aim_dist_err, t);
+    p.aim_ang_vel_gain = bs_lerp(a->aim_ang_vel_gain, b->aim_ang_vel_gain, t);
+    return p;
+}
+
+BotSenseProfile bot_sense_profile(const float difficulty, const float accuracy) {
+    // Exact tier anchors (easy 0.65, normal 1.0, hard 1.8, max 3.0) with smooth linear interpolation
+    // between anchors so intermediate difficulties never hit a sudden difficulty wall.
+    static const BotSenseProfile k_easy = {BS_DEG(45), BS_DEG(75), 160.0f, 900.0f, 120.0f, BOT_SENSE_RECOGNIZE_MS / 0.2f, 900.0f, 5000.0f,
+                                           0.14f, 0.065f, 2.0f, 800.0f, 0.3f, 0.012f, 3, 350.0f, 0.35f, 0.055f,
+                                           260.0f, 0.009f, 0.22f, 220.0f, 0.45f, 0.45f};
+    static const BotSenseProfile k_normal = {BS_DEG(50), BS_DEG(85), 220.0f, 1300.0f, 160.0f, BOT_SENSE_RECOGNIZE_MS / 0.5f, 550.0f, 7000.0f,
+                                             0.1f, 0.04f, 3.0f, 600.0f, 0.6f, 0.016f, 5, 250.0f, 0.6f, 0.045f,
+                                             160.0f, 0.012f, 0.16f, 170.0f, 0.35f, 0.35f};
+    static const BotSenseProfile k_hard = {BS_DEG(55), BS_DEG(90), 300.0f, 1800.0f, 200.0f, BOT_SENSE_RECOGNIZE_MS / 0.75f, 300.0f, 9000.0f,
+                                           0.065f, 0.022f, 4.0f, 500.0f, 0.85f, 0.021f, 8, 180.0f, 0.85f, 0.035f,
+                                           90.0f, 0.016f, 0.10f, 130.0f, 0.22f, 0.25f};
+    static const BotSenseProfile k_max = {BS_DEG(60), BS_DEG(100), 420.0f, 2600.0f, 260.0f, BOT_SENSE_RECOGNIZE_MS, 50.0f, BOT_SENSE_FORGET_MS,
+                                          0.016f, 0.004f, 6.0f, 400.0f, 1.0f, 0.035f, 0, 0.0f, 1.0f, 0.02f,
+                                          25.0f, 0.028f, 0.04f, 80.0f, 0.08f, 0.10f};
+    BotSenseProfile p;
     if (difficulty >= BOT_DIFFICULTY_MAX) {
-        p = (BotSenseProfile) {BS_DEG(60), BS_DEG(100), 420.0f, 2600.0f, 260.0f, BOT_SENSE_RECOGNIZE_MS, 50.0f, BOT_SENSE_FORGET_MS,
-                               0.016f, 0.004f, 6.0f, 400.0f, 1.0f, 0.035f, 0, 0.0f, 1.0f, 0.02f};
+        p = k_max;
     } else if (difficulty >= BOT_DIFFICULTY_HARD) {
-        p = (BotSenseProfile) {BS_DEG(55), BS_DEG(90), 300.0f, 1800.0f, 200.0f, BOT_SENSE_RECOGNIZE_MS / 0.75f, 300.0f, 9000.0f,
-                               0.065f, 0.022f, 4.0f, 500.0f, 0.85f, 0.021f, 8, 180.0f, 0.85f, 0.035f};
+        const float t = (difficulty - BOT_DIFFICULTY_HARD) / (BOT_DIFFICULTY_MAX - BOT_DIFFICULTY_HARD);
+        p = bs_lerp_profile(&k_hard, &k_max, t);
     } else if (difficulty >= BOT_DIFFICULTY_NORMAL) {
-        p = (BotSenseProfile) {BS_DEG(50), BS_DEG(85), 220.0f, 1300.0f, 160.0f, BOT_SENSE_RECOGNIZE_MS / 0.5f, 550.0f, 7000.0f,
-                               0.1f, 0.04f, 3.0f, 600.0f, 0.6f, 0.016f, 5, 250.0f, 0.6f, 0.045f};
+        const float t = (difficulty - BOT_DIFFICULTY_NORMAL) / (BOT_DIFFICULTY_HARD - BOT_DIFFICULTY_NORMAL);
+        p = bs_lerp_profile(&k_normal, &k_hard, t);
+    } else if (difficulty > BOT_DIFFICULTY_EASY) {
+        const float t = (difficulty - BOT_DIFFICULTY_EASY) / (BOT_DIFFICULTY_NORMAL - BOT_DIFFICULTY_EASY);
+        p = bs_lerp_profile(&k_easy, &k_normal, t);
     } else {
-        p = (BotSenseProfile) {BS_DEG(45), BS_DEG(75), 160.0f, 900.0f, 120.0f, BOT_SENSE_RECOGNIZE_MS / 0.2f, 900.0f, 5000.0f,
-                               0.14f, 0.065f, 2.0f, 800.0f, 0.3f, 0.012f, 3, 350.0f, 0.35f, 0.055f};
+        p = k_easy;
     }
     // config accuracy (0..100, the bot_difficulty presets 25 / 50 / 85 / 100): 100 halves the
     // error, 50 keeps it, 0 doubles it
@@ -132,6 +229,7 @@ BotSenseProfile bot_sense_profile(const float difficulty, const float accuracy) 
     const float mlt = 2.0f - acc * 1.5f;
     p.aim_error *= mlt;
     p.aim_error_locked *= mlt;
+    bot_sense_clamp_profile(&p);
     return p;
 }
 
@@ -145,6 +243,17 @@ vec3 bot_sense_aim_part(const Player *t, const BotAimPart part) {
         case BOT_AIM_HEAD: return (vec3) {t->position.x, t->position.y + height - 1.4f, t->position.z};
         case BOT_AIM_FEET: return (vec3) {t->position.x, t->position.y + height * 0.18f, t->position.z};
         default: return t->position;
+    }
+}
+
+vec3 bot_sense_threat_aim_part(const BotThreat *t, const float height_in, const BotAimPart part) {
+    const float height = height_in > 1.0f ? height_in : 1.0f;
+    switch (part) {
+        case BOT_AIM_GUT: return (vec3) {t->known.x, t->known.y + height * 0.48f, t->known.z};
+        case BOT_AIM_CHEST: return (vec3) {t->known.x, t->known.y + height * 0.6f, t->known.z};
+        case BOT_AIM_HEAD: return (vec3) {t->known.x, t->known.y + height - 1.4f, t->known.z};
+        case BOT_AIM_FEET: return (vec3) {t->known.x, t->known.y + height * 0.18f, t->known.z};
+        default: return t->known;
     }
 }
 
@@ -531,14 +640,18 @@ vec3 bot_sense_lead(const BotSenseProfile *profile, const vec3 eye, const vec3 p
 
 void bot_sense_engage(BotSense *sense, const BotSenseProfile *profile, const Player *self, const int uid, const float extra_ms) {
     sense->shots_serial = bs_shot_serial(self);
+    const int hot = sense->has_engaged && sense->time - sense->engaged_at < BOT_SENSE_SWITCH_HOT_MS;
     if (sense->aim_uid != uid) {
         sense->aim_uid = uid;
         sense->lock_ms = 0.0f;
         sense->unseen_ms = 0.0f;
         sense->aim_valid = 0;
+        sense->aim_ov_yaw = 0.0f;
+        sense->aim_ov_pitch = 0.0f;
+        sense->aim_latency_left = CLAMP(profile->aim_latency_ms, 0.0f, BOT_SENSE_AIM_LATENCY_MAX_MS) * (hot ? 0.5f : 1.0f);
         // the fresh lock's error, inside the profile's band like every later one (bot_sense_aim): a
         // square of +-aim_error per axis put its corners 1.41 x aim_error off
-        const float a = bs_rand_range(-BS_PI, BS_PI), r = bs_rand_range(0.4f, 1.0f) * profile->aim_error;
+        const float a = bs_rand_range_sense(sense, -BS_PI, BS_PI), r = bs_rand_range_sense(sense, 0.4f, 1.0f) * profile->aim_error;
         sense->err_yaw = sense->err_goal_yaw = cosf(a) * r;
         sense->err_pitch = sense->err_goal_pitch = sinf(a) * r * 0.6f;
         sense->err_timer = 0.0f;
@@ -546,7 +659,6 @@ void bot_sense_engage(BotSense *sense, const BotSenseProfile *profile, const Pla
     // a switch in the middle of a fight (engaged within BOT_SENSE_SWITCH_HOT_MS) is a flick with the gun
     // already up: a third of the reaction. Every switch used to cost the full one, and in a crowded
     // zone a bot that kept switching between the enemies around it never got a shot off
-    const int hot = sense->has_engaged && sense->time - sense->engaged_at < BOT_SENSE_SWITCH_HOT_MS;
     sense->reaction_left = profile->reaction_ms * (hot ? 0.35f : 1.0f) + extra_ms;
     sense->engaged_at = sense->time;
     sense->has_engaged = 1;
@@ -558,11 +670,18 @@ void bot_sense_engage(BotSense *sense, const BotSenseProfile *profile, const Pla
 void bot_sense_aim(BotSense *sense, const BotSenseProfile *profile, const Player *self, const Player *target, const int visible, const vec3 fallback,
                    const float dt, float *want_yaw, float *want_pitch) {
     const vec3 eye = bs_eye(self);
-    const BotThreat *t = bot_sense_threat(sense, target->uid);
-    if (sense->aim_uid != target->uid) bot_sense_engage(sense, profile, self, target->uid, 0.0f);
+    const BotThreat *t = target ? bot_sense_threat(sense, target->uid) : NULL;
+    // Perception invariant: refuse to aim at any target missing from the perceived BotThreat set.
+    if (!t) {
+        *want_yaw = sense->aim_cur_valid ? sense->aim_cur_yaw : 0.0f;
+        *want_pitch = sense->aim_cur_valid ? sense->aim_cur_pitch : 0.0f;
+        return;
+    }
+    if (sense->aim_uid != t->uid) bot_sense_engage(sense, profile, self, t->uid, 0.0f);
 
+    const int really_visible = visible && t->visible;
     // lock state: the error decays while the target stays in sight, a gap over 300 ms resets it
-    if (visible) {
+    if (really_visible) {
         sense->lock_ms += dt;
         sense->unseen_ms = 0.0f;
     } else {
@@ -570,36 +689,45 @@ void bot_sense_aim(BotSense *sense, const BotSenseProfile *profile, const Player
         if (sense->unseen_ms > 300.0f) sense->lock_ms = 0.0f;
     }
 
+    const float target_h = self->height > 1.0f ? self->height : 1.0f;
     vec3 point;
-    if (visible) {
-        const BotAimPart part = t && t->part < BOT_AIM_PARTS ? (BotAimPart) t->part : BOT_AIM_CHEST;
+    if (really_visible) {
+        const BotAimPart part = t->part < BOT_AIM_PARTS ? (BotAimPart) t->part : BOT_AIM_CHEST;
         // the part in sight; a well locked-on marksman walks the aim up to the head
         const BotAimPart prefer = profile->aim_error_locked < 0.015f && sense->lock_ms > 400.0f ? BOT_AIM_HEAD : BOT_AIM_CHEST;
-        point = bot_sense_aim_part(target, part == BOT_AIM_GUT || part == BOT_AIM_CHEST ? prefer : part);
-        const vec3 velocity = t ? t->velocity : (vec3) {0.0f, 0.0f, 0.0f};
-        point = bot_sense_lead(profile, eye, point, velocity, self->weapon);
+        // Strictly use t->known (recorded by bs_scan when FOV+LOS passed), never raw target->position.
+        point = bot_sense_threat_aim_part(t, target_h, part == BOT_AIM_GUT || part == BOT_AIM_CHEST ? prefer : part);
+        point = bot_sense_lead(profile, eye, point, t->velocity, self->weapon);
     } else {
-        point = (vec3) {fallback.x, fallback.y + target->height * 0.6f, fallback.z};
+        point = (vec3) {fallback.x, fallback.y + target_h * 0.6f, fallback.z};
     }
     float yaw, pitch;
     bs_drs(point, eye, &yaw, &pitch);
 
-    // the target's angular speed across the view makes it harder to track
+    // the target's angular speed across the view makes it harder to track (yaw and pitch combined)
     float angular = 0.0f;
-    if (sense->aim_valid) angular = fabsf(bs_angle_delta(sense->aim_yaw, yaw)) / (dt > 1.0f ? dt : 1.0f) * 1000.0f; // rad/s
+    if (sense->aim_valid) angular = hypotf(bs_angle_delta(sense->aim_yaw, yaw), pitch - sense->aim_pitch) / (dt > 1.0f ? dt : 1.0f) * 1000.0f; // rad/s
     sense->aim_yaw = yaw;
     sense->aim_pitch = pitch;
     sense->aim_valid = 1;
 
+    // distance error multiplier (neutral inside BOT_SENSE_AIM_DIST_REF, grows beyond)
+    const float dist = bs_d3d(eye, point);
+    const float dist_over = dist > BOT_SENSE_AIM_DIST_REF ? (dist - BOT_SENSE_AIM_DIST_REF) / 1000.0f : 0.0f;
+    const float dist_err = CLAMP(profile->aim_dist_err, 0.0f, BOT_SENSE_AIM_DIST_ERR_MAX);
+    const float dist_mlt = 1.0f + dist_err * CLAMP(dist_over, 0.0f, 2.0f);
+    const float ang_gain = CLAMP(profile->aim_ang_vel_gain, 0.0f, BOT_SENSE_AIM_ANG_VEL_GAIN_MAX);
+
     // the tracking error: a new goal every aim_interval (sooner while the lock is fresh), the
-    // error eased toward it; its magnitude follows the aim-focus curve
+    // error eased toward it; its magnitude follows the aim-focus curve, angular speed and distance
     sense->err_timer -= dt;
     if (sense->err_timer <= 0.0f) {
         const float fresh = sense->lock_ms < 500.0f ? 0.5f : 1.0f;
         sense->err_timer = profile->aim_interval_ms * fresh;
         float mag = bot_sense_aim_error(profile, sense->lock_ms);
-        mag *= 1.0f + (angular > 3.0f ? 3.0f : angular) * 0.35f * (1.0f - profile->lead);
-        const float a = bs_rand_range(-BS_PI, BS_PI), r = bs_rand_range(0.4f, 1.0f) * mag;
+        mag *= 1.0f + (angular > 3.0f ? 3.0f : angular) * ang_gain * (1.0f - profile->lead);
+        mag *= dist_mlt;
+        const float a = bs_rand_range_sense(sense, -BS_PI, BS_PI), r = bs_rand_range_sense(sense, 0.4f, 1.0f) * mag;
         sense->err_goal_yaw = cosf(a) * r;
         sense->err_goal_pitch = sinf(a) * r * 0.6f;
     }
@@ -611,8 +739,69 @@ void bot_sense_aim(BotSense *sense, const BotSenseProfile *profile, const Player
 
     // pull down against the recoil climb (shots leave at pitch + recoilAnimY * recoilMlt)
     pitch -= self->recoil_anim_y * game_constants.recoil_mlt * profile->recoil_pull;
-    *want_yaw = yaw;
-    *want_pitch = CLAMP(pitch, -BS_PI * 0.5f, BS_PI * 0.5f);
+    pitch = CLAMP(pitch, -BS_PI * 0.5f, BS_PI * 0.5f);
+
+    // Human-like reaction latency before aim starts moving on a newly acquired target.
+    if (sense->aim_cur_valid && sense->aim_latency_left > 0.0f) {
+        sense->aim_latency_left -= dt;
+        if (sense->aim_latency_left < 0.0f) sense->aim_latency_left = 0.0f;
+        *want_yaw = sense->aim_cur_yaw;
+        *want_pitch = sense->aim_cur_pitch;
+        return;
+    }
+    if (sense->aim_latency_left > 0.0f) {
+        sense->aim_latency_left -= dt;
+        if (sense->aim_latency_left < 0.0f) sense->aim_latency_left = 0.0f;
+    }
+
+    // First sample for this bot: seed current aim directly without a fake flick.
+    if (!sense->aim_cur_valid) {
+        sense->aim_cur_yaw = yaw;
+        sense->aim_cur_pitch = pitch;
+        sense->aim_cur_valid = 1;
+        *want_yaw = yaw;
+        *want_pitch = pitch;
+        return;
+    }
+
+    // Overshoot and settle curve on genuine angular flicks (> BOT_SENSE_AIM_FLICK_THRESH_RAD).
+    const float dy_raw = bs_angle_delta(sense->aim_cur_yaw, yaw);
+    const float dp_raw = pitch - sense->aim_cur_pitch;
+    const float disp = hypotf(dy_raw, dp_raw);
+    const float overshoot = CLAMP(profile->aim_overshoot, 0.0f, BOT_SENSE_AIM_OVERSHOOT_MAX);
+    const float settle_ms = CLAMP(profile->aim_settle_ms, BOT_SENSE_AIM_SETTLE_MS_MIN, BOT_SENSE_AIM_SETTLE_MS_MAX);
+    if (overshoot > 0.0f && disp > BOT_SENSE_AIM_FLICK_THRESH_RAD &&
+        hypotf(sense->aim_ov_yaw, sense->aim_ov_pitch) < 1e-4f) {
+        sense->aim_ov_yaw = dy_raw * overshoot;
+        sense->aim_ov_pitch = dp_raw * overshoot * 0.7f;
+    }
+    const float goal_yaw = yaw + sense->aim_ov_yaw;
+    const float goal_pitch = CLAMP(pitch + sense->aim_ov_pitch, -BS_PI * 0.5f, BS_PI * 0.5f);
+
+    // Per-axis angular speed limit on BOTH yaw and pitch.
+    const float yaw_rate = CLAMP(profile->track_rate, BOT_SENSE_AIM_YAW_RATE_MIN, BOT_SENSE_AIM_YAW_RATE_MAX);
+    const float pitch_rate = CLAMP(profile->aim_pitch_rate, BOT_SENSE_AIM_PITCH_RATE_MIN, BOT_SENSE_AIM_PITCH_RATE_MAX);
+    const float yaw_step = yaw_rate * (dt > 0.0f ? dt : 0.0f);
+    const float pitch_step = pitch_rate * (dt > 0.0f ? dt : 0.0f);
+    const float step_dy = bs_angle_delta(sense->aim_cur_yaw, goal_yaw);
+    const float step_dp = goal_pitch - sense->aim_cur_pitch;
+    const float ny = sense->aim_cur_yaw + CLAMP(step_dy, -yaw_step, yaw_step);
+    sense->aim_cur_yaw = atan2f(sinf(ny), cosf(ny));
+    sense->aim_cur_pitch = CLAMP(sense->aim_cur_pitch + CLAMP(step_dp, -pitch_step, pitch_step), -BS_PI * 0.5f, BS_PI * 0.5f);
+
+    // Decay overshoot once the aim approaches the overshot peak or passes the target.
+    const float rem_dy = fabsf(bs_angle_delta(sense->aim_cur_yaw, yaw));
+    const float rem_dp = fabsf(pitch - sense->aim_cur_pitch);
+    if (rem_dy <= fabsf(sense->aim_ov_yaw) * 1.15f + 0.01f && rem_dp <= fabsf(sense->aim_ov_pitch) * 1.15f + 0.01f) {
+        const float ov_decay = expf(-(dt > 0.0f ? dt : 0.0f) / settle_ms);
+        sense->aim_ov_yaw *= ov_decay;
+        sense->aim_ov_pitch *= ov_decay;
+        if (fabsf(sense->aim_ov_yaw) < 1e-4f) sense->aim_ov_yaw = 0.0f;
+        if (fabsf(sense->aim_ov_pitch) < 1e-4f) sense->aim_ov_pitch = 0.0f;
+    }
+
+    *want_yaw = sense->aim_cur_yaw;
+    *want_pitch = sense->aim_cur_pitch;
 }
 
 // ---------------------------------------------------------------- fire control

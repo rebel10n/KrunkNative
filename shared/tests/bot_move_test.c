@@ -581,7 +581,9 @@ static void test_ai_skills(Game *game, const int corridor) {
         free_players(game);
         game_init(game, corridor, 0, 1);
         pcg32_srandom((uint64_t) (40 + seed), 54u);
-        run("/bot_add 6 difficulty=normal targetBots=false slideHop=on");
+        // no fights: a NextBot targets bots whatever targetBots says (bots.c bot_perceive), and a
+        // bot spinning its look yaw at another bot during a slide bends the slide into a wall
+        run("/bot_add 6 difficulty=normal targetBots=false attackTarget=false watchTarget=false followTarget=false slideHop=on");
         AiStats st;
         ai_run(game, 30.0f, 0.0f, &st);
         for (int k = 0; k < BOT_HOP_SKILLS; k++) {

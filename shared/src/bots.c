@@ -45,6 +45,7 @@
 #include <flavor_rules.h> // flavor_class_allowed: Krunker Strike bots play its classes
 #include <pcg_basic.h>
 #include <ctype.h>
+#include <time.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -352,6 +353,10 @@ static const BotKey k_keys[] = {
     K_SI("waist", waist),
     K_CB("watchTarget", watch_target),
     K_SI("wrist", wrist),
+    K_CF("aimDistErr", aim_dist_err),
+    K_CF("aimLatencyMs", aim_latency_ms),
+    K_CF("aimOvershoot", aim_overshoot),
+    K_CF("aimPitchRate", aim_pitch_rate),
 };
 #define BOT_KEY_COUNT ((int) (sizeof(k_keys) / sizeof(k_keys[0])))
 _Static_assert(sizeof(k_keys) / sizeof(k_keys[0]) <= 64, "BotAssignments.set has one bit per key");
@@ -597,6 +602,14 @@ static void bot_apply_config(BotConfig *config, const BotAssignments *a) {
     if (config->difficulty > 0.0f && config->difficulty < 0.05f) config->difficulty = 0.05f;
     config->accuracy = CLAMP(config->accuracy, 0.0f, 100.0f);
     config->target_distance = CLAMP(config->target_distance, 0.0f, NB_MAX_AWARENESS_DISTANCE);
+    if (config->aim_latency_ms >= 0.0f) config->aim_latency_ms = CLAMP(config->aim_latency_ms, 0.0f, BOT_SENSE_AIM_LATENCY_MAX_MS);
+    else config->aim_latency_ms = -1.0f;
+    if (config->aim_overshoot >= 0.0f) config->aim_overshoot = CLAMP(config->aim_overshoot, 0.0f, BOT_SENSE_AIM_OVERSHOOT_MAX);
+    else config->aim_overshoot = -1.0f;
+    if (config->aim_pitch_rate >= 0.0f) config->aim_pitch_rate = CLAMP(config->aim_pitch_rate, BOT_SENSE_AIM_PITCH_RATE_MIN, BOT_SENSE_AIM_PITCH_RATE_MAX);
+    else config->aim_pitch_rate = -1.0f;
+    if (config->aim_dist_err >= 0.0f) config->aim_dist_err = CLAMP(config->aim_dist_err, 0.0f, BOT_SENSE_AIM_DIST_ERR_MAX);
+    else config->aim_dist_err = -1.0f;
 }
 
 void bot_config_defaults(const BotType type, BotConfig *c) {
@@ -605,6 +618,10 @@ void bot_config_defaults(const BotType type, BotConfig *c) {
     c->can_respawn = c->use_spawn_delay = c->remove_on_death = 1;
     c->voice_chat = 1;
     c->dmg_mlt = c->speed_mlt = c->range_mlt = c->spread_mlt = c->health_mlt = 1.0f;
+    c->aim_latency_ms = -1.0f;
+    c->aim_overshoot = -1.0f;
+    c->aim_pitch_rate = -1.0f;
+    c->aim_dist_err = -1.0f;
     c->random_cosmetics = 1; // KrunkNative: both managers (v7 tfue: false)
     c->cosmetic_rarity = -1;
     if (type == BOT_TYPE_TFUE) { // BotManager.config
@@ -660,6 +677,8 @@ GameBots *game_bots(Game *game) {
         bot_config_defaults(BOT_TYPE_NEXTBOT, &game->bots->config[BOT_TYPE_NEXTBOT]);
         bot_config_defaults(BOT_TYPE_TFUE, &game->bots->config[BOT_TYPE_TFUE]);
         game->bots->quota_grace = BOT_QUOTA_GRACE_MS;
+        game->bots->utc_hour_override = -1;
+        game->bots->match_anchor = BOT_DIFFICULTY_NORMAL;
     }
     return game->bots;
 }
@@ -885,6 +904,8 @@ static void bot_reset_ai(GameBot *bot, const Player *p) {
     bot->ads = 0;
     bot->last_known = p->position;
     bot_sense_reset(&bot->sense);
+    bot_sense_seed_rng(&bot->sense, (uint32_t) ((uint32_t) bot->id * 2654435761u) ^ (uint32_t) ((uint32_t) bot->uid * 40503u));
+    bot_squad_member_reset(&bot->squad, bot->id);
     bot->stuck_pos = p->position;
     bot->stuck_timer = bot->stuck_check = bot->recover_timer = 0.0f;
     bot->probe_timer = 0.0f;
@@ -1067,6 +1088,7 @@ GameBot *game_bots_add(Game *game, const BotAssignments *a, const vec3 *at, cons
     bot->target_uid = -1;
     bot->ignore_uid = -1;
     bot->hold_uid = -1;
+    bot->tier_slot = -1;
     bot->uid = bot_alloc_uid(game);
     bot_roll_identity(bot, a);
     if (at) {
@@ -1231,9 +1253,235 @@ void game_bots_set_quota_grace(Game *game, const float seconds) {
     if (bots) bots->quota_grace = seconds > 0.0f ? seconds * 1000.0f : 0.0f;
 }
 
+// ---------------------------------------------------------------- lobby diversity & challenge curve
+
+const char *bot_archetype_name(const BotLobbyArchetype a) {
+    switch (a) {
+        case BOT_ARCHETYPE_FLANKERS: return "flankers";
+        case BOT_ARCHETYPE_ANCHOR: return "anchor";
+        case BOT_ARCHETYPE_BRAWLER: return "brawler";
+        default: return "standard";
+    }
+}
+
+const char *bot_map_size_name(const BotMapSize s) {
+    switch (s) {
+        case BOT_MAP_COMPACT: return "compact";
+        case BOT_MAP_LARGE: return "large";
+        default: return "medium";
+    }
+}
+
+// Smooth logistic challenge anchor over account level L plus a slow macro rating offset.
+// Max derivative is ~0.033 difficulty units per account level (no cliff walls).
+float bot_challenge_anchor(const int account_level, const float long_run_rating) {
+    const float lvl = account_level > 0 ? (float) account_level : 1.0f;
+    const float d_level = 0.72f + (1.92f - 0.72f) / (1.0f + expf(-0.11f * (lvl - 22.0f)));
+    const float r = CLAMP(long_run_rating, -1.0f, 1.0f);
+    return CLAMP(d_level + 0.20f * r, BOT_CHALLENGE_MIN, BOT_CHALLENGE_MAX);
+}
+
+// Tactics-first accuracy curve: keeps aim accuracy human-like (22..60%) while difficulty drives
+// reaction time, recognition, dodging, cover, bursts, and selective slide-hopping.
+float bot_tactics_accuracy(const float difficulty) {
+    const float d = CLAMP(difficulty, BOT_CHALLENGE_MIN, BOT_DIFFICULTY_MAX);
+    return CLAMP(22.0f + 24.0f * (d - BOT_DIFFICULTY_EASY), 20.0f, 72.0f);
+}
+
+BotMapSize bot_classify_map(const Map *map) {
+    if (!map) return BOT_MAP_MEDIUM;
+    float min_x = 1e9f, max_x = -1e9f, min_z = 1e9f, max_z = -1e9f;
+    int pts = 0;
+    for (size_t i = 0; i < map->spawn_count; i++) {
+        if (!map->spawns[i]) continue;
+        const vec3 p = map->spawns[i]->position;
+        if (p.x < min_x) min_x = p.x;
+        if (p.x > max_x) max_x = p.x;
+        if (p.z < min_z) min_z = p.z;
+        if (p.z > max_z) max_z = p.z;
+        pts++;
+    }
+    if (pts < 2) {
+        for (size_t i = 0; i < map->object_count; i++) {
+            const Object *o = map->objects[i];
+            if (!o || !bot_object_blocks_player(o)) continue;
+            const vec3 p = o->position;
+            if (p.x < min_x) min_x = p.x;
+            if (p.x > max_x) max_x = p.x;
+            if (p.z < min_z) min_z = p.z;
+            if (p.z > max_z) max_z = p.z;
+            pts++;
+        }
+    }
+    if (pts < 2) return BOT_MAP_MEDIUM;
+    const float span = MAX(max_x - min_x, max_z - min_z);
+    if (span < 480.0f) return BOT_MAP_COMPACT;
+    if (span > 720.0f) return BOT_MAP_LARGE;
+    return BOT_MAP_MEDIUM;
+}
+
+static int bot_current_utc_hour(const GameBots *bots) {
+    if (bots && bots->utc_hour_override >= 0 && bots->utc_hour_override <= 23) return bots->utc_hour_override;
+    const time_t now = time(NULL);
+    struct tm utc;
+#ifdef _WIN32
+    gmtime_s(&utc, &now);
+#else
+    gmtime_r(&now, &utc);
+#endif
+    return utc.tm_hour;
+}
+
+int bot_effective_quota(const Game *game, const int base_quota, const int utc_hour, BotMapSize *out_size) {
+    const BotMapSize sz = bot_classify_map(game ? game->map : NULL);
+    if (out_size) *out_size = sz;
+    if (base_quota <= 0) return 0;
+
+    int q = base_quota;
+    if (sz == BOT_MAP_COMPACT) q -= 2;
+    else if (sz == BOT_MAP_LARGE) q += 2;
+
+    const GameModeConfig *mode = game && game->mode ? &game->mode->config : NULL;
+    const int mode_id = game ? game_mode_id(game) : -1;
+    // Non-combat / parkour modes (Bhop=4, Race=7, Trade=18): keep minimal ambient quota.
+    if (mode_id == 4 || mode_id == 7 || mode_id == 18) return 0;
+    // Elimination modes (LMS=8, King=16) keep tighter rooms on compact/medium maps.
+    if ((mode_id == 8 || mode_id == 16) && q > 6) q -= 1;
+
+    // Time-of-day adjustment (UTC): peak 18..01 leaves 1 slot headroom; off-peak 04..11 adds +1 for lively solo lobbies.
+    const int h = ((utc_hour % 24) + 24) % 24;
+    if (h >= 18 || h <= 1) q -= 1;
+    else if (h >= 4 && h <= 11) q += 1;
+
+    // Team modes round to an even lobby size so team splits stay symmetric.
+    if (mode && mode->teams && (q & 1)) q += (q < 10 ? 1 : -1);
+
+    int cap = game && game->config.max_players > 0 ? game->config.max_players : GAME_BOT_LIMIT;
+    if (cap > GAME_BOT_LIMIT) cap = GAME_BOT_LIMIT;
+    if (q < 4) q = 4;
+    if (q > cap) q = cap;
+    if (mode && mode->teams && (q & 1) && q > 2) q -= 1;
+    return q;
+}
+
+static uint32_t bot_fnv1a(const char *s, uint32_t seed) {
+    uint32_t h = 2166136261u ^ seed;
+    for (; s && *s; s++) {
+        h ^= (unsigned char) *s;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+BotLobbyArchetype bot_select_archetype(const Game *game, const int instance_seed) {
+    const char *map_name = game && game->map ? game->map->name : "";
+    const int mode_id = game ? game_mode_id(game) : 0;
+    const uint32_t h = bot_fnv1a(map_name, (uint32_t) instance_seed * 2654435761u ^ (uint32_t) (mode_id + 17));
+    const uint32_t r = h % 100u;
+    if (r < 40u) return BOT_ARCHETYPE_STANDARD;
+    if (r < 65u) return BOT_ARCHETYPE_FLANKERS;
+    if (r < 85u) return BOT_ARCHETYPE_ANCHOR;
+    return BOT_ARCHETYPE_BRAWLER;
+}
+
+void game_bots_set_diversity(Game *game, const int enabled, const int instance_seed) {
+    GameBots *bots = game_bots(game);
+    if (!bots) return;
+    bots->diversity_enabled = (unsigned char) !!enabled;
+    bots->instance_seed = instance_seed;
+    bots->match_locked = 0;
+}
+
+void game_bots_set_utc_hour(Game *game, const int utc_hour) {
+    GameBots *bots = game_bots(game);
+    if (!bots) return;
+    bots->utc_hour_override = (utc_hour >= 0 && utc_hour <= 23) ? utc_hour : -1;
+}
+
+void game_bots_record_human_level(Game *game, const int account_level, const float long_run_rating) {
+    GameBots *bots = game_bots(game);
+    if (!bots) return;
+    const int lvl = account_level > 0 ? account_level : 1;
+    // Anti-rubber-band rule: once match_locked is set for this round, human joins or in-match events
+    // never alter match_anchor or live bot tiers. We only record levels for the next round's init.
+    bots->human_level_sum += lvl;
+    bots->human_level_count++;
+    if (!bots->match_locked) {
+        if (long_run_rating != 0.0f) bots->long_run_rating = CLAMP(long_run_rating, -1.0f, 1.0f);
+        const int mean_lvl = bots->human_level_sum / bots->human_level_count;
+        bots->match_anchor = bot_challenge_anchor(mean_lvl, bots->long_run_rating);
+    }
+}
+
+void game_bots_queue_rating_update(Game *game, const float match_outcome_delta) {
+    GameBots *bots = game_bots(game);
+    if (!bots) return;
+    // Anti-rubber-band rule: queued only; NEVER applied mid-match. Takes effect at next game_bots_on_init
+    // with EMA alpha = 0.05 (tau = 20 matches) and clamped step <= BOT_RATING_MAX_STEP.
+    const float clamped = CLAMP(match_outcome_delta, -1.0f, 1.0f);
+    bots->pending_rating_delta = clamped;
+}
+
+static void bot_refresh_lobby_plan(Game *game, GameBots *bots) {
+    if (!bots->diversity_enabled) return;
+    const int hour = bot_current_utc_hour(bots);
+    bots->effective_quota = bot_effective_quota(game, bots->quota, hour, &bots->map_size);
+    bots->archetype = bot_select_archetype(game, bots->instance_seed);
+    const int mean_lvl = bots->human_level_count > 0 ? (bots->human_level_sum / bots->human_level_count) : 1;
+    bots->match_anchor = bot_challenge_anchor(mean_lvl, bots->long_run_rating);
+}
+
+static void bot_slot_assignments(const Game *game, const GameBots *bots, const int slot, BotAssignments *out) {
+    bot_assignments_init(out);
+    // Relative difficulty offsets per slot index (team modes mirror pairs 0/1, 2/3, 4/5 so teams stay balanced).
+    static const float k_offsets[4][8] = {
+        /* STANDARD */ {-0.20f, -0.05f, +0.05f, +0.18f, -0.12f, +0.10f, +0.28f, -0.15f},
+        /* FLANKERS */ {-0.18f, +0.02f, +0.12f, +0.24f, -0.10f, +0.15f, +0.30f, -0.08f},
+        /* ANCHOR   */ {-0.22f, -0.12f, +0.00f, +0.42f, -0.16f, +0.04f, +0.12f, -0.08f},
+        /* BRAWLER  */ {-0.15f, +0.00f, +0.08f, +0.20f, -0.10f, +0.12f, +0.22f, -0.05f},
+    };
+    const int arch = (int) bots->archetype >= 0 && (int) bots->archetype < 4 ? (int) bots->archetype : 0;
+    const GameModeConfig *mode = game && game->mode ? &game->mode->config : NULL;
+    const int idx = (mode && mode->teams) ? ((slot / 2) % 8) : (slot % 8);
+    const float d = CLAMP(bots->match_anchor + k_offsets[arch][idx], BOT_CHALLENGE_MIN, BOT_CHALLENGE_MAX);
+    float acc = bot_tactics_accuracy(d);
+    float dist = bots->map_size == BOT_MAP_COMPACT ? 1100.0f : bots->map_size == BOT_MAP_LARGE ? 1800.0f : 1400.0f;
+    unsigned char slide_hop = 0;
+
+    if (bots->archetype == BOT_ARCHETYPE_FLANKERS) {
+        acc = CLAMP(acc - 5.0f, 20.0f, 68.0f);
+        if (idx == 2 || idx == 3 || idx == 6) slide_hop = 1;
+    } else if (bots->archetype == BOT_ARCHETYPE_BRAWLER) {
+        acc = CLAMP(acc - 4.0f, 20.0f, 68.0f);
+        dist *= 0.85f;
+    } else if (bots->archetype == BOT_ARCHETYPE_ANCHOR) {
+        if (idx == 3) slide_hop = 1;
+    } else {
+        if (d >= 1.25f) slide_hop = 1;
+    }
+
+    out->config.difficulty = d;
+    out->config.accuracy = acc;
+    out->config.attack_target = 1;
+    out->config.target_distance = dist;
+    out->config.slide_hop = slide_hop;
+    out->set |= (1ull << bot_key_index("difficulty")) | (1ull << bot_key_index("accuracy")) |
+                (1ull << bot_key_index("attackTarget")) | (1ull << bot_key_index("targetDistance")) |
+                (1ull << bot_key_index("slideHop"));
+}
+
 void game_bots_on_init(Game *game) {
     GameBots *bots = game ? game->bots : NULL;
     if (!bots) return;
+    // Apply any queued between-match slow rating update (EMA alpha = 0.05, max step <= 0.05).
+    if (bots->pending_rating_delta != 0.0f) {
+        const float step = CLAMP(BOT_RATING_EMA_ALPHA * (bots->pending_rating_delta - bots->long_run_rating),
+                                 -BOT_RATING_MAX_STEP, BOT_RATING_MAX_STEP);
+        bots->long_run_rating = CLAMP(bots->long_run_rating + step, -1.0f, 1.0f);
+        bots->pending_rating_delta = 0.0f;
+    }
+    bots->match_locked = 0;
+    bot_refresh_lobby_plan(game, bots);
     for (int i = 0; i < bots->count; i++) {
         GameBot *bot = &bots->list[i];
         bot->player = NULL; // freed with the old round's players by the host
@@ -1251,7 +1499,13 @@ void game_bots_on_init(Game *game) {
         bot_sense_reset(&bot->sense);
         memset(&bot->objective, 0, sizeof(bot->objective));
         bot->path.count = 0;
+        if (bots->diversity_enabled && bot->quota && bot->tier_slot >= 0) {
+            BotAssignments a;
+            bot_slot_assignments(game, bots, bot->tier_slot, &a);
+            bot_apply_config(&bot->config, &a);
+        }
     }
+    bot_squad_reset(bots);
     bots->quota_timer = 1000.0f; // let the round's humans spawn first
     bots->quota_stack = 0.0f;
 }
@@ -1351,12 +1605,36 @@ typedef struct {
     float skill, aggression, reaction, attack_delay;
 } BotProfile;
 
-// BOT_PROFILE_PRESETS by profileForDifficulty
+static float bot_lerp(const float a, const float b, const float t) { return a + (b - a) * t; }
+
+// BOT_PROFILE_PRESETS by profileForDifficulty: exact at preset anchors (0.65 / 1.0 / 1.8 / 3.0)
+// and smoothly interpolated between them so there are no sudden difficulty walls.
 static BotProfile bot_profile(const float difficulty) {
-    if (difficulty >= BOT_DIFFICULTY_MAX) return (BotProfile) {1.0f, 0.9f, 0.05f, 0.0f};
-    if (difficulty >= BOT_DIFFICULTY_HARD) return (BotProfile) {0.75f, 0.7f, 0.2f, 0.1f};
-    if (difficulty >= BOT_DIFFICULTY_NORMAL) return (BotProfile) {0.5f, 0.5f, 0.35f, 0.2f};
-    return (BotProfile) {0.2f, 0.3f, 0.5f, 0.4f};
+    static const BotProfile k_easy = {0.2f, 0.3f, 0.5f, 0.4f};
+    static const BotProfile k_normal = {0.5f, 0.5f, 0.35f, 0.2f};
+    static const BotProfile k_hard = {0.75f, 0.7f, 0.2f, 0.1f};
+    static const BotProfile k_max = {1.0f, 0.9f, 0.05f, 0.0f};
+    const BotProfile *lo = &k_easy, *hi = &k_normal;
+    float t = 0.0f;
+    if (difficulty >= BOT_DIFFICULTY_MAX) return k_max;
+    if (difficulty >= BOT_DIFFICULTY_HARD) {
+        lo = &k_hard; hi = &k_max;
+        t = (difficulty - BOT_DIFFICULTY_HARD) / (BOT_DIFFICULTY_MAX - BOT_DIFFICULTY_HARD);
+    } else if (difficulty >= BOT_DIFFICULTY_NORMAL) {
+        lo = &k_normal; hi = &k_hard;
+        t = (difficulty - BOT_DIFFICULTY_NORMAL) / (BOT_DIFFICULTY_HARD - BOT_DIFFICULTY_NORMAL);
+    } else if (difficulty > BOT_DIFFICULTY_EASY) {
+        lo = &k_easy; hi = &k_normal;
+        t = (difficulty - BOT_DIFFICULTY_EASY) / (BOT_DIFFICULTY_NORMAL - BOT_DIFFICULTY_EASY);
+    } else {
+        return k_easy;
+    }
+    return (BotProfile) {
+        bot_lerp(lo->skill, hi->skill, t),
+        bot_lerp(lo->aggression, hi->aggression, t),
+        bot_lerp(lo->reaction, hi->reaction, t),
+        bot_lerp(lo->attack_delay, hi->attack_delay, t),
+    };
 }
 
 static Player *bot_target(Game *game, const GameBot *bot) {
@@ -1556,6 +1834,20 @@ static Player *bot_perceive(Game *game, GameBot *bot, Player *self, const BotPro
     if (bot->action_freq > 0.0f && target && !hurt) return target;
     bot->action_freq = target ? 1000.0f : 500.0f;
     Player *pick = bot_sense_select(game, &bot->sense, self, &rules, target ? target->uid : -1, bot->ignore_timer > 0.0f ? bot->ignore_uid : -1);
+    if (game->bots) {
+        const int sq_uid = bot_squad_select_target(game, game->bots, bot, self,
+                                                   pick ? pick->uid : (target ? target->uid : -1),
+                                                   bot->ignore_timer > 0.0f ? bot->ignore_uid : -1);
+        if (sq_uid >= 0) {
+            for (size_t i = 0; i < game->player_count; i++) {
+                Player *o = game->players[i];
+                if (o && o->uid == sq_uid && bot_is_enemy(bot, self, o)) {
+                    pick = o;
+                    break;
+                }
+            }
+        }
+    }
     if (pick && pick != target) {
         target = pick;
         if (!attack_locked) bot_enter_attack(bot, profile, senses, target, bot_sense_visible(&bot->sense, target->uid));
@@ -1610,7 +1902,7 @@ static void bot_attack(Game *game, GameBot *bot, Player *self, Player *target, c
     if (bot->sees_target) {
         bot->have_seen = 1;
         bot->not_seen = 0.0f;
-        bot->last_known = goal = target->position;
+        bot->last_known = goal = known->known;
     } else {
         bot->not_seen += dt;
         // AttackState's lost-sight chase (v7 states.ts: 2 s + 2 s x (1 - aggression), +1 s crouched), for
@@ -1654,9 +1946,10 @@ static void bot_attack(Game *game, GameBot *bot, Player *self, Player *target, c
         bot_sense_aim(&bot->sense, senses, self, target, bot->sees_target, goal, dt, &want_yaw, &want_pitch);
     }
     const float slew = max_mode ? aim_rate : senses->track_rate;
+    const float pitch_slew = max_mode ? MIN(aim_rate, senses->aim_pitch_rate) : senses->aim_pitch_rate;
     if (aims) {
         f->yaw = bot->yaw = bot_turn_yaw(bot->yaw, want_yaw, slew * dt);
-        f->pitch = bot->pitch = bot_turn_pitch(bot->pitch, bot->sees_target ? want_pitch : 0.0f, slew * dt);
+        f->pitch = bot->pitch = bot_turn_pitch(bot->pitch, bot->sees_target ? want_pitch : 0.0f, pitch_slew * dt);
     }
     const float yaw_err = fabsf(bot_angle_delta(bot->yaw, want_yaw));
     const float range = bot_d3d(target->position, self->position);
@@ -1672,6 +1965,12 @@ static void bot_attack(Game *game, GameBot *bot, Player *self, Player *target, c
         const float want_range = melee ? 4.0f : MIN(NB_COMBAT_RANGE, bot_engage_range(bot, self) * 0.6f);
         if (!bot->sees_target || range > want_range + NB_HYSTERESIS_RANGE * 0.5f) {
             bot_walk(game, bot, self, goal, dt, f);
+        } else if (!melee && game->bots && bot_squad_should_suppress(game, game->bots, bot, self)) {
+            bot->squad.state = BOT_SQUAD_STATE_SUPPRESSING;
+            bot->squad.behaviour = BOT_BEH_BREAK_PUSH;
+            f->crouch = 1;
+            if (bot_probe(game, self, bot->yaw + BOT_PI) != 2) f->move = MOVE_BACK;
+            else f->move = MOVE_NONE;
         } else if (bot->crouch_hold && !melee) {
             f->move = MOVE_NONE;
             f->crouch = 1;
@@ -1806,7 +2105,8 @@ static void bot_update_nextbot(Game *game, GameBot *bot, Player *self, const flo
     const BotProfile profile = bot_profile(cfg->difficulty);
     const int max_mode = cfg->difficulty >= BOT_DIFFICULTY_MAX;
     const float accuracy = max_mode ? 100.0f : CLAMP(MAX(cfg->accuracy, profile.skill * 100.0f), 0.0f, 100.0f);
-    const BotSenseProfile senses = bot_sense_profile(cfg->difficulty, accuracy);
+    BotSenseProfile senses = bot_sense_profile(cfg->difficulty, accuracy);
+    bot_sense_apply_overrides(&senses, cfg->aim_latency_ms, cfg->aim_overshoot, cfg->aim_pitch_rate, cfg->aim_dist_err);
     const float aim_rate = max_mode ? 0.035f : MAX(0.006f, NB_TURN_RATE * (0.55f + accuracy / 100.0f));
     const float path_rate = MAX(0.0025f, NB_PATH_TURN_RATE * (0.75f + accuracy / 200.0f));
     const float yaw_tolerance = max_mode ? 0.08f : NB_ATTACK_YAW_TOLERANCE;
@@ -1879,11 +2179,21 @@ static void bot_update_nextbot(Game *game, GameBot *bot, Player *self, const flo
     // Hunt: the mode's objective (bot_objective.c: flags, hills, zones, tags, sites) when it has a
     // goal for this bot (state Objective), else roam toward a goal; looking where we walk
     const int objective = cfg->roam && bot_objective_update(game, bot, self, dt);
+    vec3 sq_goal = {0.0f, 0.0f, 0.0f}, sq_look = {0.0f, 0.0f, 0.0f};
+    int sq_hold = 0;
+    const int has_sq_goal = cfg->roam && game->bots &&
+                            bot_squad_goal(game, game->bots, bot, self, &sq_goal, &sq_hold, &sq_look);
     bot_set_state(bot, objective ? BOT_STATE_OBJECTIVE : BOT_STATE_HUNT);
     if (cfg->roam) {
         const BotObjective *o = &bot->objective;
         bot->roam_timer -= dt;
-        if (objective) {
+        if (has_sq_goal && (!objective || bot->squad.behaviour == BOT_BEH_RETREAT_OUTNUMBERED ||
+                            bot->squad.behaviour == BOT_BEH_TRADE_ON_CONTACT)) {
+            bot->has_route_target = 0;
+            bot->roam_target = sq_goal;
+            bot->has_roam = 1;
+            bot->roam_timer = 1500.0f;
+        } else if (objective) {
             bot->has_route_target = 0;
             if (!bot->has_roam || bot_d3d(bot->roam_target, o->goal) > 0.01f) {
                 bot->roam_target = o->goal;
@@ -1918,7 +2228,7 @@ static void bot_update_nextbot(Game *game, GameBot *bot, Player *self, const flo
             int on_path;
             const vec3 point = bot_route(game, bot, self, bot->roam_target, dt, &on_path, &f->jump);
             float want_yaw, want_pitch;
-            bot_drs(point, self->position, 0.0f, &want_yaw, &want_pitch);
+            bot_drs(sq_hold ? sq_look : point, self->position, 0.0f, &want_yaw, &want_pitch);
             if (aims || cfg->roam) {
                 f->yaw = bot->yaw = bot_turn_yaw(bot->yaw, want_yaw, path_rate * dt);
                 f->pitch = bot->pitch = bot_turn_pitch(bot->pitch, 0.0f, path_rate * dt);
@@ -2041,7 +2351,25 @@ static void bot_queue_frames(GameBot *bot, Player *self, const BotFrame *f, cons
 }
 
 static void bot_on_death(Game *game, GameBot *bot) {
-    (void) game;
+    if (game && game->bots && bot->player) {
+        const Player *killer = NULL;
+        float best_hit = 1e30f;
+        for (int i = 0; i < BOT_SENSE_THREATS; i++) {
+            const BotThreat *th = &bot->sense.threats[i];
+            if (th->uid < 0 || th->hit_at < 0.0f) continue;
+            const float age = bot->sense.time - th->hit_at;
+            if (age >= 0.0f && age < best_hit) {
+                for (size_t j = 0; j < game->player_count; j++) {
+                    if (game->players[j] && game->players[j]->uid == th->uid) {
+                        killer = game->players[j];
+                        best_hit = age;
+                        break;
+                    }
+                }
+            }
+        }
+        bot_squad_on_death(game, game->bots, bot->player, killer);
+    }
     bot->target_uid = -1;
     if (bot->lives) {
         bot->lives--;
@@ -2150,10 +2478,23 @@ static int bot_count_quota(const GameBots *bots) {
 // without a human; never more than the slots the humans and the other bots leave.
 static int bot_quota_want(const Game *game, const GameBots *bots, const int humans, const int quota_bots) {
     const int slots = bot_quota_slots(game, bots);
-    int want = bots->quota_fill ? (humans > 0 ? bots->quota - humans : 0) : bots->quota;
+    const int target = (bots->diversity_enabled && bots->effective_quota > 0) ? bots->effective_quota : bots->quota;
+    int want = bots->quota_fill ? (humans > 0 ? target - humans : 0) : target;
     const int room = slots - humans - (bots->count - quota_bots); // humans need slots
     if (want > room) want = room;
     return want < 0 ? 0 : want;
+}
+
+static int bot_next_tier_slot(const GameBots *bots) {
+    unsigned int used = 0;
+    for (int i = 0; i < bots->count; i++) {
+        if (bots->list[i].quota && bots->list[i].tier_slot >= 0 && bots->list[i].tier_slot < 32)
+            used |= 1u << (unsigned int) bots->list[i].tier_slot;
+    }
+    for (int s = 0; s < 32; s++) {
+        if (!(used & (1u << (unsigned int) s))) return s;
+    }
+    return bots->count;
 }
 
 // The quota bot to remove: one on `team` when it has one, else one on the team with the most
@@ -2224,6 +2565,10 @@ static void bot_quota_tick(Game *game, GameBots *bots, const float dt) {
         bots->quota_timer -= dt;
         return;
     }
+    if (bots->diversity_enabled && !bots->match_locked && (humans > 0 || !bots->quota_fill)) {
+        bot_refresh_lobby_plan(game, bots);
+        bots->match_locked = 1; // freeze lobby anchor and tier assignments for the entire match
+    }
     const int want = bot_quota_want(game, bots, humans, quota_bots);
     if (quota_bots >= want) bots->quota_stack = 0.0f; // the wait starts with the next missing bot
     for (int added = 0; quota_bots < want && added < BOT_QUOTA_ADDS_PER_TICK; added++) {
@@ -2234,9 +2579,18 @@ static void bot_quota_tick(Game *game, GameBots *bots, const float dt) {
             }
         }
         bots->quota_stack = 0.0f;
-        GameBot *bot = game_bots_add(game, NULL, NULL, 0.0f); // team 0: players.add puts it on the smaller team
+        BotAssignments slot_cfg;
+        int slot = -1;
+        const BotAssignments *use_cfg = NULL;
+        if (bots->diversity_enabled) {
+            slot = bot_next_tier_slot(bots);
+            bot_slot_assignments(game, bots, slot, &slot_cfg);
+            use_cfg = &slot_cfg;
+        }
+        GameBot *bot = game_bots_add(game, use_cfg, NULL, 0.0f); // team 0: players.add puts it on the smaller team
         if (!bot) break;
         bot->quota = 1;
+        bot->tier_slot = slot;
         quota_bots++;
     }
     while (quota_bots > want) {
@@ -2257,6 +2611,7 @@ void game_bots_tick(Game *game, const float delta) {
     // Keep A* search rate ~90-128/sec across 30/60/128 Hz instead of scaling linearly with tick_rate.
     const int budget = dt > 0.0f ? (int) ceilf(dt * 0.09f) : 1;
     bots->path_budget = budget < 1 ? 1 : budget > 3 ? 3 : budget;
+    bot_squad_tick(game, bots, dt);
     for (int i = 0; i < bots->count; i++) {
         GameBot *bot = &bots->list[i];
         if (!bot->player) {

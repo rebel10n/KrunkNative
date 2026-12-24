@@ -129,6 +129,7 @@ typedef struct {
     int bot_quota;
     float bot_quota_grace;
     char bot_difficulty[16];
+    int bot_diversity;                   // 1: diverse per-slot bot mix + smooth match-locked challenge curve
     // Optional KRBOT1 C11 policy inference (shared/src/bot_policy.c). Default OFF so live lobbies
     // keep bot_sense_aim unchanged unless bot_policy_enabled=1 and bot_policy_path points to a
     // valid 61,776-byte KRBOT1 file.

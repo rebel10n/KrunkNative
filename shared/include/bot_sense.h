@@ -22,6 +22,20 @@
 #define BOT_SENSE_SEARCH_REACHED 40.0f // a search spot / predicted position counts as reached within it
 #define BOT_SENSE_SEARCH_AREA 250.0f // a search spot's time (BOT_SENSE_SEARCH_STEP_MS) runs within this of the predicted position
 
+// Human-like aim clamp bounds (bot_sense_clamp_profile / bot_apply_config).
+#define BOT_SENSE_AIM_LATENCY_MAX_MS 800.0f
+#define BOT_SENSE_AIM_OVERSHOOT_MAX 0.50f
+#define BOT_SENSE_AIM_YAW_RATE_MIN 0.002f    // rad/ms (2 rad/s)
+#define BOT_SENSE_AIM_YAW_RATE_MAX 0.060f    // rad/ms (60 rad/s)
+#define BOT_SENSE_AIM_PITCH_RATE_MIN 0.002f  // rad/ms
+#define BOT_SENSE_AIM_PITCH_RATE_MAX 0.045f  // rad/ms (slower than yaw)
+#define BOT_SENSE_AIM_DIST_REF 300.0f        // no extra distance error inside 300 u
+#define BOT_SENSE_AIM_DIST_ERR_MAX 2.0f
+#define BOT_SENSE_AIM_ANG_VEL_GAIN_MAX 1.5f
+#define BOT_SENSE_AIM_SETTLE_MS_MIN 40.0f
+#define BOT_SENSE_AIM_SETTLE_MS_MAX 600.0f
+#define BOT_SENSE_AIM_FLICK_THRESH_RAD 0.04f // ~2.3 deg displacement triggers overshoot
+
 // combat.ts AimPart (aimPointForPart): points on a player a ray is traced to, best first.
 typedef enum { BOT_AIM_GUT = 0, BOT_AIM_CHEST, BOT_AIM_HEAD, BOT_AIM_FEET, BOT_AIM_ORIGIN, BOT_AIM_PARTS } BotAimPart;
 
@@ -71,6 +85,12 @@ typedef struct {
     float burst_rest_ms;      // rest between bursts
     float recoil_pull;        // 0..1 of the recoil climb pulled back down
     float recoil_settle;      // an uncompensated climb above this pauses the trigger
+    float aim_latency_ms;     // reaction latency before aim starts moving on a new target (0..800 ms)
+    float aim_pitch_rate;     // max pitch slew speed (rad/ms, 0.002..0.045)
+    float aim_overshoot;      // peak flick overshoot fraction (0..0.50)
+    float aim_settle_ms;      // overshoot settle time constant (40..600 ms)
+    float aim_dist_err;       // error growth multiplier per 1000 u beyond BOT_SENSE_AIM_DIST_REF (0..2.0)
+    float aim_ang_vel_gain;   // extra error per rad/s of combined yaw+pitch target speed (0..1.5)
 } BotSenseProfile;
 
 // Per-bot perception state (GameBot.sense).
@@ -95,6 +115,15 @@ typedef struct {
     float err_goal_yaw, err_goal_pitch, err_timer;
     float aim_yaw, aim_pitch; // the last true target angles bot_sense_aim saw (angular speed)
     unsigned char aim_valid:1; // aim_yaw / aim_pitch hold a previous sample
+    // per-bot error RNG (independent PCG32 stream so bots in a lobby do not share one aim stream)
+    uint64_t rng_state;
+    uint64_t rng_inc;
+    unsigned char rng_seeded:1;
+    // human-like aim dynamics (reaction latency, per-axis slew cap, overshoot + settle)
+    float aim_latency_left;   // ms before aim starts moving on a newly acquired target
+    float aim_cur_yaw, aim_cur_pitch;
+    unsigned char aim_cur_valid:1;
+    float aim_ov_yaw, aim_ov_pitch; // remaining flick overshoot offset (decays over aim_settle_ms)
     // fire control
     unsigned int shots_serial; // the bot's own shot serial at the last fire decision
     int burst_count;
@@ -110,10 +139,19 @@ typedef struct {
 } BotSenseRules;
 
 void bot_sense_reset(BotSense*);
+// Seed the per-bot aim error RNG stream so each bot in a lobby aims independently.
+void bot_sense_seed_rng(BotSense*, uint32_t seed);
+// Clamp all aim profile fields into safe human-like bounds.
+void bot_sense_clamp_profile(BotSenseProfile*);
+// Apply BotConfig aim overrides (values >= 0 override tier defaults), then clamp.
+void bot_sense_apply_overrides(BotSenseProfile*, float aim_latency_ms, float aim_overshoot,
+                               float aim_pitch_rate, float aim_dist_err);
 // BOT_PROFILE_PRESETS by profileForDifficulty, the config accuracy (0..100) scaling the aim error.
 BotSenseProfile bot_sense_profile(float difficulty, float accuracy);
 // combat.ts aimPointForPart
 vec3 bot_sense_aim_part(const Player*, BotAimPart);
+// Aim point derived strictly from a perceived BotThreat position (never raw Player.position).
+vec3 bot_sense_threat_aim_part(const BotThreat *t, float height, BotAimPart part);
 // game.canSee from self's eye to the first visible aim part of `other` (-1 = none visible), the
 // field of view ignored (KrunkerVision.VisiblePointOnThreat).
 int bot_sense_los(const Game*, const Player *self, const Player *other);

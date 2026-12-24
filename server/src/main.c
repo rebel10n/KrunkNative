@@ -176,6 +176,7 @@ static void server_configure_bots(const GsConfig *cfg) {
     game_bots_configure(&g_server->game, &preset);
     game_bots_set_quota(&g_server->game, quota, cfg->bot_quota > 0);
     game_bots_set_quota_grace(&g_server->game, cfg->bot_quota_grace);
+    game_bots_set_diversity(&g_server->game, cfg->bot_diversity, (int) cfg->listen_port);
     if (cfg->bot_policy_enabled && cfg->bot_policy_path[0]) {
         char perr[256] = "";
         if (bot_policy_load_file(&g_bot_policy, cfg->bot_policy_path, perr, sizeof(perr)) == 0) {
@@ -187,9 +188,10 @@ static void server_configure_bots(const GsConfig *cfg) {
         bot_policy_clear(&g_bot_policy);
     }
     if (cfg->bot_quota > 0)
-        server_log("Bots: fill to %d players while a human plays (none in an empty lobby after %g s), difficulty %g (%s)", quota,
-                   (double) cfg->bot_quota_grace, (double) difficulty, cfg->bot_difficulty);
-    else server_log("Bots: keep %d, difficulty %g (%s)", quota, (double) difficulty, cfg->bot_difficulty);
+        server_log("Bots: fill to %d players while a human plays (none in an empty lobby after %g s), difficulty %g (%s), diversity %s", quota,
+                   (double) cfg->bot_quota_grace, (double) difficulty, cfg->bot_difficulty, cfg->bot_diversity ? "on" : "off");
+    else server_log("Bots: keep %d, difficulty %g (%s), diversity %s", quota, (double) difficulty, cfg->bot_difficulty,
+                    cfg->bot_diversity ? "on" : "off");
 }
 
 static void server_tick_drain(void) {

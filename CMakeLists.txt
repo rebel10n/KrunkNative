@@ -1074,6 +1074,22 @@ else ()
         target_link_libraries(bot_test PRIVATE ws2_32) # shared/src/net.c
     endif ()
 
+    # bot_diversity_test: lobby population model, smooth challenge curve, anti-rubber-band lock, and 30 Hz sim
+    add_executable(bot_diversity_test shared/tests/bot_diversity_test.c)
+    target_link_libraries(bot_diversity_test PRIVATE kn_shared)
+    target_link_libraries(bot_diversity_test PRIVATE m)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
+        target_link_libraries(bot_diversity_test PRIVATE ws2_32)
+    endif ()
+
+    # bot_aim_test: human-like aim model (latency, yaw/pitch speed cap, overshoot, distance/ang-vel error, perception rule)
+    add_executable(bot_aim_test shared/tests/bot_aim_test.c)
+    target_link_libraries(bot_aim_test PRIVATE kn_shared)
+    target_link_libraries(bot_aim_test PRIVATE m)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
+        target_link_libraries(bot_aim_test PRIVATE ws2_32)
+    endif ()
+
     # Preserve exact non-FMA left-to-right IEEE-754 float32 order matching Rust kr-bots PolicyNet::forward.
     if (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
         set_source_files_properties(shared/src/bot_policy.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")

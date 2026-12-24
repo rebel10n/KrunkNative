@@ -21,6 +21,7 @@
 #include <shared.h>
 #include <bot_move.h>
 #include <bot_sense.h>
+#include <bot_squad.h>
 #include <bot_debug.h>
 
 #define GAME_BOTS_MAX 32            // parseBotConfigAssignments: Math.min(32, count) per bot_add
@@ -41,6 +42,27 @@ typedef enum {
     BOT_TYPE_NEXTBOT = 0,           // NextBotManager: state machine AI (dev console default)
     BOT_TYPE_TFUE = 1,              // bots.js BotManager: the legacy straight-line FTUE AI
 } BotType;
+
+// Lobby diversity archetypes (deterministic per map/instance so lobbies are not clones).
+typedef enum {
+    BOT_ARCHETYPE_STANDARD = 0,     // balanced bell-curve skill spread
+    BOT_ARCHETYPE_FLANKERS = 1,     // tactical flankers: selective slide-hop, lower raw aim accuracy
+    BOT_ARCHETYPE_ANCHOR = 2,       // one standout anchor rival + approachable support
+    BOT_ARCHETYPE_BRAWLER = 3,      // close-range pressure, tighter engagement distance
+} BotLobbyArchetype;
+
+// Map footprint class for mode/map-driven lobby sizing.
+typedef enum {
+    BOT_MAP_COMPACT = 0,            // CQC / tight spawn span (< 480 units)
+    BOT_MAP_MEDIUM = 1,             // standard arena (480..720 units)
+    BOT_MAP_LARGE = 2,              // open / wide spawn span (> 720 units)
+} BotMapSize;
+
+// Anti-rubber-band slow macro adaptation constants (time constant tau = 20 matches).
+#define BOT_RATING_EMA_ALPHA 0.05f
+#define BOT_RATING_MAX_STEP 0.05f
+#define BOT_CHALLENGE_MIN 0.65f
+#define BOT_CHALLENGE_MAX 2.25f
 
 // bots.d.ts BotConfig (+ NextBot's retreat / autoRespawn). One copy per manager (the
 // defaults bot_config / bot_difficulty / bot_stop edit) and one per bot.
@@ -81,6 +103,10 @@ typedef struct {
     float difficulty;
     float accuracy;
     float target_distance;
+    float aim_latency_ms;           // -1 = tier default; else 0..800 ms before aim slews
+    float aim_overshoot;            // -1 = tier default; else 0..0.50 flick overshoot fraction
+    float aim_pitch_rate;           // -1 = tier default; else 0.002..0.045 rad/ms pitch limit
+    float aim_dist_err;             // -1 = tier default; else 0..2.0 distance error growth
     char clan[GAME_BOT_CLAN_SIZE];  // "" = 0 (no clan)
 } BotConfig;
 
@@ -251,6 +277,8 @@ typedef struct GameBot_t {
     BotObjective objective;         // the mode objective it plays (shared/src/bot_objective.c)
     BotMove move;                   // locomotion: slide hopping, jump / crouch gating (shared/src/bot_move.c)
     BotSense sense;                 // perception + combat state (shared/src/bot_sense.c)
+    BotSquadMember squad;           // squad coordination role/state/behaviour (shared/src/bot_squad.c)
+    int tier_slot;                  // diversity roster slot index (-1 = unassigned)
 } GameBot;
 
 typedef struct GameBots_t {
@@ -270,6 +298,20 @@ typedef struct GameBots_t {
     float quota_stack;              // ms a missing quota bot has waited for a free spawn (joins onto a taken one at 1000)
     float quota_grace;              // fill: ms the bots wait for a human after the last one left
     float quota_empty;              // fill: ms the game has had no human (while quota bots remain)
+    // Lobby diversity and match-locked challenge curve (anti-rubber-band).
+    unsigned char diversity_enabled:1; // 1 = diverse per-slot bot mix driven by mode, map, UTC hour, and account level
+    unsigned char match_locked:1;      // 1 = match anchor and bot tiers are frozen for the rest of this round
+    int instance_seed;                 // server port / instance hash for deterministic archetype selection
+    int utc_hour_override;             // -1 = real UTC hour, 0..23 = deterministic override for tests
+    BotLobbyArchetype archetype;       // active lobby archetype for this match
+    BotMapSize map_size;               // classified map size for this match
+    int effective_quota;               // mode/map/time-adjusted quota for this match (0 = use raw quota)
+    float match_anchor;                // frozen smooth difficulty anchor for this match
+    int human_level_sum;               // sum of joining humans' account levels before match lock
+    int human_level_count;             // count of joining humans recorded before match lock
+    float long_run_rating;             // slow macro rating in [-1, 1] (EMA tau = 20 matches, applied between matches only)
+    float pending_rating_delta;        // queued end-of-match rating update applied at next game_bots_on_init
+    BotSquadBoard squad_boards[BOT_SQUAD_TEAMS]; // per-team shared blackboard (shared/src/bot_squad.c)
     BotNav *nav;                    // the current map's grid (built on first use)
     const void *nav_failed_key;     // a map the grid could not be built for
     // KrunkNative Object Manager map edits: the grid is stale (bot_nav_invalidate); it is rebuilt
@@ -321,6 +363,18 @@ int  game_bots_set_type(Game*, BotType);
 // server.cfg bots / bot_quota (+ bot_difficulty applied with game_bots_configure).
 void game_bots_set_quota(Game*, int quota, int fill);
 void game_bots_set_quota_grace(Game*, float seconds);   // fill: empty-lobby grace (default 10 s)
+// Lobby diversity, smooth account-level challenge curve, and match-locked anti-rubber-band control.
+void game_bots_set_diversity(Game*, int enabled, int instance_seed);
+void game_bots_set_utc_hour(Game*, int utc_hour);       // -1 = real UTC clock, 0..23 = deterministic test override
+void game_bots_record_human_level(Game*, int account_level, float long_run_rating);
+void game_bots_queue_rating_update(Game*, float match_outcome_delta); // applied ONLY at next game_bots_on_init
+float bot_challenge_anchor(int account_level, float long_run_rating);
+float bot_tactics_accuracy(float difficulty);
+BotMapSize bot_classify_map(const Map *map);
+int bot_effective_quota(const Game *game, int base_quota, int utc_hour, BotMapSize *out_size);
+BotLobbyArchetype bot_select_archetype(const Game *game, int instance_seed);
+const char *bot_archetype_name(BotLobbyArchetype);
+const char *bot_map_size_name(BotMapSize);
 // KrunkNative chat `autofill on|off|<n>`: the quota fill at run time, for the server's lifetime. Off:
 // every quota bot leaves now and none come; on: fill to `quota` players (> 0), else the quota the
 // server had, else the lobby size. Returns how many bots left.
