@@ -21,8 +21,10 @@
 int mode_player_collides(const Player*, vec3 center, vec3 half); // shared/src/modes/mode_objectives.c (Player.collides, a box)
 
 #define OBJ_PI 3.14159265358979323846f
-#define OBJ_THINK_MIN_MS 450.0f
-#define OBJ_THINK_MAX_MS 750.0f
+#define OBJ_THINK_MIN_MS 350.0f
+#define OBJ_THINK_MAX_MS 550.0f
+#define OBJ_CALLOUT_RANGE 150.0f     // team target callout reach (heard stimulus, never wallhack LOS)
+#define OBJ_ESCORT_OFFSET 14.0f      // lateral flank offset so escorts do not body-block the carrier
 #define OBJ_HUNT_THINK_MS 2000.0f    // elimination: how stale the hunted enemy's position may be
 #define OBJ_FAIL_MS 4000.0f          // an unreachable goal: roam instead for this long
 #define OBJ_ARRIVE_D 4.0f            // a point goal counts as reached within it (feet, 2D)
@@ -275,10 +277,22 @@ static int think_ctf(Game *game, GameBot *bot, Player *self, BotObjective *o) {
         obj_set_goal(o, BOT_GOAL_CARRIER, own_i, obj_ping_feet(own), 0);
         return 1;
     }
-    // a teammate carries theirs: the attackers escort it
+    // a teammate carries theirs: the attackers escort it with a slight lateral offset so they
+    // cover sightlines instead of body-blocking the carrier
     if (enemy_carrier && enemy_carrier->active && enemy_carrier->team == self->team && !defender) {
         o->role = BOT_ROLE_SUPPORT;
-        obj_set_goal(o, BOT_GOAL_ESCORT, enemy_carrier->uid, enemy_carrier->position, 0);
+        const float side = (bot->id & 1) ? 1.0f : -1.0f;
+        const float vx = enemy_carrier->velocity.x, vz = enemy_carrier->velocity.z;
+        const float vlen = hypotf(vx, vz);
+        vec3 spot = enemy_carrier->position;
+        if (vlen > 0.005f) {
+            spot.x += (-vz / vlen) * side * OBJ_ESCORT_OFFSET;
+            spot.z += (vx / vlen) * side * OBJ_ESCORT_OFFSET;
+        } else {
+            spot.x += cosf((float) o->rank * 1.57f) * OBJ_ESCORT_OFFSET;
+            spot.z += sinf((float) o->rank * 1.57f) * OBJ_ESCORT_OFFSET;
+        }
+        obj_set_goal(o, BOT_GOAL_ESCORT, enemy_carrier->uid, spot, 0);
         return 1;
     }
     if (defender) {
@@ -345,7 +359,18 @@ static int think_oneflag(Game *game, GameBot *bot, Player *self, BotObjective *o
     const Player *carrier = flag->carrier_uid >= 0 ? game_find_player(game, flag->carrier_uid) : NULL;
     if (carrier && carrier->active && obj_mate(game, self, carrier)) {
         o->role = BOT_ROLE_SUPPORT;
-        obj_set_goal(o, BOT_GOAL_ESCORT, carrier->uid, carrier->position, 0);
+        const float side = (bot->id & 1) ? 1.0f : -1.0f;
+        const float vx = carrier->velocity.x, vz = carrier->velocity.z;
+        const float vlen = hypotf(vx, vz);
+        vec3 spot = carrier->position;
+        if (vlen > 0.005f) {
+            spot.x += (-vz / vlen) * side * OBJ_ESCORT_OFFSET;
+            spot.z += (vx / vlen) * side * OBJ_ESCORT_OFFSET;
+        } else {
+            spot.x += cosf((float) o->rank * 1.57f) * OBJ_ESCORT_OFFSET;
+            spot.z += sinf((float) o->rank * 1.57f) * OBJ_ESCORT_OFFSET;
+        }
+        obj_set_goal(o, BOT_GOAL_ESCORT, carrier->uid, spot, 0);
         return 1;
     }
     o->role = BOT_ROLE_ATTACK;
@@ -700,6 +725,36 @@ int bot_objective_update(Game *game, GameBot *bot, Player *self, const float dt)
             const Player *p = game->players[i];
             if (p != self && obj_alive(p) && obj_enemy(game, self, p) && mode_player_collides(p, o->zone_center, o->zone_half)) {
                 bot_sense_seed(&bot->sense, p, p->position, BOT_STIMULUS_HEARD);
+            }
+        }
+    }
+    // team target callout: share a currently visible enemy's approximate position with nearby
+    // squadmates who do not already see it (BOT_STIMULUS_HEARD only, so teammates still need LOS).
+    if (obj_teams(game) && game->bots) {
+        const BotThreat *best_t = NULL;
+        const Player *best_p = NULL;
+        for (int i = 0; i < BOT_SENSE_THREATS; i++) {
+            const BotThreat *t = &bot->sense.threats[i];
+            if (t->uid < 0 || !t->visible) continue;
+            const Player *p = game_find_player(game, t->uid);
+            if (!p || !obj_alive(p) || !obj_enemy(game, self, p)) continue;
+            if (!best_t || t->known_at > best_t->known_at) {
+                best_t = t;
+                best_p = p;
+            }
+        }
+        if (best_p) {
+            for (int i = 0; i < game->bots->count; i++) {
+                GameBot *mate = &game->bots->list[i];
+                if (mate == bot || !mate->player || !mate->player->active) continue;
+                if (!obj_mate(game, self, mate->player)) continue;
+                if (obj_d3d(mate->player->position, self->position) > OBJ_CALLOUT_RANGE) continue;
+                const BotThreat *mt = bot_sense_threat(&mate->sense, best_p->uid);
+                if (mt && (mt->visible || (mate->sense.time - mt->known_at) < 400.0f)) continue;
+                const float err = 8.0f + obj_rand(0.0f, 10.0f);
+                const float a = obj_rand(-OBJ_PI, OBJ_PI);
+                const vec3 approx = {best_p->position.x + cosf(a) * err, best_p->position.y, best_p->position.z + sinf(a) * err};
+                bot_sense_seed(&mate->sense, best_p, approx, BOT_STIMULUS_HEARD);
             }
         }
     }

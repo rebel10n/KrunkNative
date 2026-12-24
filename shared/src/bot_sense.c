@@ -411,12 +411,13 @@ static int bs_aware(const BotSense *sense, const BotThreat *t, const float recog
     return t->aware_at >= 0.0f || sense->time - t->acquired_at >= recognize_ms;
 }
 
-// ThreatScore: distance to the last known position + age * 0.05 - the visible bonus
+// ThreatScore: distance to the last known position + age * 0.05 - visible bonus - recent attacker bonus
 static float bs_score(const BotSense *sense, const Player *self, const BotThreat *t, const float max_dist) {
     const float dist = bs_d3d(self->position, t->known);
     if (dist > max_dist) return INFINITY;
     const float age = sense->time - t->known_at;
-    return dist + (age > 0.0f ? age : 0.0f) * 0.05f - (t->visible ? BOT_SENSE_VISIBLE_BONUS : 0.0f);
+    const float hit_bonus = (t->hit_at >= 0.0f && (sense->time - t->hit_at) < 2500.0f) ? 80.0f : 0.0f;
+    return dist + (age > 0.0f ? age : 0.0f) * 0.05f - (t->visible ? BOT_SENSE_VISIBLE_BONUS : 0.0f) - hit_bonus;
 }
 
 Player *bot_sense_select(Game *game, const BotSense *sense, const Player *self, const BotSenseRules *rules, const int current_uid, const int ignore_uid) {

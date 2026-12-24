@@ -35,12 +35,12 @@
 #define BP_DROP 64.0f                 // the deepest drop a link takes, NAV_DROP
 #define BP_REACH_MIN 6.0f             // the sweep ahead at a standstill
 #define BP_REACH_MS 160.0f            // ... plus this much travel at the current speed
-#define BP_WAYPOINT_RADIUS 4.0f       // a waypoint counts as reached within it
-#define BP_LOOKAHEAD 18.0f            // corner cutting: pursue the next waypoint from this far
+#define BP_WAYPOINT_RADIUS 5.5f       // a waypoint counts as reached within it
+#define BP_LOOKAHEAD 24.0f            // corner cutting: pursue the next waypoint from this far
 #define BP_OFF_ROUTE 30.0f            // farther than this beside the segment walked: replan
 #define BP_REPLAN_MIN_MS 4000.0f      // the periodic safety replan
 #define BP_REPLAN_MAX_MS 6000.0f
-#define BP_BLOCKED_MS 800.0f          // no progress this long while walking: blocked
+#define BP_BLOCKED_MS 700.0f          // no progress this long while walking: blocked
 #define BP_PENALTY_RADIUS 10.0f       // the grid around a blocked spot is avoided ...
 #define BP_PENALTY_MS 6000.0f         // ... for this long
 #define BP_RECOVER_MS 650.0f          // stuck recovery: back off + hop this long
@@ -169,7 +169,7 @@ static int bp_waypoint_done(const GameBot *bot, const Player *self, const int in
     const float ux = sx / len, uz = sz / len;
     const float along = (p.x - wp.x) * ux + (p.z - wp.z) * uz;
     const float across = fabsf(-(p.x - wp.x) * uz + (p.z - wp.z) * ux);
-    return along > 0.0f && along < 10.0f && across < 3.0f;
+    return along > 0.0f && along < 12.0f && across < 4.0f;
 }
 
 // A straight walk from the feet to `to` is possible: the body sweep is clear and the ground
@@ -501,11 +501,15 @@ void bot_path_move(Game *game, GameBot *bot, Player *self, const vec3 point, con
     // the wanted heading, then its neighbours (nearest first): the first open lane wins; a low
     // obstacle is hopped on the wanted lane only where the segment allows it
     const int ideal = bp_move_code(look_yaw, want);
-    static const int k_offsets[] = {0, 1, -1, 2, -2, 3, -3, 4};
+    static const int k_offsets_r[] = {0, 1, -1, 2, -2, 3, -3, 4};
+    static const int k_offsets_l[] = {0, -1, 1, -2, 2, -3, 3, 4};
+    // Alternate preferred avoidance side by bot id so squads split around obstacles instead of
+    // all hugging the right side of corridors and doorways.
+    const int *k_offsets = (bot->id & 1) ? k_offsets_l : k_offsets_r;
     const int allow_hop = (kind == BOT_PATH_WALK || jumping) && !dropping;
     int chosen = -1, hop = 0, crowded = -1;
     float crowded_yaw = 0.0f;
-    for (size_t i = 0; i < sizeof(k_offsets) / sizeof(k_offsets[0]) && chosen < 0; i++) {
+    for (size_t i = 0; i < 8 && chosen < 0; i++) {
         const int code = ((ideal + k_offsets[i]) % 8 + 8) % 8;
         const float yaw = look_yaw - (float) code * (BP_PI / 4.0f);
         // off the wanted lane the sweep is shorter (we only side-step for a moment) and never hops

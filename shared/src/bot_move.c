@@ -47,9 +47,9 @@
 #define BM_LAND_DROP 8.0f        // ground this far under the landing feet still catches the bot
 #define BM_RISE_DRAG 0.032f      // player.js: velocity.y -= delta * 0.032 while rising (per s)
 #define BM_MIN_SPEED 0.012f      // units / ms: slower is standing still (walking ~0.04)
-#define BM_RETRY_MS 150.0f       // a refused hop: walk this long before asking again
+#define BM_RETRY_MS 110.0f       // a refused hop: walk this long before asking again
 #define BM_BUMP_HOLD_MS 500.0f   // a ceiling hit (any cause): no hops for this long
-#define BM_CORNER_COS 0.906f     // cos 25 deg: a route segment this well aligned continues the run
+#define BM_CORNER_COS 0.866f     // cos 30 deg: a route segment this well aligned continues the run
 #define BM_SLIDE_MS 360.0f       // the slide after a landing travels about speed * this
 #define BM_STOP_MS 110.0f        // an upright landing stops within speed * this (ground friction 0.99 / ms)
 #define BM_FRAME_MS (1000.0f / 60.0f)
