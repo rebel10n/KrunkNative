@@ -6,6 +6,7 @@
 set(KN_BRAIN_SOURCES
     main.c
     brain_util.c
+    internal_auth.c
     registry.c
     federation.c
     internal_ws.c
@@ -234,6 +235,7 @@ set_tests_properties(brain_double_xp PROPERTIES LABELS "knsvc;brain;economy")
 
 # Registry unit test (pure, no DB).
 add_executable(kn_brain_registry_test tests/test_registry.c registry.c game_info_fallback.c
+               internal_auth.c auth_state.c
                ${CMAKE_SOURCE_DIR}/shared/src/server_names.c
                ${CMAKE_SOURCE_DIR}/shared/src/krunker_regions.c)
 target_include_directories(kn_brain_registry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/shared/include)

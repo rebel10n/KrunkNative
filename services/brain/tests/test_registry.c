@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "game_info_fallback.h"
+#include "internal_auth.h"
 #include "registry.h"
 #include "krunker_regions.h" /* the v10.0.3 region table: every id must resolve */
 
@@ -423,6 +424,55 @@ static void kr_server_game_info_fallback_checks(void) {
     pthread_join(th, NULL);
     close(lfd);
     CHECK(ctx.served == 3);
+}
+
+static void internal_auth_rate_limit_checks(void) {
+    const char *strong = "0123456789abcdef0123456789abcdef";
+    const char *bad = "wrong-secret-0123456789abcdef012";
+    AuthLimiter *tries = auth_limiter_new(MM_INTERNAL_TRIES_PER_MIN, 60000);
+    CHECK(tries != NULL);
+
+    /* 64 (> 47) simultaneous authenticated internal upgrades from 127.0.0.1 all succeed. */
+    for (int i = 0; i < 64; i++) {
+        CHECK(mm_internal_auth_decide(strong, strong, "127.0.0.1", 1, tries, 1000, NULL) == MM_INTERNAL_AUTH_OK);
+    }
+    /* IPv6 and IPv4-mapped loopback behave identically. */
+    for (int i = 0; i < 47; i++) {
+        CHECK(mm_internal_auth_decide(strong, strong, "::1", 1, tries, 1000, NULL) == MM_INTERNAL_AUTH_OK);
+        CHECK(mm_internal_auth_decide(strong, strong, "::ffff:127.0.0.1", 1, tries, 1000, NULL) == MM_INTERNAL_AUTH_OK);
+    }
+
+    /* A flood of unauthenticated/bad-bearer requests from 127.0.0.1 still hits 429 after 30. */
+    for (int i = 0; i < MM_INTERNAL_TRIES_PER_MIN; i++) {
+        CHECK(mm_internal_auth_decide(strong, bad, "127.0.0.1", 1, tries, 1000, NULL) == MM_INTERNAL_AUTH_401);
+    }
+    for (int i = 0; i < 10; i++) {
+        CHECK(mm_internal_auth_decide(strong, bad, "127.0.0.1", 1, tries, 1000, NULL) == MM_INTERNAL_AUTH_429);
+    }
+
+    /* Even while the 127.0.0.1 bad-auth bucket is saturated, 47 valid loopback upgrades succeed. */
+    for (int i = 0; i < 47; i++) {
+        CHECK(mm_internal_auth_decide(strong, strong, "127.0.0.1", 1, tries, 1000, NULL) == MM_INTERNAL_AUTH_OK);
+    }
+
+    /* Non-loopback requests with even a valid bearer remain rate-limited at 30/min per IP. */
+    for (int i = 0; i < MM_INTERNAL_TRIES_PER_MIN; i++) {
+        CHECK(mm_internal_auth_decide(strong, strong, "203.0.113.10", 0, tries, 1000, NULL) == MM_INTERNAL_AUTH_OK);
+    }
+    for (int i = 0; i < 5; i++) {
+        CHECK(mm_internal_auth_decide(strong, strong, "203.0.113.10", 0, tries, 1000, NULL) == MM_INTERNAL_AUTH_429);
+    }
+
+    /* Weak secrets remain gated (403 on proxy headers) and rate-limited at 30/min. */
+    AuthLimiter *weak_tries = auth_limiter_new(MM_INTERNAL_TRIES_PER_MIN, 60000);
+    for (int i = 0; i < MM_INTERNAL_TRIES_PER_MIN; i++) {
+        CHECK(mm_internal_auth_decide("kn-dev-secret", "kn-dev-secret", "127.0.0.1", 1, weak_tries, 1000, NULL) ==
+              MM_INTERNAL_AUTH_403);
+    }
+    CHECK(mm_internal_auth_decide("kn-dev-secret", "kn-dev-secret", "127.0.0.1", 1, weak_tries, 1000, NULL) ==
+          MM_INTERNAL_AUTH_429);
+    auth_limiter_free(weak_tries);
+    auth_limiter_free(tries);
 }
 
 int main(void) {
@@ -1066,6 +1116,7 @@ int main(void) {
     CHECK(registry_lobby(r, "NY:aaaaa", NULL) == NULL);
     registry_free(r);
     kr_server_game_info_fallback_checks();
+    internal_auth_rate_limit_checks();
     if (!g_fail) printf("brain registry: OK\n");
     return g_fail;
 }
