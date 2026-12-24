@@ -33,7 +33,7 @@ static int g_sent_count;
 static int g_type_count[256];
 static int g_failures;
 static char g_reply[2048];
-static int g_team_kills, g_kills, g_bot_kills;
+static int g_team_kills, g_kills, g_bot_kills, g_shots_first;
 static Game *g_game;
 
 #define CHECK(cond, ...) do { \
@@ -46,6 +46,10 @@ static void test_send(Game *game, const int uid, const int type, const void *pay
     if (type == NET_PACKET_CHAT) {
         const NetChatPacket *chat = payload;
         snprintf(g_reply, sizeof(g_reply), "%s", chat->text);
+    }
+    if (type == NET_PACKET_SHOT && payload && length >= sizeof(NetShotPacket)) {
+        const NetShotPacket *shot = payload;
+        if (shot->first) g_shots_first++;
     }
     if (type == NET_PACKET_KILL) {
         const NetKillPacket *kill = payload;
@@ -540,7 +544,7 @@ static void test_fight(Game *game) {
     Player *human = add_human(game, 900, "Human");
     human->position = (vec3) {0.0f, 0.0f, 0.0f};
     run("/bot_add 4 difficulty=hard");
-    g_kills = g_bot_kills = g_team_kills = 0;
+    g_kills = g_bot_kills = g_team_kills = g_shots_first = 0;
     reset_sent();
     int human_hits = 0;
     float travelled = 0.0f;
@@ -553,7 +557,13 @@ static void test_fight(Game *game) {
         if (!human->active && game_can_spawn(game, human)) player_spawn(human); // the human respawns too
         if (human->health < human->max_health) human_hits++;
     }
-    printf("  90 s: %d kills (%d by bots), shots %d, hits %d, bot 0 walked %.0f\n", g_kills, g_bot_kills, g_type_count[NET_PACKET_SHOT], g_type_count[NET_PACKET_HIT], travelled);
+    const int rays = g_type_count[NET_PACKET_SHOT];
+    const int hits = g_type_count[NET_PACKET_HIT];
+    const float rps = g_shots_first > 0 ? (float) rays / (float) g_shots_first : 0.0f;
+    const float hit_ray = rays > 0 ? 100.0f * (float) hits / (float) rays : 0.0f;
+    const float hit_shot = g_shots_first > 0 ? 100.0f * (float) hits / (float) g_shots_first : 0.0f;
+    printf("  90 s: %d kills (%d by bots), shots %d, rays %d (%.2f/shot), hits %d (%.1f%%/ray, %.1f%%/shot), bot 0 walked %.0f\n",
+           g_kills, g_bot_kills, g_shots_first, rays, rps, hits, hit_ray, hit_shot, travelled);
     CHECK(g_type_count[NET_PACKET_SHOT] > 20, "bots shoot (%d SHOT)", g_type_count[NET_PACKET_SHOT]);
     CHECK(g_bot_kills >= 3, "bots kill (%d)", g_bot_kills);
     CHECK(human_hits > 0, "the human gets shot");

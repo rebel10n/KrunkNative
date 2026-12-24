@@ -579,6 +579,53 @@ static int think_elimination(Game *game, GameBot *bot, Player *self, BotObjectiv
     return 1;
 }
 
+// Any active collectible/power-up/event spawnable worth walking to (covers Halloween/event/
+// zombies/custom modes where cfg->id is not MODE_ID_KC or MODE_ID_DEPOSIT).
+static int obj_nearest_pickup(const Game *game, const Player *self, vec3 *feet) {
+    const GameMode *mode = game->mode;
+    int best = -1;
+    float best_d = OBJ_TAG_RANGE;
+    for (int s = 0; s < MODE_MAX_SPAWNABLES; s++) {
+        const ModeSpawnable *sp = &mode->spawnables[s];
+        if (!sp->active) continue;
+        const SpawnableInfo *info = spawnable_info(sp->type);
+        if (!info || info->ai_only || info->always_active || info->can_shoot) continue;
+        if (info->player_specific && sp->team && sp->team != self->team) continue;
+        const int interesting =
+            sp->type == SPAWNABLE_TAG ||
+            sp->type == SPAWNABLE_GIFT ||
+            sp->type == SPAWNABLE_GOLDEN_EGG ||
+            sp->type == SPAWNABLE_KR_TAG ||
+            sp->type == SPAWNABLE_DIAMOND_EGG ||
+            sp->type == SPAWNABLE_AMMO_PACK ||
+            sp->type == SPAWNABLE_WEAPON_BOX ||
+            sp->type == SPAWNABLE_MELEE_PICKUP ||
+            sp->type == SPAWNABLE_JOE_TAG ||
+            sp->type == SPAWNABLE_FROG ||
+            sp->type == SPAWNABLE_KRUNKANIUM ||
+            sp->type == SPAWNABLE_FREE_UPGRADE ||
+            sp->type == SPAWNABLE_LOOT_DROP ||
+            info->powerup;
+        if (!interesting) continue;
+        const float d = obj_d3d(sp->position, self->position);
+        if (d >= best_d) continue;
+        best = s;
+        best_d = d;
+        *feet = (vec3) {sp->position.x, sp->position.y - info->y_off, sp->position.z};
+    }
+    return best;
+}
+
+static int think_generic_pickup(Game *game, GameBot *bot, Player *self, BotObjective *o) {
+    (void) bot;
+    vec3 feet;
+    const int s = obj_nearest_pickup(game, self, &feet);
+    if (s < 0) return 0;
+    o->role = BOT_ROLE_ATTACK;
+    obj_set_goal(o, BOT_GOAL_TAG, game->mode->spawnables[s].sid, feet, 0);
+    return 1;
+}
+
 static int obj_think(Game *game, GameBot *bot, Player *self, BotObjective *o) {
     const GameMode *mode = game->mode;
     const GameModeConfig *cfg = &mode->config;
@@ -594,6 +641,15 @@ static int obj_think(Game *game, GameBot *bot, Player *self, BotObjective *o) {
     if (cfg->id == MODE_ID_KC) return think_tags(game, bot, self, o);
     if (cfg->site) return think_site(game, bot, self, o);
     if (mode->lives > 0 || cfg->conv_team) return think_elimination(game, bot, self, o); // Infected: chase / regroup too
+    // Generic fallback for Halloween, event, zombies, and custom modes: react to live
+    // flags, zones, objectives, or collectible/power-up spawnables even when cfg flags differ.
+    if (mode->flag_count > 0) {
+        if (think_oneflag(game, bot, self, o)) return 1;
+        if (think_ctf(game, bot, self, o)) return 1;
+    }
+    if (mode->dom_zone_count > 0 && think_dom(game, bot, self, o)) return 1;
+    if (mode->active_objective >= 0 && think_point(game, bot, self, o)) return 1;
+    if (think_generic_pickup(game, bot, self, o)) return 1;
     return 0;
 }
 
