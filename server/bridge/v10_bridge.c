@@ -208,6 +208,53 @@ typedef struct V10Session {
     int trace_did_jump;
     int trace_can_slide;
     int trace_weapon;
+    int trace_have_hp;
+    int trace_hp;
+    int trace_class_index;
+    int trace_team;
+    int trace_have_pending_hit_dmg;
+    int32_t trace_pending_hit_target;
+    uint8_t trace_pending_hit_ai;
+    double trace_pending_hit_dmg;
+    int trace_have_fov_target;
+    int32_t trace_fov_target_id;
+    int trace_fov_target_is_ai;
+    uint64_t trace_fov_since_ms;
+    struct {
+        int active;
+        int is_ai;
+        int32_t id;
+        int32_t team;
+        int32_t hp;
+        double x, y, z;
+        double vx, vy, vz;
+        double height;
+        uint64_t last_ms;
+        int have_prev;
+        double prev_x, prev_y, prev_z;
+        uint64_t prev_ms;
+    } trace_entities[64];
+    struct {
+        int is_hit; /* 1 = dealt hit (NET_PACKET_HIT), 0 = taken damage (NET_PACKET_HEALTH) */
+        int32_t source_id;
+        int32_t target_id;
+        double damage;
+        int crit;
+        int kill;
+        int is_ai;
+        int weapon_id;
+        uint64_t t_ms;
+    } trace_dmg_q[32];
+    size_t trace_dmg_n;
+    struct {
+        int32_t killer_id;
+        int32_t victim_id;
+        int headshot;
+        int wallbang;
+        int weapon_id;
+        uint64_t t_ms;
+    } trace_ev_q[32];
+    size_t trace_ev_n;
     int trace_prev_ground;
     int trace_prev_did_jump;
     int trace_have_land;
@@ -774,6 +821,335 @@ static void make_socket_id(char out[V10_SOCKET_ID_LEN + 1], int *ok) {
 
 #define TRACE_MAX_SESSION_BYTES (16u * 1024u * 1024u)
 #define TRACE_MAX_TOTAL_BYTES   (256u * 1024u * 1024u)
+#define TRACE_MAX_ENTITIES      64
+#define TRACE_MAX_PENDING_DMG   32
+#define TRACE_MAX_PENDING_EV    32
+#define TRACE_MAX_POS_ABS       100000.0
+#define TRACE_MAX_VEL_ABS       10000.0
+#define TRACE_MAX_ANGLE_ABS     100.0
+#define TRACE_MAX_PITCH_ABS     3.1415927
+#define TRACE_MAX_DT_MS         1000.0
+#define TRACE_MAX_HP            10000
+#define TRACE_MAX_DAMAGE        10000.0
+#define TRACE_FOV_HALF_RAD      1.0471975512
+#define TRACE_PI                3.14159265358979323846
+
+static uint64_t trace_now_ms(void);
+static const char *trace_dir_env(void);
+
+static int trace_finite_bounded(double v, double abs_max) {
+    return isfinite(v) && fabs(v) <= abs_max;
+}
+
+static double trace_wrap_pi(double a) {
+    if (!isfinite(a)) return 0.0;
+    return atan2(sin(a), cos(a));
+}
+
+static void trace_entity_upsert(V10Session *s, int32_t id, int is_ai, int32_t team, int32_t hp,
+                                double x, double y, double z, double height, uint64_t t_ms) {
+    if (!trace_dir_env()) return;
+    if (!trace_finite_bounded(x, TRACE_MAX_POS_ABS) ||
+        !trace_finite_bounded(y, TRACE_MAX_POS_ABS) ||
+        !trace_finite_bounded(z, TRACE_MAX_POS_ABS)) {
+        return;
+    }
+    if (!trace_finite_bounded(height, 100.0) || height < 0.0) height = 11.0;
+    if (hp < 0) hp = 0;
+    if (hp > TRACE_MAX_HP) hp = TRACE_MAX_HP;
+
+    int slot = -1;
+    int free_slot = -1;
+    int oldest_slot = 0;
+    uint64_t oldest_ms = UINT64_MAX;
+    for (int i = 0; i < TRACE_MAX_ENTITIES; i++) {
+        if (s->trace_entities[i].active &&
+            s->trace_entities[i].id == id &&
+            s->trace_entities[i].is_ai == is_ai) {
+            slot = i;
+            break;
+        }
+        if (!s->trace_entities[i].active && free_slot < 0) free_slot = i;
+        if (s->trace_entities[i].last_ms < oldest_ms) {
+            oldest_ms = s->trace_entities[i].last_ms;
+            oldest_slot = i;
+        }
+    }
+    if (slot < 0) slot = (free_slot >= 0) ? free_slot : oldest_slot;
+    int was_same = (s->trace_entities[slot].active &&
+                    s->trace_entities[slot].id == id &&
+                    s->trace_entities[slot].is_ai == is_ai);
+    double vx = 0.0, vy = 0.0, vz = 0.0;
+    if (was_same && s->trace_entities[slot].have_prev && t_ms > s->trace_entities[slot].prev_ms) {
+        uint64_t dt_ms = t_ms - s->trace_entities[slot].prev_ms;
+        if (dt_ms >= 1 && dt_ms <= 2000) {
+            double dt_s = (double)dt_ms / 1000.0;
+            double nvx = (x - s->trace_entities[slot].prev_x) / dt_s;
+            double nvy = (y - s->trace_entities[slot].prev_y) / dt_s;
+            double nvz = (z - s->trace_entities[slot].prev_z) / dt_s;
+            if (trace_finite_bounded(nvx, TRACE_MAX_VEL_ABS) &&
+                trace_finite_bounded(nvy, TRACE_MAX_VEL_ABS) &&
+                trace_finite_bounded(nvz, TRACE_MAX_VEL_ABS)) {
+                vx = nvx;
+                vy = nvy;
+                vz = nvz;
+            }
+        }
+    }
+    s->trace_entities[slot].active = 1;
+    s->trace_entities[slot].is_ai = is_ai;
+    s->trace_entities[slot].id = id;
+    if (team >= 0 || !was_same) s->trace_entities[slot].team = team;
+    if (hp >= 0) s->trace_entities[slot].hp = hp;
+    s->trace_entities[slot].x = x;
+    s->trace_entities[slot].y = y;
+    s->trace_entities[slot].z = z;
+    s->trace_entities[slot].vx = vx;
+    s->trace_entities[slot].vy = vy;
+    s->trace_entities[slot].vz = vz;
+    s->trace_entities[slot].height = height;
+    s->trace_entities[slot].last_ms = t_ms;
+    s->trace_entities[slot].have_prev = 1;
+    s->trace_entities[slot].prev_x = x;
+    s->trace_entities[slot].prev_y = y;
+    s->trace_entities[slot].prev_z = z;
+    s->trace_entities[slot].prev_ms = t_ms;
+}
+
+static void trace_entity_deactivate(V10Session *s, int32_t id, int is_ai) {
+    for (int i = 0; i < TRACE_MAX_ENTITIES; i++) {
+        if (s->trace_entities[i].active &&
+            s->trace_entities[i].id == id &&
+            s->trace_entities[i].is_ai == is_ai) {
+            s->trace_entities[i].active = 0;
+            if (s->trace_have_fov_target &&
+                s->trace_fov_target_id == id &&
+                s->trace_fov_target_is_ai == is_ai) {
+                s->trace_have_fov_target = 0;
+            }
+            return;
+        }
+    }
+}
+
+static void trace_on_spawn(V10Session *s, const V10Spawn *spawn) {
+    if (!trace_dir_env() || !spawn) return;
+    if (spawn->is_you) {
+        int hp = (int)spawn->health;
+        if (hp < 0) hp = 0;
+        if (hp > TRACE_MAX_HP) hp = TRACE_MAX_HP;
+        s->trace_hp = hp;
+        s->trace_have_hp = 1;
+        s->trace_class_index = spawn->class_index;
+        s->trace_team = spawn->team;
+        return;
+    }
+    if (!spawn->active) {
+        trace_entity_deactivate(s, spawn->uid, 0);
+        return;
+    }
+    trace_entity_upsert(s, spawn->uid, 0, spawn->team, (int32_t)spawn->health,
+                        spawn->position[0], spawn->position[1], spawn->position[2],
+                        11.0, trace_now_ms());
+}
+
+static void trace_on_state(V10Session *s, const V10StateRec *rec) {
+    if (!trace_dir_env() || !rec) return;
+    if (rec->uid == s->client_id) return;
+    trace_entity_upsert(s, rec->uid, 0, -1, 100, rec->x, rec->y, rec->z, rec->height, trace_now_ms());
+}
+
+static void trace_on_ai_sync(V10Session *s, const V10BotEntry *entries, size_t count) {
+    if (!trace_dir_env() || !entries) return;
+    uint64_t t_ms = trace_now_ms();
+    for (size_t i = 0; i < count; i++) {
+        const V10BotEntry *b = &entries[i];
+        if (b->health <= 0) {
+            trace_entity_deactivate(s, b->sid, 1);
+            continue;
+        }
+        trace_entity_upsert(s, b->sid, 1, b->team, b->health, b->x, b->y, b->z, 11.0, t_ms);
+    }
+}
+
+static void trace_on_ai_remove(V10Session *s, const uint8_t *p, size_t n) {
+    if (!trace_dir_env() || n != sizeof(NetAIRemovePacket)) return;
+    NetAIRemovePacket ar;
+    memcpy(&ar, p, sizeof ar);
+    trace_entity_deactivate(s, ar.sid, 1);
+}
+
+static void trace_on_hit_damage_ext(V10Session *s, const uint8_t *p, size_t n) {
+    if (!trace_dir_env() || n != sizeof(NetHitDamagePacket)) return;
+    NetHitDamagePacket hd;
+    memcpy(&hd, p, sizeof hd);
+    double dmg = (double)hd.damage_tenths / 10.0;
+    if (!trace_finite_bounded(dmg, TRACE_MAX_DAMAGE) || dmg < 0.0) return;
+    s->trace_have_pending_hit_dmg = 1;
+    s->trace_pending_hit_target = hd.target_uid;
+    s->trace_pending_hit_ai = hd.ai;
+    s->trace_pending_hit_dmg = dmg;
+}
+
+static void trace_on_hit(V10Session *s, const uint8_t *p, size_t n) {
+    if (!trace_dir_env() || n != sizeof(NetHitPacket)) return;
+    NetHitPacket h;
+    memcpy(&h, p, sizeof h);
+    double dmg = (double)h.damage;
+    if (s->trace_have_pending_hit_dmg &&
+        s->trace_pending_hit_target == h.target_uid &&
+        s->trace_pending_hit_ai == h.ai) {
+        dmg = s->trace_pending_hit_dmg;
+        s->trace_have_pending_hit_dmg = 0;
+    }
+    if (!trace_finite_bounded(dmg, TRACE_MAX_DAMAGE) || dmg < 0.0) return;
+    if (s->trace_dmg_n >= TRACE_MAX_PENDING_DMG) {
+        s->trace_dropped++;
+        return;
+    }
+    int pid = s->client_id > 0 ? s->client_id : 1;
+    s->trace_dmg_q[s->trace_dmg_n].is_hit = 1;
+    s->trace_dmg_q[s->trace_dmg_n].source_id = pid;
+    s->trace_dmg_q[s->trace_dmg_n].target_id = h.target_uid;
+    s->trace_dmg_q[s->trace_dmg_n].damage = dmg;
+    s->trace_dmg_q[s->trace_dmg_n].crit = h.crit ? 1 : 0;
+    s->trace_dmg_q[s->trace_dmg_n].kill = h.kill ? 1 : 0;
+    s->trace_dmg_q[s->trace_dmg_n].is_ai = h.ai ? 1 : 0;
+    s->trace_dmg_q[s->trace_dmg_n].weapon_id = s->trace_weapon;
+    s->trace_dmg_q[s->trace_dmg_n].t_ms = trace_now_ms();
+    s->trace_dmg_n++;
+    if (h.kill) {
+        trace_entity_deactivate(s, h.target_uid, h.ai ? 1 : 0);
+    }
+}
+
+static void trace_on_health(V10Session *s, const uint8_t *p, size_t n) {
+    if (!trace_dir_env() || n != sizeof(NetHealthPacket)) return;
+    NetHealthPacket h;
+    memcpy(&h, p, sizeof h);
+    if (!trace_finite_bounded((double)h.health, (double)TRACE_MAX_HP)) return;
+    int new_hp = (int)h.health;
+    if (new_hp < 0) new_hp = 0;
+    if (new_hp > TRACE_MAX_HP) new_hp = TRACE_MAX_HP;
+    if (h.uid == s->client_id) {
+        int prev_hp = s->trace_have_hp ? s->trace_hp : 100;
+        s->trace_hp = new_hp;
+        s->trace_have_hp = 1;
+        if (h.has_source && new_hp < prev_hp) {
+            if (s->trace_dmg_n < TRACE_MAX_PENDING_DMG) {
+                int pid = s->client_id > 0 ? s->client_id : 1;
+                s->trace_dmg_q[s->trace_dmg_n].is_hit = 0;
+                s->trace_dmg_q[s->trace_dmg_n].source_id = 0;
+                s->trace_dmg_q[s->trace_dmg_n].target_id = pid;
+                s->trace_dmg_q[s->trace_dmg_n].damage = (double)(prev_hp - new_hp);
+                s->trace_dmg_q[s->trace_dmg_n].crit = 0;
+                s->trace_dmg_q[s->trace_dmg_n].kill = (new_hp <= 0) ? 1 : 0;
+                s->trace_dmg_q[s->trace_dmg_n].is_ai = 0;
+                s->trace_dmg_q[s->trace_dmg_n].weapon_id = -1;
+                s->trace_dmg_q[s->trace_dmg_n].t_ms = trace_now_ms();
+                s->trace_dmg_n++;
+            } else {
+                s->trace_dropped++;
+            }
+        }
+        return;
+    }
+    /* Update hp of tracked enemy player if present */
+    for (int i = 0; i < TRACE_MAX_ENTITIES; i++) {
+        if (s->trace_entities[i].active && !s->trace_entities[i].is_ai &&
+            s->trace_entities[i].id == h.uid) {
+            s->trace_entities[i].hp = new_hp;
+            if (new_hp <= 0) trace_entity_deactivate(s, h.uid, 0);
+            break;
+        }
+    }
+}
+
+static void trace_on_kill(V10Session *s, const uint8_t *p, size_t n) {
+    if (!trace_dir_env() || n != sizeof(NetKillPacket)) return;
+    NetKillPacket k;
+    memcpy(&k, p, sizeof k);
+    trace_entity_deactivate(s, k.victim_uid, 0);
+    if (s->trace_ev_n >= TRACE_MAX_PENDING_EV) {
+        s->trace_dropped++;
+        return;
+    }
+    s->trace_ev_q[s->trace_ev_n].killer_id = k.killer_uid > 0 ? k.killer_uid : 0;
+    s->trace_ev_q[s->trace_ev_n].victim_id = k.victim_uid;
+    s->trace_ev_q[s->trace_ev_n].headshot = k.headshot ? 1 : 0;
+    s->trace_ev_q[s->trace_ev_n].wallbang = k.wallbang ? 1 : 0;
+    s->trace_ev_q[s->trace_ev_n].weapon_id = k.weapon_index;
+    s->trace_ev_q[s->trace_ev_n].t_ms = trace_now_ms();
+    s->trace_ev_n++;
+}
+
+static int trace_find_nearest_enemy(V10Session *s, double yaw, double pitch, uint64_t t_ms,
+                                    int *out_idx, double *out_dist,
+                                    double *out_yaw_err, double *out_pitch_err,
+                                    int *out_in_fov, uint64_t *out_vis_ms) {
+    int best = -1;
+    double best_d2 = 1e30;
+    for (int i = 0; i < TRACE_MAX_ENTITIES; i++) {
+        if (!s->trace_entities[i].active) continue;
+        if (s->trace_entities[i].hp <= 0) continue;
+        if (!s->trace_entities[i].is_ai && s->trace_entities[i].id == s->client_id) continue;
+        if (s->trace_team > 0 && s->trace_entities[i].team == s->trace_team) continue;
+        /* Expire stale entities older than 5 s without update. */
+        if (t_ms > s->trace_entities[i].last_ms && (t_ms - s->trace_entities[i].last_ms) > 5000) {
+            s->trace_entities[i].active = 0;
+            continue;
+        }
+        double dx = s->trace_entities[i].x - s->trace_pos[0];
+        double dy = s->trace_entities[i].y - s->trace_pos[1];
+        double dz = s->trace_entities[i].z - s->trace_pos[2];
+        double d2 = dx * dx + dy * dy + dz * dz;
+        if (isfinite(d2) && d2 < best_d2) {
+            best_d2 = d2;
+            best = i;
+        }
+    }
+    if (best < 0) {
+        s->trace_have_fov_target = 0;
+        return 0;
+    }
+    double p = s->trace_pos[0] - s->trace_entities[best].x;
+    double q = s->trace_pos[1] - s->trace_entities[best].y;
+    double u = s->trace_pos[2] - s->trace_entities[best].z;
+    double horiz = hypot(p, u);
+    double dist = sqrt(best_d2);
+    if (!isfinite(dist) || !isfinite(horiz) || (horiz < 1e-6 && fabs(q) < 1e-6)) {
+        return 0;
+    }
+    double target_pitch = -atan2(q, horiz);
+    double target_yaw = -atan2(-p, u);
+    double dyaw = trace_wrap_pi(target_yaw - yaw);
+    double dpitch = trace_wrap_pi(target_pitch - pitch);
+    int in_fov = (hypot(dyaw, dpitch) <= TRACE_FOV_HALF_RAD) ? 1 : 0;
+    if (in_fov) {
+        if (!s->trace_have_fov_target ||
+            s->trace_fov_target_id != s->trace_entities[best].id ||
+            s->trace_fov_target_is_ai != s->trace_entities[best].is_ai) {
+            s->trace_have_fov_target = 1;
+            s->trace_fov_target_id = s->trace_entities[best].id;
+            s->trace_fov_target_is_ai = s->trace_entities[best].is_ai;
+            s->trace_fov_since_ms = t_ms;
+        }
+        *out_vis_ms = s->trace_fov_since_ms;
+    } else {
+        if (s->trace_have_fov_target &&
+            s->trace_fov_target_id == s->trace_entities[best].id &&
+            s->trace_fov_target_is_ai == s->trace_entities[best].is_ai) {
+            s->trace_have_fov_target = 0;
+        }
+        *out_vis_ms = 0;
+    }
+    *out_idx = best;
+    *out_dist = dist;
+    *out_yaw_err = dyaw;
+    *out_pitch_err = dpitch;
+    *out_in_fov = in_fov;
+    return 1;
+}
 
 static void trace_ensure_nonce(V10Session *s) {
     if (s->trace_nonce[0] != '\0') return;
@@ -1114,7 +1490,14 @@ static void trace_on_recon(V10Session *s, const uint8_t *p, size_t n) {
     if (!isfinite((double)fx) || !isfinite((double)fy) || !isfinite((double)fz) ||
         !isfinite((double)vx) || !isfinite((double)vy) || !isfinite((double)vz) ||
         !isfinite((double)yaw) || !isfinite((double)aim) ||
-        !isfinite((double)crouch) || !isfinite(slide_ms)) {
+        !isfinite((double)crouch) || !isfinite(slide_ms) ||
+        !trace_finite_bounded((double)fx, TRACE_MAX_POS_ABS) ||
+        !trace_finite_bounded((double)fy, TRACE_MAX_POS_ABS) ||
+        !trace_finite_bounded((double)fz, TRACE_MAX_POS_ABS) ||
+        !trace_finite_bounded((double)vx * 1000.0, TRACE_MAX_VEL_ABS) ||
+        !trace_finite_bounded((double)vy * 1000.0, TRACE_MAX_VEL_ABS) ||
+        !trace_finite_bounded((double)vz * 1000.0, TRACE_MAX_VEL_ABS) ||
+        !trace_finite_bounded((double)yaw, TRACE_MAX_ANGLE_ABS)) {
         s->trace_dropped++;
         return;
     }
@@ -1188,23 +1571,30 @@ static void trace_on_input_frames(V10Session *s, const NetInputPacket *frames, s
             continue;
         }
         const NetInputPacket *f = &frames[i];
-        /* CAP-04: deduplicate repeated input_seq frames within a session. */
-        if (s->trace_have_seq && f->seq == s->trace_last_seq) {
+        /* CAP-04: reject negative, duplicate, or regressing input_seq frames. */
+        if (f->seq < 0 || (s->trace_have_seq && f->seq <= s->trace_last_seq)) {
+            s->trace_dropped++;
+            continue;
+        }
+        double dt_ms = (double)f->delta * 1000.0;
+        double f_yaw = (double)f->y_dir;
+        double f_pitch = (double)f->x_dir;
+        /* RT-08 + bounds: drop non-finite or out-of-range samples rather than emitting 0.0 or poisoned extremes. */
+        if (!isfinite(dt_ms) || !isfinite(f_yaw) || !isfinite(f_pitch) ||
+            !(dt_ms > 0.0 && dt_ms <= TRACE_MAX_DT_MS) ||
+            !trace_finite_bounded(f_yaw, TRACE_MAX_ANGLE_ABS) ||
+            !trace_finite_bounded(f_pitch, TRACE_MAX_PITCH_ABS) ||
+            !trace_finite_bounded(s->trace_pos[0], TRACE_MAX_POS_ABS) ||
+            !trace_finite_bounded(s->trace_pos[1], TRACE_MAX_POS_ABS) ||
+            !trace_finite_bounded(s->trace_pos[2], TRACE_MAX_POS_ABS) ||
+            !trace_finite_bounded(s->trace_vel[0], TRACE_MAX_VEL_ABS) ||
+            !trace_finite_bounded(s->trace_vel[1], TRACE_MAX_VEL_ABS) ||
+            !trace_finite_bounded(s->trace_vel[2], TRACE_MAX_VEL_ABS)) {
             s->trace_dropped++;
             continue;
         }
         s->trace_have_seq = 1;
         s->trace_last_seq = f->seq;
-        double dt_ms = (double)f->delta * 1000.0;
-        double f_yaw = (double)f->y_dir;
-        double f_pitch = (double)f->x_dir;
-        /* RT-08: drop samples with non-finite floats rather than emitting invalid JSON. */
-        if (!isfinite(dt_ms) || !isfinite(f_yaw) || !isfinite(f_pitch) ||
-            !isfinite(s->trace_pos[0]) || !isfinite(s->trace_pos[1]) || !isfinite(s->trace_pos[2]) ||
-            !isfinite(s->trace_vel[0]) || !isfinite(s->trace_vel[1]) || !isfinite(s->trace_vel[2])) {
-            s->trace_dropped++;
-            continue;
-        }
         int jump = (f->flags & NET_INPUT_JUMP) ? 1 : 0;
         int crouch = (f->flags & NET_INPUT_CROUCH) ? 1 : 0;
         int shoot = (f->flags & NET_INPUT_SHOOT) ? 1 : 0;
@@ -1222,13 +1612,21 @@ static void trace_on_input_frames(V10Session *s, const NetInputPacket *frames, s
         else if (!jump) s->trace_prev_did_jump = 0;
 
         long pos_before = ftell(s->trace_fp);
-        char row_buf[4096];
+        char row_buf[8192];
         memset(row_buf, 0, sizeof row_buf);
         FILE *row_fp = fmemopen(row_buf, sizeof row_buf - 2, "w");
         if (!row_fp) {
             s->trace_dropped++;
             continue;
         }
+        int cur_hp = s->trace_have_hp ? s->trace_hp : 100;
+        int cur_mode = (s->mode_index >= 0 && s->mode_index < 38) ? s->mode_index : 0;
+        int ne_idx = -1, ne_in_fov = 0;
+        double ne_dist = 0.0, ne_yaw_err = 0.0, ne_pitch_err = 0.0;
+        uint64_t ne_vis_ms = 0;
+        int has_ne = trace_find_nearest_enemy(s, f_yaw, f_pitch, t_ms,
+                                              &ne_idx, &ne_dist, &ne_yaw_err, &ne_pitch_err,
+                                              &ne_in_fov, &ne_vis_ms);
         fputs("{\"schema_version\":2,", row_fp);
         fprintf(row_fp,
                 "\"tick\":%llu,\"t_ms\":%llu,\"tick_rate_hz\":%u,\"send_rate_hz\":%u,\"client_dt_ms\":%.4f,\"match_id\":",
@@ -1268,7 +1666,7 @@ static void trace_on_input_frames(V10Session *s, const NetInputPacket *frames, s
                 "\"input_seq\":%d,\"move_dir\":%d,\"input_mask\":%u,"
                 "\"cmd\":[%d,%.4f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.4f,%d,%d],"
                 "\"on_ground\":%s,\"did_jump\":%s,\"crouch_val\":%.5f,\"slide_timer\":%.5f,\"can_slide\":%s,\"aim_val\":%.5f,"
-                "\"weapon\":%d,\"class_index\":0,\"hp\":100,\"god_mode\":false,\"noclip\":false,\"air_time\":0.00000,\"jump_event\":",
+                "\"weapon\":%d,\"class_index\":%d,\"mode_id\":%d,\"hp\":%d,\"recoil_anim_y\":null,\"recoil_mlt\":null,\"god_mode\":false,\"noclip\":false,\"air_time\":0.00000,\"jump_event\":",
                 s->trace_pos[0], s->trace_pos[1], s->trace_pos[2],
                 s->trace_vel[0], s->trace_vel[1], s->trace_vel[2],
                 f_yaw, f_pitch,
@@ -1278,7 +1676,7 @@ static void trace_on_input_frames(V10Session *s, const NetInputPacket *frames, s
                 s->trace_on_ground ? "true" : "false", s->trace_did_jump ? "true" : "false",
                 trace_finite_or_zero(s->trace_crouch), trace_finite_or_zero(s->trace_slide),
                 s->trace_can_slide ? "true" : "false", trace_finite_or_zero(s->trace_aim),
-                s->trace_weapon);
+                s->trace_weapon, s->trace_class_index, cur_mode, cur_hp);
         if (jumped) {
             int slide_recent = (s->trace_last_slide_ms > 0 && t_ms >= s->trace_last_slide_ms && (t_ms - s->trace_last_slide_ms) <= 500) ? 1 : 0;
             fprintf(row_fp,
@@ -1296,7 +1694,69 @@ static void trace_on_input_frames(V10Session *s, const NetInputPacket *frames, s
         } else {
             fputs("null", row_fp);
         }
-        fputs(",\"damage_events\":[],\"events\":[]}", row_fp);
+        if (has_ne && ne_idx >= 0) {
+            const double ex = s->trace_entities[ne_idx].x;
+            const double ey = s->trace_entities[ne_idx].y;
+            const double ez = s->trace_entities[ne_idx].z;
+            const double evx = s->trace_entities[ne_idx].vx;
+            const double evy = s->trace_entities[ne_idx].vy;
+            const double evz = s->trace_entities[ne_idx].vz;
+            fprintf(row_fp,
+                    ",\"nearest_enemy\":{\"target_id\":%d,\"is_ai\":%s,\"pos\":[%.5f,%.5f,%.5f],\"vel\":[%.5f,%.5f,%.5f],"
+                    "\"hp\":%d,\"height\":%.3f,\"dist_u\":%.5f,\"yaw_err_rad\":%.6f,\"pitch_err_rad\":%.6f,"
+                    "\"in_fov\":%s,\"line_of_sight\":null,\"visible_since_ms\":",
+                    s->trace_entities[ne_idx].id,
+                    s->trace_entities[ne_idx].is_ai ? "true" : "false",
+                    ex, ey, ez, evx, evy, evz,
+                    s->trace_entities[ne_idx].hp,
+                    s->trace_entities[ne_idx].height,
+                    ne_dist, ne_yaw_err, ne_pitch_err,
+                    ne_in_fov ? "true" : "false");
+            if (ne_in_fov && ne_vis_ms > 0) {
+                fprintf(row_fp, "%llu", (unsigned long long)ne_vis_ms);
+            } else {
+                fputs("null", row_fp);
+            }
+            fputc('}', row_fp);
+        } else {
+            fputs(",\"nearest_enemy\":null", row_fp);
+        }
+        fputs(",\"damage_events\":[", row_fp);
+        for (size_t d = 0; d < s->trace_dmg_n; d++) {
+            if (d > 0) fputc(',', row_fp);
+            fprintf(row_fp,
+                    "{\"type\":\"%s\",\"source_id\":%d,\"target_id\":%d,\"amount\":%.2f,\"damage\":%.2f,"
+                    "\"headshot\":%s,\"crit\":%s,\"kill\":%s,\"is_ai\":%s,\"weapon_id\":%d,\"t_ms\":%llu}",
+                    s->trace_dmg_q[d].is_hit ? "hit" : "damage",
+                    s->trace_dmg_q[d].source_id,
+                    s->trace_dmg_q[d].target_id,
+                    s->trace_dmg_q[d].damage,
+                    s->trace_dmg_q[d].damage,
+                    s->trace_dmg_q[d].crit ? "true" : "false",
+                    s->trace_dmg_q[d].crit ? "true" : "false",
+                    s->trace_dmg_q[d].kill ? "true" : "false",
+                    s->trace_dmg_q[d].is_ai ? "true" : "false",
+                    s->trace_dmg_q[d].weapon_id,
+                    (unsigned long long)s->trace_dmg_q[d].t_ms);
+        }
+        s->trace_dmg_n = 0;
+        fputs("],\"events\":[", row_fp);
+        for (size_t e = 0; e < s->trace_ev_n; e++) {
+            if (e > 0) fputc(',', row_fp);
+            fprintf(row_fp,
+                    "{\"type\":\"kill\",\"source_id\":%d,\"killer_id\":%d,\"target_id\":%d,\"victim_id\":%d,"
+                    "\"headshot\":%s,\"wallbang\":%s,\"weapon_id\":%d,\"t_ms\":%llu}",
+                    s->trace_ev_q[e].killer_id,
+                    s->trace_ev_q[e].killer_id,
+                    s->trace_ev_q[e].victim_id,
+                    s->trace_ev_q[e].victim_id,
+                    s->trace_ev_q[e].headshot ? "true" : "false",
+                    s->trace_ev_q[e].wallbang ? "true" : "false",
+                    s->trace_ev_q[e].weapon_id,
+                    (unsigned long long)s->trace_ev_q[e].t_ms);
+        }
+        s->trace_ev_n = 0;
+        fputs("]}", row_fp);
         int mem_err = ferror(row_fp);
         if (fclose(row_fp) != 0 || mem_err) {
             s->trace_dropped++;
@@ -1426,6 +1886,7 @@ static int skins_index(const V10Session *s, int32_t uid) {
 static void flush_bot_sync(V10Session *s) {
     if (!s->ai_active) return;
     s->ai_active = 0;
+    trace_on_ai_sync(s, s->ai_sync, s->ai_n);
     V10Out o;
     v10_out_init(&o);
     KrunkerValue list = s->ai_n ? v10_bot_sync_list(&o, s->ai_sync, s->ai_n) : KRUNKER_V_NUM(0);
@@ -1948,6 +2409,8 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
         case NET_EXT_KN_BOT_PATH:
         case NET_EXT_KN_STRIKE_ROUND:
         case NET_EXT_KN_HIT_DAMAGE:
+            trace_on_hit_damage_ext(s, p + 2, n - 2);
+            return;
         case NET_EXT_KN_SERVER_NAMES:
         case NET_EXT_KN_CHAT_NAMES:
         case NET_EXT_KN_STRIKE_KILL_FLAG:
@@ -2029,6 +2492,7 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
             return;
         }
         shooter_set(s, rec.uid, rec.x, rec.y, rec.z, rec.height); /* the origin of this player's shots */
+        trace_on_state(s, &rec);
         if (rec.uid != s->client_id && kbatch_push(s, &rec)) close_session(s, 1011, "out of memory", 0);
         return;
     }
@@ -2205,6 +2669,7 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
             return;
         }
         if (spawn.is_you) remember_own_spawn(s, p, n, spawn.active);
+        trace_on_spawn(s, &spawn);
         /* another player's add waits for our START: the client's init (it fetches the map) runs after INIT, and a player in its
          * list before that breaks the init (the join's TypeErrors). flush_held sends it after our start, in order. */
         if (!s->started && spawn.active && !spawn.is_you) { hold_push(s, type, p, n); return; }
@@ -2283,12 +2748,16 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
     if (s->init_sent && type == NET_PACKET_LEAVE) {
         v10_out_init(&o);
         v10_map_leave(&o, p, n);
-        if (!o.stop && n == 4) shooter_remove(s, rd_i32(p, 0));
+        if (!o.stop && n == 4) {
+            shooter_remove(s, rd_i32(p, 0));
+            trace_entity_deactivate(s, rd_i32(p, 0), 0);
+        }
         finish_out(s, &o, "LEAVE");
         return;
     }
     /* HEALTH (12): a player's health update, v10 "h" [health, sid|null, srcX, srcZ, noHitMarker, resetMax] */
     if (s->init_sent && type == NET_PACKET_HEALTH) {
+        trace_on_health(s, p, n);
         v10_out_init(&o);
         v10_map_health(&o, p, n, s->client_id);
         finish_out(s, &o, "HEALTH");
@@ -2296,6 +2765,7 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
     }
     /* KILL (10): a kill event, v10 "3" [victimSid, victimDeaths, killerSid, [], killInfo, hideFeed] */
     if (s->init_sent && type == NET_PACKET_KILL) {
+        trace_on_kill(s, p, n);
         v10_out_init(&o);
         v10_map_kill(&o, p, n);
         finish_out(s, &o, "KILL");
@@ -2353,6 +2823,7 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
     if (s->init_sent) {
         switch (type) {
         case NET_PACKET_HIT:
+            trace_on_hit(s, p, n);
             v10_out_init(&o); v10_map_hit(&o, p, n); finish_out(s, &o, "HIT"); return;
         case NET_PACKET_SCORE:
             v10_out_init(&o); v10_map_score(&o, p, n); finish_out(s, &o, "SCORE"); return;
@@ -2421,6 +2892,7 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
         case NET_PACKET_SHARING:
             v10_out_init(&o); v10_map_sharing(&o, p, n); finish_out(s, &o, "SHARING"); return;
         case NET_PACKET_AI_REMOVE:
+            trace_on_ai_remove(s, p, n);
             v10_out_init(&o); v10_map_ai_remove(&o, p, n); finish_out(s, &o, "AI_REMOVE"); return;
         case NET_PACKET_AI_ANIM:
             v10_out_init(&o); v10_map_ai_anim(&o, p, n); finish_out(s, &o, "AI_ANIM"); return;
