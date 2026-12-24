@@ -221,6 +221,11 @@ static void h_game_info(kn_http_req *req, void *ud) {
     kn_http_query_get(req, "game", game, sizeof(game));
     query_flavor(req, flavor, sizeof(flavor));
     MmLobby *l = game[0] ? registry_lobby_find_pool(b->registry, game, flavor, NULL) : NULL; /* either id form */
+    if (!l && game[0]) {
+        /* Do not substitute an unrelated lobby when the caller asked for a specific room id. */
+        reply_error(req, 404, "InvalidGameId");
+        return;
+    }
     if (!l) l = game_info_pick(b->registry, flavor);
     if (!l) {
         reply_error(req, 503, "NoAvailableServers");
