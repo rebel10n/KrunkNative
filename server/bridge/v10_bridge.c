@@ -158,6 +158,7 @@ typedef struct V10Session {
     int init_sent;
     int global_values_sent;
     int stopped;
+    int bad_client_frames;       /* consecutive krunker_proto_decode failures */
     /* v10.0.3 entities (shared/include/ks_entities.h): the match seed for the init's syncData.entSeed, the controlled
      * entity for the next "l", the NetExtJsonChunk record being assembled */
     int has_ent_seed;
@@ -2109,17 +2110,26 @@ static void on_ws_open(kn_ws *ws, void *ud) {
 
 static void on_ws_message(kn_ws *ws, const void *data, size_t len, int is_binary, void *ud) {
     (void)ws;
-    (void)is_binary;
     V10Session *s = ud;
     hold(s);
     KrunkerFrame frame;
     memset(&frame, 0, sizeof frame);
-    if (krunker_proto_decode(data, len, 0, &frame) != KRUNKER_PROTO_OK) {
+    const int rc = krunker_proto_decode(data, len, 0, &frame);
+    if (rc != KRUNKER_PROTO_OK) {
+        char hex[129];
+        const size_t nhex = len < 64 ? len : 64;
+        const uint8_t *bp = data;
+        for (size_t i = 0; i < nhex; i++) snprintf(hex + i * 2, 3, "%02x", bp[i]);
+        hex[nhex * 2] = 0;
+        s->bad_client_frames++;
+        fprintf(stderr, "[v10-bridge] bad client frame #%d: rc=%d (%s) bin=%d len=%zu hex=%s\n",
+                s->bad_client_frames, rc, krunker_proto_strerror(rc), is_binary, len, hex);
         krunker_frame_free(&frame);
-        close_session(s, 1002, "Invalid client packet", 0);
+        if (s->bad_client_frames >= 16) close_session(s, 1002, "Invalid client packet", 0);
         release(s);
         return;
     }
+    s->bad_client_frames = 0;
     TRACE(s, "%.5s <- %s\n", s->socket_id, frame.name);
     handle_client(s, frame.name, frame.args, frame.argc);
     krunker_frame_free(&frame);
