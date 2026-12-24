@@ -569,7 +569,29 @@ int main(void) {
             v10_out_free(&ro);
             v10_out_init(&ro);
             v10_map_recon(&ro, rc, 58);
-            CHECK(stop_has(&ro, "malformed"), "a short recon is malformed");
+            CHECK(!ro.stop && ro.count == 1 && !strcmp(ro.msgs[0].label, "l") && ro.msgs[0].argc == 1,
+                  "V1 RECON (58 B) -> l, one argument");
+            const KrunkerValue want_v1[26] = {N(12), N(0), N(1.5), N(2.25), N(-3), N(-1), N(0.5), N(2), N(0.75), B(1), B(0), B(0),
+                                              N(0), N(1), B(0), N(0.75), N(0.5), N(2), N(500), B(1), B(1), N(3), N(4), NIL, N(0), NIL};
+            if (ro.count == 1 && ro.msgs[0].argc == 1 && ro.msgs[0].args[0].type == KRUNKER_ARRAY && ro.msgs[0].args[0].len == 26) {
+                for (int i = 0; i < 26; i++) CHECK(vequal(&ro.msgs[0].args[0].u.items[i], &want_v1[i]), "V1 l slot %d", i);
+            } else {
+                CHECK(0, "the V1 recon array has 26 slots");
+            }
+            v10_out_free(&ro);
+            v10_out_init(&ro);
+            v10_map_recon(&ro, rc, 72);
+            CHECK(!ro.stop && ro.count == 1 && !strcmp(ro.msgs[0].label, "l") && ro.msgs[0].argc == 1 &&
+                      ro.msgs[0].args[0].type == KRUNKER_ARRAY && ro.msgs[0].args[0].len == 26 &&
+                      vequal(&ro.msgs[0].args[0].u.items[12], &want[12]) &&
+                      vequal(&ro.msgs[0].args[0].u.items[18], &want[18]) &&
+                      ro.msgs[0].args[0].u.items[23].type == KRUNKER_NIL &&
+                      vequal(&ro.msgs[0].args[0].u.items[24], &want[24]),
+                  "V2 RECON (72 B) keeps WP-C locks and defaults grapple to nil");
+            v10_out_free(&ro);
+            v10_out_init(&ro);
+            v10_map_recon(&ro, rc, 57);
+            CHECK(stop_has(&ro, "malformed"), "a 57-byte recon is malformed");
             v10_out_free(&ro);
             rc[72] = 1;
             put_f32(rc, 73, 10); put_f32(rc, 77, 11); put_f32(rc, 81, 12); put_f32(rc, 85, 13);
@@ -1199,6 +1221,13 @@ int main(void) {
         CHECK(rv.type == KRUNKER_ARRAY && rv.len == 13, "the state record has 13 fields");
         for (uint32_t i = 0; i < 13 && rv.type == KRUNKER_ARRAY; i++) CHECK(vequal(&rv.u.items[i], &want[i]), "state field %u as the TS record", i);
         CHECK(!v10_map_state(st, 53, &rec), "a short STATE is malformed");
+        V10StateRec rec_v1;
+        CHECK(v10_map_state(st, 57, &rec_v1), "V1 STATE (57 B) parse");
+        KrunkerValue rv1 = state_rec_value(&rec_v1);
+        const KrunkerValue want_v1[13] = {N(4), N(1.26), N(2), N(-3.5), N(57), N(29), N(0), N(0), N(1), N(2), N(1), N(0), N(0)};
+        CHECK(rv1.type == KRUNKER_ARRAY && rv1.len == 13, "the V1 state record has 13 fields");
+        for (uint32_t i = 0; i < 13 && rv1.type == KRUNKER_ARRAY; i++) CHECK(vequal(&rv1.u.items[i], &want_v1[i]), "V1 state field %u", i);
+        CHECK(fabs(rec_v1.height - (11.0 - 3.0 * (double)0.6f)) < 1e-6, "V1 state height uses crouch_val");
 
         uint8_t junk[330];
         memset(junk, 0, sizeof junk);

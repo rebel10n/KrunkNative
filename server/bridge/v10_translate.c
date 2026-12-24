@@ -2698,8 +2698,11 @@ void v10_map_shot(V10Out *o, const uint8_t *p, size_t n, const V10Shooter *shoot
     v10_push(o, V10_IN_SHOW_TRACER, (KrunkerValue[]){v10_arr(o, tracer, 13)}, 1);
 }
 
-/* RECON: NetReconPacket (89 bytes, packed) -> the "l" sync array (mapRecon, v10Translate.ts). The inverse of the native
- * client's on_sync_player (krunker_link.c): the 26 slots, by index. */
+/* RECON: NetReconPacket V1 (58 B, pre-WP-C / before HELLO), V2 (72 B, WP-C locks), or V3 (89 B, + grapple)
+ * -> the "l" sync array (mapRecon, v10Translate.ts). The inverse of the native client's on_sync_player
+ * (krunker_link.c): the 26 slots, by index. */
+#define RECON_V1_SIZE 58
+#define RECON_V2_SIZE 72
 #define RECON_SIZE 89
 static KrunkerValue json_value(V10Out *o, const cJSON *j, int depth);
 
@@ -2713,13 +2716,16 @@ void v10_map_recon_full(V10Out *o, const uint8_t *p, size_t n, const NetPlayerMo
 
 void v10_map_recon_ping(V10Out *o, const uint8_t *p, size_t n, const NetPlayerMoveValsPacket *vals, const cJSON *controlled,
                         int32_t ping_ms) {
-    if (n != RECON_SIZE) {
-        o->stop = "malformed (not the v3 NetReconPacket)";
+    if (n != RECON_V1_SIZE && n != RECON_V2_SIZE && n != RECON_SIZE) {
+        o->stop = "malformed (not a V1/V2/V3 NetReconPacket)";
         return;
     }
     const int flags = p[57];
+    const uint16_t wall_jump_c = n >= RECON_V2_SIZE ? rd_u16(p, 58) : 0;
+    const double slide_ms = n >= RECON_V2_SIZE ? rd_f64(p, 64) : (double)rd_f32(p, 44) * 1000.0;
+    const double can_slide_t_ms = n >= RECON_V2_SIZE ? rd_f32(p, 60) * 1000 : 0;
     KrunkerValue grapple = KRUNKER_V_NIL;
-    if (p[72] != 0) {
+    if (n >= RECON_SIZE && p[72] != 0) {
         const KrunkerValue g[4] = {KRUNKER_V_NUM(rd_f32(p, 73)), KRUNKER_V_NUM(rd_f32(p, 77)), KRUNKER_V_NUM(rd_f32(p, 81)), KRUNKER_V_NUM(rd_f32(p, 85))};
         grapple = v10_arr(o, g, 4);
     }
@@ -2730,17 +2736,17 @@ void v10_map_recon_ping(V10Out *o, const uint8_t *p, size_t n, const NetPlayerMo
         KRUNKER_V_NUM(rd_f32(p, 20)), KRUNKER_V_NUM(rd_f32(p, 16)), KRUNKER_V_NUM(rd_f32(p, 24)), /* velY, velX, velZ */
         KRUNKER_V_NUM(rd_f32(p, 28)), /* xDire: the yaw */
         KRUNKER_V_BOOL(flags & 0x01), KRUNKER_V_BOOL(flags & 0x02), KRUNKER_V_BOOL(flags & 0x04), /* onGround, didJump, didJumpW */
-        KRUNKER_V_NUM(rd_u16(p, 58)), /* wallJumpC */
+        KRUNKER_V_NUM(wall_jump_c), /* wallJumpC */
         KRUNKER_V_NUM(p[56]), /* onWall: the side 1..4, 0 none */
         KRUNKER_V_BOOL(flags & 0x08), /* onLadder */
         KRUNKER_V_NUM(1 - rd_f32(p, 32)), /* aimVal: the inverse of aim_val */
         KRUNKER_V_NUM(rd_f32(p, 36)), /* crouchVal */
         KRUNKER_V_NUM(rd_i32(p, 40)), /* weapon: the loadout index */
-        KRUNKER_V_NUM(rd_f64(p, 64)), /* slideTimer, ms */
+        KRUNKER_V_NUM(slide_ms), /* slideTimer, ms */
         KRUNKER_V_BOOL(flags & 0x10), KRUNKER_V_BOOL(flags & 0x20), /* canSlide, onTerrain */
         KRUNKER_V_NUM(rd_f32(p, 48)), KRUNKER_V_NUM(rd_f32(p, 52)), /* xVelC, zVelC */
         grapple,
-        KRUNKER_V_NUM(rd_f32(p, 60) * 1000), /* canSlideT, ms */
+        KRUNKER_V_NUM(can_slide_t_ms), /* canSlideT, ms */
         KRUNKER_V_NIL, /* protected */
     };
     uint32_t count = 26;
@@ -3498,11 +3504,13 @@ void v10_map_bot_add(V10Out *o, const uint8_t *p, size_t n) {
     v10_push(o, V10_IN_C_SPAWN, rec, 1);
 }
 
-/* NetStatePacket (protocol 1.4.5, 79 bytes): see mapState in v10Translate.ts. */
+/* NetStatePacket: V1 (57 B, pre-1.4.5 / before HELLO) and V2 (79 B, protocol 1.4.5+).
+ * See mapState in v10Translate.ts. */
+#define STATE_V1_SIZE 57
 #define STATE_SIZE 79
 
 int v10_map_state(const uint8_t *p, size_t n, V10StateRec *out) {
-    if (n != STATE_SIZE) return 0;
+    if (n != STATE_V1_SIZE && n != STATE_SIZE) return 0;
     const double rad = 180.0 / 3.14159265358979323846; /* 180 / Math.PI */
     out->uid = rd_i32(p, 0);
     out->x = r2(rd_f32(p, 13));
@@ -3510,15 +3518,23 @@ int v10_map_state(const uint8_t *p, size_t n, V10StateRec *out) {
     out->z = r2(rd_f32(p, 21));
     out->x_dire = js_round(rd_f32(p, 41) * rad); /* the yaw */
     out->y_dire = js_round(rd_f32(p, 37) * rad); /* the pitch */
-    out->step_val = rd_f32(p, 57);
-    out->on_ground = p[61] != 0;
     out->crouch = js_round(rd_f32(p, 53));
     out->loadout = rd_i32(p, 9);
     out->aim = rd_f32(p, 49) != 0; /* NaN !== 0 is true, as in the TS */
-    out->grapple_on = p[62] != 0;
-    for (int k = 0; k < 3; k++) out->grapple[k] = js_round(rd_f32(p, 63 + 4 * (size_t)k));
-    out->ping = js_round(rd_f32(p, 75));
     out->height = 11.0 - 3.0 * rd_f32(p, 53); /* constants_v10.c: player_height 11, crouch_distance 3 */
+    if (n == STATE_SIZE) {
+        out->step_val = rd_f32(p, 57);
+        out->on_ground = p[61] != 0;
+        out->grapple_on = p[62] != 0;
+        for (int k = 0; k < 3; k++) out->grapple[k] = js_round(rd_f32(p, 63 + 4 * (size_t)k));
+        out->ping = js_round(rd_f32(p, 75));
+    } else {
+        out->step_val = 0;
+        out->on_ground = 0;
+        out->grapple_on = 0;
+        for (int k = 0; k < 3; k++) out->grapple[k] = 0;
+        out->ping = 0;
+    }
     return 1;
 }
 

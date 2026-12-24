@@ -741,6 +741,14 @@ static void handle_client(V10Session *s, const char *label, const KrunkerValue *
         v10_hello_payload(hello);
         write_native(s, NET_PACKET_HELLO, hello, sizeof hello);
     } else if (!strcmp(label, V10_OUT_ENTER_GAME)) {
+        if (!s->hello_sent) {
+            /* If the client sent "en" before "load"/"sbxh", send HELLO first so server_bin does not
+             * keep peer_minor=0, peer_patch=0 and emit V1 STATE (57 B) / V1 RECON (58 B) / V2 SPAWN (106 B). */
+            s->hello_sent = 1;
+            uint8_t hello[V10_HELLO_PAYLOAD_SIZE];
+            v10_hello_payload(hello);
+            write_native(s, NET_PACKET_HELLO, hello, sizeof hello);
+        }
         uint8_t ent[V10_ENT_SIZE], copies[V10_SKIN_COPY_IDS_SIZE];
         /* v10.0.7 sends an owned copy's slot as "<copyId>#<index>" (deob-10.0.7.js:215052, :24381-24383): the ENT takes
          * the index, and the copies go to the native server right before it in NET_EXT_KN_SKIN_COPY_IDS, every time, as
