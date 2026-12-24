@@ -1406,7 +1406,10 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
     /* AI_ADD (90) is the v3 encoding of a bot; a 1.3+ peer gets AI_ADD_V7 (162) as well: the v3 one is consumed */
     if (s->init_sent && type == NET_PACKET_STATE) {
         V10StateRec rec;
-        if (!v10_map_state(p, n, &rec)) { stop_at(s, "STATE", "malformed"); return; }
+        if (!v10_map_state(p, n, &rec)) {
+            fprintf(stderr, "[v10-bridge] drop: malformed STATE len=%zu\n", n);
+            return;
+        }
         shooter_set(s, rec.uid, rec.x, rec.y, rec.z, rec.height); /* the origin of this player's shots */
         if (rec.uid != s->client_id && kbatch_push(s, &rec)) close_session(s, 1011, "out of memory", 0);
         return;
@@ -1897,7 +1900,13 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
         s->has_move_vals = 0;
         cJSON_Delete(s->controlled);
         s->controlled = NULL;
-        finish_out(s, &o, "RECON");
+        if (o.stop || o.oom) {
+            fprintf(stderr, "[v10-bridge] drop: malformed RECON len=%zu (%s)\n", n, o.stop ? o.stop : "out of memory");
+            v10_out_free(&o);
+            return;
+        }
+        send_out(s, &o);
+        v10_out_free(&o);
         return;
     }
     /* v10.0.3 entities and live objects: their messages build bodies in the game's scene, which is not up before START
