@@ -99,6 +99,7 @@ set(KN_BRAIN_SOURCES
     ../../shared/src/badges.c
     # server-names: game ids and their short link form (registry_lobby_find)
     ../../shared/src/server_names.c
+    game_info_fallback.c
     # v7.1.4 seasons and the Battle Pass (0108_seasons); the rules are shared/src/season.c
     db_season.c
     season.c
@@ -232,7 +233,8 @@ add_test(NAME brain_double_xp COMMAND kn_brain_double_xp_test)
 set_tests_properties(brain_double_xp PROPERTIES LABELS "knsvc;brain;economy")
 
 # Registry unit test (pure, no DB).
-add_executable(kn_brain_registry_test tests/test_registry.c registry.c ${CMAKE_SOURCE_DIR}/shared/src/server_names.c
+add_executable(kn_brain_registry_test tests/test_registry.c registry.c game_info_fallback.c
+               ${CMAKE_SOURCE_DIR}/shared/src/server_names.c
                ${CMAKE_SOURCE_DIR}/shared/src/krunker_regions.c)
 target_include_directories(kn_brain_registry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/shared/include)
 target_link_libraries(kn_brain_registry_test PRIVATE knsvc m)

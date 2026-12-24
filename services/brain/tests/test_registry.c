@@ -1,8 +1,14 @@
 /* Unit test for services/brain/registry.c (v3.1.1 pickBestLobby rules + regions). */
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
+#include "game_info_fallback.h"
 #include "registry.h"
 #include "krunker_regions.h" /* the v10.0.3 region table: every id must resolve */
 
@@ -322,6 +328,101 @@ static void kyiv_miami_checks(void) {
     cJSON_Delete(pings);
     registry_free(s);
     cJSON_Delete(regions);
+}
+
+typedef struct KrStubCtx {
+    int listen_fd;
+    int served;
+} KrStubCtx;
+
+static void *kr_stub_thread(void *arg) {
+    KrStubCtx *ctx = arg;
+    for (int i = 0; i < 3; i++) {
+        int cfd = accept(ctx->listen_fd, NULL, NULL);
+        if (cfd < 0) break;
+        char req[1024];
+        ssize_t n = recv(cfd, req, sizeof(req) - 1, 0);
+        if (n > 0) {
+            req[n] = '\0';
+            ctx->served++;
+            const char *resp;
+            if (strstr(req, "GET /game-info?game=VA%3Afyz64 ") ||
+                strstr(req, "GET /game-info?game=SSS%3Afyz64 ")) {
+                resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+                       "[\"VA:fyz64\",\"us-nj\",0,8,{\"c\":0,\"m\":0,\"g\":0,\"cm\":0,\"i\":\"Burg\",\"v\":\"0QqL4WfzFekBNWPZM9Pkjy5yhF6y0ZOP\"}]";
+            } else {
+                resp = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+                       "{\"error\":\"not found\"}";
+            }
+            (void)send(cfd, resp, strlen(resp), 0);
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void kr_server_game_info_fallback_checks(void) {
+    /* Room ID classification and injection guard */
+    CHECK(brain_kr_server_is_room_id("VA:fyz64"));
+    CHECK(brain_kr_server_is_room_id("va:fyz64"));
+    CHECK(brain_kr_server_is_room_id("SSS:fyz64"));
+    CHECK(!brain_kr_server_is_room_id("ASHBURN1:abc"));
+    CHECK(!brain_kr_server_is_room_id("BOGUS:123"));
+    CHECK(!brain_kr_server_is_room_id("VA:"));
+    CHECK(!brain_kr_server_is_room_id("VA:a\r\nb"));
+    CHECK(!brain_kr_server_is_room_id(""));
+    CHECK(!brain_kr_server_is_room_id(NULL));
+
+    /* Addr env override */
+    unsetenv("KN_KR_SERVER_ADDR");
+    const char *def_addr = brain_kr_server_addr();
+    CHECK(def_addr && strcmp(def_addr, "127.0.0.1:8084") == 0);
+    setenv("KN_KR_SERVER_ADDR", "none", 1);
+    CHECK(brain_kr_server_addr() == NULL);
+    setenv("KN_KR_SERVER_ADDR", "127.0.0.1:9999", 1);
+    CHECK(brain_kr_server_addr() && strcmp(brain_kr_server_addr(), "127.0.0.1:9999") == 0);
+    unsetenv("KN_KR_SERVER_ADDR");
+
+    /* Loopback stub reproducing coordinator -> kr-server fallback for VA:/SSS: rooms */
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(lfd >= 0);
+    if (lfd < 0) return;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    CHECK(listen(lfd, 4) == 0);
+    socklen_t slen = sizeof(sa);
+    CHECK(getsockname(lfd, (struct sockaddr *)&sa, &slen) == 0);
+    char addr[64];
+    snprintf(addr, sizeof(addr), "127.0.0.1:%u", (unsigned)ntohs(sa.sin_port));
+
+    KrStubCtx ctx = {.listen_fd = lfd, .served = 0};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, kr_stub_thread, &ctx) == 0);
+
+    char buf[1024];
+    /* Non-kr-server room IDs must never connect to kr-server */
+    CHECK(brain_kr_server_fetch_game_info(addr, "ASHBURN1:abc", buf, sizeof(buf)) == -1);
+    CHECK(brain_kr_server_fetch_game_info(addr, "BOGUS:123", buf, sizeof(buf)) == -1);
+    CHECK(ctx.served == 0);
+
+    /* VA:fyz64 returns the 5-tuple JSON from kr-server */
+    CHECK(brain_kr_server_fetch_game_info(addr, "VA:fyz64", buf, sizeof(buf)) == 0);
+    CHECK(strstr(buf, "\"VA:fyz64\"") != NULL && strstr(buf, "\"us-nj\"") != NULL);
+
+    /* Legacy SSS:fyz64 alias resolves to VA:fyz64 tuple */
+    CHECK(brain_kr_server_fetch_game_info(addr, "SSS:fyz64", buf, sizeof(buf)) == 0);
+    CHECK(strstr(buf, "\"VA:fyz64\"") != NULL);
+
+    /* Missing VA room returns -1 so brain emits 404 InvalidGameId */
+    CHECK(brain_kr_server_fetch_game_info(addr, "VA:missing", buf, sizeof(buf)) == -1);
+
+    pthread_join(th, NULL);
+    close(lfd);
+    CHECK(ctx.served == 3);
 }
 
 int main(void) {
@@ -964,6 +1065,7 @@ int main(void) {
     registry_node_remove(r, "NY");
     CHECK(registry_lobby(r, "NY:aaaaa", NULL) == NULL);
     registry_free(r);
+    kr_server_game_info_fallback_checks();
     if (!g_fail) printf("brain registry: OK\n");
     return g_fail;
 }

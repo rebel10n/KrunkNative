@@ -10,6 +10,7 @@
 #include <strings.h>
 
 #include "brain_internal.h"
+#include "game_info_fallback.h"
 #include "releases.h"
 #include "auth_state.h" /* AuthLimiter: the generate-token rate limit */
 #include "hot.h"        /* hot_limit */
@@ -222,6 +223,17 @@ static void h_game_info(kn_http_req *req, void *ud) {
     query_flavor(req, flavor, sizeof(flavor));
     MmLobby *l = game[0] ? registry_lobby_find_pool(b->registry, game, flavor, NULL) : NULL; /* either id form */
     if (!l && game[0]) {
+        const char *kr_addr = brain_kr_server_addr();
+        char kr_buf[8192];
+        if (kr_addr && brain_kr_server_is_room_id(game) &&
+            brain_kr_server_fetch_game_info(kr_addr, game, kr_buf, sizeof(kr_buf)) == 0) {
+            cJSON *kr_json = kn_json_parse(kr_buf, strlen(kr_buf));
+            if (kr_json) {
+                brain_reply_json(req, 200, kr_json);
+                cJSON_Delete(kr_json);
+                return;
+            }
+        }
         /* Do not substitute an unrelated lobby when the caller asked for a specific room id. */
         reply_error(req, 404, "InvalidGameId");
         return;
