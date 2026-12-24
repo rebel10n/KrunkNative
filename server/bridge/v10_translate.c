@@ -13,6 +13,10 @@
  */
 #include "v10_translate.h"
 #include "net_ext.h" /* NET_EXT_ENTITY_* (the entity records) */
+#include "live_trade.h" /* NetTradeResponsePacket, NetTradeItemPacket, NetTradeCurrencyStatePacket, NetTradeChatLinePacket */
+#include "ai.h"      /* NetAIRemovePacket, NetAIAnimPacket */
+#include "social_v7.h" /* NetSprayV7Packet */
+#include "ks_net.h"  /* KS_NET_ID_MAX, KsNetChunkHeader */
 
 #include "krunker_maps.h" /* KRUNKER_OFFICIAL_MAPS: the official list an official map's INIT is numbered by */
 #include "progression.h" /* g_progression_medals: the names of the END_MEDALS medals */
@@ -419,10 +423,11 @@ static void field_copy(const uint8_t *p, size_t n, size_t at, size_t size, char 
 }
 
 void v10_hello_payload(uint8_t out[V10_HELLO_PAYLOAD_SIZE]) {
-    /* NET_PROTOCOL_MAJOR, MINOR, PATCH (1.4.5: the NetStatePacket layout), NET_HELLO_RULESETS (v10 only). */
+    /* Announce patch 7 (NET_PROTOCOL_PATCH_SOUND_V2) rather than patch 8 (NET_PROTOCOL_PATCH_STATE_DELTA):
+     * v10_bridge translates NET_PACKET_STATE + NET_EXT_PLAYER_SYNC into v10 "k" frames, not NET_PACKET_STATE_DELTA (37). */
     out[0] = NET_PROTOCOL_MAJOR;
     out[1] = NET_PROTOCOL_MINOR;
-    out[2] = NET_PROTOCOL_PATCH;
+    out[2] = NET_PROTOCOL_PATCH_SOUND_V2;
     out[3] = NET_HELLO_RULESETS;
 }
 
@@ -1204,6 +1209,1448 @@ void v10_map_leave(V10Out *o, const uint8_t *p, size_t n) {
     v10_push(o, V10_IN_REMOVE_PLAYER, (KrunkerValue[]){KRUNKER_V_NUM(rd_i32(p, 0))}, 1);
 }
 
+/* HEALTH: NetHealthPacket (17 bytes packed: uid, health, has_source, source_x, source_z) -> v10 "h"
+ * [health, sid|null, srcX, srcZ, noHitMarker, resetMax] (deob-10.0.3.js:221040, client/src/net/krunker_link.c:849-876).
+ * Matches v10's server: sid is null for the receiving player (self_uid), and noHitMarker is true when has_source is 0. */
+void v10_map_health(V10Out *o, const uint8_t *p, size_t n, int32_t self_uid) {
+    NetHealthPacket h;
+    if (n != sizeof h) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&h, p, sizeof h);
+    const KrunkerValue sid = h.uid == self_uid ? KRUNKER_V_NIL : KRUNKER_V_NUM(h.uid);
+    const KrunkerValue src_x = h.has_source ? KRUNKER_V_NUM(h.source_x) : KRUNKER_V_NIL;
+    const KrunkerValue src_z = h.has_source ? KRUNKER_V_NUM(h.source_z) : KRUNKER_V_NIL;
+    const KrunkerValue no_hit_marker = KRUNKER_V_BOOL(!h.has_source);
+    const KrunkerValue args[6] = {KRUNKER_V_NUM(h.health), sid, src_x, src_z, no_hit_marker, KRUNKER_V_BOOL(0)};
+    v10_push(o, V10_IN_CHANGE_HEALTH, args, 6);
+}
+
+/* KILL: NetKillPacket (35 bytes packed) -> v10 "3"
+ * [victimSid, victimDeaths, killerSid, deathStats, killInfo, hideFeed] (client/src/net/krunker_link.c:775-820).
+ * killer_uid <= 0 becomes 0 (v10 draws the suicide row when findBySid(0) is null). */
+void v10_map_kill(V10Out *o, const uint8_t *p, size_t n) {
+    NetKillPacket k;
+    if (n != sizeof k) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&k, p, sizeof k);
+    const int streak = NET_KILL_STREAK(k.fists);
+    static const char *const keys[6] = {"wId", "fs", "hs", "wb", "pj", "stk"};
+    const KrunkerValue vals[6] = {
+        k.weapon_index >= 0 ? KRUNKER_V_NUM(k.weapon_index) : KRUNKER_V_NIL,
+        KRUNKER_V_BOOL((k.fists & NET_KILL_FISTS) != 0),
+        KRUNKER_V_BOOL(k.headshot != 0),
+        KRUNKER_V_BOOL(k.wallbang != 0),
+        KRUNKER_V_BOOL((k.fists & NET_KILL_THROWN) != 0),
+        streak >= 0 ? KRUNKER_V_NUM(streak) : KRUNKER_V_NIL,
+    };
+    const KrunkerValue info = v10_obj(o, keys, vals, 6);
+    const KrunkerValue args[6] = {
+        KRUNKER_V_NUM(k.victim_uid),
+        KRUNKER_V_NUM(k.victim_deaths),
+        KRUNKER_V_NUM(k.killer_uid > 0 ? k.killer_uid : 0),
+        KRUNKER_V_ARRAY(NULL, 0),
+        info,
+        KRUNKER_V_BOOL((k.fists & NET_KILL_HIDE_FEED) != 0),
+    };
+    v10_push(o, V10_IN_KILL_PLAYER, args, 6);
+}
+
+/* PROJECTILE: NetProjectilePacket (46 bytes packed) -> v10 "pr"
+ * [x, y, z, yaw, pitch, index, sid, isStored, customProj, owner] (client/src/net/krunker_link.c:2467-2510).
+ * Inverts Projectile.init velocity: d = yaw - pi, v = spd * (sin(d)*cos(pitch), sin(pitch), cos(d)*cos(pitch)). */
+void v10_map_projectile(V10Out *o, const uint8_t *p, size_t n) {
+    NetProjectilePacket pr;
+    if (n != sizeof pr) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&pr, p, sizeof pr);
+    const double vx = (double)pr.velocity[0];
+    const double vy = (double)pr.velocity[1];
+    const double vz = (double)pr.velocity[2];
+    const double horiz = sqrt(vx * vx + vz * vz);
+    const double speed = sqrt(horiz * horiz + vy * vy);
+    const double pi = 3.14159265358979323846;
+    const double pitch = speed > 0.0 ? atan2(vy, horiz) : 0.0;
+    const double yaw = horiz > 0.0 ? atan2(vx, vz) + pi : 0.0;
+    int is_stored = 0;
+    int32_t index = pr.weapon_index;
+    if (pr.bomb) {
+        is_stored = 1;
+        index = 2; /* stored[2]: bombardment bomb */
+    } else if (pr.ai_kind) {
+        is_stored = 1;
+        index = 1; /* stored[1]: AI orb */
+    } else if (pr.weapon_index == 12) {
+        is_stored = 1;
+        index = 0; /* stored[0]: thrown knife */
+    }
+    const KrunkerValue owner = pr.owner_uid >= 0 ? KRUNKER_V_NUM(pr.owner_uid) : KRUNKER_V_NIL;
+    const KrunkerValue args[10] = {
+        KRUNKER_V_NUM(pr.position[0]),
+        KRUNKER_V_NUM(pr.position[1]),
+        KRUNKER_V_NUM(pr.position[2]),
+        KRUNKER_V_NUM(yaw),
+        KRUNKER_V_NUM(pitch),
+        KRUNKER_V_NUM(index),
+        KRUNKER_V_NUM(pr.id),
+        KRUNKER_V_BOOL(is_stored),
+        KRUNKER_V_NIL,
+        owner,
+    };
+    v10_push(o, V10_IN_SHOW_PROJECTILE, args, 10);
+}
+
+/* PROJECTILE_END: NetProjectileEndPacket (17 bytes packed) -> v10 "pre"
+ * [sid | ownShotCnt, isOwn, x, y, z, impact] (client/src/net/krunker_link.c:2529-2546). */
+void v10_map_projectile_end(V10Out *o, const uint8_t *p, size_t n) {
+    NetProjectileEndPacket e;
+    if (n != sizeof e) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&e, p, sizeof e);
+    const int is_own = e.id <= NET_PROJECTILE_END_OWN;
+    const int32_t sid = is_own ? (NET_PROJECTILE_END_OWN - e.id) : e.id;
+    const KrunkerValue args[6] = {
+        KRUNKER_V_NUM(sid),
+        KRUNKER_V_BOOL(is_own),
+        KRUNKER_V_NUM(e.position[0]),
+        KRUNKER_V_NUM(e.position[1]),
+        KRUNKER_V_NUM(e.position[2]),
+        KRUNKER_V_BOOL(e.impact != 0),
+    };
+    v10_push(o, V10_IN_END_PROJECTILE, args, 6);
+}
+
+/* ---- Full native S->C packet sweep translators ---- */
+
+/* HIT (NetHitPacket, 11 bytes packed) -> v10 "4" [targetSid, damage, crit, kill, isAI] */
+void v10_map_hit(V10Out *o, const uint8_t *p, size_t n) {
+    NetHitPacket h;
+    if (n != sizeof h) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&h, p, sizeof h);
+    const KrunkerValue args[5] = {
+        KRUNKER_V_NUM(h.target_uid),
+        KRUNKER_V_NUM(h.damage),
+        KRUNKER_V_BOOL(h.crit != 0),
+        KRUNKER_V_BOOL(h.kill != 0),
+        KRUNKER_V_BOOL(h.ai != 0),
+    };
+    v10_push(o, V10_IN_HIT_MARKER, args, 5);
+}
+
+/* SCORE (NetScorePacket, 8 bytes packed) -> v10 "5" [delta, relay=false, absolute=false, class=nil] */
+void v10_map_score(V10Out *o, const uint8_t *p, size_t n) {
+    NetScorePacket sc;
+    if (n != sizeof sc) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&sc, p, sizeof sc);
+    const KrunkerValue args[4] = {
+        KRUNKER_V_NUM(sc.delta),
+        KRUNKER_V_BOOL(0),
+        KRUNKER_V_BOOL(0),
+        KRUNKER_V_NIL,
+    };
+    v10_push(o, V10_IN_GET_SCORE, args, 4);
+}
+
+/* EXPLOSION (NetExplosionPacket, 16 bytes packed) -> v10 "ex" [x, y, z, radius, smCnt, lgCnt] */
+void v10_map_explosion(V10Out *o, const uint8_t *p, size_t n) {
+    NetExplosionPacket ex;
+    if (n != sizeof ex) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&ex, p, sizeof ex);
+    const KrunkerValue args[6] = {
+        KRUNKER_V_NUM(ex.position[0]),
+        KRUNKER_V_NUM(ex.position[1]),
+        KRUNKER_V_NUM(ex.position[2]),
+        KRUNKER_V_NUM(ex.radius),
+        KRUNKER_V_NUM(0),
+        KRUNKER_V_NUM(0),
+    };
+    v10_push(o, V10_IN_EXPLOSION, args, 6);
+}
+
+/* ERROR (NetErrorPacket, 104 bytes packed) -> v10 "error" [message, code] */
+void v10_map_error(V10Out *o, const uint8_t *p, size_t n) {
+    if (n != sizeof(NetErrorPacket)) {
+        o->stop = "malformed";
+        return;
+    }
+    const size_t mlen = field_len(p, n, offsetof(NetErrorPacket, message), sizeof(((NetErrorPacket *)0)->message));
+    const size_t clen = field_len(p, n, offsetof(NetErrorPacket, code), sizeof(((NetErrorPacket *)0)->code));
+    const KrunkerValue args[2] = {
+        v10_text(o, p + offsetof(NetErrorPacket, message), mlen),
+        v10_text(o, p + offsetof(NetErrorPacket, code), clen),
+    };
+    v10_push(o, V10_IN_ERROR, args, 2);
+}
+
+/* GAME_MESSAGE (NetGameMessagePacket, 96 bytes packed) -> v10 "gmsg" [text] */
+void v10_map_game_message(V10Out *o, const uint8_t *p, size_t n) {
+    if (n != sizeof(NetGameMessagePacket)) {
+        o->stop = "malformed";
+        return;
+    }
+    const size_t tlen = field_len(p, n, 0, sizeof(((NetGameMessagePacket *)0)->text));
+    const KrunkerValue arg = v10_text(o, p, tlen);
+    v10_push(o, V10_IN_UPDATE_GAME_MESSAGE, &arg, 1);
+}
+
+/* TEAM (NetTeamPacket, 16 bytes packed) -> v10 "tm" [uid, team] */
+void v10_map_team(V10Out *o, const uint8_t *p, size_t n) {
+    NetTeamPacket t;
+    if (n != sizeof t) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&t, p, sizeof t);
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(t.uid), KRUNKER_V_NUM(t.team)};
+    v10_push(o, V10_IN_UPDATE_TEAM, args, 2);
+}
+
+/* TEAM_SCORE (NetTeamScorePacket, 8 bytes packed) -> v10 "ts" [team, score] */
+void v10_map_team_score(V10Out *o, const uint8_t *p, size_t n) {
+    NetTeamScorePacket ts;
+    if (n != sizeof ts) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&ts, p, sizeof ts);
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(ts.team), KRUNKER_V_NUM(ts.score)};
+    v10_push(o, V10_IN_TEAM_SCORE, args, 2);
+}
+
+/* OBJECTIVE (NetObjectivePacket, 8 bytes packed) -> "obj" [value, 0, false] or "wep" [value] */
+void v10_map_objective(V10Out *o, const uint8_t *p, size_t n) {
+    NetObjectivePacket obj;
+    if (n != sizeof obj) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&obj, p, sizeof obj);
+    if (obj.kind == NET_OBJECTIVE_WEAPON) {
+        const KrunkerValue arg = KRUNKER_V_NUM(obj.value);
+        v10_push(o, V10_IN_SET_WEAPON, &arg, 1);
+    } else {
+        const KrunkerValue args[3] = {KRUNKER_V_NUM(obj.value), KRUNKER_V_NUM(0), KRUNKER_V_BOOL(0)};
+        v10_push(o, V10_IN_SET_OBJECTIVE, args, 3);
+    }
+}
+
+/* LIVES (NetLivesPacket, 4 bytes packed) -> v10 "lv" [lives] */
+void v10_map_lives(V10Out *o, const uint8_t *p, size_t n) {
+    NetLivesPacket lv;
+    if (n != sizeof lv) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&lv, p, sizeof lv);
+    const KrunkerValue arg = KRUNKER_V_NUM(lv.lives);
+    v10_push(o, V10_IN_UPDATE_LIVES, &arg, 1);
+}
+
+/* ACTION (NetActionPacket, 40 bytes packed) -> v10 "ac" [uid, other_uid, text] */
+void v10_map_action(V10Out *o, const uint8_t *p, size_t n) {
+    NetActionPacket ac;
+    if (n != sizeof ac) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&ac, p, sizeof ac);
+    const size_t tlen = field_len(p, n, offsetof(NetActionPacket, text), sizeof ac.text);
+    const KrunkerValue args[3] = {
+        KRUNKER_V_NUM(ac.uid),
+        ac.other_uid >= 0 ? KRUNKER_V_NUM(ac.other_uid) : KRUNKER_V_NIL,
+        v10_text(o, p + offsetof(NetActionPacket, text), tlen),
+    };
+    v10_push(o, V10_IN_ACTION_FEED, args, 3);
+}
+
+/* LOCK (NetLockPacket, 2 bytes packed) -> "lock" [locked] or "lm" [] / "ulm" [] */
+void v10_map_lock(V10Out *o, const uint8_t *p, size_t n) {
+    NetLockPacket lk;
+    if (n != sizeof lk) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&lk, p, sizeof lk);
+    if (lk.kind == NET_LOCK_MOVE) {
+        v10_push(o, lk.locked ? V10_IN_LOCK_MOVE : V10_IN_UNLOCK_MOVE, NULL, 0);
+    } else {
+        const KrunkerValue arg = KRUNKER_V_BOOL(lk.locked != 0);
+        v10_push(o, V10_IN_LOCK_PLAYER, &arg, 1);
+    }
+}
+
+/* MEDAL (NetMedalPacket, 36 bytes packed) -> v10 "am" [[[text, score, 0, 1]]] */
+void v10_map_medal(V10Out *o, const uint8_t *p, size_t n) {
+    NetMedalPacket m;
+    if (n != sizeof m) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&m, p, sizeof m);
+    const size_t tlen = field_len(p, n, offsetof(NetMedalPacket, text), sizeof m.text);
+    const KrunkerValue entry[4] = {
+        v10_text(o, p + offsetof(NetMedalPacket, text), tlen),
+        KRUNKER_V_NUM(m.score),
+        KRUNKER_V_NUM(0),
+        KRUNKER_V_NUM(1),
+    };
+    const KrunkerValue list = v10_arr(o, entry, 4);
+    const KrunkerValue outer = v10_arr(o, &list, 1);
+    v10_push(o, V10_IN_ADD_MEDAL, &outer, 1);
+}
+
+/* KILL_MEDALS (NetKillMedalsPacket) -> v10 "6" [flat_pairs, 0, kills, true] */
+void v10_map_kill_medals(V10Out *o, const uint8_t *p, size_t n) {
+    NetKillMedalsPacket km;
+    if (n != sizeof km) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&km, p, sizeof km);
+    const uint8_t cnt = km.count <= NET_KILL_MEDALS_MAX ? km.count : NET_KILL_MEDALS_MAX;
+    KrunkerValue *pairs = cnt ? v10_arena(o, 2 * (size_t)cnt * sizeof *pairs) : NULL;
+    if (cnt && !pairs) return;
+    for (uint8_t i = 0; i < cnt; i++) {
+        const size_t off = offsetof(NetKillMedalsPacket, medals) + (size_t)i * sizeof(NetMedalPacket) + offsetof(NetMedalPacket, text);
+        const size_t tlen = field_len(p, n, off, NET_MODE_TEXT_SIZE);
+        pairs[2 * i] = v10_text(o, p + off, tlen);
+        pairs[2 * i + 1] = KRUNKER_V_NUM(km.medals[i].score);
+    }
+    const KrunkerValue args[4] = {
+        KRUNKER_V_ARRAY(pairs, (uint32_t)(2 * cnt)),
+        KRUNKER_V_NUM(0),
+        KRUNKER_V_NUM(km.kills),
+        KRUNKER_V_BOOL(1),
+    };
+    v10_push(o, V10_IN_KILL_MEDALS, args, 4);
+}
+
+/* KILL_STREAK (NetKillStreakPacket, 8 bytes packed) -> v10 "kst" [uid, streak] */
+void v10_map_kill_streak(V10Out *o, const uint8_t *p, size_t n) {
+    NetKillStreakPacket ks;
+    if (n != sizeof ks) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&ks, p, sizeof ks);
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(ks.uid), KRUNKER_V_NUM(ks.streak)};
+    v10_push(o, V10_IN_KILL_STREAK_M, args, 2);
+}
+
+/* CHECKPOINT (0 or 1 byte NetCheckpointPacket) -> v10 "chp" [] or [true] */
+void v10_map_checkpoint(V10Out *o, const uint8_t *p, size_t n) {
+    if (n == 0) {
+        v10_push(o, V10_IN_CHECKPOINT, NULL, 0);
+        return;
+    }
+    if (n != sizeof(NetCheckpointPacket)) {
+        o->stop = "malformed";
+        return;
+    }
+    const KrunkerValue arg = KRUNKER_V_BOOL(p[0] != 0);
+    v10_push(o, V10_IN_CHECKPOINT, &arg, 1);
+}
+
+/* JUMP_SCARE (NetJumpScarePacket, 4 bytes packed) -> v10 "scr" [index] */
+void v10_map_jump_scare(V10Out *o, const uint8_t *p, size_t n) {
+    NetJumpScarePacket js;
+    if (n != sizeof js) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&js, p, sizeof js);
+    const KrunkerValue arg = KRUNKER_V_NUM(js.index);
+    v10_push(o, V10_IN_JUMP_SCARE, &arg, 1);
+}
+
+/* POPUP (NetPopupPacket) -> v10 "am" [text, nil] */
+void v10_map_popup(V10Out *o, const uint8_t *p, size_t n) {
+    if (n != sizeof(NetPopupPacket)) {
+        o->stop = "malformed";
+        return;
+    }
+    const size_t tlen = field_len(p, n, 0, sizeof(((NetPopupPacket *)0)->text));
+    const KrunkerValue args[2] = {v10_text(o, p, tlen), KRUNKER_V_NIL};
+    v10_push(o, V10_IN_ADD_MEDAL, args, 2);
+}
+
+/* GUI_TOGGLE (NetGuiTogglePacket, 5 bytes packed) -> v10 "tgui" [id, status] */
+void v10_map_gui_toggle(V10Out *o, const uint8_t *p, size_t n) {
+    NetGuiTogglePacket gt;
+    if (n != sizeof gt) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&gt, p, sizeof gt);
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(gt.id), KRUNKER_V_NUM(gt.status)};
+    v10_push(o, V10_IN_GUI_TOGGLE, args, 2);
+}
+
+/* AMBIENT_CHANGE (NetAmbientPacket, 4 or 12 bytes packed) -> v10 "camb" [ambient, custom, fade_ms] */
+void v10_map_ambient_change(V10Out *o, const uint8_t *p, size_t n) {
+    if (n == NET_AMBIENT_PACKET_V1_SIZE) {
+        const int32_t amb = rd_i32(p, 0);
+        const KrunkerValue args[3] = {
+            amb == INT32_MIN ? KRUNKER_V_NIL : KRUNKER_V_NUM(amb),
+            KRUNKER_V_BOOL(0),
+            KRUNKER_V_NUM(0),
+        };
+        v10_push(o, V10_IN_CHANGE_AMBIENT, args, 3);
+        return;
+    }
+    NetAmbientPacket a;
+    if (n != sizeof a) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&a, p, sizeof a);
+    const KrunkerValue args[3] = {
+        a.ambient == INT32_MIN ? KRUNKER_V_NIL : KRUNKER_V_NUM(a.ambient),
+        KRUNKER_V_BOOL(a.custom != 0),
+        KRUNKER_V_NUM(a.fade_ms),
+    };
+    v10_push(o, V10_IN_CHANGE_AMBIENT, args, 3);
+}
+
+/* CONFIRM_INTERACT (NetConfirmPacket, 5 bytes packed) -> v10 "cnfm" [uid, kind] */
+void v10_map_confirm_interact(V10Out *o, const uint8_t *p, size_t n) {
+    NetConfirmPacket c;
+    if (n != sizeof c) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&c, p, sizeof c);
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(c.uid), KRUNKER_V_NUM(c.kind)};
+    v10_push(o, V10_IN_CONFIRM_INTERACT, args, 2);
+}
+
+/* CHANGE_POSITION (NetChangePositionPacket, 23 bytes packed) -> v10 "chgp" [uid, x, y, z, recon, stop_momentum, dir|nil] */
+void v10_map_change_position(V10Out *o, const uint8_t *p, size_t n) {
+    NetChangePositionPacket cp;
+    if (n != sizeof cp) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&cp, p, sizeof cp);
+    const KrunkerValue args[7] = {
+        KRUNKER_V_NUM(cp.uid),
+        KRUNKER_V_NUM(cp.x),
+        KRUNKER_V_NUM(cp.y),
+        KRUNKER_V_NUM(cp.z),
+        KRUNKER_V_BOOL(cp.recon != 0),
+        KRUNKER_V_BOOL(cp.stop_momentum != 0),
+        cp.has_direction ? KRUNKER_V_NUM(cp.direction) : KRUNKER_V_NIL,
+    };
+    v10_push(o, V10_IN_CHANGE_POSITION, args, 7);
+}
+
+/* ZONE (NetZonePacket, 16 bytes packed) -> v10 "zn" [[x, z, size_x, size_z]] */
+void v10_map_zone(V10Out *o, const uint8_t *p, size_t n) {
+    NetZonePacket z;
+    if (n != sizeof z) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&z, p, sizeof z);
+    const KrunkerValue inner[4] = {
+        KRUNKER_V_NUM(z.x),
+        KRUNKER_V_NUM(z.z),
+        KRUNKER_V_NUM(z.size_x),
+        KRUNKER_V_NUM(z.size_z),
+    };
+    const KrunkerValue arr = v10_arr(o, inner, 4);
+    v10_push(o, V10_IN_UPDATE_ZONE, &arr, 1);
+}
+
+/* OBJECT_ANIM (NetObjectAnimPacket, 39 bytes packed) -> v10 "ana" [uid, clip, raw, is_object] */
+void v10_map_object_anim(V10Out *o, const uint8_t *p, size_t n) {
+    NetObjectAnimPacket a;
+    if (n != sizeof a) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&a, p, sizeof a);
+    const size_t clen = field_len(p, n, offsetof(NetObjectAnimPacket, clip), sizeof a.clip);
+    const KrunkerValue args[4] = {
+        KRUNKER_V_NUM(a.uid),
+        v10_text(o, p + offsetof(NetObjectAnimPacket, clip), clen),
+        KRUNKER_V_BOOL(a.raw != 0),
+        KRUNKER_V_BOOL(a.is_object != 0),
+    };
+    v10_push(o, V10_IN_SERV_ANIM, args, 4);
+}
+
+/* OBJECTIVE_V7 (NetObjectiveV7Packet, 9 bytes packed) -> v10 "obj" [uid, time_ms, initial] */
+void v10_map_objective_v7(V10Out *o, const uint8_t *p, size_t n) {
+    NetObjectiveV7Packet obj;
+    if (n != sizeof obj) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&obj, p, sizeof obj);
+    const KrunkerValue args[3] = {
+        KRUNKER_V_NUM(obj.uid),
+        KRUNKER_V_NUM(obj.time_ms),
+        KRUNKER_V_BOOL(obj.initial != 0),
+    };
+    v10_push(o, V10_IN_SET_OBJECTIVE, args, 3);
+}
+
+/* OBJECTIVE_OCCUPANCY (NetObjectiveOccupancyPacket, 8 bytes packed) -> v10 "uobj" [uid, on_zone] */
+void v10_map_objective_occupancy(V10Out *o, const uint8_t *p, size_t n) {
+    NetObjectiveOccupancyPacket u;
+    if (n != sizeof u) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&u, p, sizeof u);
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(u.uid), KRUNKER_V_NUM(u.on_zone)};
+    v10_push(o, V10_IN_UPDATE_OBJECTIVE, args, 2);
+}
+
+/* DOM_CAPTURE (NetDomCapturePacket, 8 bytes packed) -> v10 "cct" [uid, team] */
+void v10_map_dom_capture(V10Out *o, const uint8_t *p, size_t n) {
+    NetDomCapturePacket d;
+    if (n != sizeof d) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&d, p, sizeof d);
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(d.uid), KRUNKER_V_NUM(d.team)};
+    v10_push(o, V10_IN_DOM_CAPTURE, args, 2);
+}
+
+/* ROUNDS (NetRoundsPacket) -> v10 "rds" [rounds_left, false, win_team, team_round_wins|nil] */
+void v10_map_rounds(V10Out *o, const uint8_t *p, size_t n) {
+    NetRoundsPacket r;
+    if (n != sizeof r) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&r, p, sizeof r);
+    KrunkerValue wins = KRUNKER_V_NIL;
+    if (r.has_round_wins) {
+        KrunkerValue w[MODE_TEAMS];
+        for (int i = 0; i < MODE_TEAMS; i++) w[i] = KRUNKER_V_NUM(r.team_round_wins[i]);
+        wins = v10_arr(o, w, MODE_TEAMS);
+    }
+    const KrunkerValue args[4] = {
+        KRUNKER_V_NUM(r.rounds_left),
+        KRUNKER_V_BOOL(0),
+        KRUNKER_V_NUM(r.win_team),
+        wins,
+    };
+    v10_push(o, V10_IN_UPDATE_ROUNDS, args, 4);
+}
+
+/* LOCKOUT (NetLockoutPacket, 4 bytes packed) -> v10 "lkt" [ms] */
+void v10_map_lockout(V10Out *o, const uint8_t *p, size_t n) {
+    NetLockoutPacket lk;
+    if (n != sizeof lk) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&lk, p, sizeof lk);
+    const KrunkerValue arg = KRUNKER_V_NUM(lk.ms);
+    v10_push(o, V10_IN_UPDATE_LOCKOUT_TIM, &arg, 1);
+}
+
+/* TEXT_POPUP (NetTextPopupPacket, 64 bytes packed) -> v10 "tx" [title, text] */
+void v10_map_text_popup(V10Out *o, const uint8_t *p, size_t n) {
+    if (n != sizeof(NetTextPopupPacket)) {
+        o->stop = "malformed";
+        return;
+    }
+    const size_t t1 = field_len(p, n, offsetof(NetTextPopupPacket, title), NET_MODE_TEXT_SIZE);
+    const size_t t2 = field_len(p, n, offsetof(NetTextPopupPacket, text), NET_MODE_TEXT_SIZE);
+    const KrunkerValue args[2] = {
+        v10_text(o, p + offsetof(NetTextPopupPacket, title), t1),
+        v10_text(o, p + offsetof(NetTextPopupPacket, text), t2),
+    };
+    v10_push(o, V10_IN_TEXT_POPUP, args, 2);
+}
+
+/* POWERUP (NetPowerupPacket, 5 bytes packed) -> v10 "pwup" [index, ms] */
+void v10_map_powerup(V10Out *o, const uint8_t *p, size_t n) {
+    NetPowerupPacket pw;
+    if (n != sizeof pw) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&pw, p, sizeof pw);
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(pw.index), KRUNKER_V_NUM(pw.ms)};
+    v10_push(o, V10_IN_POWERUP, args, 2);
+}
+
+/* ZOMBIE_WAVE (NetZombieWavePacket, 28 bytes packed) -> v10 "upz" [wave, special] */
+void v10_map_zombie_wave(V10Out *o, const uint8_t *p, size_t n) {
+    NetZombieWavePacket zw;
+    if (n != sizeof zw) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&zw, p, sizeof zw);
+    const size_t slen = field_len(p, n, offsetof(NetZombieWavePacket, special), sizeof zw.special);
+    const KrunkerValue args[2] = {
+        KRUNKER_V_NUM(zw.wave),
+        v10_text(o, p + offsetof(NetZombieWavePacket, special), slen),
+    };
+    v10_push(o, V10_IN_ZOMBIE_WAVE, args, 2);
+}
+
+/* SHARING (NetSharingPacket, 1 byte packed) -> v10 "sic" [on] */
+void v10_map_sharing(V10Out *o, const uint8_t *p, size_t n) {
+    if (n != sizeof(NetSharingPacket)) {
+        o->stop = "malformed";
+        return;
+    }
+    const KrunkerValue arg = KRUNKER_V_BOOL(p[0] != 0);
+    v10_push(o, V10_IN_SHARING, &arg, 1);
+}
+
+/* AI_REMOVE (NetAIRemovePacket, 4 bytes packed) -> v10 "rai" [sid] */
+void v10_map_ai_remove(V10Out *o, const uint8_t *p, size_t n) {
+    NetAIRemovePacket ar;
+    if (n != sizeof ar) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&ar, p, sizeof ar);
+    const KrunkerValue arg = KRUNKER_V_NUM(ar.sid);
+    v10_push(o, V10_IN_AI_REMOVE, &arg, 1);
+}
+
+/* AI_ANIM (NetAIAnimPacket) -> v10 "ana" [sid, clip, raw, false] */
+void v10_map_ai_anim(V10Out *o, const uint8_t *p, size_t n) {
+    NetAIAnimPacket aa;
+    if (n != sizeof aa) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&aa, p, sizeof aa);
+    const size_t clen = field_len(p, n, offsetof(NetAIAnimPacket, clip), sizeof aa.clip);
+    const KrunkerValue args[4] = {
+        KRUNKER_V_NUM(aa.sid),
+        v10_text(o, p + offsetof(NetAIAnimPacket, clip), clen),
+        KRUNKER_V_BOOL(aa.raw != 0),
+        KRUNKER_V_BOOL(0),
+    };
+    v10_push(o, V10_IN_SERV_ANIM, args, 4);
+}
+
+/* EFFECT (NetEffectPacket, 2 bytes packed) -> v10 "pk" [effect, count] */
+void v10_map_effect(V10Out *o, const uint8_t *p, size_t n) {
+    if (n != sizeof(NetEffectPacket)) {
+        o->stop = "malformed";
+        return;
+    }
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(p[0]), KRUNKER_V_NUM(p[1])};
+    v10_push(o, V10_IN_EFFECT, args, 2);
+}
+
+/* STREAK (NetStreakPacket, 2 bytes packed) -> v10 "st" [streak, count] */
+void v10_map_streak(V10Out *o, const uint8_t *p, size_t n) {
+    if (n != sizeof(NetStreakPacket)) {
+        o->stop = "malformed";
+        return;
+    }
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(p[0]), KRUNKER_V_NUM(p[1])};
+    v10_push(o, V10_IN_STREAK, args, 2);
+}
+
+/* NUKE (NetNukePacket, 1 byte packed) -> v10 "n" [state] */
+void v10_map_nuke(V10Out *o, const uint8_t *p, size_t n) {
+    if (n != sizeof(NetNukePacket)) {
+        o->stop = "malformed";
+        return;
+    }
+    const KrunkerValue arg = KRUNKER_V_NUM(p[0]);
+    v10_push(o, V10_IN_NUKE, &arg, 1);
+}
+
+/* JUGGERNAUT (NetJuggernautPacket, 9 bytes packed) -> v10 "jg" [uid, on] */
+void v10_map_juggernaut(V10Out *o, const uint8_t *p, size_t n) {
+    NetJuggernautPacket jg;
+    if (n != sizeof jg) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&jg, p, sizeof jg);
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(jg.uid), KRUNKER_V_BOOL(jg.on != 0)};
+    v10_push(o, V10_IN_JUGGERNAUT, args, 2);
+}
+
+/* AIRDROP_REMOVE (NetAirDropRemovePacket, 4 bytes packed) -> v10 "rad" [sid] */
+void v10_map_airdrop_remove(V10Out *o, const uint8_t *p, size_t n) {
+    NetAirDropRemovePacket ad;
+    if (n != sizeof ad) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&ad, p, sizeof ad);
+    const KrunkerValue arg = KRUNKER_V_NUM(ad.sid);
+    v10_push(o, V10_IN_AIRDROP_REMOVE, &arg, 1);
+}
+
+/* AIRDROP_CLAIM (NetAirDropClaimPacket, 8 bytes packed) -> v10 "krp" [owner_uid, claimer_uid] */
+void v10_map_airdrop_claim(V10Out *o, const uint8_t *p, size_t n) {
+    NetAirDropClaimPacket ac;
+    if (n != sizeof ac) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&ac, p, sizeof ac);
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(ac.owner_uid), KRUNKER_V_NUM(ac.claimer_uid)};
+    v10_push(o, V10_IN_AIRDROP_CLAIM, args, 2);
+}
+
+/* WEAPON_STREAK (NetWeaponStreakPacket, 8 bytes packed) -> v10 "wstk" [weapon, count] */
+void v10_map_weapon_streak(V10Out *o, const uint8_t *p, size_t n) {
+    NetWeaponStreakPacket ws;
+    if (n != sizeof ws) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&ws, p, sizeof ws);
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(ws.weapon), KRUNKER_V_NUM(ws.count)};
+    v10_push(o, V10_IN_WEAPON_STREAK, args, 2);
+}
+
+/* Minimal ks_serialize decoder into V10Out arena (matches shared/src/ks/ks_net_official.c tags 0..7). */
+typedef struct {
+    const uint8_t *in;
+    size_t len, pos;
+    int ok;
+    V10Out *o;
+} KsDec;
+
+static int ks_get_varint(KsDec *d, uint64_t *out) {
+    uint64_t v = 0;
+    int shift = 0;
+    while (d->pos < d->len && shift < 64) {
+        const uint8_t b = d->in[d->pos++];
+        v |= (uint64_t)(b & 0x7Fu) << shift;
+        if (!(b & 0x80u)) {
+            *out = v;
+            return 1;
+        }
+        shift += 7;
+    }
+    d->ok = 0;
+    return 0;
+}
+
+static char *ks_get_str(KsDec *d, const char *prefix, uint32_t *out_len) {
+    uint64_t n = 0;
+    if (!ks_get_varint(d, &n) || n > d->len - d->pos) {
+        d->ok = 0;
+        return NULL;
+    }
+    const size_t pre = prefix ? strlen(prefix) : 0;
+    char *s = v10_arena(d->o, pre + (size_t)n + 1);
+    if (!s) {
+        d->ok = 0;
+        return NULL;
+    }
+    if (pre) memcpy(s, prefix, pre);
+    if (n) memcpy(s + pre, d->in + d->pos, (size_t)n);
+    s[pre + n] = 0;
+    d->pos += (size_t)n;
+    *out_len = (uint32_t)(pre + n);
+    return s;
+}
+
+static void ks_dec_val(KsDec *d, KrunkerValue *out, int depth) {
+    memset(out, 0, sizeof *out);
+    if (!d->ok || d->pos >= d->len || depth > 64) {
+        d->ok = 0;
+        return;
+    }
+    const uint8_t tag = d->in[d->pos++];
+    switch (tag) {
+    case 0:
+    case 1:
+        out->type = KRUNKER_NIL;
+        return;
+    case 2:
+    case 3:
+        out->type = KRUNKER_BOOL;
+        out->u.boolean = (tag == 3);
+        return;
+    case 4: {
+        if (d->len - d->pos < 8) {
+            d->ok = 0;
+            return;
+        }
+        uint64_t bits = 0;
+        for (int i = 0; i < 8; i++) bits |= (uint64_t)d->in[d->pos + i] << (8 * i);
+        d->pos += 8;
+        out->type = KRUNKER_NUM;
+        memcpy(&out->u.num, &bits, 8);
+        return;
+    }
+    case 5: {
+        uint32_t slen = 0;
+        char *s = ks_get_str(d, NULL, &slen);
+        out->type = KRUNKER_STR;
+        out->u.str = s;
+        out->len = slen;
+        return;
+    }
+    case 6:
+    case 7: {
+        uint64_t count = 0;
+        if (!ks_get_varint(d, &count) || count > d->len - d->pos) {
+            d->ok = 0;
+            return;
+        }
+        const size_t slots = (size_t)count * (tag == 7 ? 2u : 1u);
+        KrunkerValue *items = slots ? v10_arena(d->o, slots * sizeof *items) : NULL;
+        if (slots && !items) {
+            d->ok = 0;
+            return;
+        }
+        out->type = (tag == 7) ? KRUNKER_MAP : KRUNKER_ARRAY;
+        out->len = (uint32_t)count;
+        out->u.items = items;
+        for (uint64_t i = 0; i < count && d->ok; i++) {
+            if (tag == 7) {
+                uint32_t klen = 0;
+                char *k = ks_get_str(d, "V_", &klen);
+                items[i * 2].type = KRUNKER_STR;
+                items[i * 2].u.str = k;
+                items[i * 2].len = klen;
+                ks_dec_val(d, &items[i * 2 + 1], depth + 1);
+            } else {
+                ks_dec_val(d, &items[i], depth + 1);
+            }
+        }
+        return;
+    }
+    default:
+        d->ok = 0;
+        return;
+    }
+}
+
+/* SCRIPT_MSG (200) reassembled body (uint8 id_len, id, ks_serialize(data)) -> v10 "sd" [id, data] */
+void v10_map_script_msg_body(V10Out *o, const uint8_t *body, size_t len) {
+    if (!body || len < 1) {
+        o->stop = "malformed";
+        return;
+    }
+    const size_t id_len = body[0];
+    if (id_len > KS_NET_ID_MAX || 1 + id_len > len) {
+        o->stop = "malformed";
+        return;
+    }
+    const KrunkerValue id = v10_text(o, body + 1, id_len);
+    KrunkerValue data = KRUNKER_V_NIL;
+    if (1 + id_len < len) {
+        KsDec d = {.in = body, .len = len, .pos = 1 + id_len, .ok = 1, .o = o};
+        ks_dec_val(&d, &data, 1);
+        if (!d.ok || d.pos != len) {
+            /* Do not kill session on unknown future ks_serialize extension: deliver nil payload */
+            data = KRUNKER_V_NIL;
+        }
+    }
+    const KrunkerValue args[2] = {id, data};
+    v10_push(o, V10_IN_SCRIPT_MSG, args, 2);
+}
+
+/* SCRIPT_LOG (201): uint8 is_error + UTF-8 text -> v10 "ksL" [text, is_error] */
+void v10_map_script_log(V10Out *o, const uint8_t *p, size_t n) {
+    if (n < 1) {
+        o->stop = "malformed";
+        return;
+    }
+    const KrunkerValue args[2] = {
+        v10_text(o, p + 1, n - 1),
+        KRUNKER_V_BOOL(p[0] != 0),
+    };
+    v10_push(o, V10_IN_SCRIPT_LOG, args, 2);
+}
+
+/* SCRIPT_CHAT (203, NetScriptChatPacket) -> v10 "ch" [-1, nil, text, 2, color] */
+void v10_map_script_chat(V10Out *o, const uint8_t *p, size_t n) {
+    if (n != sizeof(NetScriptChatPacket)) {
+        o->stop = "malformed";
+        return;
+    }
+    NetScriptChatPacket sc;
+    memcpy(&sc, p, sizeof sc);
+    char color_hex[16];
+    snprintf(color_hex, sizeof color_hex, "#%06x", (unsigned)(sc.color & 0xFFFFFFu));
+    const size_t tlen = field_len(p, n, offsetof(NetScriptChatPacket, chat) + offsetof(NetChatPacket, text), sizeof sc.chat.text);
+    const KrunkerValue args[5] = {
+        KRUNKER_V_NUM(-1),
+        KRUNKER_V_NIL,
+        v10_text(o, p + offsetof(NetScriptChatPacket, chat) + offsetof(NetChatPacket, text), tlen),
+        KRUNKER_V_NUM(2),
+        v10_text(o, (const uint8_t *)color_hex, strlen(color_hex)),
+    };
+    v10_push(o, V10_IN_ADD_CHAT, args, 5);
+}
+
+/* SPRAY_V7 (247, NetSprayV7Packet) -> v10 "sp" ["<uid>_<slot>", skin, x, y, z, y_rot, x_rot, z_rot, dye] */
+void v10_map_spray_v7(V10Out *o, const uint8_t *p, size_t n) {
+    NetSprayV7Packet sp;
+    if (n != sizeof sp) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&sp, p, sizeof sp);
+    char key[48];
+    snprintf(key, sizeof key, "%d_%u", (int)sp.uid, (unsigned)sp.slot);
+    const KrunkerValue args[9] = {
+        v10_text(o, (const uint8_t *)key, strlen(key)),
+        KRUNKER_V_NUM(sp.skin),
+        KRUNKER_V_NUM(sp.position[0]),
+        KRUNKER_V_NUM(sp.position[1]),
+        KRUNKER_V_NUM(sp.position[2]),
+        KRUNKER_V_NUM(sp.y_rot),
+        KRUNKER_V_NUM(sp.x_rot),
+        KRUNKER_V_NUM(sp.z_rot),
+        sp.dye >= 0 ? KRUNKER_V_NUM(sp.dye) : KRUNKER_V_NIL,
+    };
+    v10_push(o, V10_IN_SPRAY, args, 9);
+}
+
+/* EXT 0x0200 PLAYER_POSE (NetPlayerPosePacket, 48 B) -> v10 "pz" [sid, pose || 0] */
+void v10_map_player_pose(V10Out *o, const uint8_t *body, size_t n) {
+    NetPlayerPosePacket pp;
+    if (n != sizeof pp) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&pp, body, sizeof pp);
+    const uint16_t has = (uint16_t)(pp.has & PLAYER_POSE_KEYS);
+    if (!has) {
+        const KrunkerValue args[2] = {KRUNKER_V_NUM(pp.uid), KRUNKER_V_NUM(0)};
+        v10_push(o, V10_IN_PLAYER_POSE, args, 2);
+        return;
+    }
+    const char *keys[11];
+    KrunkerValue vals[11];
+    uint32_t k = 0;
+    if (has & PLAYER_POSE_LEGS) {
+        keys[k] = "legs";
+        vals[k++] = KRUNKER_V_NUM(pp.legs);
+    }
+    if (has & PLAYER_POSE_WEAPON) {
+        keys[k] = "weapon";
+        vals[k++] = KRUNKER_V_NUM(pp.weapon ? 1 : 0);
+    }
+    if (has & PLAYER_POSE_BOB) {
+        keys[k] = "bob";
+        vals[k++] = KRUNKER_V_NUM(pp.bob ? 1 : 0);
+    }
+    if (has & PLAYER_POSE_FACE_RIDE) {
+        keys[k] = "faceRide";
+        vals[k++] = KRUNKER_V_BOOL(pp.face_ride != 0);
+    }
+    if (has & PLAYER_POSE_HOLD) {
+        keys[k] = "hold";
+        vals[k++] = KRUNKER_V_BOOL(pp.hold != 0);
+    }
+    if (has & PLAYER_POSE_HOLD_L) {
+        keys[k] = "holdL";
+        vals[k++] = KRUNKER_V_BOOL(pp.hold_l != 0);
+    }
+    if (has & PLAYER_POSE_LEG_X) {
+        keys[k] = "legX";
+        vals[k++] = KRUNKER_V_NUM(pp.leg_x);
+    }
+    if (has & PLAYER_POSE_BODY_Y) {
+        keys[k] = "bodyY";
+        vals[k++] = KRUNKER_V_NUM(pp.body_y);
+    }
+    if (has & PLAYER_POSE_TORSO_X) {
+        keys[k] = "torsoX";
+        vals[k++] = KRUNKER_V_NUM(pp.torso_x);
+    }
+    if (has & PLAYER_POSE_ARM_L) {
+        const KrunkerValue arm[3] = {KRUNKER_V_NUM(pp.arm_l[0]), KRUNKER_V_NUM(pp.arm_l[1]), KRUNKER_V_NUM(pp.arm_l[2])};
+        keys[k] = "armL";
+        vals[k++] = v10_arr(o, arm, 3);
+    }
+    if (has & PLAYER_POSE_ARM_R) {
+        const KrunkerValue arm[3] = {KRUNKER_V_NUM(pp.arm_r[0]), KRUNKER_V_NUM(pp.arm_r[1]), KRUNKER_V_NUM(pp.arm_r[2])};
+        keys[k] = "armR";
+        vals[k++] = v10_arr(o, arm, 3);
+    }
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(pp.uid), v10_obj(o, keys, vals, k)};
+    v10_push(o, V10_IN_PLAYER_POSE, args, 2);
+}
+
+/* EXT 0x0201 PLAYER_LOCKS (NetPlayerLocksPacket, 2 B) -> v10 "plk" [disableShooting, disableMelee] */
+void v10_map_player_locks(V10Out *o, const uint8_t *body, size_t n) {
+    NetPlayerLocksPacket lk;
+    if (n != sizeof lk) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&lk, body, sizeof lk);
+    const KrunkerValue args[2] = {KRUNKER_V_BOOL(lk.disable_shooting != 0), KRUNKER_V_BOOL(lk.disable_melee != 0)};
+    v10_push(o, V10_IN_PLAYER_LOCKS, args, 2);
+}
+
+/* EXT 0x0202 PLAYER_SPEED_BOOST (NetSpeedBoostPacket, 5 B) -> v10 "spb" [boost, silent] */
+void v10_map_speed_boost(V10Out *o, const uint8_t *body, size_t n) {
+    NetSpeedBoostPacket sb;
+    if (n != sizeof sb) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&sb, body, sizeof sb);
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(sb.boost), KRUNKER_V_BOOL(sb.silent != 0)};
+    v10_push(o, V10_IN_SPEED_BOOST, args, 2);
+}
+
+/* EXT 0x0204 PLAYER_ANIM (NetPlayerAnimPacket, 9 B) -> v10 "c" [sid, clip, reps] */
+void v10_map_player_anim(V10Out *o, const uint8_t *body, size_t n) {
+    NetPlayerAnimPacket an;
+    if (n != sizeof an) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&an, body, sizeof an);
+    if (an.clip >= NET_PLAYER_CLIP_COUNT) return;
+    const KrunkerValue args[3] = {KRUNKER_V_NUM(an.sid), KRUNKER_V_NUM(an.clip), KRUNKER_V_NUM(an.reps != 0.0f ? an.reps : 1.0f)};
+    v10_push(o, V10_IN_PLAYER_ANIM, args, 3);
+}
+
+/* EXT 0x0205 PLAYER_ASSET_ID (NetPlayerAssetIdPacket, 36 B) -> v10 "uai" [sid, asset] */
+void v10_map_player_asset_id(V10Out *o, const uint8_t *body, size_t n) {
+    NetPlayerAssetIdPacket ai;
+    if (n != sizeof ai) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&ai, body, sizeof ai);
+    const size_t alen = field_len(body, n, offsetof(NetPlayerAssetIdPacket, asset), sizeof ai.asset);
+    if (!alen) return;
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(ai.sid), v10_text(o, body + offsetof(NetPlayerAssetIdPacket, asset), alen)};
+    v10_push(o, V10_IN_UPDATE_ASSET_ID, args, 2);
+}
+
+/* EXT 0x0208 PLAYER_INTER_PROG (NetInterProgPacket, 5 B) -> v10 "p" / "mp" [prog] */
+void v10_map_inter_prog(V10Out *o, const uint8_t *body, size_t n) {
+    NetInterProgPacket ip;
+    if (n != sizeof ip) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&ip, body, sizeof ip);
+    if (ip.bar >= NET_INTER_BAR_COUNT) return;
+    const KrunkerValue arg = KRUNKER_V_NUM(ip.prog);
+    v10_push(o, ip.bar == NET_INTER_BAR_CHARGE ? V10_IN_INTER_M_PROG : V10_IN_INTER_PROG, &arg, 1);
+}
+
+/* Helper: convert a cJSON value to KrunkerValue inside V10Out arena (forward-safe for KPD data / CAPTCHA challenge). */
+static KrunkerValue cjson_to_krunker(V10Out *o, const cJSON *j) {
+    if (!j || cJSON_IsNull(j)) return KRUNKER_V_NIL;
+    if (cJSON_IsBool(j)) return KRUNKER_V_BOOL(cJSON_IsTrue(j));
+    if (cJSON_IsNumber(j)) return KRUNKER_V_NUM(j->valuedouble);
+    if (cJSON_IsString(j)) {
+        const char *s = j->valuestring ? j->valuestring : "";
+        return v10_text(o, (const uint8_t *)s, strlen(s));
+    }
+    if (cJSON_IsArray(j)) {
+        const uint32_t len = (uint32_t)cJSON_GetArraySize(j);
+        KrunkerValue *items = len ? v10_arena(o, len * sizeof *items) : NULL;
+        if (len && !items) return KRUNKER_V_NIL;
+        for (uint32_t i = 0; i < len; i++) items[i] = cjson_to_krunker(o, cJSON_GetArrayItem(j, (int)i));
+        return KRUNKER_V_ARRAY(items, len);
+    }
+    if (cJSON_IsObject(j)) {
+        uint32_t len = 0;
+        for (const cJSON *c = j->child; c; c = c->next) len++;
+        KrunkerValue *kv = len ? v10_arena(o, 2 * (size_t)len * sizeof *kv) : NULL;
+        if (len && !kv) return KRUNKER_V_NIL;
+        uint32_t i = 0;
+        for (const cJSON *c = j->child; c; c = c->next, i++) {
+            const char *k = c->string ? c->string : "";
+            kv[2 * i] = v10_text(o, (const uint8_t *)k, strlen(k));
+            kv[2 * i + 1] = cjson_to_krunker(o, c);
+        }
+        return KRUNKER_V_MAP(kv, len);
+    }
+    return KRUNKER_V_NIL;
+}
+
+/* EXT 0x0203 PLAYER_NAME (NetPlayerNamePacket, 36 B) -> v10 "00" [[id, name, name], true]
+ * Always sets keepOpen = true (arg 1) so the v10 client does not close its WebSocket (deob-10.0.3.js:220322). */
+void v10_map_player_name(V10Out *o, const uint8_t *body, size_t n, int32_t self_uid, const char *socket_id) {
+    NetPlayerNamePacket pn;
+    if (n != sizeof pn) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&pn, body, sizeof pn);
+    char sid_buf[16];
+    const char *id = (pn.uid == self_uid && socket_id && socket_id[0]) ? socket_id : (snprintf(sid_buf, sizeof sid_buf, "%d", pn.uid), sid_buf);
+    const size_t nlen = field_len(body, n, offsetof(NetPlayerNamePacket, name), sizeof pn.name);
+    const KrunkerValue name_v = v10_text(o, body + offsetof(NetPlayerNamePacket, name), nlen);
+    const KrunkerValue triple[3] = {v10_text(o, (const uint8_t *)id, strlen(id)), name_v, name_v};
+    const KrunkerValue args[2] = {v10_arr(o, triple, 3), KRUNKER_V_BOOL(1)};
+    v10_push(o, V10_IN_UPDATE_NAMES, args, 2);
+}
+
+/* EXT 0x0304 UNBOX_MESSAGE (NetUnboxMessagePacket, 45 B) -> v10 "unbS" [uid, item] or "unb" [name, item, kr] */
+void v10_map_unbox_message(V10Out *o, const uint8_t *body, size_t n) {
+    NetUnboxMessagePacket u;
+    if (n != sizeof u) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&u, body, sizeof u);
+    if (u.kind == NET_UNBOX_PLAYER) {
+        const KrunkerValue args[2] = {KRUNKER_V_NUM(u.uid), KRUNKER_V_NUM(u.item)};
+        v10_push(o, V10_IN_UNBOX_MESSAGE_S, args, 2);
+    } else {
+        const size_t nlen = field_len(body, n, offsetof(NetUnboxMessagePacket, name), sizeof u.name);
+        const KrunkerValue args[3] = {v10_text(o, body + offsetof(NetUnboxMessagePacket, name), nlen),
+                                      KRUNKER_V_NUM(u.item), KRUNKER_V_NUM(u.kr)};
+        v10_push(o, V10_IN_UNBOX_MESSAGE, args, 3);
+    }
+}
+
+/* EXT 0x0305 LOTTERY_PRIZE_WON (NetLotteryPrizePacket, 64 B) -> v10 "lotWin" [0, 0, {type, ref, quantity}, uid] */
+void v10_map_lottery_prize(V10Out *o, const uint8_t *body, size_t n) {
+    NetLotteryPrizePacket lp;
+    if (n != sizeof lp) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&lp, body, sizeof lp);
+    const char *type_str = lp.type == NET_PRIZE_SKIN ? "skin"
+                         : lp.type == NET_PRIZE_CURRENCY ? "currency"
+                         : lp.type == NET_PRIZE_SUBSCRIPTION ? "subscription"
+                         : "";
+    const size_t rlen = field_len(body, n, offsetof(NetLotteryPrizePacket, ref), sizeof lp.ref);
+    static const char *const keys[3] = {"type", "ref", "quantity"};
+    const KrunkerValue vals[3] = {KRUNKER_V_STR(type_str), v10_text(o, body + offsetof(NetLotteryPrizePacket, ref), rlen),
+                                  KRUNKER_V_NUM(lp.quantity)};
+    const KrunkerValue prize = v10_obj(o, keys, vals, 3);
+    const KrunkerValue args[4] = {KRUNKER_V_NUM(0), KRUNKER_V_NUM(0), prize, KRUNKER_V_NUM(lp.uid)};
+    v10_push(o, V10_IN_LOTTERY_PRIZE, args, 4);
+}
+
+/* EXT 0x0306 SPIN_WHEEL_RESPONSE (NetSpinWheelPacket, 21 B) -> v10 "spinW" [socketId, uid, null, rand, skin, funds] */
+void v10_map_spin_wheel(V10Out *o, const uint8_t *body, size_t n, const char *socket_id) {
+    NetSpinWheelPacket sw;
+    if (n != sizeof sw) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&sw, body, sizeof sw);
+    const char *sid = (sw.mine && socket_id) ? socket_id : "";
+    const KrunkerValue args[6] = {v10_text(o, (const uint8_t *)sid, strlen(sid)), KRUNKER_V_NUM(sw.uid), KRUNKER_V_NIL,
+                                  KRUNKER_V_NUM(sw.rand), KRUNKER_V_NUM(sw.skin), KRUNKER_V_NUM(sw.funds)};
+    v10_push(o, V10_IN_SPIN_WHEEL, args, 6);
+}
+
+/* EXT 0x0500 CHARGE_CONSENT_REQUEST (NetChargeConsentRequestPacket, 13 B) -> v10 "chreq" [id, amount, modal] */
+void v10_map_charge_consent_request(V10Out *o, const uint8_t *body, size_t n) {
+    NetChargeConsentRequestPacket cr;
+    if (n != sizeof cr) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&cr, body, sizeof cr);
+    const KrunkerValue args[3] = {KRUNKER_V_NUM(cr.id), KRUNKER_V_NUM(cr.amount), KRUNKER_V_BOOL(cr.modal != 0)};
+    v10_push(o, V10_IN_CHARGE_REQ, args, 3);
+}
+
+/* EXT 0x0601 LATEST_RANKED_MMR_CHANGE (NetLatestRankedMmrPacket, 12 B) -> v10 "lrmr" [mmr_change, latest_rank] */
+void v10_map_latest_ranked_mmr(V10Out *o, const uint8_t *body, size_t n) {
+    NetLatestRankedMmrPacket mmr;
+    if (n != sizeof mmr) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&mmr, body, sizeof mmr);
+    const KrunkerValue args[2] = {KRUNKER_V_NUM(mmr.mmr_change), KRUNKER_V_NUM(mmr.latest_rank)};
+    v10_push(o, V10_IN_LATEST_MMR, args, 2);
+}
+
+/* EXT 0x0602 WARS_CLAN (NetWarsClanPacket, 125 B) -> v10 "warsClan" [null] or [clan_id, clan_name, clan_logo, banner_color] */
+void v10_map_wars_clan(V10Out *o, const uint8_t *body, size_t n) {
+    NetWarsClanPacket wc;
+    if (n != sizeof wc) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&wc, body, sizeof wc);
+    if (!wc.has) {
+        const KrunkerValue nil = KRUNKER_V_NIL;
+        v10_push(o, V10_IN_WARS_CLAN, &nil, 1);
+        return;
+    }
+    const size_t nlen = field_len(body, n, offsetof(NetWarsClanPacket, clan_name), sizeof wc.clan_name);
+    const size_t llen = field_len(body, n, offsetof(NetWarsClanPacket, clan_logo), sizeof wc.clan_logo);
+    const size_t clen = field_len(body, n, offsetof(NetWarsClanPacket, banner_color), sizeof wc.banner_color);
+    const KrunkerValue args[4] = {
+        KRUNKER_V_NUM(wc.clan_id),
+        v10_text(o, body + offsetof(NetWarsClanPacket, clan_name), nlen),
+        v10_text(o, body + offsetof(NetWarsClanPacket, clan_logo), llen),
+        v10_text(o, body + offsetof(NetWarsClanPacket, banner_color), clen),
+    };
+    v10_push(o, V10_IN_WARS_CLAN, args, 4);
+}
+
+/* EXT 0x0801 VOTE_KICK_STATE (NetVoteKickStatePacket, 75 B) -> v10 "vk" [null] or [target, votes, needed, opened, voter] */
+void v10_map_vote_kick_state(V10Out *o, const uint8_t *body, size_t n) {
+    NetVoteKickStatePacket vk;
+    if (n != sizeof vk) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&vk, body, sizeof vk);
+    if (!vk.active) {
+        const KrunkerValue nil = KRUNKER_V_NIL;
+        v10_push(o, V10_IN_VOTE_KICK, &nil, 1);
+        return;
+    }
+    const size_t tlen = field_len(body, n, offsetof(NetVoteKickStatePacket, target), sizeof vk.target);
+    const size_t vlen = field_len(body, n, offsetof(NetVoteKickStatePacket, voter), sizeof vk.voter);
+    const KrunkerValue args[5] = {
+        v10_text(o, body + offsetof(NetVoteKickStatePacket, target), tlen),
+        KRUNKER_V_NUM(vk.votes),
+        KRUNKER_V_NUM(vk.needed),
+        KRUNKER_V_BOOL(vk.opened != 0),
+        v10_text(o, body + offsetof(NetVoteKickStatePacket, voter), vlen),
+    };
+    v10_push(o, V10_IN_VOTE_KICK, args, 5);
+}
+
+/* EXT 0x0803 KPD_RESPONSE (NetKpdResponsePacket + optional JSON tail) -> v10 "kpd" [code, message, data] */
+void v10_map_kpd_response(V10Out *o, const uint8_t *body, size_t n) {
+    NetKpdResponsePacket kr;
+    if (n < sizeof kr) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&kr, body, sizeof kr);
+    const size_t mlen = field_len(body, sizeof kr, offsetof(NetKpdResponsePacket, message), sizeof kr.message);
+    KrunkerValue data = KRUNKER_V_NIL;
+    if (n > sizeof kr) {
+        cJSON *j = cJSON_ParseWithLength((const char *)(body + sizeof kr), n - sizeof kr);
+        if (j) {
+            data = cjson_to_krunker(o, j);
+            cJSON_Delete(j);
+        }
+    }
+    const KrunkerValue args[3] = {
+        KRUNKER_V_NUM(kr.code),
+        v10_text(o, body + offsetof(NetKpdResponsePacket, message), mlen),
+        data,
+    };
+    v10_push(o, V10_IN_KPD_RESPONSE, args, 3);
+}
+
+/* EXT 0x0900 MARK_POSITION (NetMarkPositionPacket, 60 B) -> v10 "mpos" [key, {x, y, z}] */
+void v10_map_mark_position(V10Out *o, const uint8_t *body, size_t n) {
+    NetMarkPositionPacket mp;
+    if (n != sizeof mp) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&mp, body, sizeof mp);
+    const size_t klen = field_len(body, n, offsetof(NetMarkPositionPacket, key), sizeof mp.key);
+    static const char *const keys[3] = {"x", "y", "z"};
+    const KrunkerValue vals[3] = {KRUNKER_V_NUM(mp.x), KRUNKER_V_NUM(mp.y), KRUNKER_V_NUM(mp.z)};
+    const KrunkerValue args[2] = {v10_text(o, body + offsetof(NetMarkPositionPacket, key), klen), v10_obj(o, keys, vals, 3)};
+    v10_push(o, V10_IN_MARK_POSITION, args, 2);
+}
+
+/* EXT 0x0902 VOTE_FORFEIT (NetVoteForfeitPacket, 44 B) -> v10 "vf" [null] or [initiator, votes, needed, opened, initiator, updateOnly] */
+void v10_map_vote_forfeit(V10Out *o, const uint8_t *body, size_t n) {
+    NetVoteForfeitPacket vf;
+    if (n != sizeof vf) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&vf, body, sizeof vf);
+    if (!vf.active) {
+        const KrunkerValue nil = KRUNKER_V_NIL;
+        v10_push(o, V10_IN_VOTE_FORFEIT, &nil, 1);
+        return;
+    }
+    const size_t ilen = field_len(body, n, offsetof(NetVoteForfeitPacket, initiator), sizeof vf.initiator);
+    const KrunkerValue init_v = v10_text(o, body + offsetof(NetVoteForfeitPacket, initiator), ilen);
+    const KrunkerValue args[6] = {init_v, KRUNKER_V_NUM(vf.votes), KRUNKER_V_NUM(vf.needed),
+                                  KRUNKER_V_BOOL(vf.opened != 0), init_v, KRUNKER_V_BOOL(vf.opened == 0)};
+    v10_push(o, V10_IN_VOTE_FORFEIT, args, 6);
+}
+
+/* EXT 0x0a00 PROP_UPDATE (NetPropUpdatePacket, 9 B) -> v10 "up" [uid, prop_id, skip, switches] */
+void v10_map_prop_update(V10Out *o, const uint8_t *body, size_t n) {
+    NetPropUpdatePacket pu;
+    if (n != sizeof pu) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&pu, body, sizeof pu);
+    const KrunkerValue args[4] = {
+        KRUNKER_V_NUM(pu.uid),
+        KRUNKER_V_NUM(pu.prop_id),
+        KRUNKER_V_BOOL(pu.skip != 0),
+        pu.switches < 0 ? KRUNKER_V_NIL : KRUNKER_V_NUM(pu.switches),
+    };
+    v10_push(o, V10_IN_UPDATE_PROP, args, 4);
+}
+
+/* EXT 0x0a01 PROP_ROTATION (NetPropRotationPacket, 11 B) -> v10 "prpR" [uid, rot, saved, reset] */
+void v10_map_prop_rotation(V10Out *o, const uint8_t *body, size_t n) {
+    NetPropRotationPacket pr;
+    if (n != sizeof pr) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&pr, body, sizeof pr);
+    const KrunkerValue args[4] = {
+        KRUNKER_V_NUM(pr.uid),
+        KRUNKER_V_BOOL(pr.rot != 0),
+        pr.saved_set ? KRUNKER_V_NUM(pr.saved) : KRUNKER_V_NIL,
+        KRUNKER_V_BOOL(pr.reset != 0),
+    };
+    v10_push(o, V10_IN_UPDATE_PROP_ROT, args, 4);
+}
+
+/* EXT 0x0b10 TRADE_RESPONSE (NetTradeResponsePacket, >= 5 B) -> v10 "trd" [msg, uid, type] */
+void v10_map_trade_response(V10Out *o, const uint8_t *body, size_t n) {
+    if (n < offsetof(NetTradeResponsePacket, msg) || n > sizeof(NetTradeResponsePacket)) {
+        o->stop = "malformed";
+        return;
+    }
+    uint8_t type = body[0];
+    int32_t uid = 0;
+    memcpy(&uid, body + 1, sizeof uid);
+    const size_t max_msg = n - offsetof(NetTradeResponsePacket, msg);
+    const size_t mlen = field_len(body, n, offsetof(NetTradeResponsePacket, msg), max_msg);
+    const KrunkerValue args[3] = {
+        v10_text(o, body + offsetof(NetTradeResponsePacket, msg), mlen),
+        KRUNKER_V_NUM(uid),
+        KRUNKER_V_NUM(type),
+    };
+    v10_push(o, V10_IN_TRADE_RESPONSE, args, 3);
+}
+
+/* EXT 0x0b12 TRADE_ITEM (NetTradeItemPacket, 17 B) -> v10 "utrd" [owner_uid, add, skin, copy] */
+void v10_map_trade_item(V10Out *o, const uint8_t *body, size_t n) {
+    NetTradeItemPacket ti;
+    if (n != sizeof ti) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&ti, body, sizeof ti);
+    const KrunkerValue args[4] = {
+        KRUNKER_V_NUM(ti.owner_uid),
+        KRUNKER_V_BOOL(ti.add != 0),
+        KRUNKER_V_NUM(ti.skin),
+        KRUNKER_V_NUM((double)ti.copy),
+    };
+    v10_push(o, V10_IN_TRADE_ITEM, args, 4);
+}
+
+/* EXT 0x0b13 TRADE_CURRENCY_STATE (NetTradeCurrencyStatePacket, 10 B) -> v10 "utrdc" [owner_uid, action, currency, amount] */
+void v10_map_trade_currency_state(V10Out *o, const uint8_t *body, size_t n) {
+    NetTradeCurrencyStatePacket tc;
+    if (n != sizeof tc) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&tc, body, sizeof tc);
+    const KrunkerValue args[4] = {
+        KRUNKER_V_NUM(tc.owner_uid),
+        KRUNKER_V_NUM(tc.action),
+        KRUNKER_V_NUM(tc.currency),
+        KRUNKER_V_NUM(tc.amount),
+    };
+    v10_push(o, V10_IN_TRADE_CURRENCY, args, 4);
+}
+
+/* EXT 0x0b15 TRADE_CHAT_LINE (NetTradeChatLinePacket, 209 B) -> v10 "tch" [name, msg, type, color] */
+void v10_map_trade_chat_line(V10Out *o, const uint8_t *body, size_t n) {
+    NetTradeChatLinePacket tc;
+    if (n != sizeof tc) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&tc, body, sizeof tc);
+    const size_t nlen = field_len(body, n, offsetof(NetTradeChatLinePacket, name), sizeof tc.name);
+    const size_t mlen = field_len(body, n, offsetof(NetTradeChatLinePacket, msg), sizeof tc.msg);
+    const size_t clen = field_len(body, n, offsetof(NetTradeChatLinePacket, color), sizeof tc.color);
+    const KrunkerValue args[4] = {
+        v10_text(o, body + offsetof(NetTradeChatLinePacket, name), nlen),
+        v10_text(o, body + offsetof(NetTradeChatLinePacket, msg), mlen),
+        KRUNKER_V_NUM(tc.type),
+        v10_text(o, body + offsetof(NetTradeChatLinePacket, color), clen),
+    };
+    v10_push(o, V10_IN_TRADE_CHAT, args, 4);
+}
+
+/* EXT 0x0c00 CAPTCHA (NUL-terminated JSON text) -> v10 "cpt" [challenge] */
+void v10_map_captcha(V10Out *o, const uint8_t *body, size_t n) {
+    if (!n) {
+        o->stop = "malformed";
+        return;
+    }
+    size_t len = n;
+    while (len > 0 && body[len - 1] == 0) len--;
+    cJSON *j = len ? cJSON_ParseWithLength((const char *)body, len) : NULL;
+    KrunkerValue arg;
+    if (j) {
+        arg = cjson_to_krunker(o, j);
+        cJSON_Delete(j);
+    } else {
+        arg = v10_text(o, body, len);
+    }
+    v10_push(o, V10_IN_CAPTCHA, &arg, 1);
+}
+
+/* EXT 0x8038 KN_OFFICIAL_COUNTDOWN (NetOfficialCountdownPacket, 4 B) -> v10 "gmsg" [null, null, n] */
+void v10_map_official_countdown(V10Out *o, const uint8_t *body, size_t n) {
+    NetOfficialCountdownPacket cd;
+    if (n != sizeof cd) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&cd, body, sizeof cd);
+    const KrunkerValue args[3] = {KRUNKER_V_NIL, KRUNKER_V_NIL, KRUNKER_V_NUM(cd.n)};
+    v10_push(o, V10_IN_UPDATE_GAME_MESSAGE, args, 3);
+}
+
+/* EXT 0x8082 KN_OFFICIAL_OBJECT_MOVED (NetObjectMovedPacket, 16 B) -> v10 "objmv" [uid, x, y, z] */
+void v10_map_object_moved(V10Out *o, const uint8_t *body, size_t n) {
+    NetObjectMovedPacket om;
+    if (n != sizeof om) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&om, body, sizeof om);
+    const KrunkerValue args[4] = {KRUNKER_V_NUM(om.uid), KRUNKER_V_NUM(om.x), KRUNKER_V_NUM(om.y), KRUNKER_V_NUM(om.z)};
+    v10_push(o, V10_IN_OBJECT_MOVED, args, 4);
+}
+
 void v10_map_death_countdown(V10Out *o, int32_t uid) {
     KrunkerValue args[6] = {KRUNKER_V_NUM(uid), KRUNKER_V_NUM(0), KRUNKER_V_NUM(0), KRUNKER_V_ARRAY(NULL, 0), KRUNKER_V_NIL,
                             KRUNKER_V_BOOL(0)};
@@ -1254,6 +2701,11 @@ void v10_map_recon(V10Out *o, const uint8_t *p, size_t n) { v10_map_recon_contro
 void v10_map_recon_controlled(V10Out *o, const uint8_t *p, size_t n, const cJSON *controlled) { v10_map_recon_full(o, p, n, NULL, controlled); }
 
 void v10_map_recon_full(V10Out *o, const uint8_t *p, size_t n, const NetPlayerMoveValsPacket *vals, const cJSON *controlled) {
+    v10_map_recon_ping(o, p, n, vals, controlled, 0);
+}
+
+void v10_map_recon_ping(V10Out *o, const uint8_t *p, size_t n, const NetPlayerMoveValsPacket *vals, const cJSON *controlled,
+                        int32_t ping_ms) {
     if (n != RECON_SIZE) {
         o->stop = "malformed (not the v3 NetReconPacket)";
         return;
@@ -1266,7 +2718,7 @@ void v10_map_recon_full(V10Out *o, const uint8_t *p, size_t n, const NetPlayerMo
     }
     KrunkerValue sync[26 + 6 + 1] = {
         KRUNKER_V_NUM(rd_i32(p, 0)), /* inputSN (ack_seq) */
-        KRUNKER_V_NUM(0), /* ping: not in the packet */
+        KRUNKER_V_NUM(ping_ms > 0 ? ping_ms : 0), /* ping from NET_PACKET_PING_RESULT (deob-10.0.3.js:222389, :258311) */
         KRUNKER_V_NUM(rd_f32(p, 4)), KRUNKER_V_NUM(rd_f32(p, 8)), KRUNKER_V_NUM(rd_f32(p, 12)), /* x, y, z */
         KRUNKER_V_NUM(rd_f32(p, 20)), KRUNKER_V_NUM(rd_f32(p, 16)), KRUNKER_V_NUM(rd_f32(p, 24)), /* velY, velX, velZ */
         KRUNKER_V_NUM(rd_f32(p, 28)), /* xDire: the yaw */
@@ -2516,4 +3968,94 @@ void v10_map_end_team(V10Out *o, const uint8_t *p, size_t n, const NetEndMedalsP
     const KrunkerValue args[7] = {KRUNKER_V_NUM(0), did_win, end_data, KRUNKER_V_NUM(winner_team > 0 ? winner_team : -1), KRUNKER_V_NIL,
                                   KRUNKER_V_NIL, KRUNKER_V_NIL};
     v10_push(o, "end", args, 7);
+}
+
+/* LOADOUT (NetLoadoutPacket, 48 bytes packed): int32 uid @0, count @4, weapons[4] @8, ammo[4] @24,
+ * loadout_index @40, weapon_tier @44. Emits "inat" [uid, weapons, loadoutIndex, nil, nil, false, false]
+ * and, for self_uid, "uamo" [ammos, nil] immediately after so updateLoadout's reset does not clobber ammo. */
+void v10_map_loadout(V10Out *o, const uint8_t *p, size_t n, int32_t self_uid) {
+    NetLoadoutPacket lp;
+    if (n != sizeof lp) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&lp, p, sizeof lp);
+    if (lp.count < 0 || lp.count > NET_LOADOUT_MAX) {
+        o->stop = "malformed";
+        return;
+    }
+    KrunkerValue weapons[NET_LOADOUT_MAX];
+    KrunkerValue ammos[NET_LOADOUT_MAX];
+    for (int32_t i = 0; i < lp.count; i++) {
+        weapons[i] = KRUNKER_V_NUM(lp.weapons[i]);
+        ammos[i] = KRUNKER_V_NUM(lp.ammo[i]);
+    }
+    const KrunkerValue inat_args[7] = {
+        KRUNKER_V_NUM(lp.uid),
+        v10_arr(o, weapons, (uint32_t)lp.count),
+        KRUNKER_V_NUM(lp.loadout_index),
+        KRUNKER_V_NIL,
+        KRUNKER_V_NIL,
+        KRUNKER_V_BOOL(0),
+        KRUNKER_V_BOOL(0),
+    };
+    v10_push(o, V10_IN_PLAYER_INTERACTION, inat_args, 7);
+    if (lp.uid == self_uid) {
+        const KrunkerValue uamo_args[2] = {
+            v10_arr(o, ammos, (uint32_t)lp.count),
+            KRUNKER_V_NIL,
+        };
+        v10_push(o, V10_IN_UPDATE_AMMO, uamo_args, 2);
+    }
+}
+
+/* RESERVE_AMMO (NetReserveAmmoPacket): uint8 count @0 (padded to 4), int32 weapons[8] @4, ammo[8] @36.
+ * v10 "uamo" (S3e) overwrites ht.ammos unconditionally, so only emit when cur_count > 0. */
+void v10_map_reserve_ammo(V10Out *o, const uint8_t *p, size_t n, const int32_t *cur_ammo, int32_t cur_count) {
+    NetReserveAmmoPacket ra;
+    if (n != sizeof ra) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&ra, p, sizeof ra);
+    if (ra.count > PLAYER_RESERVE_MAX) {
+        o->stop = "malformed";
+        return;
+    }
+    if (!cur_ammo || cur_count <= 0 || cur_count > NET_LOADOUT_MAX) return;
+    KrunkerValue ammos[NET_LOADOUT_MAX];
+    KrunkerValue reserve[PLAYER_RESERVE_MAX];
+    for (int32_t i = 0; i < cur_count; i++) ammos[i] = KRUNKER_V_NUM(cur_ammo[i]);
+    for (uint8_t i = 0; i < ra.count; i++) reserve[i] = KRUNKER_V_NUM(ra.ammo[i]);
+    const KrunkerValue args[2] = {
+        v10_arr(o, ammos, (uint32_t)cur_count),
+        v10_arr(o, reserve, ra.count),
+    };
+    v10_push(o, V10_IN_UPDATE_AMMO, args, 2);
+}
+
+/* EXT 0x8030 OFFICIAL_AMMO (NetOfficialAmmoPacket, 66 bytes packed) -> "uamo" [ammos, reserves|nil].
+ * -1 encodes null (melee slot with no ammo count). */
+void v10_map_official_ammo(V10Out *o, const uint8_t *p, size_t n) {
+    NetOfficialAmmoPacket oa;
+    if (n != sizeof oa) {
+        o->stop = "malformed";
+        return;
+    }
+    memcpy(&oa, p, sizeof oa);
+    if (oa.count > NET_OFFICIAL_AMMO_SLOTS || oa.reserve_count > NET_OFFICIAL_AMMO_SLOTS) {
+        o->stop = "malformed";
+        return;
+    }
+    KrunkerValue ammos[NET_OFFICIAL_AMMO_SLOTS];
+    KrunkerValue reserves[NET_OFFICIAL_AMMO_SLOTS];
+    for (uint8_t i = 0; i < oa.count; i++)
+        ammos[i] = oa.ammo[i] < 0 ? KRUNKER_V_NIL : KRUNKER_V_NUM(oa.ammo[i]);
+    for (uint8_t i = 0; i < oa.reserve_count; i++)
+        reserves[i] = oa.reserve[i] < 0 ? KRUNKER_V_NIL : KRUNKER_V_NUM(oa.reserve[i]);
+    const KrunkerValue args[2] = {
+        v10_arr(o, ammos, oa.count),
+        oa.reserve_count > 0 ? v10_arr(o, reserves, oa.reserve_count) : KRUNKER_V_NIL,
+    };
+    v10_push(o, V10_IN_UPDATE_AMMO, args, 2);
 }

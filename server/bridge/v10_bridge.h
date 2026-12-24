@@ -24,6 +24,7 @@ typedef struct V10BridgeConfig {
     int listen_port;          /* 0 = ephemeral (v10_bridge_port) */
     const char *native_host;  /* the KrunkerBox game server, default 127.0.0.1 */
     int native_port;          /* default 21015 */
+    int native_count;         /* 0 or 1 = single server; >1 routes ?gameId=<prefix>:<1..N> to native_port + (k - 1) */
     const char *lobby_id;     /* the inst-id the client shows, default "KN:local" */
 } V10BridgeConfig;
 
@@ -35,6 +36,9 @@ int v10_bridge_port(const V10Bridge *b);
 void v10_bridge_close_all(V10Bridge *b);
 /* Drops every session and the listener. */
 void v10_bridge_free(V10Bridge *b);
+/* Parses ?gameId=<prefix>:<1..N> (1-based instance) or <prefix>-m<0..N-1> (0-based official map index).
+ * Returns the 0-based offset from native_port, or -1 if gameId does not match or is out of range. */
+int v10_game_id_port_offset(const char *gid, int native_count);
 /* How many times a native packet stopped the translation for this process, by name (the TS untranslatedSeen). */
 int v10_bridge_untranslated(const char *name);
 

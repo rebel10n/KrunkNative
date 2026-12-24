@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "ai.h"
+#include "live_trade.h"
 #include "net_ext.h" /* NET_PACKET_EXT */
 #include "knsvc/buf.h"
 #include "knsvc/loop.h"
@@ -186,6 +187,13 @@ static void native_send_conn(Native *nt, int conn, uint8_t type, const uint8_t *
 }
 static void native_send(Native *nt, uint8_t type, const uint8_t *p, size_t len) { native_send_conn(nt, 0, type, p, len); }
 
+static uint16_t pack_ext(uint8_t *out, uint16_t sub, const void *body, uint16_t len) {
+    out[0] = (uint8_t)(sub & 0xFF);
+    out[1] = (uint8_t)(sub >> 8);
+    if (len) memcpy(out + 2, body, len);
+    return (uint16_t)(2 + len);
+}
+
 // One v10.0.3 entity record as the server sends it: EXT subtype, NetExtJsonChunk {0, 1}, the JSON (ks_entities.c)
 static void send_entity_ext(const uint16_t subtype, const char *json) {
     uint8_t buf[2 + sizeof(NetExtJsonChunk) + 512];
@@ -350,10 +358,9 @@ static int has_position(int32_t uid, double x) {
         int hit = 0;
         if (krunker_proto_decode(g_blobs[i].data, g_blobs[i].len, 0, &f) == KRUNKER_PROTO_OK && !strcmp(f.name, "k") && f.argc >= 1 &&
             f.args[0].type == KRUNKER_ARRAY)
-            for (uint32_t r = 0; !hit && r < f.args[0].len; r++) {
-                const KrunkerValue *rec = &f.args[0].u.items[r];
-                hit = rec->type == KRUNKER_ARRAY && rec->len >= 4 && vequal(&rec->u.items[0], &KRUNKER_V_NUM(uid)) &&
-                      vequal(&rec->u.items[1], &KRUNKER_V_NUM(x));
+            for (uint32_t r = 0; !hit && r + 13 <= f.args[0].len; r += 13) {
+                const KrunkerValue *items = f.args[0].u.items;
+                hit = vequal(&items[r], &KRUNKER_V_NUM(uid)) && vequal(&items[r + 1], &KRUNKER_V_NUM(x));
             }
         krunker_frame_free(&f);
         if (hit) return 1;
@@ -487,8 +494,8 @@ int main(void) {
     client_send("load", NULL, 0);
     WAIT_FOR(native_count(NET_PACKET_HELLO) == 1);
     NFrame *hello = native_nth(NET_PACKET_HELLO, 0);
-    CHECK(hello && hello->len == 4 && hello->payload[0] == 1 && hello->payload[1] == 4 && hello->payload[2] == NET_PROTOCOL_PATCH && hello->payload[3] == 4,
-          "HELLO is [1, 4, NET_PROTOCOL_PATCH, 4] (patch 6: the SKINS paint)");
+    CHECK(hello && hello->len == 4 && hello->payload[0] == 1 && hello->payload[1] == 4 && hello->payload[2] == NET_PROTOCOL_PATCH_SOUND_V2 && hello->payload[3] == 4,
+          "HELLO is [1, 4, NET_PROTOCOL_PATCH_SOUND_V2, 4] (patch 7: sound v2, without patch 8 STATE_DELTA)");
     client_send("load", NULL, 0); /* a second LOAD sends no second HELLO */
     pump(100);
     CHECK(native_count(NET_PACKET_HELLO) == 1, "a second LOAD sends no second HELLO");
@@ -1018,15 +1025,14 @@ int main(void) {
     native_send(&g_native, NET_PACKET_STATE, st9, 79);
     WAIT_FOR(client_count("k") >= 1);
     KrunkerFrame kf;
-    CHECK(client_get("k", 0, &kf) && kf.argc == 3 && kf.args[0].type == KRUNKER_ARRAY && kf.args[0].len == 1, "k with one record");
-    if (kf.argc == 3 && kf.args[0].len == 1) {
-        const KrunkerValue *r = &kf.args[0].u.items[0];
+    CHECK(client_get("k", 0, &kf) && kf.argc == 3 && kf.args[0].type == KRUNKER_ARRAY && kf.args[0].len == 13, "k with one flat 13-field record");
+    if (kf.argc == 3 && kf.args[0].len == 13) {
         const KrunkerValue want_rec[13] = {KRUNKER_V_NUM(9), KRUNKER_V_NUM(1.26), KRUNKER_V_NUM(2), KRUNKER_V_NUM(3), KRUNKER_V_NUM(57),
                                            KRUNKER_V_NUM(29), KRUNKER_V_NUM(0.25), KRUNKER_V_NUM(1), KRUNKER_V_NUM(1), KRUNKER_V_NUM(2),
                                            KRUNKER_V_NUM(1), KRUNKER_V_NUM(0), KRUNKER_V_NUM(42)};
-        int same = r->len == 13;
-        for (uint32_t i = 0; same && i < 13; i++) same = vequal(&r->u.items[i], &want_rec[i]);
-        CHECK(same, "the k record is the TS 13-field record");
+        int same = 1;
+        for (uint32_t i = 0; same && i < 13; i++) same = vequal(&kf.args[0].u.items[i], &want_rec[i]);
+        CHECK(same, "the k record is the flat 13-field record");
         CHECK(vequal(&kf.args[1], &KRUNKER_V_NUM(10)), "k sendRate 10");
     }
     krunker_frame_free(&kf);
@@ -1136,7 +1142,8 @@ int main(void) {
         WAIT_FOR(client_count("l") == 1);
         KrunkerFrame lf;
         CHECK(client_get("l", 0, &lf) && lf.argc == 1 && lf.args[0].type == KRUNKER_ARRAY && lf.args[0].len == 26 &&
-              vequal(&lf.args[0].u.items[0], &KRUNKER_V_NUM(4)), "l carries the inputSN as slot 0 (one argument)");
+              vequal(&lf.args[0].u.items[0], &KRUNKER_V_NUM(4)) &&
+              vequal(&lf.args[0].u.items[1], &KRUNKER_V_NUM(0x40)), "l carries inputSN at slot 0 and PING_RESULT (64) at slot 1");
         CHECK(v10_bridge_untranslated("RECON") == 0, "RECON is translated");
         krunker_frame_free(&lf);
         // v10.0.3: the movement scheme's sendVals of the same ack (NET_EXT_PLAYER_MOVE_VALS) and the controlled entity before
@@ -1582,6 +1589,846 @@ int main(void) {
         CHECK(client_count("k") > k_before, "the first session keeps translating the game's states after the second left");
     }
 
+    // HEALTH (12): after the init, updates self (sid=null, with source) and another player (sid=uid, noHitMarker=true) without stopping
+    {
+        const int h_before = client_count("h");
+        NetHealthPacket h_self = {.uid = 1, .health = 65.0f, .has_source = 1, .source_x = 12.5f, .source_z = -3.0f};
+        native_send(&g_native, NET_PACKET_HEALTH, (const uint8_t *)&h_self, sizeof h_self);
+        NetHealthPacket h_other = {.uid = 2, .health = 40.0f, .has_source = 0, .source_x = 0.0f, .source_z = 0.0f};
+        native_send(&g_native, NET_PACKET_HEALTH, (const uint8_t *)&h_other, sizeof h_other);
+        WAIT_FOR(client_count("h") == h_before + 2);
+        KrunkerFrame hf0, hf1;
+        CHECK(client_get("h", h_before, &hf0) && hf0.argc == 6 &&
+              vequal(&hf0.args[0], &KRUNKER_V_NUM(65)) && hf0.args[1].type == KRUNKER_NIL &&
+              vequal(&hf0.args[2], &KRUNKER_V_NUM(12.5)) && vequal(&hf0.args[3], &KRUNKER_V_NUM(-3)) &&
+              vequal(&hf0.args[4], &KRUNKER_V_BOOL(0)) && vequal(&hf0.args[5], &KRUNKER_V_BOOL(0)),
+              "HEALTH self -> h [65, nil, 12.5, -3, false, false]");
+        CHECK(client_get("h", h_before + 1, &hf1) && hf1.argc == 6 &&
+              vequal(&hf1.args[0], &KRUNKER_V_NUM(40)) && vequal(&hf1.args[1], &KRUNKER_V_NUM(2)) &&
+              hf1.args[2].type == KRUNKER_NIL && hf1.args[3].type == KRUNKER_NIL &&
+              vequal(&hf1.args[4], &KRUNKER_V_BOOL(1)) && vequal(&hf1.args[5], &KRUNKER_V_BOOL(0)),
+              "HEALTH other -> h [40, 2, nil, nil, true, false]");
+        krunker_frame_free(&hf0);
+        krunker_frame_free(&hf1);
+        CHECK(v10_bridge_untranslated("HEALTH") == 0, "HEALTH does not stop the bridge");
+    }
+
+    // KILL (10): after the init, normal kill (with flags) and suicide (killer_uid = -1 -> 0) without stopping
+    {
+        const int k_before = client_count("3");
+        NetKillPacket k_hit = {
+            .victim_uid = 2,
+            .killer_uid = 1,
+            .weapon_index = 4,
+            .headshot = 1,
+            .wallbang = 0,
+            .fists = NET_KILL_FISTS | NET_KILL_HIDE_FEED | (1u << NET_KILL_STREAK_SHIFT),
+            .victim_deaths = 3,
+            .killer_kills = 5,
+            .killer_class = 2,
+            .score = 100,
+            .respawn_delay = 2.0f,
+        };
+        native_send(&g_native, NET_PACKET_KILL, (const uint8_t *)&k_hit, sizeof k_hit);
+        NetKillPacket k_self = {
+            .victim_uid = 1,
+            .killer_uid = -1,
+            .weapon_index = -1,
+            .headshot = 0,
+            .wallbang = 0,
+            .fists = 0,
+            .victim_deaths = 1,
+        };
+        native_send(&g_native, NET_PACKET_KILL, (const uint8_t *)&k_self, sizeof k_self);
+        WAIT_FOR(client_count("3") == k_before + 2);
+        KrunkerFrame kf0, kf1;
+        CHECK(client_get("3", k_before, &kf0) && kf0.argc == 6 &&
+              vequal(&kf0.args[0], &KRUNKER_V_NUM(2)) && vequal(&kf0.args[1], &KRUNKER_V_NUM(3)) &&
+              vequal(&kf0.args[2], &KRUNKER_V_NUM(1)) && kf0.args[3].type == KRUNKER_ARRAY && kf0.args[3].len == 0 &&
+              kf0.args[4].type == KRUNKER_MAP &&
+              vequal(map_get(&kf0.args[4], "wId"), &KRUNKER_V_NUM(4)) &&
+              vequal(map_get(&kf0.args[4], "fs"), &KRUNKER_V_BOOL(1)) &&
+              vequal(map_get(&kf0.args[4], "hs"), &KRUNKER_V_BOOL(1)) &&
+              vequal(map_get(&kf0.args[4], "wb"), &KRUNKER_V_BOOL(0)) &&
+              vequal(map_get(&kf0.args[4], "pj"), &KRUNKER_V_BOOL(0)) &&
+              vequal(map_get(&kf0.args[4], "stk"), &KRUNKER_V_NUM(0)) &&
+              vequal(&kf0.args[5], &KRUNKER_V_BOOL(1)),
+              "KILL normal -> 3 [2, 3, 1, [], {wId:4, fs:true, hs:true, wb:false, pj:false, stk:0}, true]");
+        CHECK(client_get("3", k_before + 1, &kf1) && kf1.argc == 6 &&
+              vequal(&kf1.args[0], &KRUNKER_V_NUM(1)) && vequal(&kf1.args[1], &KRUNKER_V_NUM(1)) &&
+              vequal(&kf1.args[2], &KRUNKER_V_NUM(0)) &&
+              kf1.args[4].type == KRUNKER_MAP &&
+              map_get(&kf1.args[4], "wId") && map_get(&kf1.args[4], "wId")->type == KRUNKER_NIL &&
+              map_get(&kf1.args[4], "stk") && map_get(&kf1.args[4], "stk")->type == KRUNKER_NIL &&
+              vequal(&kf1.args[5], &KRUNKER_V_BOOL(0)),
+              "KILL suicide -> 3 [1, 1, 0, [], {wId:nil, ..., stk:nil}, false]");
+        krunker_frame_free(&kf0);
+        krunker_frame_free(&kf1);
+        CHECK(v10_bridge_untranslated("KILL") == 0, "KILL does not stop the bridge");
+    }
+
+    // PROJECTILE (22): weapon projectile, thrown knife (stored 0), and bomb (stored 2) without stopping
+    {
+        const int pr_before = client_count("pr");
+        NetProjectilePacket pr_wep = {
+            .id = 7, .owner_uid = 2, .weapon_index = 10,
+            .position = {1.0f, 2.0f, 3.0f}, .velocity = {0.0f, 0.0f, -0.5f},
+            .gravity = 0.0f, .range = 1000.0f, .ai_kind = 0, .bomb = 0,
+        };
+        NetProjectilePacket pr_knife = {
+            .id = 8, .owner_uid = 1, .weapon_index = 12,
+            .position = {4.0f, 5.0f, 6.0f}, .velocity = {0.0f, 0.0f, 0.38f},
+            .gravity = 0.0002f, .range = 1500.0f, .ai_kind = 0, .bomb = 0,
+        };
+        NetProjectilePacket pr_bomb = {
+            .id = 9, .owner_uid = -1, .weapon_index = -1,
+            .position = {7.0f, 80.0f, 9.0f}, .velocity = {0.0f, -0.4f, 0.0f},
+            .gravity = 0.0f, .range = 1500.0f, .ai_kind = 0, .bomb = 1,
+        };
+        native_send(&g_native, NET_PACKET_PROJECTILE, (const uint8_t *)&pr_wep, sizeof pr_wep);
+        native_send(&g_native, NET_PACKET_PROJECTILE, (const uint8_t *)&pr_knife, sizeof pr_knife);
+        native_send(&g_native, NET_PACKET_PROJECTILE, (const uint8_t *)&pr_bomb, sizeof pr_bomb);
+        WAIT_FOR(client_count("pr") == pr_before + 3);
+        KrunkerFrame pf0, pf1, pf2;
+        CHECK(client_get("pr", pr_before, &pf0) && pf0.argc == 10 &&
+              vequal(&pf0.args[0], &KRUNKER_V_NUM(1)) && vequal(&pf0.args[1], &KRUNKER_V_NUM(2)) &&
+              vequal(&pf0.args[2], &KRUNKER_V_NUM(3)) &&
+              vequal(&pf0.args[5], &KRUNKER_V_NUM(10)) && vequal(&pf0.args[6], &KRUNKER_V_NUM(7)) &&
+              vequal(&pf0.args[7], &KRUNKER_V_BOOL(0)) && pf0.args[8].type == KRUNKER_NIL &&
+              vequal(&pf0.args[9], &KRUNKER_V_NUM(2)),
+              "PROJECTILE weapon -> pr [1, 2, 3, yaw, pitch, 10, 7, false, nil, 2]");
+        CHECK(client_get("pr", pr_before + 1, &pf1) && pf1.argc == 10 &&
+              vequal(&pf1.args[5], &KRUNKER_V_NUM(0)) && vequal(&pf1.args[6], &KRUNKER_V_NUM(8)) &&
+              vequal(&pf1.args[7], &KRUNKER_V_BOOL(1)) && vequal(&pf1.args[9], &KRUNKER_V_NUM(1)),
+              "PROJECTILE knife -> pr stored 0, sid 8, isStored true, owner 1");
+        CHECK(client_get("pr", pr_before + 2, &pf2) && pf2.argc == 10 &&
+              vequal(&pf2.args[5], &KRUNKER_V_NUM(2)) && vequal(&pf2.args[6], &KRUNKER_V_NUM(9)) &&
+              vequal(&pf2.args[7], &KRUNKER_V_BOOL(1)) && pf2.args[9].type == KRUNKER_NIL,
+              "PROJECTILE bomb -> pr stored 2, sid 9, isStored true, owner nil");
+        krunker_frame_free(&pf0);
+        krunker_frame_free(&pf1);
+        krunker_frame_free(&pf2);
+        CHECK(v10_bridge_untranslated("PROJECTILE") == 0, "PROJECTILE does not stop the bridge");
+    }
+
+    // PROJECTILE_END (23): server projectile and own predicted projectile (id <= NET_PROJECTILE_END_OWN) without stopping
+    {
+        const int pre_before = client_count("pre");
+        NetProjectileEndPacket pe_srv = {.id = 7, .position = {10.0f, 11.0f, 12.0f}, .impact = 1};
+        NetProjectileEndPacket pe_own = {.id = NET_PROJECTILE_END_OWN - 5, .position = {1.0f, 2.0f, 3.0f}, .impact = 0};
+        native_send(&g_native, NET_PACKET_PROJECTILE_END, (const uint8_t *)&pe_srv, sizeof pe_srv);
+        native_send(&g_native, NET_PACKET_PROJECTILE_END, (const uint8_t *)&pe_own, sizeof pe_own);
+        WAIT_FOR(client_count("pre") == pre_before + 2);
+        KrunkerFrame ef0, ef1;
+        CHECK(client_get("pre", pre_before, &ef0) && ef0.argc == 6 &&
+              vequal(&ef0.args[0], &KRUNKER_V_NUM(7)) && vequal(&ef0.args[1], &KRUNKER_V_BOOL(0)) &&
+              vequal(&ef0.args[2], &KRUNKER_V_NUM(10)) && vequal(&ef0.args[3], &KRUNKER_V_NUM(11)) &&
+              vequal(&ef0.args[4], &KRUNKER_V_NUM(12)) && vequal(&ef0.args[5], &KRUNKER_V_BOOL(1)),
+              "PROJECTILE_END server -> pre [7, false, 10, 11, 12, true]");
+        CHECK(client_get("pre", pre_before + 1, &ef1) && ef1.argc == 6 &&
+              vequal(&ef1.args[0], &KRUNKER_V_NUM(5)) && vequal(&ef1.args[1], &KRUNKER_V_BOOL(1)) &&
+              vequal(&ef1.args[2], &KRUNKER_V_NUM(1)) && vequal(&ef1.args[3], &KRUNKER_V_NUM(2)) &&
+              vequal(&ef1.args[4], &KRUNKER_V_NUM(3)) && vequal(&ef1.args[5], &KRUNKER_V_BOOL(0)),
+              "PROJECTILE_END own -> pre [5, true, 1, 2, 3, false]");
+        krunker_frame_free(&ef0);
+        krunker_frame_free(&ef1);
+        CHECK(v10_bridge_untranslated("PROJECTILE_END") == 0, "PROJECTILE_END does not stop the bridge");
+    }
+
+    // Full native packet sweep: verify every newly translated packet emits the expected v10 frame with zero stops
+    {
+        // GAME_MESSAGE (41) -> "gmsg" [text]
+        const int gmsg_before = client_count("gmsg");
+        NetGameMessagePacket gm = {0};
+        snprintf(gm.text, sizeof gm.text, "Waiting for players");
+        native_send(&g_native, NET_PACKET_GAME_MESSAGE, (const uint8_t *)&gm, sizeof gm);
+        WAIT_FOR(client_count("gmsg") == gmsg_before + 1);
+        KrunkerFrame gf;
+        CHECK(client_get("gmsg", gmsg_before, &gf) && gf.argc == 1 &&
+              gf.args[0].type == KRUNKER_STR && !strcmp(gf.args[0].u.str, "Waiting for players"),
+              "GAME_MESSAGE -> gmsg [\"Waiting for players\"]");
+        krunker_frame_free(&gf);
+        CHECK(v10_bridge_untranslated("GAME_MESSAGE") == 0, "GAME_MESSAGE does not stop the bridge");
+
+        // SCRIPT_MSG (200) -> "sd" [id, data] (ks_serialize body: id_len=4, "ping", tag=3 true)
+        const int sd_before = client_count("sd");
+        const uint8_t sm_pkt[] = {
+            0x01, 0x00, /* msg_seq = 1 */
+            0x00,       /* chunk = 0 */
+            0x01,       /* chunk_count = 1 */
+            0x04, 'p', 'i', 'n', 'g', /* id_len=4, id="ping" */
+            0x03,       /* ks_serialize bool true */
+        };
+        native_send(&g_native, NET_PACKET_SCRIPT_MSG, sm_pkt, sizeof sm_pkt);
+        WAIT_FOR(client_count("sd") == sd_before + 1);
+        KrunkerFrame sf;
+        CHECK(client_get("sd", sd_before, &sf) && sf.argc == 2 &&
+              sf.args[0].type == KRUNKER_STR && !strcmp(sf.args[0].u.str, "ping") &&
+              vequal(&sf.args[1], &KRUNKER_V_BOOL(1)),
+              "SCRIPT_MSG -> sd [\"ping\", true]");
+        krunker_frame_free(&sf);
+        CHECK(v10_bridge_untranslated("SCRIPT_MSG") == 0, "SCRIPT_MSG does not stop the bridge");
+
+        // HIT (11) -> "4"
+        const int hit_before = client_count("4");
+        NetHitPacket hit = {.target_uid = 3, .damage = 42, .crit = 1, .kill = 0, .ai = 0};
+        native_send(&g_native, NET_PACKET_HIT, (const uint8_t *)&hit, sizeof hit);
+        WAIT_FOR(client_count("4") == hit_before + 1);
+        KrunkerFrame hf;
+        CHECK(client_get("4", hit_before, &hf) && hf.argc == 5 &&
+              vequal(&hf.args[0], &KRUNKER_V_NUM(3)) && vequal(&hf.args[1], &KRUNKER_V_NUM(42)) &&
+              vequal(&hf.args[2], &KRUNKER_V_BOOL(1)),
+              "HIT -> 4 [3, 42, true, false, false]");
+        krunker_frame_free(&hf);
+        CHECK(v10_bridge_untranslated("HIT") == 0, "HIT does not stop the bridge");
+
+        // SCORE (13) -> "5"
+        const int sc_before = client_count("5");
+        NetScorePacket sc = {.delta = 100, .score = 500};
+        native_send(&g_native, NET_PACKET_SCORE, (const uint8_t *)&sc, sizeof sc);
+        WAIT_FOR(client_count("5") == sc_before + 1);
+        CHECK(v10_bridge_untranslated("SCORE") == 0, "SCORE does not stop the bridge");
+
+        // EXPLOSION (24) -> "ex"
+        const int ex_before = client_count("ex");
+        NetExplosionPacket ex = {.position = {1.0f, 2.0f, 3.0f}, .radius = 15.0f};
+        native_send(&g_native, NET_PACKET_EXPLOSION, (const uint8_t *)&ex, sizeof ex);
+        WAIT_FOR(client_count("ex") == ex_before + 1);
+        CHECK(v10_bridge_untranslated("EXPLOSION") == 0, "EXPLOSION does not stop the bridge");
+
+        // TEAM (42) -> "tm"
+        const int tm_before = client_count("tm");
+        NetTeamPacket tm = {.uid = 2, .team = 1, .health = 100.0f, .max_health = 100};
+        native_send(&g_native, NET_PACKET_TEAM, (const uint8_t *)&tm, sizeof tm);
+        WAIT_FOR(client_count("tm") == tm_before + 1);
+        CHECK(v10_bridge_untranslated("TEAM") == 0, "TEAM does not stop the bridge");
+
+        // TEAM_SCORE (43) -> "ts"
+        const int ts_before = client_count("ts");
+        NetTeamScorePacket ts = {.team = 1, .score = 7};
+        native_send(&g_native, NET_PACKET_TEAM_SCORE, (const uint8_t *)&ts, sizeof ts);
+        WAIT_FOR(client_count("ts") == ts_before + 1);
+        CHECK(v10_bridge_untranslated("TEAM_SCORE") == 0, "TEAM_SCORE does not stop the bridge");
+
+        // LIVES (46) -> "lv"
+        const int lv_before = client_count("lv");
+        NetLivesPacket lv = {.lives = 3};
+        native_send(&g_native, NET_PACKET_LIVES, (const uint8_t *)&lv, sizeof lv);
+        WAIT_FOR(client_count("lv") == lv_before + 1);
+        CHECK(v10_bridge_untranslated("LIVES") == 0, "LIVES does not stop the bridge");
+
+        // LOCK (49) -> "lock" / "lm" / "ulm"
+        const int lock_before = client_count("lock");
+        const int lm_before = client_count("lm");
+        const int ulm_before = client_count("ulm");
+        NetLockPacket lk0 = {.kind = NET_LOCK_PLAYER, .locked = 1};
+        NetLockPacket lk1 = {.kind = NET_LOCK_MOVE, .locked = 1};
+        NetLockPacket lk2 = {.kind = NET_LOCK_MOVE, .locked = 0};
+        native_send(&g_native, NET_PACKET_LOCK, (const uint8_t *)&lk0, sizeof lk0);
+        native_send(&g_native, NET_PACKET_LOCK, (const uint8_t *)&lk1, sizeof lk1);
+        native_send(&g_native, NET_PACKET_LOCK, (const uint8_t *)&lk2, sizeof lk2);
+        WAIT_FOR(client_count("lock") == lock_before + 1 && client_count("lm") == lm_before + 1 && client_count("ulm") == ulm_before + 1);
+        CHECK(v10_bridge_untranslated("LOCK") == 0, "LOCK does not stop the bridge");
+
+        // REFILL (53) -> "rfl" & ASSIST (55) -> "10"
+        const int rfl_before = client_count("rfl");
+        const int asst_before = client_count("10");
+        native_send(&g_native, NET_PACKET_REFILL, NULL, 0);
+        native_send(&g_native, NET_PACKET_ASSIST, NULL, 0);
+        WAIT_FOR(client_count("rfl") == rfl_before + 1 && client_count("10") == asst_before + 1);
+        CHECK(v10_bridge_untranslated("REFILL") == 0 && v10_bridge_untranslated("ASSIST") == 0,
+              "REFILL and ASSIST do not stop the bridge");
+
+        // KILL_STREAK (56) -> "kst"
+        const int kst_before = client_count("kst");
+        NetKillStreakPacket kst = {.uid = 2, .streak = 5};
+        native_send(&g_native, NET_PACKET_KILL_STREAK, (const uint8_t *)&kst, sizeof kst);
+        WAIT_FOR(client_count("kst") == kst_before + 1);
+        CHECK(v10_bridge_untranslated("KILL_STREAK") == 0, "KILL_STREAK does not stop the bridge");
+
+        // CHECKPOINT (101) -> "chp"
+        const int chp_before = client_count("chp");
+        native_send(&g_native, NET_PACKET_CHECKPOINT, NULL, 0);
+        WAIT_FOR(client_count("chp") == chp_before + 1);
+        CHECK(v10_bridge_untranslated("CHECKPOINT") == 0, "CHECKPOINT does not stop the bridge");
+
+        // TEXT_POPUP (146) -> "tx"
+        const int tx_before = client_count("tx");
+        NetTextPopupPacket tx = {0};
+        snprintf(tx.title, sizeof tx.title, "Overtime");
+        snprintf(tx.text, sizeof tx.text, "+60 Seconds");
+        native_send(&g_native, NET_PACKET_TEXT_POPUP, (const uint8_t *)&tx, sizeof tx);
+        WAIT_FOR(client_count("tx") == tx_before + 1);
+        CHECK(v10_bridge_untranslated("TEXT_POPUP") == 0, "TEXT_POPUP does not stop the bridge");
+
+        // SCRIPT_LOG (201) -> "ksL"
+        const int ksl_before = client_count("ksL");
+        const uint8_t ksl[] = {0x00, 'h', 'i'};
+        native_send(&g_native, NET_PACKET_SCRIPT_LOG, ksl, sizeof ksl);
+        WAIT_FOR(client_count("ksL") == ksl_before + 1);
+        CHECK(v10_bridge_untranslated("SCRIPT_LOG") == 0, "SCRIPT_LOG does not stop the bridge");
+
+        // LOADOUT (48) for self (uid 1): "inat" [uid, weapons, loadoutIndex, nil, nil, false, false] + "uamo" [ammos, nil]
+        {
+            const int inat_before = client_count("inat");
+            const int uamo_before = client_count("uamo");
+            NetLoadoutPacket lp = {0};
+            lp.uid = 1;
+            lp.count = 3;
+            lp.weapons[0] = 2; lp.weapons[1] = 11; lp.weapons[2] = 12;
+            lp.ammo[0] = 17; lp.ammo[1] = 8; lp.ammo[2] = 0;
+            lp.loadout_index = 0;
+            native_send(&g_native, NET_PACKET_LOADOUT, (const uint8_t *)&lp, sizeof lp);
+            WAIT_FOR(client_count("inat") == inat_before + 1 && client_count("uamo") == uamo_before + 1);
+            KrunkerFrame inat = {0}, uamo = {0};
+            CHECK(client_get("inat", inat_before, &inat) && inat.argc == 7 &&
+                  vequal(&inat.args[0], &KRUNKER_V_NUM(1)) &&
+                  inat.args[1].type == KRUNKER_ARRAY && inat.args[1].len == 3 &&
+                  vequal(&inat.args[1].u.items[0], &KRUNKER_V_NUM(2)) &&
+                  vequal(&inat.args[1].u.items[1], &KRUNKER_V_NUM(11)) &&
+                  vequal(&inat.args[1].u.items[2], &KRUNKER_V_NUM(12)) &&
+                  vequal(&inat.args[2], &KRUNKER_V_NUM(0)) &&
+                  inat.args[3].type == KRUNKER_NIL && inat.args[4].type == KRUNKER_NIL &&
+                  vequal(&inat.args[5], &KRUNKER_V_BOOL(0)) && vequal(&inat.args[6], &KRUNKER_V_BOOL(0)),
+                  "LOADOUT emits inat [uid, weapons, loadoutIndex, nil, nil, false, false]");
+            CHECK(client_get("uamo", uamo_before, &uamo) && uamo.argc == 2 &&
+                  uamo.args[0].type == KRUNKER_ARRAY && uamo.args[0].len == 3 &&
+                  vequal(&uamo.args[0].u.items[0], &KRUNKER_V_NUM(17)) &&
+                  vequal(&uamo.args[0].u.items[1], &KRUNKER_V_NUM(8)) &&
+                  vequal(&uamo.args[0].u.items[2], &KRUNKER_V_NUM(0)) &&
+                  uamo.args[1].type == KRUNKER_NIL,
+                  "LOADOUT for self emits uamo [ammos, nil]");
+            CHECK(v10_bridge_untranslated("LOADOUT") == 0, "LOADOUT does not stop the bridge");
+        }
+        // LOADOUT (48) for another player (uid 7): "inat" only, no "uamo"
+        {
+            const int inat_before = client_count("inat");
+            const int uamo_before = client_count("uamo");
+            NetLoadoutPacket lp = {0};
+            lp.uid = 7;
+            lp.count = 1;
+            lp.weapons[0] = 4;
+            lp.ammo[0] = 30;
+            native_send(&g_native, NET_PACKET_LOADOUT, (const uint8_t *)&lp, sizeof lp);
+            WAIT_FOR(client_count("inat") == inat_before + 1);
+            CHECK(client_count("uamo") == uamo_before, "LOADOUT for other player does not emit uamo");
+        }
+        // RESERVE_AMMO (154): "uamo" [cached self_ammo, reserve]
+        {
+            const int uamo_before = client_count("uamo");
+            NetReserveAmmoPacket ra = {0};
+            ra.count = 2;
+            ra.weapons[0] = 2; ra.weapons[1] = 11;
+            ra.ammo[0] = 90; ra.ammo[1] = 32;
+            native_send(&g_native, NET_PACKET_RESERVE_AMMO, (const uint8_t *)&ra, sizeof ra);
+            WAIT_FOR(client_count("uamo") == uamo_before + 1);
+            KrunkerFrame uamo = {0};
+            CHECK(client_get("uamo", uamo_before, &uamo) && uamo.argc == 2 &&
+                  uamo.args[0].type == KRUNKER_ARRAY && uamo.args[0].len == 3 &&
+                  vequal(&uamo.args[0].u.items[0], &KRUNKER_V_NUM(17)) &&
+                  uamo.args[1].type == KRUNKER_ARRAY && uamo.args[1].len == 2 &&
+                  vequal(&uamo.args[1].u.items[0], &KRUNKER_V_NUM(90)) &&
+                  vequal(&uamo.args[1].u.items[1], &KRUNKER_V_NUM(32)),
+                  "RESERVE_AMMO emits uamo [cur_ammo, reserve]");
+            CHECK(v10_bridge_untranslated("RESERVE_AMMO") == 0, "RESERVE_AMMO does not stop the bridge");
+        }
+        // EXT 0x8030 OFFICIAL_AMMO: "uamo" [ammos, reserves] with -1 mapped to nil
+        {
+            const int uamo_before = client_count("uamo");
+            NetOfficialAmmoPacket oa = {0};
+            oa.count = 3;
+            oa.reserve_count = 2;
+            oa.ammo[0] = 25; oa.ammo[1] = 6; oa.ammo[2] = -1;
+            oa.reserve[0] = 60; oa.reserve[1] = 18;
+            uint8_t buf[2 + sizeof oa];
+            const size_t blen = pack_ext(buf, NET_EXT_KN_OFFICIAL_AMMO, (const uint8_t *)&oa, sizeof oa);
+            native_send(&g_native, NET_PACKET_EXT, buf, blen);
+            WAIT_FOR(client_count("uamo") == uamo_before + 1);
+            KrunkerFrame uamo = {0};
+            CHECK(client_get("uamo", uamo_before, &uamo) && uamo.argc == 2 &&
+                  uamo.args[0].type == KRUNKER_ARRAY && uamo.args[0].len == 3 &&
+                  vequal(&uamo.args[0].u.items[0], &KRUNKER_V_NUM(25)) &&
+                  vequal(&uamo.args[0].u.items[1], &KRUNKER_V_NUM(6)) &&
+                  uamo.args[0].u.items[2].type == KRUNKER_NIL &&
+                  uamo.args[1].type == KRUNKER_ARRAY && uamo.args[1].len == 2 &&
+                  vequal(&uamo.args[1].u.items[0], &KRUNKER_V_NUM(60)) &&
+                  vequal(&uamo.args[1].u.items[1], &KRUNKER_V_NUM(18)),
+                  "EXT 0x8030 OFFICIAL_AMMO emits uamo with -1 mapped to nil");
+            CHECK(v10_bridge_untranslated("EXT 0x8030") == 0, "EXT 0x8030 does not stop the bridge");
+        }
+        // Spawn order: "start" precedes "0" so player.reset()->updatePlayerAmmo clears reloadMsg set by toggleGameUI(true)
+        CHECK(store_first_index(g_blobs, g_nblobs, "start") >= 0 &&
+              store_first_index(g_blobs, g_nblobs, "0") >= 0 &&
+              store_first_index(g_blobs, g_nblobs, "start") < store_first_index(g_blobs, g_nblobs, "0"),
+              "own active SPAWN emits start before 0 so reloadMsg clears");
+
+        // Consumed S->C packets: none of them stop the bridge
+        const uint8_t dummy[16] = {0};
+        native_send(&g_native, NET_PACKET_DEATH_INFO, dummy, sizeof dummy);
+        native_send(&g_native, NET_PACKET_FLAG, dummy, sizeof dummy);
+        native_send(&g_native, NET_PACKET_PERKS, dummy, sizeof dummy);
+        native_send(&g_native, NET_PACKET_GRAPPLE, dummy, sizeof dummy);
+        native_send(&g_native, NET_PACKET_SCRIPT_SYNC, dummy, sizeof dummy);
+        native_send(&g_native, NET_PACKET_AI_SHOT, dummy, sizeof dummy);
+        native_send(&g_native, NET_PACKET_BILLBOARD, dummy, sizeof dummy);
+        native_send(&g_native, NET_PACKET_BILLBOARD_IMAGE, dummy, sizeof dummy);
+        CHECK(v10_bridge_untranslated("DEATH_INFO") == 0 && v10_bridge_untranslated("SCRIPT_SYNC") == 0 &&
+              v10_bridge_untranslated("AI_SHOT") == 0 && v10_bridge_untranslated("GRAPPLE") == 0 &&
+              v10_bridge_untranslated("BILLBOARD") == 0 && v10_bridge_untranslated("BILLBOARD_IMAGE") == 0,
+              "consumed S->C packets do not stop the bridge");
+
+        // EXT 0x0200 PLAYER_POSE -> "pz" [sid, pose | 0]
+        {
+            const int pz_before = client_count("pz");
+            NetPlayerPosePacket pose = {0};
+            pose.uid = 7;
+            pose.has = PLAYER_POSE_LEGS | PLAYER_POSE_HOLD | PLAYER_POSE_BODY_Y | PLAYER_POSE_ARM_L;
+            pose.legs = 2;
+            pose.hold = 1;
+            pose.body_y = -1.5f;
+            pose.arm_l[0] = -0.25f;
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof pose];
+            const uint16_t len = pack_ext(buf, NET_EXT_PLAYER_POSE, &pose, sizeof pose);
+            native_send(&g_native, NET_PACKET_EXT, buf, len);
+            // clear pose (has == 0 -> ["pz", uid, 0])
+            NetPlayerPosePacket clear = {.uid = 7, .has = 0};
+            const uint16_t clen = pack_ext(buf, NET_EXT_PLAYER_POSE, &clear, sizeof clear);
+            native_send(&g_native, NET_PACKET_EXT, buf, clen);
+            WAIT_FOR(client_count("pz") == pz_before + 2);
+            KrunkerFrame pf, cf;
+            CHECK(client_get("pz", pz_before, &pf) && pf.argc == 2 && pf.args[0].type == KRUNKER_NUM && pf.args[0].u.num == 7 &&
+                  pf.args[1].type == KRUNKER_MAP && map_get(&pf.args[1], "legs") && map_get(&pf.args[1], "legs")->u.num == 2 &&
+                  map_get(&pf.args[1], "hold") && map_get(&pf.args[1], "hold")->type == KRUNKER_BOOL && map_get(&pf.args[1], "hold")->u.boolean &&
+                  map_get(&pf.args[1], "bodyY") && map_get(&pf.args[1], "bodyY")->u.num == -1.5 &&
+                  map_get(&pf.args[1], "armL") && map_get(&pf.args[1], "armL")->type == KRUNKER_ARRAY && map_get(&pf.args[1], "armL")->len == 3,
+                  "EXT 0x0200 PLAYER_POSE translates pose object");
+            CHECK(client_get("pz", pz_before + 1, &cf) && cf.argc == 2 && cf.args[0].u.num == 7 &&
+                  cf.args[1].type == KRUNKER_NUM && cf.args[1].u.num == 0,
+                  "EXT 0x0200 PLAYER_POSE clear emits [uid, 0]");
+            krunker_frame_free(&pf);
+            krunker_frame_free(&cf);
+            CHECK(v10_bridge_untranslated("EXT 0x0200") == 0, "EXT 0x0200 does not stop the bridge");
+        }
+        // EXT 0x0201 PLAYER_LOCKS -> "plk" [disableShooting, disableMelee]
+        {
+            const int before = client_count("plk");
+            NetPlayerLocksPacket lk = {.disable_shooting = 1, .disable_melee = 0};
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof lk];
+            const uint16_t len = pack_ext(buf, NET_EXT_PLAYER_LOCKS, &lk, sizeof lk);
+            native_send(&g_native, NET_PACKET_EXT, buf, len);
+            WAIT_FOR(client_count("plk") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("plk", before, &f) && f.argc == 2 && vequal(&f.args[0], &KRUNKER_V_BOOL(1)) && vequal(&f.args[1], &KRUNKER_V_BOOL(0)),
+                  "EXT 0x0201 PLAYER_LOCKS translates to plk");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0201") == 0, "EXT 0x0201 does not stop the bridge");
+        }
+        // EXT 0x0202 PLAYER_SPEED_BOOST -> "spb" [boost, silent]
+        {
+            const int before = client_count("spb");
+            NetSpeedBoostPacket sb = {.boost = 2.5f, .silent = 1};
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof sb];
+            const uint16_t len = pack_ext(buf, NET_EXT_PLAYER_SPEED_BOOST, &sb, sizeof sb);
+            native_send(&g_native, NET_PACKET_EXT, buf, len);
+            WAIT_FOR(client_count("spb") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("spb", before, &f) && f.argc == 2 && f.args[0].u.num == 2.5 && vequal(&f.args[1], &KRUNKER_V_BOOL(1)),
+                  "EXT 0x0202 PLAYER_SPEED_BOOST translates to spb");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0202") == 0, "EXT 0x0202 does not stop the bridge");
+        }
+        // EXT 0x0204 PLAYER_ANIM -> "c" [sid, clip, reps]
+        {
+            const int before = client_count("c");
+            NetPlayerAnimPacket an = {.sid = 3, .clip = NET_PLAYER_CLIP_JUMP, .reps = 2.0f};
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof an];
+            const uint16_t len = pack_ext(buf, NET_EXT_PLAYER_ANIM, &an, sizeof an);
+            native_send(&g_native, NET_PACKET_EXT, buf, len);
+            WAIT_FOR(client_count("c") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("c", before, &f) && f.argc == 3 && f.args[0].u.num == 3 &&
+                  f.args[1].u.num == NET_PLAYER_CLIP_JUMP && f.args[2].u.num == 2.0,
+                  "EXT 0x0204 PLAYER_ANIM translates to c");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0204") == 0, "EXT 0x0204 does not stop the bridge");
+        }
+        // EXT 0x0205 PLAYER_ASSET_ID -> "uai" [sid, asset]
+        {
+            const int before = client_count("uai");
+            NetPlayerAssetIdPacket ai = {.sid = 5};
+            snprintf(ai.asset, sizeof ai.asset, "12345");
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof ai];
+            const uint16_t len = pack_ext(buf, NET_EXT_PLAYER_ASSET_ID, &ai, sizeof ai);
+            native_send(&g_native, NET_PACKET_EXT, buf, len);
+            WAIT_FOR(client_count("uai") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("uai", before, &f) && f.argc == 2 && f.args[0].u.num == 5 && is_str(&f.args[1], "12345"),
+                  "EXT 0x0205 PLAYER_ASSET_ID translates to uai");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0205") == 0, "EXT 0x0205 does not stop the bridge");
+        }
+        // EXT 0x0208 PLAYER_INTER_PROG -> "p" / "mp" [prog]
+        {
+            const int p_before = client_count("p");
+            const int mp_before = client_count("mp");
+            NetInterProgPacket ip0 = {.bar = NET_INTER_BAR_INTERACT, .prog = 0.5f};
+            NetInterProgPacket ip1 = {.bar = NET_INTER_BAR_CHARGE, .prog = 0.75f};
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof ip0];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_PLAYER_INTER_PROG, &ip0, sizeof ip0));
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_PLAYER_INTER_PROG, &ip1, sizeof ip1));
+            WAIT_FOR(client_count("p") == p_before + 1 && client_count("mp") == mp_before + 1);
+            CHECK(v10_bridge_untranslated("EXT 0x0208") == 0, "EXT 0x0208 does not stop the bridge");
+        }
+        // EXT 0x0203 PLAYER_NAME -> "00" [[id, name, name], true] (keepOpen MUST be true)
+        {
+            const int before = client_count("00");
+            NetPlayerNamePacket pn = {.uid = 5};
+            snprintf(pn.name, sizeof pn.name, "Renamed");
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof pn];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_PLAYER_NAME, &pn, sizeof pn));
+            WAIT_FOR(client_count("00") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("00", before, &f) && f.argc == 2 && f.args[0].type == KRUNKER_ARRAY && f.args[0].len == 3 &&
+                  is_str(&f.args[0].u.items[0], "5") && is_str(&f.args[0].u.items[1], "Renamed") &&
+                  is_str(&f.args[0].u.items[2], "Renamed") && f.args[1].type == KRUNKER_BOOL && f.args[1].u.boolean == 1,
+                  "EXT 0x0203 PLAYER_NAME translates to 00 with keepOpen=true");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0203") == 0, "EXT 0x0203 does not stop the bridge");
+        }
+        // EXT 0x0304 UNBOX_MESSAGE -> "unb" [name, item, kr] and "unbS" [uid, item]
+        {
+            const int u_before = client_count("unb");
+            const int us_before = client_count("unbS");
+            NetUnboxMessagePacket u1 = {.uid = -1, .item = 42, .kr = 500, .kind = NET_UNBOX_NAMED};
+            snprintf(u1.name, sizeof u1.name, "Alice");
+            NetUnboxMessagePacket u2 = {.uid = 7, .item = 99, .kr = 0, .kind = NET_UNBOX_PLAYER};
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof u1];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_UNBOX_MESSAGE, &u1, sizeof u1));
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_UNBOX_MESSAGE, &u2, sizeof u2));
+            WAIT_FOR(client_count("unb") == u_before + 1 && client_count("unbS") == us_before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("unb", u_before, &f) && f.argc == 3 && is_str(&f.args[0], "Alice") &&
+                  f.args[1].u.num == 42 && f.args[2].u.num == 500, "EXT 0x0304 named translates to unb");
+            krunker_frame_free(&f);
+            CHECK(client_get("unbS", us_before, &f) && f.argc == 2 && f.args[0].u.num == 7 && f.args[1].u.num == 99,
+                  "EXT 0x0304 player translates to unbS");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0304") == 0, "EXT 0x0304 does not stop the bridge");
+        }
+        // EXT 0x0305 LOTTERY_PRIZE_WON -> "lotWin" [0, 0, {type, ref, quantity}, uid]
+        {
+            const int before = client_count("lotWin");
+            NetLotteryPrizePacket lp = {.quantity = 1, .uid = 3, .type = NET_PRIZE_SKIN};
+            snprintf(lp.ref, sizeof lp.ref, "812");
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof lp];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_LOTTERY_PRIZE_WON, &lp, sizeof lp));
+            WAIT_FOR(client_count("lotWin") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("lotWin", before, &f) && f.argc == 4 && f.args[2].type == KRUNKER_MAP && f.args[3].u.num == 3,
+                  "EXT 0x0305 LOTTERY_PRIZE_WON translates to lotWin");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0305") == 0, "EXT 0x0305 does not stop the bridge");
+        }
+        // EXT 0x0306 SPIN_WHEEL_RESPONSE -> "spinW" [socketId, uid, null, rand, skin, funds]
+        {
+            const int before = client_count("spinW");
+            NetSpinWheelPacket sw = {.funds = 1234.0, .uid = 2, .rand = 50.0f, .skin = 77, .mine = 0};
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof sw];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_SPIN_WHEEL_RESPONSE, &sw, sizeof sw));
+            WAIT_FOR(client_count("spinW") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("spinW", before, &f) && f.argc == 6 && f.args[1].u.num == 2 &&
+                  f.args[2].type == KRUNKER_NIL && f.args[4].u.num == 77 && f.args[5].u.num == 1234.0,
+                  "EXT 0x0306 SPIN_WHEEL_RESPONSE translates to spinW");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0306") == 0, "EXT 0x0306 does not stop the bridge");
+        }
+        // EXT 0x0500 CHARGE_CONSENT_REQUEST -> "chreq" [id, amount, modal]
+        {
+            const int before = client_count("chreq");
+            NetChargeConsentRequestPacket cr = {.amount = 250.0, .id = 9, .modal = 1};
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof cr];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_CHARGE_CONSENT_REQUEST, &cr, sizeof cr));
+            WAIT_FOR(client_count("chreq") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("chreq", before, &f) && f.argc == 3 && f.args[0].u.num == 9 &&
+                  f.args[1].u.num == 250.0 && f.args[2].type == KRUNKER_BOOL && f.args[2].u.boolean == 1,
+                  "EXT 0x0500 CHARGE_CONSENT_REQUEST translates to chreq");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0500") == 0, "EXT 0x0500 does not stop the bridge");
+        }
+        // EXT 0x0601 LATEST_RANKED_MMR_CHANGE -> "lrmr" [mmr_change, latest_rank]
+        {
+            const int before = client_count("lrmr");
+            NetLatestRankedMmrPacket mmr = {.mmr_change = 25, .latest_rank = 4, .rp_change = 10};
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof mmr];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_LATEST_RANKED_MMR_CHANGE, &mmr, sizeof mmr));
+            WAIT_FOR(client_count("lrmr") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("lrmr", before, &f) && f.argc == 2 && f.args[0].u.num == 25 && f.args[1].u.num == 4,
+                  "EXT 0x0601 LATEST_RANKED_MMR_CHANGE translates to lrmr");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0601") == 0, "EXT 0x0601 does not stop the bridge");
+        }
+        // EXT 0x0602 WARS_CLAN -> "warsClan" [null] or [clan_id, clan_name, clan_logo, banner_color]
+        {
+            const int before = client_count("warsClan");
+            NetWarsClanPacket wc0 = {0};
+            NetWarsClanPacket wc1 = {.clan_id = 12, .has = 1};
+            snprintf(wc1.clan_name, sizeof wc1.clan_name, "WASP");
+            snprintf(wc1.clan_logo, sizeof wc1.clan_logo, "logo.png");
+            snprintf(wc1.banner_color, sizeof wc1.banner_color, "#ff00ff");
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof wc1];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_WARS_CLAN, &wc0, sizeof wc0));
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_WARS_CLAN, &wc1, sizeof wc1));
+            WAIT_FOR(client_count("warsClan") == before + 2);
+            KrunkerFrame f;
+            CHECK(client_get("warsClan", before, &f) && f.argc == 1 && f.args[0].type == KRUNKER_NIL,
+                  "EXT 0x0602 WARS_CLAN empty translates to warsClan [null]");
+            krunker_frame_free(&f);
+            CHECK(client_get("warsClan", before + 1, &f) && f.argc == 4 && f.args[0].u.num == 12 &&
+                  is_str(&f.args[1], "WASP") && is_str(&f.args[2], "logo.png") && is_str(&f.args[3], "#ff00ff"),
+                  "EXT 0x0602 WARS_CLAN populated translates to warsClan");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0602") == 0, "EXT 0x0602 does not stop the bridge");
+        }
+        // EXT 0x0801 VOTE_KICK_STATE -> "vk" [target, votes, needed, opened, voter] / [null]
+        {
+            const int before = client_count("vk");
+            NetVoteKickStatePacket vk = {.active = 1, .opened = 1, .votes = 1, .needed = 4};
+            snprintf(vk.target, sizeof vk.target, "BadGuy");
+            snprintf(vk.voter, sizeof vk.voter, "GoodGuy");
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof vk];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_VOTE_KICK_STATE, &vk, sizeof vk));
+            WAIT_FOR(client_count("vk") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("vk", before, &f) && f.argc == 5 && is_str(&f.args[0], "BadGuy") &&
+                  f.args[1].u.num == 1 && f.args[2].u.num == 4 && f.args[3].u.boolean == 1 && is_str(&f.args[4], "GoodGuy"),
+                  "EXT 0x0801 VOTE_KICK_STATE translates to vk");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0801") == 0, "EXT 0x0801 does not stop the bridge");
+        }
+        // EXT 0x0803 KPD_RESPONSE -> "kpd" [code, message, data]
+        {
+            const int before = client_count("kpd");
+            NetKpdResponsePacket kr = {.code = 0, .status = NET_KPD_REPORTED};
+            snprintf(kr.message, sizeof kr.message, "Reported");
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof kr];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_KPD_RESPONSE, &kr, sizeof kr));
+            WAIT_FOR(client_count("kpd") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("kpd", before, &f) && f.argc == 3 && f.args[0].u.num == 0 && is_str(&f.args[1], "Reported"),
+                  "EXT 0x0803 KPD_RESPONSE translates to kpd");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0803") == 0, "EXT 0x0803 does not stop the bridge");
+        }
+        // EXT 0x0804 KPD_RESET -> "kpdf" []
+        {
+            const int before = client_count("kpdf");
+            uint8_t buf[NET_EXT_HEADER_SIZE];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_KPD_RESET, NULL, 0));
+            WAIT_FOR(client_count("kpdf") == before + 1);
+            CHECK(v10_bridge_untranslated("EXT 0x0804") == 0, "EXT 0x0804 does not stop the bridge");
+        }
+        // EXT 0x0900 MARK_POSITION -> "mpos" [key, {x, y, z}]
+        {
+            const int before = client_count("mpos");
+            NetMarkPositionPacket mp = {.x = 1.0f, .y = 2.0f, .z = 3.0f};
+            snprintf(mp.key, sizeof mp.key, "p1");
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof mp];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_MARK_POSITION, &mp, sizeof mp));
+            WAIT_FOR(client_count("mpos") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("mpos", before, &f) && f.argc == 2 && is_str(&f.args[0], "p1") && f.args[1].type == KRUNKER_MAP,
+                  "EXT 0x0900 MARK_POSITION translates to mpos");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0900") == 0, "EXT 0x0900 does not stop the bridge");
+        }
+        // EXT 0x0902 VOTE_FORFEIT -> "vf" [initiator, votes, needed, opened, initiator, updateOnly]
+        {
+            const int before = client_count("vf");
+            NetVoteForfeitPacket vf = {.active = 1, .opened = 1, .team = 1, .votes = 1, .needed = 3};
+            snprintf(vf.initiator, sizeof vf.initiator, "Lead");
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof vf];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_VOTE_FORFEIT, &vf, sizeof vf));
+            WAIT_FOR(client_count("vf") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("vf", before, &f) && f.argc == 6 && is_str(&f.args[0], "Lead") && f.args[1].u.num == 1 &&
+                  f.args[2].u.num == 3 && f.args[3].u.boolean == 1 && f.args[5].u.boolean == 0,
+                  "EXT 0x0902 VOTE_FORFEIT translates to vf");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0902") == 0, "EXT 0x0902 does not stop the bridge");
+        }
+        // EXT 0x0a00 PROP_UPDATE -> "up" [uid, prop_id, skip, switches]
+        {
+            const int before = client_count("up");
+            NetPropUpdatePacket pu = {.uid = 4, .prop_id = 15, .skip = 0, .switches = 3};
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof pu];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_PROP_UPDATE, &pu, sizeof pu));
+            WAIT_FOR(client_count("up") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("up", before, &f) && f.argc == 4 && f.args[0].u.num == 4 && f.args[1].u.num == 15 &&
+                  f.args[3].u.num == 3, "EXT 0x0a00 PROP_UPDATE translates to up");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0a00") == 0, "EXT 0x0a00 does not stop the bridge");
+        }
+        // EXT 0x0a01 PROP_ROTATION -> "prpR" [uid, rot, saved, reset]
+        {
+            const int before = client_count("prpR");
+            NetPropRotationPacket pr = {.uid = 4, .rot = 1, .saved_set = 1, .reset = 0, .saved = 1.5f};
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof pr];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_PROP_ROTATION, &pr, sizeof pr));
+            WAIT_FOR(client_count("prpR") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("prpR", before, &f) && f.argc == 4 && f.args[0].u.num == 4 && f.args[1].u.boolean == 1 &&
+                  f.args[2].u.num == 1.5, "EXT 0x0a01 PROP_ROTATION translates to prpR");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0a01") == 0, "EXT 0x0a01 does not stop the bridge");
+        }
+        // EXT 0x0a11 STALKER_PICKED -> "stlkpd" []
+        {
+            const int before = client_count("stlkpd");
+            uint8_t buf[NET_EXT_HEADER_SIZE];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_STALKER_PICKED, NULL, 0));
+            WAIT_FOR(client_count("stlkpd") == before + 1);
+            CHECK(v10_bridge_untranslated("EXT 0x0a11") == 0, "EXT 0x0a11 does not stop the bridge");
+        }
+        // EXT 0x0b10 TRADE_RESPONSE -> "trd" [msg, uid, type]
+        {
+            const int before = client_count("trd");
+            NetTradeResponsePacket tr = {.type = LIVE_TRADE_RES_CANCELED, .uid = 8};
+            snprintf(tr.msg, sizeof tr.msg, "Canceled");
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof tr];
+            const uint16_t blen = (uint16_t)(offsetof(NetTradeResponsePacket, msg) + strlen(tr.msg) + 1);
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_TRADE_RESPONSE, &tr, blen));
+            WAIT_FOR(client_count("trd") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("trd", before, &f) && f.argc == 3 && is_str(&f.args[0], "Canceled") &&
+                  f.args[1].u.num == 8 && f.args[2].u.num == LIVE_TRADE_RES_CANCELED,
+                  "EXT 0x0b10 TRADE_RESPONSE translates to trd");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0b10") == 0, "EXT 0x0b10 does not stop the bridge");
+        }
+        // EXT 0x0b12 TRADE_ITEM -> "utrd" [owner_uid, add, skin, copy]
+        {
+            const int before = client_count("utrd");
+            NetTradeItemPacket ti = {.owner_uid = 8, .add = 1, .skin = 55, .copy = 123};
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof ti];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_TRADE_ITEM, &ti, sizeof ti));
+            WAIT_FOR(client_count("utrd") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("utrd", before, &f) && f.argc == 4 && f.args[0].u.num == 8 &&
+                  f.args[1].u.boolean == 1 && f.args[2].u.num == 55 && f.args[3].u.num == 123,
+                  "EXT 0x0b12 TRADE_ITEM translates to utrd");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0b12") == 0, "EXT 0x0b12 does not stop the bridge");
+        }
+        // EXT 0x0b13 TRADE_CURRENCY_STATE -> "utrdc" [owner_uid, action, currency, amount]
+        {
+            const int before = client_count("utrdc");
+            NetTradeCurrencyStatePacket tc = {.owner_uid = 8, .action = LIVE_TRADE_CUR_ADD, .currency = LIVE_TRADE_CURRENCY_KR, .amount = 100};
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof tc];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_TRADE_CURRENCY_STATE, &tc, sizeof tc));
+            WAIT_FOR(client_count("utrdc") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("utrdc", before, &f) && f.argc == 4 && f.args[0].u.num == 8 &&
+                  f.args[1].u.num == LIVE_TRADE_CUR_ADD && f.args[3].u.num == 100,
+                  "EXT 0x0b13 TRADE_CURRENCY_STATE translates to utrdc");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0b13") == 0, "EXT 0x0b13 does not stop the bridge");
+        }
+        // EXT 0x0b15 TRADE_CHAT_LINE -> "tch" [name, msg, type, color]
+        {
+            const int before = client_count("tch");
+            NetTradeChatLinePacket tc = {.type = 2};
+            snprintf(tc.name, sizeof tc.name, "Bob");
+            snprintf(tc.msg, sizeof tc.msg, "hi");
+            snprintf(tc.color, sizeof tc.color, "#00ff00");
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof tc];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_TRADE_CHAT_LINE, &tc, sizeof tc));
+            WAIT_FOR(client_count("tch") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("tch", before, &f) && f.argc == 4 && is_str(&f.args[0], "Bob") &&
+                  is_str(&f.args[1], "hi") && f.args[2].u.num == 2 && is_str(&f.args[3], "#00ff00"),
+                  "EXT 0x0b15 TRADE_CHAT_LINE translates to tch");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0b15") == 0, "EXT 0x0b15 does not stop the bridge");
+        }
+        // EXT 0x0c00 CAPTCHA -> "cpt" [challenge]
+        {
+            const int before = client_count("cpt");
+            const char *json = "{\"algorithm\":\"SHA-256\",\"challenge\":\"abc\"}";
+            uint8_t buf[NET_EXT_HEADER_SIZE + 64];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_CAPTCHA, json, (uint16_t)(strlen(json) + 1)));
+            WAIT_FOR(client_count("cpt") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("cpt", before, &f) && f.argc == 1 && f.args[0].type == KRUNKER_MAP,
+                  "EXT 0x0c00 CAPTCHA translates to cpt");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x0c00") == 0, "EXT 0x0c00 does not stop the bridge");
+        }
+        // EXT 0x0c01 CAPTCHA_ANSWER -> "cptR" []
+        {
+            const int before = client_count("cptR");
+            uint8_t buf[NET_EXT_HEADER_SIZE];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_CAPTCHA_ANSWER, NULL, 0));
+            WAIT_FOR(client_count("cptR") == before + 1);
+            CHECK(v10_bridge_untranslated("EXT 0x0c01") == 0, "EXT 0x0c01 does not stop the bridge");
+        }
+        // EXT 0x8038 KN_OFFICIAL_COUNTDOWN -> "gmsg" [null, null, n]
+        {
+            const int before = client_count("gmsg");
+            NetOfficialCountdownPacket cd = {.n = 3};
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof cd];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_KN_OFFICIAL_COUNTDOWN, &cd, sizeof cd));
+            WAIT_FOR(client_count("gmsg") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("gmsg", before, &f) && f.argc == 3 && f.args[0].type == KRUNKER_NIL &&
+                  f.args[1].type == KRUNKER_NIL && f.args[2].u.num == 3,
+                  "EXT 0x8038 KN_OFFICIAL_COUNTDOWN translates to gmsg");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x8038") == 0, "EXT 0x8038 does not stop the bridge");
+        }
+        // EXT 0x8082 KN_OFFICIAL_OBJECT_MOVED -> "objmv" [uid, x, y, z]
+        {
+            const int before = client_count("objmv");
+            NetObjectMovedPacket om = {.uid = 11, .x = 10.0f, .y = 20.0f, .z = 30.0f};
+            uint8_t buf[NET_EXT_HEADER_SIZE + sizeof om];
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_KN_OFFICIAL_OBJECT_MOVED, &om, sizeof om));
+            WAIT_FOR(client_count("objmv") == before + 1);
+            KrunkerFrame f;
+            CHECK(client_get("objmv", before, &f) && f.argc == 4 && f.args[0].u.num == 11 &&
+                  f.args[1].u.num == 10.0 && f.args[2].u.num == 20.0 && f.args[3].u.num == 30.0,
+                  "EXT 0x8082 KN_OFFICIAL_OBJECT_MOVED translates to objmv");
+            krunker_frame_free(&f);
+            CHECK(v10_bridge_untranslated("EXT 0x8082") == 0, "EXT 0x8082 does not stop the bridge");
+        }
+        // Consumed S->C EXT ids must not stop the bridge
+        {
+            uint8_t buf[NET_EXT_HEADER_SIZE + 16];
+            NetPlayerSoundFalloffPacket sf = {.uid = 1, .distance = 20.0f, .rolloff = 1.1f};
+            NetKpdDataPacket kd = {.sus = 2, .caller = 3};
+            NetBotConfigPacket bc = {.flags = 1};
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_PLAYER_SOUND_FALLOFF, &sf, sizeof sf));
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_KPD_DATA, &kd, sizeof kd));
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_BOT_CONFIG, &bc, sizeof bc));
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_TRADE_OPEN, NULL, 0));
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_TRADE_RESULT, NULL, 0));
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_SKIN_DEFINITION_CHANGED, NULL, 0));
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_SPIN_WHEELS_UPDATED, NULL, 0));
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_SPEECH_BUBBLE, NULL, 0));
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_DISCORD_LINK_RESULT, NULL, 0));
+            native_send(&g_native, NET_PACKET_EXT, buf, pack_ext(buf, NET_EXT_VOTE_FORFEIT_STATE, NULL, 0));
+            pump(30);
+            CHECK(v10_bridge_untranslated("EXT 0x0a12") == 0 && v10_bridge_untranslated("EXT 0x0805") == 0 &&
+                  v10_bridge_untranslated("EXT 0x080b") == 0 && v10_bridge_untranslated("EXT 0x0b11") == 0 &&
+                  v10_bridge_untranslated("EXT 0x0b14") == 0 && v10_bridge_untranslated("EXT 0x0300") == 0 &&
+                  v10_bridge_untranslated("EXT 0x0301") == 0 && v10_bridge_untranslated("EXT 0x0303") == 0 &&
+                  v10_bridge_untranslated("EXT 0x0401") == 0 && v10_bridge_untranslated("EXT 0x0809") == 0,
+                  "consumed S->C EXT ids do not stop the bridge");
+        }
+    }
+
     // CHEAT (60): one chat command's flag, and on / off, is the v10 label's one argument (noc, unl, fh, frz)
     static const struct { uint8_t flag, on; const char *label; } cheats[] = {
         {0, 1, "noc"}, {1, 1, "unl"}, {2, 1, "fh"}, {7, 1, "frz"}, {1, 0, "unl"},
@@ -1654,6 +2501,18 @@ int main(void) {
     CHECK(v10_bridge_untranslated("CHEAT") == 1, "one stop at CHEAT borders");
     CHECK(client_count("init") == 2, "two inits: the round's and the next round's");
     CHECK(client_count("gv") == 2, "two gv");
+
+    // gameId routing: :<1..N> (1-based instance) and -m<0..N-1> (0-based official map index)
+    CHECK(v10_game_id_port_offset("VA:1", 9) == 0, "VA:1 -> offset 0");
+    CHECK(v10_game_id_port_offset("VA:9", 9) == 8, "VA:9 -> offset 8");
+    CHECK(v10_game_id_port_offset("VA:10", 9) == -1, "VA:10 out of range for 9");
+    CHECK(v10_game_id_port_offset("SSS:fyz64-m0", 47) == 0, "SSS:fyz64-m0 -> offset 0");
+    CHECK(v10_game_id_port_offset("SSS:fyz64-m3", 47) == 3, "SSS:fyz64-m3 -> offset 3");
+    CHECK(v10_game_id_port_offset("SSS:fyz64-m46", 47) == 46, "SSS:fyz64-m46 -> offset 46");
+    CHECK(v10_game_id_port_offset("SSS:fyz64-m46", 9) == -1, "SSS:fyz64-m46 out of range for 9");
+    CHECK(v10_game_id_port_offset("SSS:fyz64-m3", 1) == -1, "single native instance ignores gameId");
+    CHECK(v10_game_id_port_offset("SSS:fyz64-m", 47) == -1, "incomplete -m suffix rejected");
+    CHECK(v10_game_id_port_offset("SSS:fyz64-m3x", 47) == -1, "trailing garbage after -m suffix rejected");
 
     // close: the client closes and the bridge drops the session
     if (g_client) kn_ws_close(g_client, 1000, "test done");

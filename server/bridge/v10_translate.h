@@ -39,6 +39,7 @@
 #define V10_IN_UPDATE_GLOBAL_VALUE "gv"
 #define V10_IN_CUSTOM_VAL "cv" /* deob-10.0.3.js CUSTOM_VAL: you.custVals[key] = value (:258558) */
 #define V10_IN_PLAYER_INTERACTION "inat"
+#define V10_IN_UPDATE_AMMO "uamo" /* deob-10.0.3.js:111800, S3e :266652: [ammos, reserveAmmos] */
 #define V10_IN_UPD_MATCH_VOTE "mv"
 #define V10_IN_REMOVE_PLAYER "2" /* v10.js 97927 REMOVE_PLAYER, the handler _73270: one sid */
 #define V10_IN_KILL_PLAYER "3" /* v10.js 97935 KILL_PLAYER, the handler _73275 (220335): the death UI and the respawn countdown */
@@ -88,6 +89,79 @@
 #define V10_IN_UNLIMITED_AMMO "unl"
 #define V10_IN_FORCE_HIDE "fh"
 #define V10_IN_FROZEN "frz"
+#define V10_IN_FAILED_TO_ENTER "fe"
+#define V10_IN_CHANGE_HEALTH "h" /* deob-10.0.3.js CHANGE_HEALTH (:221040): [health, sid|null, srcX, srcZ, noHitMarker, resetMax] */
+#define V10_IN_SHOW_PROJECTILE "pr" /* krunker_link.c:2467 SHOW_PROJECTILE: [x, y, z, yaw, pitch, index, sid, isStored, customProj, owner] */
+#define V10_IN_END_PROJECTILE "pre" /* krunker_link.c:2529 END_PROJECTILE: [sid|ownShotCnt, isOwn, x, y, z, impact] */
+#define V10_IN_HIT_MARKER "4"
+#define V10_IN_GET_SCORE "5"
+#define V10_IN_KILL_MEDALS "6"
+#define V10_IN_ASSIST "10"
+#define V10_IN_EXPLOSION "ex"
+#define V10_IN_ERROR "error"
+#define V10_IN_UPDATE_TEAM "tm"
+#define V10_IN_ACTION_FEED "ac"
+#define V10_IN_LOCK_MOVE "lm"
+#define V10_IN_UNLOCK_MOVE "ulm"
+#define V10_IN_ADD_MEDAL "am"
+#define V10_IN_REFILL_KNIFE "rfl"
+#define V10_IN_KILL_STREAK_M "kst"
+#define V10_IN_CHECKPOINT "chp"
+#define V10_IN_JUMP_SCARE "scr"
+#define V10_IN_GUI_TOGGLE "tgui"
+#define V10_IN_CHANGE_AMBIENT "camb"
+#define V10_IN_CONFIRM_INTERACT "cnfm"
+#define V10_IN_CHANGE_POSITION "chgp"
+#define V10_IN_UPDATE_ZONE "zn"
+#define V10_IN_SERV_ANIM "ana"
+#define V10_IN_UPDATE_OBJECTIVE "uobj"
+#define V10_IN_DOM_CAPTURE "cct"
+#define V10_IN_UPDATE_ROUNDS "rds"
+#define V10_IN_TEXT_POPUP "tx"
+#define V10_IN_POWERUP "pwup"
+#define V10_IN_ZOMBIE_WAVE "upz"
+#define V10_IN_SHARING "sic"
+#define V10_IN_AI_REMOVE "rai"
+#define V10_IN_EFFECT "pk"
+#define V10_IN_STREAK "st"
+#define V10_IN_NUKE "n"
+#define V10_IN_JUGGERNAUT "jg"
+#define V10_IN_AIRDROP_REMOVE "rad"
+#define V10_IN_AIRDROP_CLAIM "krp"
+#define V10_IN_WEAPON_STREAK "wstk"
+#define V10_IN_SCRIPT_MSG "sd"
+#define V10_IN_SCRIPT_LOG "ksL"
+#define V10_IN_SPRAY "sp"
+#define V10_IN_PLAYER_POSE "pz"         /* deob-10.0.3.js PLAYER_POSE [sid, pose || 0] */
+#define V10_IN_PLAYER_LOCKS "plk"       /* deob-10.0.3.js PLAYER_LOCKS [disableShooting, disableMelee] */
+#define V10_IN_SPEED_BOOST "spb"        /* deob-10.0.3.js SET_SPEED_BOOST [speedBoost, silent] */
+#define V10_IN_PLAYER_ANIM "c"          /* deob-10.0.3.js PLAYER_ANIM [sid, clipIndex, reps] */
+#define V10_IN_UPDATE_ASSET_ID "uai"    /* deob-10.0.3.js UPDATE_ASSET_ID [sid, assetTxt] */
+#define V10_IN_INTER_PROG "p"           /* deob-10.0.3.js INTER_PROG [prog] */
+#define V10_IN_INTER_M_PROG "mp"        /* deob-10.0.3.js INTER_M_PROG [prog] */
+#define V10_IN_UPDATE_NAMES "00"        /* deob-10.0.3.js UPDATE_NAMES [[id, name, alias], keepOpen] */
+#define V10_IN_UNBOX_MESSAGE "unb"      /* deob-10.0.3.js UNBOX_MESSAGE [name, item, kr] */
+#define V10_IN_UNBOX_MESSAGE_S "unbS"   /* deob-10.0.3.js UNBOX_MESSSAGE_S [playerId, skinIndex] */
+#define V10_IN_LOTTERY_PRIZE "lotWin"   /* deob-10.0.3.js LOTTERY_PRIZE_WON [0, 0, prize, playerId] */
+#define V10_IN_SPIN_WHEEL "spinW"       /* deob-10.0.3.js SPIN_WHEEL_RESPONSE [socketId, uid, err, rand, skin, funds] */
+#define V10_IN_CHARGE_REQ "chreq"       /* deob-10.0.3.js CHARGE_CONSENT_REQUEST [id, amount, modal] */
+#define V10_IN_LATEST_MMR "lrmr"        /* deob-10.0.3.js LATEST_RANKED_MMR_CHANGE [mmrChange, latestRank] */
+#define V10_IN_WARS_CLAN "warsClan"     /* deob-10.0.3.js WARS_CLAN [clan_id, clan_name, clan_logo, banner_color] */
+#define V10_IN_VOTE_KICK "vk"           /* deob-10.0.3.js VOTE_KICK [alias, votes, needed, isNew, voter] */
+#define V10_IN_KPD_RESPONSE "kpd"       /* deob-10.0.3.js KPD_RESPONSE [code, message, data] */
+#define V10_IN_KPD_RESET "kpdf"         /* deob-10.0.3.js KPD_RESET [] */
+#define V10_IN_MARK_POSITION "mpos"     /* deob-10.0.3.js MARK_POSITION [key, {x, y, z}] */
+#define V10_IN_VOTE_FORFEIT "vf"        /* deob-10.0.3.js VOTE_FORFEIT [voter, votes, needed, isNew, initiator, updateOnly] */
+#define V10_IN_UPDATE_PROP "up"         /* deob-10.0.3.js UPDATE_PROP [sid, propID, skip, propSwitches] */
+#define V10_IN_UPDATE_PROP_ROT "prpR"   /* deob-10.0.3.js UPDATE_PROP_ROT [sid, propRot, propRotSaved, reset] */
+#define V10_IN_STALKER_PICKED "stlkpd"  /* deob-10.0.3.js STALKER_PICKED [] */
+#define V10_IN_TRADE_RESPONSE "trd"     /* deob-10.0.3.js TRADE_RESPONSE [msg, sid, type] */
+#define V10_IN_TRADE_ITEM "utrd"        /* deob-10.0.3.js UPDATE_TRADE_RESPONSE [ownerId, add, skin, copyId] */
+#define V10_IN_TRADE_CURRENCY "utrdc"   /* deob-10.0.3.js UPDATE_TRADE_CURRENCY_RESPONSE [ownerId, action, currency, amount] */
+#define V10_IN_TRADE_CHAT "tch"         /* deob-10.0.3.js ADD_TRADE_CHAT [name, msg, type, color] */
+#define V10_IN_CAPTCHA "cpt"            /* deob-10.0.3.js CAPTCHA [challenge] */
+#define V10_IN_CAPTCHA_ANSWER "cptR"    /* deob-10.0.3.js CAPTCHA_ANSWER [] */
+#define V10_IN_OBJECT_MOVED "objmv"     /* deob-10.0.3.js OBJECT_MOVED [uid, x, y, z] */
 
 /* ---- sizes (the TS constants; the layouts are checked against shared.h in the tests) */
 #define V10_ENT_SIZE 101        /* ENT_V9_SIZE: NetEntPacket with the v7 cosmetics and show_badges */
@@ -350,8 +424,91 @@ typedef struct V10Shooter {
     double x, y, z, height;
 } V10Shooter;
 
+/* EXT 0x0200..0x0208 player state extensions (net_ext.h) */
+void v10_map_player_pose(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_player_locks(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_speed_boost(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_player_anim(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_player_asset_id(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_inter_prog(V10Out *o, const uint8_t *body, size_t n);
+
+/* EXT sweep two: remaining S->C extensions (net_ext.h, live_trade.h) */
+void v10_map_player_name(V10Out *o, const uint8_t *body, size_t n, int32_t self_uid, const char *socket_id);
+void v10_map_unbox_message(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_lottery_prize(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_spin_wheel(V10Out *o, const uint8_t *body, size_t n, const char *socket_id);
+void v10_map_charge_consent_request(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_latest_ranked_mmr(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_wars_clan(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_vote_kick_state(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_kpd_response(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_mark_position(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_vote_forfeit(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_prop_update(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_prop_rotation(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_trade_response(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_trade_item(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_trade_currency_state(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_trade_chat_line(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_captcha(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_official_countdown(V10Out *o, const uint8_t *body, size_t n);
+void v10_map_object_moved(V10Out *o, const uint8_t *body, size_t n);
 /* LEAVE (NetLeavePacket, 4 bytes): another player disconnected, the "2" (mapLeave, v10Translate.ts). */
 void v10_map_leave(V10Out *o, const uint8_t *p, size_t n);
+/* HEALTH (NetHealthPacket, 17 bytes): a player's health update as v10 "h" [health, sid|null, srcX, srcZ, noHitMarker, resetMax]. */
+void v10_map_health(V10Out *o, const uint8_t *p, size_t n, int32_t self_uid);
+/* KILL (NetKillPacket, 35 bytes): a kill event as v10 "3" [victimSid, victimDeaths, killerSid, [], killInfo, hideFeed]. */
+void v10_map_kill(V10Out *o, const uint8_t *p, size_t n);
+/* PROJECTILE (NetProjectilePacket, 46 bytes): a projectile launch as v10 "pr" [x, y, z, yaw, pitch, index, sid, isStored, customProj, owner]. */
+void v10_map_projectile(V10Out *o, const uint8_t *p, size_t n);
+/* PROJECTILE_END (NetProjectileEndPacket, 17 bytes): a projectile end as v10 "pre" [sid|ownShotCnt, isOwn, x, y, z, impact]. */
+void v10_map_projectile_end(V10Out *o, const uint8_t *p, size_t n);
+/* Full native S->C packet sweep translators (shared/include/shared.h, ai.h, zombies.h, social_v7.h, ks_net.h) */
+void v10_map_hit(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_score(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_explosion(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_error(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_game_message(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_team(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_team_score(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_objective(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_lives(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_action(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_lock(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_medal(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_kill_medals(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_kill_streak(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_checkpoint(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_jump_scare(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_popup(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_gui_toggle(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_ambient_change(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_confirm_interact(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_change_position(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_zone(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_object_anim(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_objective_v7(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_objective_occupancy(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_dom_capture(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_rounds(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_lockout(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_text_popup(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_powerup(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_zombie_wave(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_sharing(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_ai_remove(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_ai_anim(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_effect(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_streak(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_nuke(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_juggernaut(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_airdrop_remove(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_airdrop_claim(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_weapon_streak(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_script_msg_body(V10Out *o, const uint8_t *body, size_t len);
+void v10_map_script_log(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_script_chat(V10Out *o, const uint8_t *p, size_t n);
+void v10_map_spray_v7(V10Out *o, const uint8_t *p, size_t n);
 /* A joiner waiting to spawn (our own SPAWN, not active): KILL_PLAYER [uid, 0, 0, [], nil, false], the death that
  * starts the respawn countdown (see mapDeathCountdown in net-bridge/v10Translate.ts). */
 void v10_map_death_countdown(V10Out *o, int32_t uid);
@@ -370,6 +527,9 @@ void v10_map_recon_controlled(V10Out *o, const uint8_t *p, size_t n, const cJSON
  * same ack: SRM's onGroundFrames, onWallFrames, wishDash, dashTimer, walldashTimer and tmpVel {x, y, z}; Vehicle's
  * forwardV, reverseV, angVel), then the controlled entity or 0. vals NULL and controlled NULL: the plain 26 slots. */
 void v10_map_recon_full(V10Out *o, const uint8_t *p, size_t n, const NetPlayerMoveValsPacket *vals, const cJSON *controlled);
+/* Same as v10_map_recon_full, placing ping_ms (from NET_PACKET_PING_RESULT) into slot 1 of "l" (syncState[1]). */
+void v10_map_recon_ping(V10Out *o, const uint8_t *p, size_t n, const NetPlayerMoveValsPacket *vals, const cJSON *controlled,
+                        int32_t ping_ms);
 /* v10.0.3 KrunkScript entities and live objects (shared/include/ks_entities.h): one native record of `subtype` (the
  * JSON array of a NET_EXT_ENTITY_* / NET_EXT_KN_OFFICIAL_LIVE_* EXT) as its v10 message, the handlers' arguments
  * (deob-10.0.3.js:261720-261742): "e+" [payload], "e-" eid reason, "es" [[eid, tick, state]], "ee" eid name a b,
@@ -494,6 +654,14 @@ typedef struct V10StateRec {
 int v10_map_state(const uint8_t *p, size_t n, V10StateRec *out);
 /* The 13-field "k" record (V10_STATE_FIELDS values, arena). */
 KrunkerValue v10_state_record(V10Out *o, const V10StateRec *r);
+
+/* LOADOUT (NetLoadoutPacket, 48 bytes packed) -> "inat" [uid, weapons, loadoutIndex, nil, nil, false, false]
+ * and, when uid == self_uid, "uamo" [ammos, nil] so the client HUD syncs ammo and clears reloadMsg. */
+void v10_map_loadout(V10Out *o, const uint8_t *p, size_t n, int32_t self_uid);
+/* RESERVE_AMMO (NetReserveAmmoPacket) -> "uamo" [cur_ammo, reserve] when cur_count > 0. */
+void v10_map_reserve_ammo(V10Out *o, const uint8_t *p, size_t n, const int32_t *cur_ammo, int32_t cur_count);
+/* EXT 0x8030 OFFICIAL_AMMO (NetOfficialAmmoPacket, 66 bytes packed) -> "uamo" [ammos, reserves|nil]. */
+void v10_map_official_ammo(V10Out *o, const uint8_t *p, size_t n);
 
 void v10_map_chat_v7(V10Out *o, const uint8_t *p, size_t n);
 

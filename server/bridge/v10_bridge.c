@@ -35,9 +35,12 @@
 #include "krunker_proto.h"
 #include "net_ext.h"
 #include "ai.h"        /* NET_PACKET_AI_SYNC_V7, NET_PACKET_AI_ADD_V7 */
+#include "auth_join.h" /* AUTH_JOIN_GUEST_KEY */
 #include "mode_columns.h" /* a mode's teams: endData.tms and the winner team of its END */
 #include "shared.h"
-#include "social_v7.h" /* NET_PACKET_CHAT_V7, NET_PACKET_SOCIAL_V7 */
+#include "object_manager.h" /* NET_PACKET_SPAWN_RESULT, NET_PACKET_LOADOUT_EXTRA, NET_PACKET_SPAWNED_OBJ */
+#include "social_v7.h" /* NET_PACKET_CHAT_V7, NET_PACKET_SOCIAL_V7, NET_PACKET_SPRAY_V7 */
+#include "ks_net.h"    /* KsNetChunkHeader, KS_NET_MAX_BODY */
 #include "v10_translate.h"
 
 #define V10_WS_PATH "/ws"
@@ -76,6 +79,8 @@ typedef struct V10Session {
     int closed;      /* the session is closing: nothing more goes to the client */
     int fd;          /* the TCP connection to the native server, -1 none */
     int connected;
+    int target_port; /* native server TCP port for this session */
+    char lobby_id[64]; /* inst-id sent to this client */
     char forwarded_addr[V10_FORWARDED_MAX + 1];
     char socket_id[V10_SOCKET_ID_LEN + 1];
     int64_t started_ms;
@@ -118,6 +123,9 @@ typedef struct V10Session {
     size_t skins_n, skins_cap;
     int32_t game_timer;
     int32_t chall_mode;
+    int32_t self_ammo[NET_LOADOUT_MAX]; /* last server-authoritative ammo per slot from LOADOUT */
+    int32_t self_ammo_count;
+    int32_t last_ping_ms;    /* smoothed RTT from NET_PACKET_PING_RESULT (19), emitted in "l" slot 1 */
     int ranked_received;
     int ranked;
     V10Init pending_init;
@@ -160,6 +168,11 @@ typedef struct V10Session {
     size_t ent_chunk_len;
     int ent_chunk_next, ent_chunk_parts;
     uint16_t ent_chunk_subtype;
+    /* NET_PACKET_SCRIPT_MSG (200) reassembly */
+    uint8_t *ks_buf;
+    size_t ks_len, ks_cap;
+    uint16_t ks_seq;
+    uint8_t ks_next, ks_count;
 } V10Session;
 
 struct V10Bridge {
@@ -169,6 +182,7 @@ struct V10Bridge {
     int listen_port;
     char native_host[256];
     int native_port;
+    int native_count;
     char lobby_id[64];
     int trace;          /* KRUNK_NATIVE_V10_TRACE=1: every label each way (the TS trace, the same lines) */
     V10Session *head;
@@ -235,7 +249,93 @@ static const char *native_name(uint8_t type, const uint8_t *p, size_t n) {
     case NET_PACKET_INPUT_BATCH: return "INPUT_BATCH";
     case NET_PACKET_RECON: return "RECON";
     case NET_PACKET_SHOT: return "SHOT";
+    case NET_PACKET_PROJECTILE: return "PROJECTILE";
+    case NET_PACKET_PROJECTILE_END: return "PROJECTILE_END";
+    case NET_PACKET_EXPLOSION: return "EXPLOSION";
+    case NET_PACKET_HIT: return "HIT";
+    case NET_PACKET_SCORE: return "SCORE";
+    case NET_PACKET_SPECTATE: return "SPECTATE";
+    case NET_PACKET_ERROR: return "ERROR";
+    case NET_PACKET_VOICE: return "VOICE";
+    case NET_PACKET_STATE_DELTA: return "STATE_DELTA";
+    case NET_PACKET_GAME_MESSAGE: return "GAME_MESSAGE";
+    case NET_PACKET_TEAM: return "TEAM";
+    case NET_PACKET_TEAM_SCORE: return "TEAM_SCORE";
+    case NET_PACKET_FLAG: return "FLAG";
+    case NET_PACKET_OBJECTIVE: return "OBJECTIVE";
+    case NET_PACKET_LIVES: return "LIVES";
+    case NET_PACKET_ACTION: return "ACTION";
+    case NET_PACKET_LOADOUT: return "LOADOUT";
+    case NET_PACKET_LOCK: return "LOCK";
+    case NET_PACKET_SPAWNABLE: return "SPAWNABLE";
+    case NET_PACKET_MEDAL: return "MEDAL";
+    case NET_PACKET_REFILL: return "REFILL";
+    case NET_PACKET_KILL_MEDALS: return "KILL_MEDALS";
+    case NET_PACKET_ASSIST: return "ASSIST";
+    case NET_PACKET_KILL_STREAK: return "KILL_STREAK";
+    case NET_PACKET_SPRAY: return "SPRAY";
+    case NET_PACKET_SOCIAL_REPLY: return "SOCIAL_REPLY";
+    case NET_PACKET_REDIRECT: return "REDIRECT";
+    case NET_PACKET_TELEPORT_ACK: return "TELEPORT_ACK";
+    case NET_PACKET_NOTIFY: return "NOTIFY";
+    case NET_PACKET_CHECKPOINT: return "CHECKPOINT";
+    case NET_PACKET_JUMP_SCARE: return "JUMP_SCARE";
+    case NET_PACKET_POSITION: return "POSITION";
+    case NET_PACKET_POPUP: return "POPUP";
+    case NET_PACKET_GUI_TOGGLE: return "GUI_TOGGLE";
+    case NET_PACKET_AMBIENT_CHANGE: return "AMBIENT_CHANGE";
+    case NET_PACKET_CONFIRM_INTERACT: return "CONFIRM_INTERACT";
+    case NET_PACKET_CHANGE_POSITION: return "CHANGE_POSITION";
+    case NET_PACKET_ZONE: return "ZONE";
+    case NET_PACKET_BUILD: return "BUILD";
+    case NET_PACKET_LOG_TIME: return "LOG_TIME";
+    case NET_PACKET_OBJECT_ANIM: return "OBJECT_ANIM";
+    case NET_PACKET_OBJECTIVE_V7: return "OBJECTIVE_V7";
+    case NET_PACKET_OBJECTIVE_OCCUPANCY: return "OBJECTIVE_OCCUPANCY";
+    case NET_PACKET_DOM_CAPTURE: return "DOM_CAPTURE";
+    case NET_PACKET_ROUNDS: return "ROUNDS";
+    case NET_PACKET_LOCKOUT: return "LOCKOUT";
+    case NET_PACKET_TEXT_POPUP: return "TEXT_POPUP";
+    case NET_PACKET_MODE_COUNTER: return "MODE_COUNTER";
+    case NET_PACKET_SPAWNABLE_V7: return "SPAWNABLE_V7";
+    case NET_PACKET_ZOMBIE_MACHINE: return "ZOMBIE_MACHINE";
+    case NET_PACKET_MYSTERY_BOX_SWITCH: return "MYSTERY_BOX_SWITCH";
+    case NET_PACKET_POWERUP: return "POWERUP";
+    case NET_PACKET_ZOMBIE_WAVE: return "ZOMBIE_WAVE";
+    case NET_PACKET_RESERVE_AMMO: return "RESERVE_AMMO";
+    case NET_PACKET_SHARING: return "SHARING";
+    case NET_PACKET_ZOMBIE_STATS: return "ZOMBIE_STATS";
+    case NET_PACKET_AI_REMOVE: return "AI_REMOVE";
+    case NET_PACKET_AI_ANIM: return "AI_ANIM";
+    case NET_PACKET_AI_SHOT: return "AI_SHOT";
+    case NET_PACKET_EFFECT: return "EFFECT";
+    case NET_PACKET_STREAK: return "STREAK";
+    case NET_PACKET_NUKE: return "NUKE";
+    case NET_PACKET_JUGGERNAUT: return "JUGGERNAUT";
+    case NET_PACKET_AIRDROP: return "AIRDROP";
+    case NET_PACKET_AIRDROP_REMOVE: return "AIRDROP_REMOVE";
+    case NET_PACKET_AIRDROP_CLAIM: return "AIRDROP_CLAIM";
+    case NET_PACKET_COMP_LOBBY: return "COMP_LOBBY";
+    case NET_PACKET_PERKS: return "PERKS";
+    case NET_PACKET_UPGRADES: return "UPGRADES";
+    case NET_PACKET_WEAPON_STREAK: return "WEAPON_STREAK";
+    case NET_PACKET_GRAPPLE: return "GRAPPLE";
+    case NET_PACKET_SCRIPT_MSG: return "SCRIPT_MSG";
+    case NET_PACKET_SCRIPT_LOG: return "SCRIPT_LOG";
+    case NET_PACKET_SCRIPT_SYNC: return "SCRIPT_SYNC";
+    case NET_PACKET_SCRIPT_CHAT: return "SCRIPT_CHAT";
+    case NET_PACKET_DEATH_INFO: return "DEATH_INFO";
+    case NET_PACKET_SKIN_FOUND: return "SKIN_FOUND";
+    case NET_PACKET_VOICE_V7: return "VOICE_V7";
+    case NET_PACKET_SPRAY_V7: return "SPRAY_V7";
+    case NET_PACKET_SPAWN_RESULT: return "SPAWN_RESULT";
+    case NET_PACKET_LOADOUT_EXTRA: return "LOADOUT_EXTRA";
+    case NET_PACKET_SPAWNED_OBJ: return "SPAWNED_OBJ";
+    case NET_PACKET_BILLBOARD: return "BILLBOARD";
+    case NET_PACKET_BILLBOARD_IMAGE: return "BILLBOARD_IMAGE";
     case NET_PACKET_LEAVE: return "LEAVE";
+    case NET_PACKET_KILL: return "KILL";
+    case NET_PACKET_HEALTH: return "HEALTH";
     case NET_PACKET_CHAT: return "CHAT";
     case NET_PACKET_MATCH_VOTE_STATE: return "MATCH_VOTE_STATE";
     case NET_PACKET_MODE_STATE: return "MODE_STATE";
@@ -348,6 +448,7 @@ static void session_free(V10Session *s) {
     free(s->own_spawn);
     cJSON_Delete(s->controlled);
     free(s->ent_chunk);
+    free(s->ks_buf);
     free(s);
 }
 
@@ -537,7 +638,7 @@ static int connect_native(V10Session *s) {
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     char port[12];
-    snprintf(port, sizeof port, "%d", s->bridge->native_port);
+    snprintf(port, sizeof port, "%d", s->target_port > 0 ? s->target_port : s->bridge->native_port);
     if (getaddrinfo(s->bridge->native_host, port, &hints, &res) != 0 || !res) return -1;
     const int fd = kn_socket_nb(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (fd < 0) {
@@ -722,11 +823,18 @@ static void flush_player_states(V10Session *s) {
     }
     V10Out o;
     v10_out_init(&o);
-    KrunkerValue *records = s->kn ? v10_arena(&o, s->kn * sizeof *records) : NULL;
-    for (size_t i = 0; records && i < s->kn; i++) records[i] = v10_state_record(&o, &s->kbatch[i]);
-    if (records || !s->kn) { /* a marked sync with nobody in it: the empty list (v10 updateState, deob-10.0.3.js:222350) */
+    /* v10 "k" UPDATE_PLAYERS expects a flat array of stride 13 (deob-10.0.3.js:258582, krunker_link.c:584). */
+    const size_t flat_n = s->kn * V10_STATE_FIELDS;
+    KrunkerValue *flat = s->kn ? v10_arena(&o, flat_n * sizeof *flat) : NULL;
+    for (size_t i = 0; flat && i < s->kn; i++) {
+        const KrunkerValue rec = v10_state_record(&o, &s->kbatch[i]);
+        if (rec.type == KRUNKER_ARRAY && rec.len == V10_STATE_FIELDS) {
+            memcpy(flat + i * V10_STATE_FIELDS, rec.u.items, V10_STATE_FIELDS * sizeof *flat);
+        }
+    }
+    if (flat || !s->kn) { /* a marked sync with nobody in it: the empty list (v10 updateState, deob-10.0.3.js:222350) */
         const KrunkerValue args[3] = {
-            KRUNKER_V_ARRAY(records, (uint32_t)s->kn),
+            KRUNKER_V_ARRAY(flat, (uint32_t)flat_n),
             KRUNKER_V_NUM(V10_STATE_SEND_HZ),
             KRUNKER_V_NUM((double)(kn_now_ms() - (uint64_t)s->started_ms)),
         };
@@ -956,6 +1064,12 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
         write_native(s, NET_PACKET_PONG, p, n);
         return;
     }
+    if (type == NET_PACKET_PING_RESULT) {
+        if (n != sizeof(NetPingResultPacket)) { stop_at(s, "PING_RESULT", "malformed"); return; }
+        const int32_t ms = rd_i32(p, 0);
+        s->last_ping_ms = ms > 0 ? ms : 0;
+        return;
+    }
     if (s->stopped) return;
     /* an END waits for the MODE_END that follows it: any other packet first ends it without an end table */
     if (s->pending_end && type != NET_PACKET_MODE_END && !is_end_stats(type, p, n)) flush_pending_end(s);
@@ -1078,7 +1192,6 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
         finish_out(s, &o, "EXT 0x0302 ANNOUNCEMENT");
         return;
     }
-    if (s->init_sent && type == NET_PACKET_PING_RESULT) return; /* v10's "pir" handler does nothing */
     if (s->init_sent && type == NET_PACKET_SOCIAL_V7) return;   /* a v7 capability notice: chat goes as CHAT_SEND */
     /* EXT 0x8120: a join or leave line about a player, formatted as a server line (v10_map_server_line) */
     if (s->init_sent && type == NET_PACKET_EXT && n >= 2 && rd_u16(p, 0) == NET_EXT_KN_SERVER_LINE) {
@@ -1089,6 +1202,136 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
     }
     /* KN's account rights (EXT 0x8001): no v10 message, consumed (as the TS) */
     if (s->init_sent && type == NET_PACKET_EXT && n >= 2 && rd_u16(p, 0) == NET_EXT_KN_ACCOUNT_RIGHTS) return;
+    /* FAILED_TO_ENTER (EXT 0x8033): forward v10 "fe" [reason] so spawn hold or death delay does not kill the session */
+    if (s->init_sent && type == NET_PACKET_EXT && n >= 2 && rd_u16(p, 0) == NET_EXT_KN_OFFICIAL_ENTER_FAILED) {
+        size_t tlen = n - 2;
+        while (tlen > 0 && p[2 + tlen - 1] == 0) tlen--;
+        v10_out_init(&o);
+        if (tlen > 0) {
+            const KrunkerValue arg = v10_text(&o, p + 2, tlen);
+            v10_push(&o, V10_IN_FAILED_TO_ENTER, &arg, 1);
+        } else {
+            v10_push(&o, V10_IN_FAILED_TO_ENTER, NULL, 0);
+        }
+        finish_out(s, &o, "EXT 0x8033 ENTER_FAILED");
+        return;
+    }
+    /* Official chat i18n (EXT 0x8031): consume cleanly so live-event notices do not stop the bridge */
+    if (s->init_sent && type == NET_PACKET_EXT && n >= 2 && rd_u16(p, 0) == NET_EXT_KN_OFFICIAL_CHAT_I18N) return;
+    /* EXT 0x0200..0x0208 player state extensions: translate directly to v10 messages */
+    if (s->init_sent && type == NET_PACKET_EXT && n >= 2) {
+        switch (rd_u16(p, 0)) {
+        case NET_EXT_PLAYER_POSE:
+            v10_out_init(&o); v10_map_player_pose(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0200"); return;
+        case NET_EXT_PLAYER_LOCKS:
+            v10_out_init(&o); v10_map_player_locks(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0201"); return;
+        case NET_EXT_PLAYER_SPEED_BOOST:
+            v10_out_init(&o); v10_map_speed_boost(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0202"); return;
+        case NET_EXT_PLAYER_ANIM:
+            v10_out_init(&o); v10_map_player_anim(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0204"); return;
+        case NET_EXT_PLAYER_ASSET_ID:
+            v10_out_init(&o); v10_map_player_asset_id(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0205"); return;
+        case NET_EXT_PLAYER_INTER_PROG:
+            v10_out_init(&o); v10_map_inter_prog(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0208"); return;
+        case NET_EXT_PLAYER_NAME:
+            if (n == 2 + sizeof(NetPlayerNamePacket)) {
+                NetPlayerNamePacket pn;
+                memcpy(&pn, p + 2, sizeof pn);
+                char nm[sizeof pn.name + 1];
+                memcpy(nm, pn.name, sizeof pn.name);
+                nm[sizeof pn.name] = 0;
+                remember_name(s, pn.uid, nm);
+            }
+            v10_out_init(&o); v10_map_player_name(&o, p + 2, n - 2, s->client_id, s->socket_id); finish_out(s, &o, "EXT 0x0203"); return;
+        case NET_EXT_UNBOX_MESSAGE:
+            v10_out_init(&o); v10_map_unbox_message(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0304"); return;
+        case NET_EXT_LOTTERY_PRIZE_WON:
+            v10_out_init(&o); v10_map_lottery_prize(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0305"); return;
+        case NET_EXT_SPIN_WHEEL_RESPONSE:
+            v10_out_init(&o); v10_map_spin_wheel(&o, p + 2, n - 2, s->socket_id); finish_out(s, &o, "EXT 0x0306"); return;
+        case NET_EXT_CHARGE_CONSENT_REQUEST:
+            v10_out_init(&o); v10_map_charge_consent_request(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0500"); return;
+        case NET_EXT_LATEST_RANKED_MMR_CHANGE:
+            v10_out_init(&o); v10_map_latest_ranked_mmr(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0601"); return;
+        case NET_EXT_WARS_CLAN:
+            v10_out_init(&o); v10_map_wars_clan(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0602"); return;
+        case NET_EXT_VOTE_KICK_STATE:
+            v10_out_init(&o); v10_map_vote_kick_state(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0801"); return;
+        case NET_EXT_KPD_RESPONSE:
+            v10_out_init(&o); v10_map_kpd_response(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0803"); return;
+        case NET_EXT_KPD_RESET:
+            v10_out_init(&o); v10_push(&o, V10_IN_KPD_RESET, NULL, 0); finish_out(s, &o, "EXT 0x0804"); return;
+        case NET_EXT_MARK_POSITION:
+            v10_out_init(&o); v10_map_mark_position(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0900"); return;
+        case NET_EXT_VOTE_FORFEIT:
+            v10_out_init(&o); v10_map_vote_forfeit(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0902"); return;
+        case NET_EXT_PROP_UPDATE:
+            v10_out_init(&o); v10_map_prop_update(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0a00"); return;
+        case NET_EXT_PROP_ROTATION:
+            v10_out_init(&o); v10_map_prop_rotation(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0a01"); return;
+        case NET_EXT_STALKER_PICKED:
+            v10_out_init(&o); v10_push(&o, V10_IN_STALKER_PICKED, NULL, 0); finish_out(s, &o, "EXT 0x0a11"); return;
+        case NET_EXT_TRADE_RESPONSE:
+            v10_out_init(&o); v10_map_trade_response(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0b10"); return;
+        case NET_EXT_TRADE_ITEM:
+            v10_out_init(&o); v10_map_trade_item(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0b12"); return;
+        case NET_EXT_TRADE_CURRENCY_STATE:
+            v10_out_init(&o); v10_map_trade_currency_state(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0b13"); return;
+        case NET_EXT_TRADE_CHAT_LINE:
+            v10_out_init(&o); v10_map_trade_chat_line(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0b15"); return;
+        case NET_EXT_CAPTCHA:
+            v10_out_init(&o); v10_map_captcha(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x0c00"); return;
+        case NET_EXT_CAPTCHA_ANSWER:
+            v10_out_init(&o); v10_push(&o, V10_IN_CAPTCHA_ANSWER, NULL, 0); finish_out(s, &o, "EXT 0x0c01"); return;
+        case NET_EXT_KN_OFFICIAL_AMMO:
+            v10_out_init(&o); v10_map_official_ammo(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x8030"); return;
+        case NET_EXT_KN_OFFICIAL_COUNTDOWN:
+            v10_out_init(&o); v10_map_official_countdown(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x8038"); return;
+        case NET_EXT_KN_OFFICIAL_OBJECT_MOVED:
+            v10_out_init(&o); v10_map_object_moved(&o, p + 2, n - 2); finish_out(s, &o, "EXT 0x8082"); return;
+        /* S->C EXT ids consumed cleanly (no standalone v10 wire message or metadata prefix) */
+        case NET_EXT_KPD_DATA:
+        case NET_EXT_BOT_CONFIG:
+        case NET_EXT_PLAYER_SOUND_FALLOFF:
+        case NET_EXT_TRADE_OPEN:
+        case NET_EXT_TRADE_RESULT:
+        case NET_EXT_SKIN_DEFINITION_CHANGED:
+        case NET_EXT_SPIN_WHEELS_UPDATED:
+        case NET_EXT_SPEECH_BUBBLE:
+        case NET_EXT_DISCORD_LINK_RESULT:
+        case NET_EXT_VOTE_FORFEIT_STATE:
+            return;
+        default:
+            break;
+        }
+    }
+    /* Optional KrunkNative-only metadata extensions (rank flags, titles, bot paths, hit/kill hints, etc.):
+     * consume cleanly so live matches with bots/accounts never halt on non-essential KN extensions. */
+    if (s->init_sent && type == NET_PACKET_EXT && n >= 2) {
+        switch (rd_u16(p, 0)) {
+        case NET_EXT_KN_LACED:
+        case NET_EXT_KN_BOT_PATH:
+        case NET_EXT_KN_STRIKE_ROUND:
+        case NET_EXT_KN_HIT_DAMAGE:
+        case NET_EXT_KN_SERVER_NAMES:
+        case NET_EXT_KN_CHAT_NAMES:
+        case NET_EXT_KN_STRIKE_KILL_FLAG:
+        case NET_EXT_KN_GUEST_EARNED:
+        case NET_EXT_KN_RANKED_NOTICE:
+        case NET_EXT_KN_CHAT_ACTIONS:
+        case NET_EXT_KN_END_ITEM:
+        case NET_EXT_KN_SKIN_STAT:
+        case NET_EXT_KN_VIDEO_AD:
+        case NET_EXT_KN_CREATION_INFO:
+        case NET_EXT_KN_HIT_SILENT:
+        case NET_EXT_KN_KILL_PACKAGE:
+        case NET_EXT_KN_PLAYER_RANK_FLAG:
+        case NET_EXT_KN_PLAYER_TITLE:
+            return;
+        default:
+            break;
+        }
+    }
     /* KN's account record (level, clan, flags) for the nametags: no v10 message; the add record carries the player */
     if (s->init_sent && type == NET_PACKET_PLAYER_INFO) return;
     if (s->init_sent && type == NET_PACKET_LEADERBOARD) {
@@ -1332,6 +1575,17 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
         /* the add is for players in play: our own dead SPAWN adds nobody (the other dead players return above). Before the
          * client's init runs (it fetches the map first) a player in the list breaks that init: startingLoadout of the mode not set
          * yet, then players.clear -> disposeMesh on a scene that is not there. Our player is added by its active SPAWN. */
+        /* For our own active spawn, send "start" before "0": qwe (game.deob.js:264582) calls
+         * n0.toggleGameUI(true) which unconditionally sets reloadMsg.style.display = "block" (:185131).
+         * Sending ADD_PLAYERS ("0") right after calls player.reset() -> updatePlayerAmmo(), hiding
+         * reloadMsg when the magazine is full. */
+        if (spawn.active && spawn.is_you) {
+            s->self_ammo_count = 0;
+            KrunkerValue start[8];
+            v10_start_game(&spawn, s->game_timer, s->chall_mode, start);
+            v10_push(&o, V10_IN_START_GAME, start, 8);
+            s->started = 1;
+        }
         if (spawn.active) {
             const KrunkerValue rec = v10_player_add_record(&o, &spawn, at >= 0 ? &s->skins[at].skins : NULL, at >= 0, s->socket_id);
             const KrunkerValue add_args[2] = {rec, KRUNKER_V_NUM(1)};
@@ -1341,11 +1595,6 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
             /* our own spawn while we wait to join: v10's death for us starts the death UI and the respawn countdown */
             v10_map_death_countdown(&o, spawn.uid);
             v10_map_enter_game(&o); /* frs [true]: enterGame(true) on the client, which sends "en" */
-        } else if (spawn.is_you) {
-            KrunkerValue start[8];
-            v10_start_game(&spawn, s->game_timer, s->chall_mode, start);
-            v10_push(&o, V10_IN_START_GAME, start, 8);
-            s->started = 1;
         }
         finish_out(s, &o, "SPAWN");
         if (s->started) flush_held(s);
@@ -1397,6 +1646,220 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
         finish_out(s, &o, "LEAVE");
         return;
     }
+    /* HEALTH (12): a player's health update, v10 "h" [health, sid|null, srcX, srcZ, noHitMarker, resetMax] */
+    if (s->init_sent && type == NET_PACKET_HEALTH) {
+        v10_out_init(&o);
+        v10_map_health(&o, p, n, s->client_id);
+        finish_out(s, &o, "HEALTH");
+        return;
+    }
+    /* KILL (10): a kill event, v10 "3" [victimSid, victimDeaths, killerSid, [], killInfo, hideFeed] */
+    if (s->init_sent && type == NET_PACKET_KILL) {
+        v10_out_init(&o);
+        v10_map_kill(&o, p, n);
+        finish_out(s, &o, "KILL");
+        return;
+    }
+    /* PROJECTILE (22): a projectile launch, v10 "pr" [x, y, z, yaw, pitch, index, sid, isStored, customProj, owner] */
+    if (s->init_sent && type == NET_PACKET_PROJECTILE) {
+        v10_out_init(&o);
+        v10_map_projectile(&o, p, n);
+        finish_out(s, &o, "PROJECTILE");
+        return;
+    }
+    /* PROJECTILE_END (23): a projectile end, v10 "pre" [sid|ownShotCnt, isOwn, x, y, z, impact] */
+    if (s->init_sent && type == NET_PACKET_PROJECTILE_END) {
+        v10_out_init(&o);
+        v10_map_projectile_end(&o, p, n);
+        finish_out(s, &o, "PROJECTILE_END");
+        return;
+    }
+    /* Full native S->C packet sweep dispatch */
+    if (s->init_sent && type == NET_PACKET_SCRIPT_MSG) {
+        if (n < sizeof(KsNetChunkHeader)) { stop_at(s, "SCRIPT_MSG", "malformed"); return; }
+        KsNetChunkHeader hdr;
+        memcpy(&hdr, p, sizeof hdr);
+        if (hdr.chunk_count == 0 || hdr.chunk >= hdr.chunk_count) return;
+        const uint8_t *data = p + sizeof hdr;
+        const size_t dlen = n - sizeof hdr;
+        if (hdr.chunk == 0 || hdr.msg_seq != s->ks_seq || hdr.chunk != s->ks_next || hdr.chunk_count != s->ks_count) {
+            if (hdr.chunk != 0) return;
+            s->ks_seq = hdr.msg_seq;
+            s->ks_count = hdr.chunk_count;
+            s->ks_next = 0;
+            s->ks_len = 0;
+        }
+        if (s->ks_len + dlen > KS_NET_MAX_BODY) { s->ks_len = 0; s->ks_count = 0; return; }
+        if (s->ks_len + dlen > s->ks_cap) {
+            const size_t ncap = (s->ks_len + dlen) < 1024 ? 1024 : (s->ks_len + dlen) * 2;
+            uint8_t *nb = realloc(s->ks_buf, ncap);
+            if (!nb) { close_session(s, 1011, "out of memory", 0); return; }
+            s->ks_buf = nb;
+            s->ks_cap = ncap;
+        }
+        if (dlen) memcpy(s->ks_buf + s->ks_len, data, dlen);
+        s->ks_len += dlen;
+        s->ks_next++;
+        if (s->ks_next < s->ks_count) return;
+        v10_out_init(&o);
+        v10_map_script_msg_body(&o, s->ks_buf, s->ks_len);
+        s->ks_len = 0;
+        s->ks_next = 0;
+        s->ks_count = 0;
+        finish_out(s, &o, "SCRIPT_MSG");
+        return;
+    }
+    if (s->init_sent) {
+        switch (type) {
+        case NET_PACKET_HIT:
+            v10_out_init(&o); v10_map_hit(&o, p, n); finish_out(s, &o, "HIT"); return;
+        case NET_PACKET_SCORE:
+            v10_out_init(&o); v10_map_score(&o, p, n); finish_out(s, &o, "SCORE"); return;
+        case NET_PACKET_EXPLOSION:
+            v10_out_init(&o); v10_map_explosion(&o, p, n); finish_out(s, &o, "EXPLOSION"); return;
+        case NET_PACKET_ERROR:
+            v10_out_init(&o); v10_map_error(&o, p, n); finish_out(s, &o, "ERROR"); return;
+        case NET_PACKET_GAME_MESSAGE:
+            v10_out_init(&o); v10_map_game_message(&o, p, n); finish_out(s, &o, "GAME_MESSAGE"); return;
+        case NET_PACKET_TEAM:
+            v10_out_init(&o); v10_map_team(&o, p, n); finish_out(s, &o, "TEAM"); return;
+        case NET_PACKET_TEAM_SCORE:
+            v10_out_init(&o); v10_map_team_score(&o, p, n); finish_out(s, &o, "TEAM_SCORE"); return;
+        case NET_PACKET_OBJECTIVE:
+            v10_out_init(&o); v10_map_objective(&o, p, n); finish_out(s, &o, "OBJECTIVE"); return;
+        case NET_PACKET_LIVES:
+            v10_out_init(&o); v10_map_lives(&o, p, n); finish_out(s, &o, "LIVES"); return;
+        case NET_PACKET_ACTION:
+            v10_out_init(&o); v10_map_action(&o, p, n); finish_out(s, &o, "ACTION"); return;
+        case NET_PACKET_LOCK:
+            v10_out_init(&o); v10_map_lock(&o, p, n); finish_out(s, &o, "LOCK"); return;
+        case NET_PACKET_MEDAL:
+            v10_out_init(&o); v10_map_medal(&o, p, n); finish_out(s, &o, "MEDAL"); return;
+        case NET_PACKET_REFILL:
+            v10_out_init(&o); v10_push(&o, V10_IN_REFILL_KNIFE, NULL, 0); finish_out(s, &o, "REFILL"); return;
+        case NET_PACKET_KILL_MEDALS:
+            v10_out_init(&o); v10_map_kill_medals(&o, p, n); finish_out(s, &o, "KILL_MEDALS"); return;
+        case NET_PACKET_ASSIST:
+            v10_out_init(&o); v10_push(&o, V10_IN_ASSIST, NULL, 0); finish_out(s, &o, "ASSIST"); return;
+        case NET_PACKET_KILL_STREAK:
+            v10_out_init(&o); v10_map_kill_streak(&o, p, n); finish_out(s, &o, "KILL_STREAK"); return;
+        case NET_PACKET_CHECKPOINT:
+            v10_out_init(&o); v10_map_checkpoint(&o, p, n); finish_out(s, &o, "CHECKPOINT"); return;
+        case NET_PACKET_JUMP_SCARE:
+            v10_out_init(&o); v10_map_jump_scare(&o, p, n); finish_out(s, &o, "JUMP_SCARE"); return;
+        case NET_PACKET_POPUP:
+            v10_out_init(&o); v10_map_popup(&o, p, n); finish_out(s, &o, "POPUP"); return;
+        case NET_PACKET_GUI_TOGGLE:
+            v10_out_init(&o); v10_map_gui_toggle(&o, p, n); finish_out(s, &o, "GUI_TOGGLE"); return;
+        case NET_PACKET_AMBIENT_CHANGE:
+            v10_out_init(&o); v10_map_ambient_change(&o, p, n); finish_out(s, &o, "AMBIENT_CHANGE"); return;
+        case NET_PACKET_CONFIRM_INTERACT:
+            v10_out_init(&o); v10_map_confirm_interact(&o, p, n); finish_out(s, &o, "CONFIRM_INTERACT"); return;
+        case NET_PACKET_CHANGE_POSITION:
+            v10_out_init(&o); v10_map_change_position(&o, p, n); finish_out(s, &o, "CHANGE_POSITION"); return;
+        case NET_PACKET_ZONE:
+            v10_out_init(&o); v10_map_zone(&o, p, n); finish_out(s, &o, "ZONE"); return;
+        case NET_PACKET_OBJECT_ANIM:
+            v10_out_init(&o); v10_map_object_anim(&o, p, n); finish_out(s, &o, "OBJECT_ANIM"); return;
+        case NET_PACKET_OBJECTIVE_V7:
+            v10_out_init(&o); v10_map_objective_v7(&o, p, n); finish_out(s, &o, "OBJECTIVE_V7"); return;
+        case NET_PACKET_OBJECTIVE_OCCUPANCY:
+            v10_out_init(&o); v10_map_objective_occupancy(&o, p, n); finish_out(s, &o, "OBJECTIVE_OCCUPANCY"); return;
+        case NET_PACKET_DOM_CAPTURE:
+            v10_out_init(&o); v10_map_dom_capture(&o, p, n); finish_out(s, &o, "DOM_CAPTURE"); return;
+        case NET_PACKET_ROUNDS:
+            v10_out_init(&o); v10_map_rounds(&o, p, n); finish_out(s, &o, "ROUNDS"); return;
+        case NET_PACKET_LOCKOUT:
+            v10_out_init(&o); v10_map_lockout(&o, p, n); finish_out(s, &o, "LOCKOUT"); return;
+        case NET_PACKET_TEXT_POPUP:
+            v10_out_init(&o); v10_map_text_popup(&o, p, n); finish_out(s, &o, "TEXT_POPUP"); return;
+        case NET_PACKET_POWERUP:
+            v10_out_init(&o); v10_map_powerup(&o, p, n); finish_out(s, &o, "POWERUP"); return;
+        case NET_PACKET_ZOMBIE_WAVE:
+            v10_out_init(&o); v10_map_zombie_wave(&o, p, n); finish_out(s, &o, "ZOMBIE_WAVE"); return;
+        case NET_PACKET_SHARING:
+            v10_out_init(&o); v10_map_sharing(&o, p, n); finish_out(s, &o, "SHARING"); return;
+        case NET_PACKET_AI_REMOVE:
+            v10_out_init(&o); v10_map_ai_remove(&o, p, n); finish_out(s, &o, "AI_REMOVE"); return;
+        case NET_PACKET_AI_ANIM:
+            v10_out_init(&o); v10_map_ai_anim(&o, p, n); finish_out(s, &o, "AI_ANIM"); return;
+        case NET_PACKET_EFFECT:
+            v10_out_init(&o); v10_map_effect(&o, p, n); finish_out(s, &o, "EFFECT"); return;
+        case NET_PACKET_STREAK:
+            v10_out_init(&o); v10_map_streak(&o, p, n); finish_out(s, &o, "STREAK"); return;
+        case NET_PACKET_NUKE:
+            v10_out_init(&o); v10_map_nuke(&o, p, n); finish_out(s, &o, "NUKE"); return;
+        case NET_PACKET_JUGGERNAUT:
+            v10_out_init(&o); v10_map_juggernaut(&o, p, n); finish_out(s, &o, "JUGGERNAUT"); return;
+        case NET_PACKET_AIRDROP_REMOVE:
+            v10_out_init(&o); v10_map_airdrop_remove(&o, p, n); finish_out(s, &o, "AIRDROP_REMOVE"); return;
+        case NET_PACKET_AIRDROP_CLAIM:
+            v10_out_init(&o); v10_map_airdrop_claim(&o, p, n); finish_out(s, &o, "AIRDROP_CLAIM"); return;
+        case NET_PACKET_WEAPON_STREAK:
+            v10_out_init(&o); v10_map_weapon_streak(&o, p, n); finish_out(s, &o, "WEAPON_STREAK"); return;
+        case NET_PACKET_SCRIPT_LOG:
+            v10_out_init(&o); v10_map_script_log(&o, p, n); finish_out(s, &o, "SCRIPT_LOG"); return;
+        case NET_PACKET_SCRIPT_CHAT:
+            v10_out_init(&o); v10_map_script_chat(&o, p, n); finish_out(s, &o, "SCRIPT_CHAT"); return;
+        case NET_PACKET_SPRAY_V7:
+            v10_out_init(&o); v10_map_spray_v7(&o, p, n); finish_out(s, &o, "SPRAY_V7"); return;
+        case NET_PACKET_LOADOUT: {
+            if (n == sizeof(NetLoadoutPacket)) {
+                NetLoadoutPacket lp;
+                memcpy(&lp, p, sizeof lp);
+                if (lp.uid == s->client_id && lp.count >= 0 && lp.count <= NET_LOADOUT_MAX) {
+                    s->self_ammo_count = lp.count;
+                    for (int32_t i = 0; i < lp.count; i++) s->self_ammo[i] = lp.ammo[i];
+                }
+            }
+            v10_out_init(&o);
+            v10_map_loadout(&o, p, n, s->client_id);
+            finish_out(s, &o, "LOADOUT");
+            return;
+        }
+        case NET_PACKET_RESERVE_AMMO:
+            v10_out_init(&o);
+            v10_map_reserve_ammo(&o, p, n, s->self_ammo, s->self_ammo_count);
+            finish_out(s, &o, "RESERVE_AMMO");
+            return;
+        /* Consumed S->C packets (KrunkNative-only metadata or legacy v3 forms with no separate v10 message) */
+        case NET_PACKET_SPECTATE:
+        case NET_PACKET_VOICE:
+        case NET_PACKET_STATE_DELTA:
+        case NET_PACKET_FLAG:
+        case NET_PACKET_SPAWNABLE:
+        case NET_PACKET_SPRAY:
+        case NET_PACKET_SOCIAL_REPLY:
+        case NET_PACKET_REDIRECT:
+        case NET_PACKET_TELEPORT_ACK:
+        case NET_PACKET_NOTIFY:
+        case NET_PACKET_POSITION:
+        case NET_PACKET_BUILD:
+        case NET_PACKET_LOG_TIME:
+        case NET_PACKET_MODE_COUNTER:
+        case NET_PACKET_SPAWNABLE_V7:
+        case NET_PACKET_ZOMBIE_MACHINE:
+        case NET_PACKET_MYSTERY_BOX_SWITCH:
+        case NET_PACKET_AI_SHOT:
+        case NET_PACKET_AIRDROP:
+        case NET_PACKET_COMP_LOBBY:
+        case NET_PACKET_PERKS:
+        case NET_PACKET_UPGRADES:
+        case NET_PACKET_GRAPPLE:
+        case NET_PACKET_SCRIPT_SYNC:
+        case NET_PACKET_DEATH_INFO:
+        case NET_PACKET_SKIN_FOUND:
+        case NET_PACKET_VOICE_V7:
+        case NET_PACKET_SPAWN_RESULT:
+        case NET_PACKET_LOADOUT_EXTRA:
+        case NET_PACKET_SPAWNED_OBJ:
+        case NET_PACKET_BILLBOARD:
+        case NET_PACKET_BILLBOARD_IMAGE:
+            return;
+        default:
+            break;
+        }
+    }
     /* SHOT: one hitscan ray of another player's shot, the tracer "9" (see v10_map_shot) */
     if (s->init_sent && type == NET_PACKET_SHOT) {
         const V10Shooter *shooter = n == 31 ? shooter_find(s, rd_i32(p, 0)) : NULL;
@@ -1410,7 +1873,7 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
     if (s->init_sent && type == NET_PACKET_RECON) {
         v10_out_init(&o);
         const int vals = s->has_move_vals && n >= 4 && s->move_vals.ack_seq == rd_i32(p, 0);
-        v10_map_recon_full(&o, p, n, vals ? &s->move_vals : NULL, s->controlled);
+        v10_map_recon_ping(&o, p, n, vals ? &s->move_vals : NULL, s->controlled, s->last_ping_ms);
         s->has_move_vals = 0;
         cJSON_Delete(s->controlled);
         s->controlled = NULL;
@@ -1581,6 +2044,14 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
         try_emit_init(s);
         return;
     }
+    case NET_PACKET_AUTH_CHALLENGE: {
+        /* online_mode 1 server_bin sends AUTH_CHALLENGE right after HELLO: reply with guest JOIN ("hj0") so it admits immediately */
+        NetJoinPacket join;
+        memset(&join, 0, sizeof join);
+        snprintf(join.client_key, sizeof join.client_key, "%s", AUTH_JOIN_GUEST_KEY);
+        write_native(s, NET_PACKET_JOIN, (const uint8_t *)&join, sizeof join);
+        return;
+    }
     default:
         if (type == NET_PACKET_BILLBOARD || type == NET_PACKET_BILLBOARD_IMAGE) return; /* not translated, sent before the init */
         stop_at(s, native_name(type, p, n), "before the init");
@@ -1605,7 +2076,7 @@ static void on_ws_open(kn_ws *ws, void *ud) {
     /* what the v10 client needs before it answers: the socket id, the load request and the instance id */
     send_ws(s, V10_IN_IO_INIT, (KrunkerValue[]){KRUNKER_V_STR(s->socket_id)}, 1);
     send_ws(s, V10_IN_INIT_LOAD, (KrunkerValue[]){KRUNKER_V_NUM(V10_INIT_LOAD_ARG), KRUNKER_V_STR(s->socket_id)}, 2);
-    send_ws(s, V10_IN_GAME_INSTANCE_ID, (KrunkerValue[]){KRUNKER_V_STR(s->bridge->lobby_id)}, 1);
+    send_ws(s, V10_IN_GAME_INSTANCE_ID, (KrunkerValue[]){KRUNKER_V_STR(s->lobby_id[0] ? s->lobby_id : s->bridge->lobby_id)}, 1);
     /* the forwarded address first: the server accepts it only from the bridge's loopback peer */
     const size_t alen = strlen(s->forwarded_addr);
     const uint8_t head[V10_NET_HEADER] = {NET_PACKET_FORWARDED, (uint8_t)(alen >> 8), (uint8_t)alen};
@@ -1654,6 +2125,47 @@ static const kn_ws_callbacks WS_CALLBACKS = {
     .on_close = on_ws_close,
 };
 
+static void route_health(kn_http_req *req, void *ud) {
+    V10Bridge *b = ud;
+    int sessions = 0;
+    for (V10Session *s = b->head; s; s = s->next) sessions++;
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        kn_http_respond_text(req, 503, "out of memory");
+        return;
+    }
+    cJSON_AddBoolToObject(root, "ok", 1);
+    cJSON_AddStringToObject(root, "bridge", "v10_bridge");
+    cJSON_AddStringToObject(root, "native_host", b->native_host);
+    cJSON_AddNumberToObject(root, "native_port", b->native_port);
+    cJSON_AddNumberToObject(root, "native_count", b->native_count);
+    cJSON_AddNumberToObject(root, "sessions", sessions);
+    kn_http_respond_json(req, 200, root);
+    cJSON_Delete(root);
+}
+
+static void route_ping(kn_http_req *req, void *ud) {
+    (void)ud;
+    kn_http_respond_text(req, 200, "ok");
+}
+
+int v10_game_id_port_offset(const char *gid, int native_count) {
+    if (!gid || !gid[0] || native_count <= 1) return -1;
+    const char *colon = strrchr(gid, ':');
+    if (colon && colon[1]) {
+        char *end = NULL;
+        const long idx = strtol(colon + 1, &end, 10);
+        if (end != colon + 1 && *end == 0 && idx >= 1 && idx <= native_count) return (int)(idx - 1);
+    }
+    const char *dash = strrchr(gid, '-');
+    if (dash && dash[1] == 'm' && dash[2]) {
+        char *end = NULL;
+        const long map_idx = strtol(dash + 2, &end, 10);
+        if (end != dash + 2 && *end == 0 && map_idx >= 0 && map_idx < native_count) return (int)map_idx;
+    }
+    return -1;
+}
+
 static void route_ws(kn_http_req *req, void *ud) {
     V10Bridge *b = ud;
     V10Session *s = calloc(1, sizeof *s);
@@ -1663,6 +2175,18 @@ static void route_ws(kn_http_req *req, void *ud) {
     }
     s->bridge = b;
     s->fd = -1;
+    s->target_port = b->native_port;
+    snprintf(s->lobby_id, sizeof s->lobby_id, "%s", b->lobby_id);
+    if (b->native_count > 1) {
+        char gid[64] = "";
+        if (kn_http_query_get(req, "gameId", gid, sizeof gid) > 0) {
+            const int off = v10_game_id_port_offset(gid, b->native_count);
+            if (off >= 0) {
+                s->target_port = b->native_port + off;
+                snprintf(s->lobby_id, sizeof s->lobby_id, "%s", gid);
+            }
+        }
+    }
     v10_input_init(&s->input);
     session_link(s);
     kn_ws_options opts;
@@ -1689,6 +2213,7 @@ V10Bridge *v10_bridge_new(kn_loop *loop, const V10BridgeConfig *cfg) {
     b->listen_port = cfg->listen_port;
     snprintf(b->native_host, sizeof b->native_host, "%s", cfg->native_host ? cfg->native_host : "127.0.0.1");
     b->native_port = cfg->native_port > 0 ? cfg->native_port : V10_DEFAULT_NATIVE_PORT;
+    b->native_count = cfg->native_count > 1 ? cfg->native_count : 1;
     snprintf(b->lobby_id, sizeof b->lobby_id, "%s", cfg->lobby_id ? cfg->lobby_id : V10_DEFAULT_LOBBY);
     const char *trace = getenv("KRUNK_NATIVE_V10_TRACE");
     b->trace = trace && !strcmp(trace, "1");
@@ -1698,7 +2223,9 @@ V10Bridge *v10_bridge_new(kn_loop *loop, const V10BridgeConfig *cfg) {
     hc.host = b->bind_host;
     hc.port = b->listen_port;
     b->http = kn_http_server_new(loop, &hc);
-    if (!b->http || kn_http_route(b->http, "GET", V10_WS_PATH, route_ws, b) != 0) {
+    if (!b->http || kn_http_route(b->http, "GET", V10_WS_PATH, route_ws, b) != 0 ||
+        kn_http_route(b->http, "GET", "/health", route_health, b) != 0 ||
+        kn_http_route(b->http, "GET", "/ping", route_ping, b) != 0) {
         if (b->http) kn_http_server_free(b->http);
         free(b);
         return NULL;

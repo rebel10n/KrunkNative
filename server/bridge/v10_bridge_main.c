@@ -44,6 +44,7 @@ static int g_listen_port = -1;
 static char g_bind[64] = "127.0.0.1";
 static char g_native_host[256] = "";
 static int g_native_port = 0;
+static int g_native_count = 0;
 static char g_lobby[64] = "";
 
 static void on_signal(kn_loop *loop, int signo, void *ud) {
@@ -70,6 +71,14 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "v10_bridge: --native wants host:port, got %s\n", arg + 9);
                 return 2;
             }
+        } else if (!strncmp(arg, "--native-count=", 15)) {
+            char *end = NULL;
+            const long c = strtol(arg + 15, &end, 10);
+            if (end == arg + 15 || *end || c < 1 || c > 64) {
+                fprintf(stderr, "v10_bridge: bad count in %s\n", arg);
+                return 2;
+            }
+            g_native_count = (int)c;
         } else if (!strncmp(arg, "--lobby=", 8)) {
             snprintf(g_lobby, sizeof g_lobby, "%s", arg + 8);
         } else if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
@@ -92,6 +101,11 @@ int main(int argc, char **argv) {
         g_native_port = env_port && *env_port ? atoi(env_port) : 21015;
         if (g_native_port <= 0) g_native_port = 21015;
     }
+    if (!g_native_count) {
+        const char *env_cnt = getenv("KRUNK_NATIVE_COUNT");
+        g_native_count = env_cnt && *env_cnt ? atoi(env_cnt) : 1;
+        if (g_native_count < 1) g_native_count = 1;
+    }
     if (!g_lobby[0]) {
         const char *env_lobby = getenv("KRUNK_NATIVE_LOBBY_ID");
         snprintf(g_lobby, sizeof g_lobby, "%s", env_lobby && *env_lobby ? env_lobby : "KN:local");
@@ -104,6 +118,7 @@ int main(int argc, char **argv) {
         .listen_port = g_listen_port,
         .native_host = g_native_host,
         .native_port = g_native_port,
+        .native_count = g_native_count,
         .lobby_id = g_lobby,
     };
     V10Bridge *bridge = v10_bridge_new(loop, &cfg);
