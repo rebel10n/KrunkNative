@@ -18,6 +18,8 @@ kn_gameserver_enabled: false
 # (e.g. if its game ports cannot be opened). edge_firewall opens them on every edge.
 kn_gameserver_ports_open: true
 kn_gameserver_name_prefix: "Krunker Box Office {{ kn_edge_name | capitalize }}"
+# Community label reported by server_bin in info query / matchmaker (overrides brainId fallback).
+kn_gameserver_community: "Krunker Box Office"
 # Region id = the 2-letter code the client shows (SV LA CH VA KV MI: client/src/ui/region_names.c
 # k_edges, services/brain/registry.c k_v10_regions; accounts.region_index); per host in the inventory.
 kn_gameserver_region: local

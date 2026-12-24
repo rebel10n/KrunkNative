@@ -9,7 +9,7 @@ kn_rentd_enabled: false
 # kn_rentd_first_port.. (inside the host's kn_forwarded_ports and kn_bridge / kn_rtc_target_port_hi).
 kn_rentd_slots: 0
 kn_rentd_first_id: 1
-kn_rentd_first_port: 21024
+kn_rentd_first_port: 21070
 # The window's region (Krunker's rental regions, deob-10.0.7.js:18709-18777: 0 New York, 13 Frankfurt, ...)
 # and the server names: <kn_rentd_name>_<n> (SVN_SID, "Ashburn_1").
 kn_rentd_region: 0

@@ -65,7 +65,7 @@ DNS_COUNT = {"kn-mnz": 9}
 # inventory/hosts.yml kn_rentd_slots where kn_rentd_enabled (role kn_rentd: rented servers)
 RENTD = {"kn-mnz": 3}
 # kn-mnz's kn_forwarded_ports: the hairpin on kru (kru-rtc.nft) sends exactly these to its LAN address
-MNZ_FORWARDED = "21015-21061, 21062-21064, 21115-21116"  # 21062-21064: the rented servers (role kn_rentd)
+MNZ_FORWARDED = "21015-21061, 21070-21072, 21115-21116"  # 21070-21072: the rented servers (role kn_rentd)
 DIVIDE = ("kru", "kn-mnz")  # inventory group divide: no in-guest firewall / fail2ban
 TIGHT = ("kn-mnz", 10, 2600)  # 1024 + 9 x 160 = 2464: no room for a 256 MB Strike instance
 SECRET = "render-test-internal-secret-0123456789"
@@ -283,14 +283,14 @@ def main():
         targets = json.loads(read(os.path.join(out, "bridge-targets.json")) or "[]")
         for host in HOSTS:
             edge = edge_of(host)
-            check(f"net-bridge allows {edge}-1.krunk.io:21115-21118 (Strike) and still {edge}-1..50:21015-21064 (21062-21064: rented servers)",
-                  f"{edge}-1.krunk.io:21115-21118" in targets and f"{edge}-50.krunk.io:21015-21064" in targets
-                  and f"{edge}-1.krunk.io:21015-21064" in targets, targets)
+            check(f"net-bridge allows {edge}-1.krunk.io:21115-21118 (Strike) and still {edge}-1..58:21015-21072 (21070-21072: rented servers)",
+                  f"{edge}-1.krunk.io:21115-21118" in targets and f"{edge}-58.krunk.io:21015-21072" in targets
+                  and f"{edge}-1.krunk.io:21015-21072" in targets, targets)
         rtc = json.loads(read(os.path.join(out, "rtc-targets.json")) or "[]")
         for host, ip in PUBLIC.items():
             ips = [ip] + ([NAT_LISTEN[host]] if host in NAT_LISTEN else [])
             check(f"{edge_of(host)}: net-bridge and kn-rtc allow {', '.join(ips)}",
-                  all(f"{a}:21015-21064" in targets and f"{a}:21115-21118" in targets and f"{a}:21015-21064" in rtc for a in ips)
+                  all(f"{a}:21015-21072" in targets and f"{a}:21115-21118" in targets and f"{a}:21015-21072" in rtc for a in ips)
                   and not any(t.startswith("5.188.124.94:") for t in targets + rtc), (targets, rtc))
         nft = read(os.path.join(out, "kru-rtc.nft"))
         check("kru-rtc.nft: ICE DNAT to 91.199.82.174, hairpin of kn-mnz's forwarded ports to 172.16.5.10",

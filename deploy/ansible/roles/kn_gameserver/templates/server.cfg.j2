@@ -55,3 +55,6 @@ coordinator_url "{{ kn_gs_link }}"
 coordinator_secret "{{ kn_gs_internal_secret }}"
 join_secret     "{{ kn_gs_join_secret or kn_gs_internal_secret }}"
 {% endif %}
+{% if kn_gameserver_community %}
+community       "{{ kn_gameserver_community }}"
+{% endif %}

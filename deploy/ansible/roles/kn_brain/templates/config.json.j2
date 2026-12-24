@@ -20,7 +20,7 @@
 {%-     for i in range(hv.kn_rentd_slots | default(0) | int) -%}
 {%-       set _ = kn_pool.append({"id": (hv.kn_rentd_first_id | default(1) | int) + i, "host": h, "region": hv.kn_rentd_region | default(0) | int,
                                     "name": hv.kn_rentd_name | default((hv.kn_edge_name | default(h)) | capitalize), "sid": i + 1,
-                                    "port": (hv.kn_rentd_first_port | default(21024) | int) + i,
+                                    "port": (hv.kn_rentd_first_port | default(21070) | int) + i,
                                     "public_host": hv.kn_rentd_public_host | default((hv.kn_edge_name | default(h)) ~ "-1." ~ kn_domain)}) -%}
 {%-     endfor -%}
 {%-   endif -%}
