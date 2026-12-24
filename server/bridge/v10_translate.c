@@ -3103,11 +3103,14 @@ static KrunkerValue cosmetic_slot(V10Out *o, int32_t index, const V10Skins *skin
     return slot_value(o, index, &c);
 }
 
-/* NetSpawnPacket, protocol 1.3.1 with the WP-C and WP-F tails (150 bytes): see parseSpawn in v10Translate.ts. */
+/* NetSpawnPacket sizes (shared.h): V2 (106 B, sent before WP-C HELLO), V3 (114 B, WP-C), V4 (150 B, WP-F).
+ * V1 (78 B) and truncated sizes are refused. */
+#define SPAWN_V2_SIZE 106
+#define SPAWN_V3_SIZE 114
 #define SPAWN_SIZE 150
 
 int v10_parse_spawn(const uint8_t *p, size_t n, V10Spawn *out) {
-    if (n != SPAWN_SIZE) return 0;
+    if (n != SPAWN_V2_SIZE && n != SPAWN_V3_SIZE && n != SPAWN_SIZE) return 0;
     out->uid = rd_i32(p, 0);
     out->is_you = p[4] != 0;
     out->active = p[5] != 0;
@@ -3126,17 +3129,34 @@ int v10_parse_spawn(const uint8_t *p, size_t n, V10Spawn *out) {
     out->waist = rd_i32(p, 94);
     out->face = rd_i32(p, 98);
     out->dye = rd_i32(p, 102);
-    out->attach_index = rd_i32(p, 106);
-    out->head_mlt = rd_f32(p, 110);
-    out->head = rd_i32(p, 114);
-    out->back = rd_i32(p, 118);
-    out->shoe = rd_i32(p, 122);
-    out->pet = rd_i32(p, 126);
-    out->wrist = rd_i32(p, 130);
-    out->charm[0] = rd_i32(p, 134);
-    out->charm[1] = rd_i32(p, 138);
-    out->player_card = rd_i32(p, 142);
-    out->badge = rd_i32(p, 146);
+    if (n >= SPAWN_V3_SIZE) {
+        out->attach_index = rd_i32(p, 106);
+        out->head_mlt = rd_f32(p, 110);
+    } else {
+        out->attach_index = -1;
+        out->head_mlt = 1.0f;
+    }
+    if (n >= SPAWN_SIZE) {
+        out->head = rd_i32(p, 114);
+        out->back = rd_i32(p, 118);
+        out->shoe = rd_i32(p, 122);
+        out->pet = rd_i32(p, 126);
+        out->wrist = rd_i32(p, 130);
+        out->charm[0] = rd_i32(p, 134);
+        out->charm[1] = rd_i32(p, 138);
+        out->player_card = rd_i32(p, 142);
+        out->badge = rd_i32(p, 146);
+    } else {
+        out->head = -1;
+        out->back = -1;
+        out->shoe = -1;
+        out->pet = -1;
+        out->wrist = -1;
+        out->charm[0] = -1;
+        out->charm[1] = -1;
+        out->player_card = -1;
+        out->badge = -1;
+    }
     return 1;
 }
 

@@ -940,6 +940,20 @@ int main(void) {
                   vequal(&start[7], &want_start[7]) && start[6].type == KRUNKER_NIL, "buildStartGame(mine, 300, 1)");
         v10_out_free(&o);
         CHECK(!v10_parse_spawn(buf, 78, &other), "a short SPAWN is refused");
+        {
+            V10Spawn v2;
+            CHECK(v10_parse_spawn(buf, 106, &v2), "V2 SPAWN (106 B) parses");
+            CHECK(v2.uid == other.uid && v2.attach_index == -1 && v2.head_mlt == 1.0f &&
+                      v2.head == -1 && v2.back == -1 && v2.shoe == -1 && v2.pet == -1 &&
+                      v2.wrist == -1 && v2.charm[0] == -1 && v2.charm[1] == -1 &&
+                      v2.player_card == -1 && v2.badge == -1,
+                  "V2 SPAWN defaults WP-C and WP-F tail fields");
+            V10Spawn v3;
+            CHECK(v10_parse_spawn(buf, 114, &v3), "V3 SPAWN (114 B) parses");
+            CHECK(v3.attach_index == other.attach_index && v3.head_mlt == other.head_mlt &&
+                      v3.head == -1 && v3.badge == -1,
+                  "V3 SPAWN keeps WP-C and defaults WP-F tail fields");
+        }
 
         uint8_t board[257];
         memset(board, 0, sizeof board);

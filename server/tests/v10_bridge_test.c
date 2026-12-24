@@ -595,6 +595,15 @@ int main(void) {
     CHECK(client_get("gv", 0, &gv) && gv.argc == 2 && is_str(&gv.args[0], "score_limit") && vequal(&gv.args[1], &KRUNKER_V_NUM(2.5)),
           "gv is [score_limit, 2.5]");
     krunker_frame_free(&gv);
+    // a reset-only global value after values were sent logs and drops without stopping the session
+    native_send(&g_native, NET_PACKET_GLOBAL_VALUE, reset, 80);
+    // a malformed global value and malformed SPAWN log and drop without stopping the session
+    uint8_t bad_gv[4] = {0};
+    native_send(&g_native, NET_PACKET_GLOBAL_VALUE, bad_gv, sizeof bad_gv);
+    uint8_t bad_sp[10] = {0};
+    native_send(&g_native, NET_PACKET_SPAWN, bad_sp, sizeof bad_sp);
+    CHECK(v10_bridge_untranslated("GLOBAL_VALUE") == 0 && v10_bridge_untranslated("SPAWN") == 0,
+          "reset/malformed GLOBAL_VALUE and malformed SPAWN drop without stopping");
     // a string value (EXT NET_EXT_VALUE_TEXT: type u8, flags u8, key[71], text[301]) is the v10 gv / cv with the string
     // as it is (v10 stores either, deob-10.0.3.js:257834, :258558)
     uint8_t vt[2 + 374];

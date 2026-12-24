@@ -1114,9 +1114,14 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
     V10Out o;
     if (s->init_sent && type == NET_PACKET_GLOBAL_VALUE) {
         V10GlobalValue gv;
-        if (!v10_parse_global_value(p, n, &gv)) { stop_at(s, "GLOBAL_VALUE", "malformed"); return; }
-        /* a reset clears the client's set: v10 gv cannot, once a value was sent */
-        if (gv.reset && s->global_values_sent) { stop_at(s, "GLOBAL_VALUE", "reset after values: v10 gv cannot clear"); return; }
+        if (!v10_parse_global_value(p, n, &gv)) {
+            fprintf(stderr, "[v10-bridge] drop: malformed GLOBAL_VALUE len=%zu\n", n);
+            return;
+        }
+        /* v10 gv cannot clear prior keys: log and drop the reset flag, keeping the session alive. */
+        if (gv.reset && s->global_values_sent) {
+            fprintf(stderr, "[v10-bridge] drop: GLOBAL_VALUE reset after values len=%zu (v10 gv cannot clear)\n", n);
+        }
         if (gv.key[0] == 0) return;
         s->global_values_sent = 1;
         v10_out_init(&o);
@@ -1128,7 +1133,10 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
     /* the player's own custVals: cv [key, value] (v10 CUSTOM_VAL, deob-10.0.3.js:258558) */
     if (s->init_sent && type == NET_PACKET_CUSTOM_VALUE) {
         V10GlobalValue cv; /* the same NetValuePacket */
-        if (!v10_parse_global_value(p, n, &cv)) { stop_at(s, "CUSTOM_VALUE", "malformed"); return; }
+        if (!v10_parse_global_value(p, n, &cv)) {
+            fprintf(stderr, "[v10-bridge] drop: malformed CUSTOM_VALUE len=%zu\n", n);
+            return;
+        }
         if (cv.key[0] == 0) return;
         v10_out_init(&o);
         const KrunkerValue args[2] = {KRUNKER_V_STR(cv.key), KRUNKER_V_NUM(cv.value)};
@@ -1138,13 +1146,18 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
     }
     /* a string "cv" / "gv" (net_ext.h NetValueTextPacket): v10 takes the string as it is (Load Data's non-number) */
     if (s->init_sent && type == NET_PACKET_EXT && n >= 2 && rd_u16(p, 0) == NET_EXT_VALUE_TEXT) {
-        if (n < 2 + sizeof(NetValueTextPacket)) { stop_at(s, "EXT VALUE_TEXT", "malformed"); return; }
+        if (n < 2 + sizeof(NetValueTextPacket)) {
+            fprintf(stderr, "[v10-bridge] drop: malformed EXT VALUE_TEXT len=%zu\n", n);
+            return;
+        }
         NetValueTextPacket t;
         memcpy(&t, p + 2, sizeof(t));
         t.key[sizeof(t.key) - 1] = 0;
         t.text[sizeof(t.text) - 1] = 0;
         const int global = t.type == NET_PACKET_GLOBAL_VALUE;
-        if (global && (t.flags & 0x01) && s->global_values_sent) { stop_at(s, "EXT VALUE_TEXT", "reset after values: v10 gv cannot clear"); return; }
+        if (global && (t.flags & 0x01) && s->global_values_sent) {
+            fprintf(stderr, "[v10-bridge] drop: EXT VALUE_TEXT reset after values len=%zu (v10 gv cannot clear)\n", n);
+        }
         if (t.key[0] == 0) return;
         if (global) s->global_values_sent = 1;
         v10_out_init(&o);
@@ -1565,7 +1578,10 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
     /* SPAWN: a living player's add record (ADD_PLAYERS "0", one player) and, for our own spawn, the start */
     if (s->init_sent && type == NET_PACKET_SPAWN) {
         V10Spawn spawn;
-        if (!v10_parse_spawn(p, n, &spawn)) { stop_at(s, "SPAWN", "malformed"); return; }
+        if (!v10_parse_spawn(p, n, &spawn)) {
+            fprintf(stderr, "[v10-bridge] drop: malformed SPAWN len=%zu\n", n);
+            return;
+        }
         if (spawn.is_you) remember_own_spawn(s, p, n, spawn.active);
         /* another player's add waits for our START: the client's init (it fetches the map) runs after INIT, and a player in its
          * list before that breaks the init (the join's TypeErrors). flush_held sends it after our start, in order. */
