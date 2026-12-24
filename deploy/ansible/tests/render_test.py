@@ -55,13 +55,17 @@ HOSTS = {
 # inventory/hosts.yml kn_public_ip, and kn_listen_ip where the host is behind NAT (kn-mnz: CT 203 on divide)
 PUBLIC = {"kn-mnz": "91.199.82.174"}
 NAT_LISTEN = {"kn-mnz": "172.16.5.10"}
-# inventory/hosts.yml kn_gameserver_dns_count where it is below the instance count (none since Spaceship got
-# ashburn-4..9, 2026-11-19): instance n above it advertises <edge>-<((n-1) % it) + 1>, the same address.
-DNS_COUNT = {}
+# inventory/hosts.yml kn_gameserver_count where it is overridden from vcpus - 1 (kn-mnz: 47 pinned maps).
+BO_COUNT = {"kn-mnz": 47}
+# Expected pinned maps line in server-<n>.cfg (roles/kn_gameserver/defaults/main.yml kn_gameserver_instance_maps).
+PINNED_MAPS = {1: "burg_new", 10: "oasis_v3", 24: "atomic", 47: "candy_heist"}
+# inventory/hosts.yml kn_gameserver_dns_count where it is below the instance count: instance n above it
+# advertises <edge>-<((n-1) % it) + 1>, the same address.
+DNS_COUNT = {"kn-mnz": 9}
 # inventory/hosts.yml kn_rentd_slots where kn_rentd_enabled (role kn_rentd: rented servers)
 RENTD = {"kn-mnz": 3}
 # kn-mnz's kn_forwarded_ports: the hairpin on kru (kru-rtc.nft) sends exactly these to its LAN address
-MNZ_FORWARDED = "21015-21023, 21024-21026, 21115-21116"  # 21024-21026: the rented servers (role kn_rentd)
+MNZ_FORWARDED = "21015-21061, 21062-21064, 21115-21116"  # 21062-21064: the rented servers (role kn_rentd)
 DIVIDE = ("kru", "kn-mnz")  # inventory group divide: no in-guest firewall / fail2ban
 TIGHT = ("kn-mnz", 10, 2600)  # 1024 + 9 x 160 = 2464: no room for a 256 MB Strike instance
 SECRET = "render-test-internal-secret-0123456789"
@@ -193,11 +197,11 @@ def check_host(out, host, vcpus, mem):
     d = os.path.join(out, host)
     plan = json.loads(read(os.path.join(d, "plan.json")) or "{}")
     edge = edge_of(host)
-    bo = max(vcpus - 1, 1)
+    bo = BO_COUNT.get(host, max(vcpus - 1, 1))
     planned = 2 if vcpus >= 8 else 1
     fit = max((mem - 1024 - bo * 160) // 256, 0)
     want = min(planned, fit)
-    check(f"{edge}: {bo} Box Office instances (vcpus - 1), as before", plan.get("bo") == bo, plan)
+    check(f"{edge}: {bo} Box Office instances", plan.get("bo") == bo, plan)
     check(f"{edge}: plans {planned} Strike instance(s), starts {want} in {mem} MB", plan.get("strike_planned") == planned and plan.get("strike") == want, plan)
     bo_cfgs = sorted(f for f in os.listdir(d) if f.startswith("server-"))
     st_cfgs = sorted(f for f in os.listdir(d) if f.startswith("strike-"))
@@ -214,6 +218,8 @@ def check_host(out, host, vcpus, mem):
               and cfg_value(t, "modes") == "rotation" and cfg_value(t, "max_players") == "8"
               and cfg_value(t, "coordinator_secret") == SECRET and cfg_value(t, "bans_file") == f"/var/lib/krunknative/gs-{n}/bans.json")
         check(f"{edge}: {f} is the Box Office config (no flavor, {edge.upper()}{n}, :{21015 + n - 1}, {edge}-{name_n}.krunk.io)", ok, t)
+        if n in PINNED_MAPS:
+            check(f"{edge}: {f} pins maps {PINNED_MAPS[n]}", cfg_value(t, "maps") == PINNED_MAPS[n], t)
     st_ports = set()
     for f in st_cfgs:
         t = read(os.path.join(d, f))
@@ -277,14 +283,14 @@ def main():
         targets = json.loads(read(os.path.join(out, "bridge-targets.json")) or "[]")
         for host in HOSTS:
             edge = edge_of(host)
-            check(f"net-bridge allows {edge}-1.krunk.io:21115-21118 (Strike) and still {edge}-1..11:21015-21026 (21024-21026: rented servers)",
-                  f"{edge}-1.krunk.io:21115-21118" in targets and f"{edge}-11.krunk.io:21015-21026" in targets
-                  and f"{edge}-1.krunk.io:21015-21026" in targets, targets)
+            check(f"net-bridge allows {edge}-1.krunk.io:21115-21118 (Strike) and still {edge}-1..50:21015-21064 (21062-21064: rented servers)",
+                  f"{edge}-1.krunk.io:21115-21118" in targets and f"{edge}-50.krunk.io:21015-21064" in targets
+                  and f"{edge}-1.krunk.io:21015-21064" in targets, targets)
         rtc = json.loads(read(os.path.join(out, "rtc-targets.json")) or "[]")
         for host, ip in PUBLIC.items():
             ips = [ip] + ([NAT_LISTEN[host]] if host in NAT_LISTEN else [])
             check(f"{edge_of(host)}: net-bridge and kn-rtc allow {', '.join(ips)}",
-                  all(f"{a}:21015-21026" in targets and f"{a}:21115-21118" in targets and f"{a}:21015-21026" in rtc for a in ips)
+                  all(f"{a}:21015-21064" in targets and f"{a}:21115-21118" in targets and f"{a}:21015-21064" in rtc for a in ips)
                   and not any(t.startswith("5.188.124.94:") for t in targets + rtc), (targets, rtc))
         nft = read(os.path.join(out, "kru-rtc.nft"))
         check("kru-rtc.nft: ICE DNAT to 91.199.82.174, hairpin of kn-mnz's forwarded ports to 172.16.5.10",

@@ -19,6 +19,10 @@ kn_brain_instances:
     port: 8083
     roles: auth,community
     db: "{{ kn_coordinator_db }}"
+# Server finder rate limit (finder.submit_per_min, services/brain/finder.c): max requests per source IP
+# per 60 s. Note: POST /servers/heartbeat and POST /servers/submit share h_heartbeat and this limiter.
+# Default 300 covers 47+ native instances on 127.0.0.1 (code default 30 produced HTTP 429s).
+kn_brain_finder_submit_per_min: 300
 kn_brain_log_level: info
 # Staff accounts (config accounts.developers / accounts.moderators): kn_brain sets
 # players.player_developer + player_moderator (developers) or player_moderator

@@ -29,6 +29,58 @@ kn_gameserver_max_players: 8
 kn_gameserver_modes: rotation
 # Per-instance override (instance number -> modes), e.g. {3: [tdm], 4: "ffa,kc"}.
 kn_gameserver_instance_modes: {}
+# server.cfg maps: empty = all maps allowed; or a catalog key / list of keys.
+# Per-instance map pinning (1-based instance number -> exact official catalog key from
+# shared/src/map_catalog.c map_catalog_index_of_key, matching official mapIndex 0..46).
+kn_gameserver_maps: ""
+kn_gameserver_instance_maps:
+  1: burg_new
+  2: littletown
+  3: sandstorm_v3
+  4: subzero_new
+  5: undergrowth
+  6: shipment
+  7: freight
+  8: lostworld_s6
+  9: citadel
+  10: oasis_v3
+  11: kanji
+  12: industry
+  13: lumber
+  14: evacuation
+  15: site
+  16: skytemple_v2
+  17: lagoon
+  18: bureau
+  19: shipwrecked
+  20: tropicano
+  21: krunk_plaza_v2
+  22: arena
+  23: habitat_v2
+  24: atomic
+  25: burg_2018
+  26: throwback_2018
+  27: stockade_2018
+  28: facility
+  29: clockwork
+  30: laboratory
+  31: shipyard
+  32: sanctum
+  33: bazaar
+  34: erupt
+  35: hq
+  36: khepri
+  37: lush
+  38: vivo
+  39: slide_moonlight_v10
+  40: eterno_simulator
+  41: stalk_factory
+  42: eterno_jump_v10
+  43: frontier
+  44: bastion
+  45: piazza
+  46: barnyard
+  47: candy_heist
 # NextBot fill (server.cfg bot_quota, doc/console.md "Bots"): once a human is in the game the
 # lobby is filled up to this many players with bots; one leaves per human that joins and one
 # comes back per human that leaves. An empty lobby has none (they leave
