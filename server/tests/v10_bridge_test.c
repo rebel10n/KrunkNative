@@ -2518,9 +2518,50 @@ int main(void) {
     CHECK(v10_game_id_port_offset("ASHBURN47:xyz", 47) == 46, "ASHBURN47:xyz -> offset 46");
     CHECK(v10_game_id_port_offset("ASHBURN48:xyz", 47) == -1, "ASHBURN48:xyz out of range for 47");
     CHECK(v10_game_id_port_offset("ASHBURN0:xyz", 47) == -1, "ASHBURN0:xyz out of range");
+    CHECK(v10_game_id_port_offset("VA:fyz64", 47) == -1, "VA:fyz64 falls back to native_port offset");
+
+    // Multi-instance bridge with default lobby_id "VA:1" must echo ?gameId=VA:fyz64 in inst-id
+    // instead of "VA:1" so v10 calls /game-info?game=VA%3Afyz64 instead of 404ing on VA:1.
+    {
+        V10BridgeConfig mcfg = {
+            .bind_host = "127.0.0.1",
+            .listen_port = 0,
+            .native_host = "127.0.0.1",
+            .native_port = g_native.port,
+            .native_count = 47,
+            .lobby_id = "VA:1",
+        };
+        V10Bridge *mbridge = v10_bridge_new(g_loop, &mcfg);
+        CHECK(mbridge != NULL && v10_bridge_listen(mbridge) == 0, "multi-instance bridge listens");
+        const int mport = v10_bridge_port(mbridge);
+        char murl[128];
+        snprintf(murl, sizeof murl, "ws://127.0.0.1:%d/ws?gameId=VA:fyz64", mport);
+        const int prev_inst_count = client_count("inst-id");
+        g_client_open = 0;
+        g_client_closed = 0;
+        if (g_client) {
+            kn_ws_close(g_client, 1000, "switch to multi");
+            WAIT_FOR(g_client_closed);
+            pump(20);
+        }
+        g_client_open = 0;
+        g_client_closed = 0;
+        g_client = kn_ws_connect(g_loop, murl, &CLIENT_CB, &copts, NULL);
+        CHECK(g_client != NULL, "multi-instance client connects");
+        WAIT_FOR(g_client_open);
+        WAIT_FOR(client_count("inst-id") == prev_inst_count + 1);
+        KrunkerFrame minst;
+        CHECK(client_get("inst-id", prev_inst_count, &minst) && minst.argc == 1 && is_str(&minst.args[0], "VA:fyz64"),
+              "multi-instance bridge echoes VA:fyz64 in inst-id (not VA:1)");
+        krunker_frame_free(&minst);
+        if (g_client) kn_ws_close(g_client, 1000, "multi done");
+        WAIT_FOR(g_client_closed);
+        pump(20);
+        v10_bridge_free(mbridge);
+    }
 
     // close: the client closes and the bridge drops the session
-    if (g_client) kn_ws_close(g_client, 1000, "test done");
+    if (g_client && !g_client_closed) kn_ws_close(g_client, 1000, "test done");
     WAIT_FOR(g_client_closed);
     pump(50);
     v10_bridge_free(bridge);

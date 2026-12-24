@@ -2194,6 +2194,11 @@ static void route_ws(kn_http_req *req, void *ud) {
             if (off >= 0) {
                 s->target_port = b->native_port + off;
                 snprintf(s->lobby_id, sizeof s->lobby_id, "%s", gid);
+            } else if (strchr(gid, ':') != NULL) {
+                /* Echo a region:room gameId (such as VA:fyz64) as inst-id even when port routing
+                 * falls back to native_port, so v10 calls /game-info for the real room instead of
+                 * the bridge's default lobby id ("VA:1"). */
+                snprintf(s->lobby_id, sizeof s->lobby_id, "%s", gid);
             }
         }
     }
