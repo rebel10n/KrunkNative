@@ -1161,7 +1161,8 @@ NetInputPacket *v10_decode_input(V10Input *in, const KrunkerValue *args, uint32_
         f->y_dir = (float) (yaw / 1000.0);   /* the yaw */
         f->flags = (uint8_t) ((v[5] ? NET_INPUT_SHOOT : 0) | (v[6] ? NET_INPUT_SCOPE : 0) | (v[7] ? NET_INPUT_JUMP : 0) |
                               (v[8] ? NET_INPUT_RELOAD : 0) | (v[9] ? NET_INPUT_CROUCH : 0) | reset | (v[14] ? NET_INPUT_INTERACT : 0));
-        f->swap = v[11] ? 1 : 0;
+        /* input[11] (shared.h / player.c): 1 swapSecondary, 2 swapMelee, 3 primary (slot 0), 4 swapEquipment. */
+        f->swap = isfinite(v[11]) && v[11] >= 1 && v[11] <= 4 ? (uint8_t) (int) trunc(v[11]) : 0;
         f->slowdown = (uint8_t) clamp_i32(js_round(v[12] * 10), 0, 10);
         f->scroll = (int8_t) clamp_i32(trunc(v[10]), -1, 1);
     }

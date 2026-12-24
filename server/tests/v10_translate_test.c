@@ -664,7 +664,17 @@ int main(void) {
             INPUT_ONE(10, -1);
             CHECK(f1.scroll == -1, "scroll is field 10");
             INPUT_ONE(11, 1);
-            CHECK(f1.swap == 1, "weapon swap is field 11");
+            CHECK(f1.swap == 1, "weapon swap 1 (swapSecondary) is field 11");
+            INPUT_ONE(11, 2);
+            CHECK(f1.swap == 2, "weapon swap 2 (swapMelee) is preserved");
+            INPUT_ONE(11, 3);
+            CHECK(f1.swap == 3, "weapon swap 3 (primary) is preserved");
+            INPUT_ONE(11, 4);
+            CHECK(f1.swap == 4, "weapon swap 4 (swapEquipment) is preserved");
+            INPUT_ONE(11, 5);
+            CHECK(f1.swap == 0, "weapon swap out of range (>4) becomes 0");
+            INPUT_ONE(11, -1);
+            CHECK(f1.swap == 0, "weapon swap negative becomes 0");
             INPUT_ONE(12, 0.5);
             CHECK(f1.slowdown == 5, "the slowdown (1 - speedLmt, tenths) is field 12");
             INPUT_ONE(13, 1);
