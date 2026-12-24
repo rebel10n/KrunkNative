@@ -352,8 +352,11 @@ static void bs_scan(Game *game, BotSense *sense, const Player *self, const float
         const float age = now - t->known_at;
         const float keep = t->aware_at >= 0.0f ? profile->memory_ms : profile->memory_ms * 0.5f;
         if (!bs_alive(p) || age > keep) {
+            if (sense->search_uid == t->uid) {
+                sense->search_uid = -1;
+                sense->search_active = 0;
+            }
             t->uid = -1;
-            if (sense->search_uid == t->uid) sense->search_uid = -1;
         }
     }
 }

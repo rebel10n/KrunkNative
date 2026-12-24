@@ -591,6 +591,10 @@ static void bot_apply_config(BotConfig *config, const BotAssignments *a) {
         memcpy((unsigned char *) config + k->offset, (const unsigned char *) &a->config + k->offset,
                k->c == KC_U8 ? 1 : k->c == KC_STR ? k->size : 4);
     }
+    if (config->difficulty > BOT_DIFFICULTY_MAX) config->difficulty = BOT_DIFFICULTY_MAX;
+    if (config->difficulty > 0.0f && config->difficulty < 0.05f) config->difficulty = 0.05f;
+    config->accuracy = CLAMP(config->accuracy, 0.0f, 100.0f);
+    config->target_distance = CLAMP(config->target_distance, 0.0f, NB_MAX_AWARENESS_DISTANCE);
 }
 
 void bot_config_defaults(const BotType type, BotConfig *c) {
@@ -794,8 +798,11 @@ static void bot_send_info(Game *game, const GameBot *bot, const int target) {
     info.uid = bot->uid;
     info.account_id = GAME_BOT_ACCOUNT_BASE + bot->id;
     info.level = bot->level > 0 ? bot->level : 1;
+    // Only mark bots on the wire in modes where bots are explicitly AIs (botsAsAI);
+    // otherwise keep NET_PLAYER_INFO_BOT off so regular human clients cannot fingerprint bots.
+    const int ai_mode = game->mode && game->mode->config.bots_as_ai;
     info.flags = (uint8_t) ((bot->premium ? NET_PLAYER_INFO_PREMIUM : 0) | (bot->featured ? NET_PLAYER_INFO_VERIFIED : 0) |
-                            NET_PLAYER_INFO_BOT); // the client's chat switch never hides a bot's line (client/src/net/game_events.c)
+                            (ai_mode ? NET_PLAYER_INFO_BOT : 0));
     snprintf(info.clan, sizeof(info.clan), "%s", bot->clan);
     game_send(game, target, NET_PACKET_PLAYER_INFO, &info, sizeof(info));
 }
@@ -861,6 +868,19 @@ static void bot_reset_ai(GameBot *bot, const Player *p) {
     bot->hide_timer = 0.0f;
     bot->ignore_timer = 0.0f;
     bot->ignore_uid = -1;
+    bot->hold_uid = -1;
+    bot->hold_ms = 0.0f;
+    bot->hold_health = 0.0f;
+    bot->have_seen = 0;
+    bot->crouch_hold = 0;
+    bot->should_dodge = 0;
+    bot->coward = 0;
+    bot->coward_at = 0.0f;
+    bot->first_dodge = 0;
+    bot->dodge = 0;
+    bot->dodge_until = 0;
+    bot->ads = 0;
+    bot->last_known = p->position;
     bot_sense_reset(&bot->sense);
     bot->stuck_pos = p->position;
     bot->stuck_timer = bot->stuck_check = bot->recover_timer = 0.0f;
@@ -1220,6 +1240,13 @@ void game_bots_on_init(Game *game) {
         bot->can_respawn = 1;
         bot->lives = bot->options.lives > 0 ? bot->options.lives : 0;
         bot->target_uid = -1;
+        bot->ignore_uid = -1;
+        bot->ignore_timer = 0.0f;
+        bot->hold_uid = -1;
+        bot->hold_ms = 0.0f;
+        bot->hold_health = 0.0f;
+        bot_sense_reset(&bot->sense);
+        memset(&bot->objective, 0, sizeof(bot->objective));
         bot->path.count = 0;
     }
     bots->quota_timer = 1000.0f; // let the round's humans spawn first
@@ -1364,14 +1391,16 @@ static void bot_pick_roam(Game *game, GameBot *bot, const Player *self) {
     const Map *map = game->map;
     bot->has_roam = 0;
     if (bot_chance(0.45)) {
-        Player *candidates[64];
+        // Only roam toward threats this bot has already perceived (no omniscient wallhack).
+        vec3 candidates[BOT_SENSE_THREATS];
         int n = 0;
-        for (size_t i = 0; i < game->player_count && n < 64; i++) {
-            Player *o = game->players[i];
-            if (bot_is_enemy(bot, self, o) && bot_d3d(o->position, self->position) <= bot->config.target_distance * 2.0f) candidates[n++] = o;
+        for (int i = 0; i < BOT_SENSE_THREATS; i++) {
+            const BotThreat *t = &bot->sense.threats[i];
+            if (t->uid < 0 || t->aware_at < 0.0f || t->given_up) continue;
+            if (bot_d3d(t->known, self->position) <= bot->config.target_distance * 2.0f) candidates[n++] = t->known;
         }
         if (n) {
-            bot->roam_target = candidates[bot_rand_int(0, n - 1)]->position;
+            bot->roam_target = candidates[bot_rand_int(0, n - 1)];
             bot->has_roam = 1;
         }
     }
@@ -1958,7 +1987,9 @@ static void bot_update_tfue(Game *game, GameBot *bot, Player *self, const float 
     }
     if (cfg->random_jump && bot->tick % 100 == 0 && bot_rand_int(0, 100) >= 25) f->jump = 1;
     const float range = bot_engage_range(bot, self);
-    f->shoot = cfg->attack_target && target && dist < range * 0.5f;
+    f->shoot = (unsigned char) (cfg->attack_target && target && dist < range * 0.5f &&
+                                fabsf(bot_angle_delta(bot->yaw, yaw_t)) <= NB_ATTACK_YAW_TOLERANCE &&
+                                bot_line_of_sight(game, self, target));
     bot->last_health = self->health;
     bot->state = target ? BOT_STATE_ATTACK : BOT_STATE_HUNT;
     bot_weapon_upkeep(bot, self, f, target != NULL, target ? dist : 0.0f);
