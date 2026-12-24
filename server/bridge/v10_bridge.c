@@ -2125,7 +2125,11 @@ static void on_ws_message(kn_ws *ws, const void *data, size_t len, int is_binary
         fprintf(stderr, "[v10-bridge] bad client frame #%d: rc=%d (%s) bin=%d len=%zu hex=%s\n",
                 s->bad_client_frames, rc, krunker_proto_strerror(rc), is_binary, len, hex);
         krunker_frame_free(&frame);
+        /* Reset bridge input delta state and ask the client to send a full resync "q" window. */
+        v10_input_free(&s->input);
+        v10_input_init(&s->input);
         if (s->bad_client_frames >= 16) close_session(s, 1002, "Invalid client packet", 0);
+        else send_ws(s, V10_IN_SYNC_FAILED, (KrunkerValue[]){KRUNKER_V_NUM(2)}, 1);
         release(s);
         return;
     }

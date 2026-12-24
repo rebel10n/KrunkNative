@@ -91,6 +91,7 @@
 #define V10_IN_FORCE_HIDE "fh"
 #define V10_IN_FROZEN "frz"
 #define V10_IN_FAILED_TO_ENTER "fe"
+#define V10_IN_SYNC_FAILED "f" /* triggers client input_encoder_forget() so next "q" sets resync=1 */
 #define V10_IN_CHANGE_HEALTH "h" /* deob-10.0.3.js CHANGE_HEALTH (:221040): [health, sid|null, srcX, srcZ, noHitMarker, resetMax] */
 #define V10_IN_SHOW_PROJECTILE "pr" /* krunker_link.c:2467 SHOW_PROJECTILE: [x, y, z, yaw, pitch, index, sid, isStored, customProj, owner] */
 #define V10_IN_END_PROJECTILE "pre" /* krunker_link.c:2529 END_PROJECTILE: [sid|ownShotCnt, isOwn, x, y, z, impact] */
