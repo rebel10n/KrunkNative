@@ -796,11 +796,12 @@ static void bot_send_info(Game *game, const GameBot *bot, const int target) {
     NetPlayerInfoPacket info;
     memset(&info, 0, sizeof(info));
     info.uid = bot->uid;
-    info.account_id = GAME_BOT_ACCOUNT_BASE + bot->id;
-    info.level = bot->level > 0 ? bot->level : 1;
-    // Only mark bots on the wire in modes where bots are explicitly AIs (botsAsAI);
-    // otherwise keep NET_PLAYER_INFO_BOT off so regular human clients cannot fingerprint bots.
+    // Only expose synthetic bot account IDs and NET_PLAYER_INFO_BOT in modes where bots
+    // are explicitly AIs (botsAsAI); otherwise use guest account_id 0 so human clients
+    // cannot fingerprint bots by sequential GAME_BOT_ACCOUNT_BASE + bot->id values.
     const int ai_mode = game->mode && game->mode->config.bots_as_ai;
+    info.account_id = ai_mode ? (GAME_BOT_ACCOUNT_BASE + bot->id) : 0;
+    info.level = bot->level > 0 ? bot->level : 1;
     info.flags = (uint8_t) ((bot->premium ? NET_PLAYER_INFO_PREMIUM : 0) | (bot->featured ? NET_PLAYER_INFO_VERIFIED : 0) |
                             (ai_mode ? NET_PLAYER_INFO_BOT : 0));
     snprintf(info.clan, sizeof(info.clan), "%s", bot->clan);

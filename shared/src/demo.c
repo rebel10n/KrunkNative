@@ -339,7 +339,7 @@ static int anonymize_packet(void *user, const uint8_t type, uint8_t *payload, co
         memcpy(&info, payload, sizeof(info));
         info.account_id = 0;
         info.level = 0;
-        info.flags &= NET_PLAYER_INFO_BOT;
+        info.flags = 0;
         memset(info.clan, 0, sizeof(info.clan));
         memcpy(payload, &info, sizeof(info));
     } else if (type == NET_PACKET_EXT && length == NET_EXT_HEADER_SIZE + sizeof(NetPlayerRankFlagPacket) &&

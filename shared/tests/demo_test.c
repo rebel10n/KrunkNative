@@ -349,9 +349,7 @@ int main(void) {
     char *outs[4] = {chat_name, info, rank_flag, title};
     demo_frames_each(d.records[1].bytes, d.records[1].length, find_chat_and_info, outs);
     CHECK(!strcmp(chat_name, "Player_1"));
-    char want[32];
-    snprintf(want, sizeof(want), "0/0/%u/", (unsigned) NET_PLAYER_INFO_BOT);
-    CHECK(!strcmp(info, want));
+    CHECK(!strcmp(info, "0/0/0/"));
     CHECK(!strcmp(rank_flag, "1/0/-1")); // NET_EXT_KN_PLAYER_RANK_FLAG: no rank, no flag
     CHECK(!strcmp(title, "1/-1"));       // NET_EXT_KN_PLAYER_TITLE: no title
     demo_free(&d);

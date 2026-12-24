@@ -238,7 +238,11 @@ static void test_commands(Game *game) {
         }
         if (g_sent[i].type == NET_PACKET_PLAYER_INFO) {
             const NetPlayerInfoPacket *info = (const NetPlayerInfoPacket *) g_sent[i].payload;
-            CHECK(info->account_id > GAME_BOT_ACCOUNT_BASE && info->level >= 1 && info->level <= 60, "PLAYER_INFO account %d level %d", info->account_id, info->level);
+            const int expected_acct = game->mode && game->mode->config.bots_as_ai ? 1 : 0;
+            CHECK((expected_acct ? info->account_id > GAME_BOT_ACCOUNT_BASE : info->account_id == 0) &&
+                  info->level >= 1 && info->level <= 60,
+                  "PLAYER_INFO account %d level %d", info->account_id, info->level);
+            CHECK(((info->flags & NET_PLAYER_INFO_BOT) != 0) == expected_acct, "PLAYER_INFO BOT flag %u", (unsigned) info->flags);
             CHECK(strlen(info->clan) < sizeof(info->clan), "clan fits");
         }
     }
