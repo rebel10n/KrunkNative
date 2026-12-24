@@ -2513,6 +2513,11 @@ int main(void) {
     CHECK(v10_game_id_port_offset("SSS:fyz64-m3", 1) == -1, "single native instance ignores gameId");
     CHECK(v10_game_id_port_offset("SSS:fyz64-m", 47) == -1, "incomplete -m suffix rejected");
     CHECK(v10_game_id_port_offset("SSS:fyz64-m3x", 47) == -1, "trailing garbage after -m suffix rejected");
+    CHECK(v10_game_id_port_offset("ASHBURN30:uj76y", 47) == 29, "ASHBURN30:uj76y -> offset 29");
+    CHECK(v10_game_id_port_offset("ASHBURN1:abc", 47) == 0, "ASHBURN1:abc -> offset 0");
+    CHECK(v10_game_id_port_offset("ASHBURN47:xyz", 47) == 46, "ASHBURN47:xyz -> offset 46");
+    CHECK(v10_game_id_port_offset("ASHBURN48:xyz", 47) == -1, "ASHBURN48:xyz out of range for 47");
+    CHECK(v10_game_id_port_offset("ASHBURN0:xyz", 47) == -1, "ASHBURN0:xyz out of range");
 
     // close: the client closes and the bridge drops the session
     if (g_client) kn_ws_close(g_client, 1000, "test done");

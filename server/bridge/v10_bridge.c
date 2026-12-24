@@ -2163,6 +2163,16 @@ int v10_game_id_port_offset(const char *gid, int native_count) {
         const long map_idx = strtol(dash + 2, &end, 10);
         if (end != dash + 2 && *end == 0 && map_idx >= 0 && map_idx < native_count) return (int)map_idx;
     }
+    /* Node-qualified room id such as ASHBURN30:uj76y -> 1-based instance 30 -> offset 29. */
+    if (colon && colon > gid) {
+        const char *d = colon;
+        while (d > gid && d[-1] >= '0' && d[-1] <= '9') d--;
+        if (d < colon && d > gid) {
+            char *end = NULL;
+            const long node_idx = strtol(d, &end, 10);
+            if (end == colon && node_idx >= 1 && node_idx <= native_count) return (int)(node_idx - 1);
+        }
+    }
     return -1;
 }
 
