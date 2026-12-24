@@ -17,13 +17,17 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "cJSON.h"
@@ -175,6 +179,40 @@ typedef struct V10Session {
     size_t ks_len, ks_cap;
     uint16_t ks_seq;
     uint8_t ks_next, ks_count;
+    /* Opt-in v2 human trajectory trace (enabled only when KR_HUMAN_TRACE_DIR is set) */
+    FILE *trace_fp;
+    char trace_path[640];
+    uint64_t trace_tick;
+    uint64_t trace_rows;
+    uint64_t trace_bytes;
+    uint64_t trace_dropped;
+    int trace_cap_logged;
+    int trace_failed;
+    int trace_origin_verified;
+    int trace_have_seq;
+    int trace_last_seq;
+    uint64_t trace_last_t_ms;
+    char trace_nonce[33];
+    uint8_t trace_hmac_key[64];
+    size_t trace_hmac_key_len;
+    int trace_hmac_loaded;
+    int trace_round;
+    int trace_have_recon;
+    double trace_pos[3];
+    double trace_vel[3];
+    double trace_yaw;
+    double trace_aim;
+    double trace_crouch;
+    double trace_slide;
+    int trace_on_ground;
+    int trace_did_jump;
+    int trace_can_slide;
+    int trace_weapon;
+    int trace_prev_ground;
+    int trace_prev_did_jump;
+    int trace_have_land;
+    uint64_t trace_last_land_ms;
+    uint64_t trace_last_slide_ms;
 } V10Session;
 
 struct V10Bridge {
@@ -186,6 +224,7 @@ struct V10Bridge {
     int native_port;
     int native_count;
     char lobby_id[64];
+    uint64_t trace_total_bytes;
     int trace;          /* KRUNK_NATIVE_V10_TRACE=1: every label each way (the TS trace, the same lines) */
     V10Session *head;
 };
@@ -427,7 +466,10 @@ static void tcp_close(V10Session *s) {
     s->connected = 0;
 }
 
+static void trace_close_session(V10Session *s);
+
 static void session_free(V10Session *s) {
+    trace_close_session(s);
     session_unlink(s);
     tcp_close(s);
     kn_buf_free(&s->out);
@@ -730,6 +772,573 @@ static void make_socket_id(char out[V10_SOCKET_ID_LEN + 1], int *ok) {
 
 /* ---- client packets (handleClientPacket) */
 
+#define TRACE_MAX_SESSION_BYTES (16u * 1024u * 1024u)
+#define TRACE_MAX_TOTAL_BYTES   (256u * 1024u * 1024u)
+
+static void trace_ensure_nonce(V10Session *s) {
+    if (s->trace_nonce[0] != '\0') return;
+    static const char hex[] = "0123456789abcdef";
+    uint8_t r[16];
+    if (kn_random_bytes(r, sizeof r) != 0) {
+        s->trace_failed = 1;
+        return;
+    }
+    for (int i = 0; i < 16; i++) {
+        s->trace_nonce[i * 2] = hex[(r[i] >> 4) & 0x0f];
+        s->trace_nonce[i * 2 + 1] = hex[r[i] & 0x0f];
+    }
+    s->trace_nonce[32] = '\0';
+}
+
+static int trace_hex_val(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static int trace_parse_key_bytes(const uint8_t *raw, size_t len, uint8_t out[64], size_t *out_len) {
+    while (len > 0 && (raw[len - 1] == '\n' || raw[len - 1] == '\r' || raw[len - 1] == ' ' || raw[len - 1] == '\t')) {
+        len--;
+    }
+    if (len == 0) return 0;
+    if (len >= 32 && (len % 2) == 0 && len <= 128) {
+        int all_hex = 1;
+        for (size_t i = 0; i < len; i++) {
+            if (trace_hex_val(raw[i]) < 0) {
+                all_hex = 0;
+                break;
+            }
+        }
+        if (all_hex) {
+            size_t n = len / 2;
+            for (size_t i = 0; i < n; i++) {
+                out[i] = (uint8_t)((trace_hex_val(raw[i * 2]) << 4) | trace_hex_val(raw[i * 2 + 1]));
+            }
+            *out_len = n;
+            return n >= 16;
+        }
+    }
+    if (len < 16) return 0;
+    if (len > 64) {
+        uint8_t digest[32];
+        kn_sha256_bytes(raw, len, digest);
+        memcpy(out, digest, 32);
+        *out_len = 32;
+        return 1;
+    }
+    memcpy(out, raw, len);
+    *out_len = len;
+    return 1;
+}
+
+static void trace_load_hmac_key(V10Session *s) {
+    s->trace_hmac_loaded = 0;
+    s->trace_hmac_key_len = 0;
+    const char *key_file = getenv("KR_HUMAN_TRACE_KEY_FILE");
+    if (key_file && key_file[0] != '\0') {
+        int fd = open(key_file, O_RDONLY | O_NOFOLLOW);
+        if (fd < 0) {
+            fprintf(stderr, "[v10-bridge] human_trace key file open failed (%s): %s\n", key_file, strerror(errno));
+            return;
+        }
+        uint8_t buf[256];
+        ssize_t n = read(fd, buf, sizeof buf);
+        close(fd);
+        if (n > 0 && trace_parse_key_bytes(buf, (size_t)n, s->trace_hmac_key, &s->trace_hmac_key_len)) {
+            s->trace_hmac_loaded = 1;
+        } else {
+            fprintf(stderr, "[v10-bridge] human_trace key file invalid or too short (%s)\n", key_file);
+        }
+        memset(buf, 0, sizeof buf);
+        return;
+    }
+    const char *env_key = getenv("KR_HUMAN_TRACE_HMAC_KEY");
+    if (env_key && env_key[0] != '\0') {
+        if (trace_parse_key_bytes((const uint8_t *)env_key, strlen(env_key), s->trace_hmac_key, &s->trace_hmac_key_len)) {
+            s->trace_hmac_loaded = 1;
+        }
+    }
+}
+
+static void trace_hmac_sha256(const uint8_t *key, size_t key_len, const void *msg, size_t msg_len, char out_hex[65]) {
+    uint8_t kblock[64];
+    memset(kblock, 0, sizeof kblock);
+    if (key_len > sizeof kblock) {
+        kn_sha256_bytes(key, key_len, kblock);
+    } else if (key_len > 0) {
+        memcpy(kblock, key, key_len);
+    }
+    uint8_t ipad[64], opad[64];
+    for (size_t i = 0; i < 64; i++) {
+        ipad[i] = kblock[i] ^ 0x36u;
+        opad[i] = kblock[i] ^ 0x5cu;
+    }
+    uint8_t inner[32], outer[32];
+    KnSha256 h;
+    kn_sha256_init(&h);
+    kn_sha256_update(&h, ipad, sizeof ipad);
+    kn_sha256_update(&h, msg, msg_len);
+    kn_sha256_final(&h, inner);
+
+    kn_sha256_init(&h);
+    kn_sha256_update(&h, opad, sizeof opad);
+    kn_sha256_update(&h, inner, sizeof inner);
+    kn_sha256_final(&h, outer);
+    kn_sha256_hex(outer, out_hex);
+    memset(kblock, 0, sizeof kblock);
+    memset(ipad, 0, sizeof ipad);
+    memset(opad, 0, sizeof opad);
+    memset(inner, 0, sizeof inner);
+}
+
+static int trace_is_safe_lobby_id(const char *s) {
+    if (!s || !s[0]) return 0;
+    size_t n = 0;
+    for (; s[n]; n++) {
+        unsigned char c = (unsigned char)s[n];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == ':' || c == '-' || c == '_';
+        if (!ok) return 0;
+    }
+    return n > 0 && n < 64;
+}
+
+static void fputs_json_str(FILE *fp, const char *s) {
+    fputc('"', fp);
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            switch (*p) {
+                case '"':  fputs("\\\"", fp); break;
+                case '\\': fputs("\\\\", fp); break;
+                case '\b': fputs("\\b", fp);  break;
+                case '\f': fputs("\\f", fp);  break;
+                case '\n': fputs("\\n", fp);  break;
+                case '\r': fputs("\\r", fp);  break;
+                case '\t': fputs("\\t", fp);  break;
+                default:
+                    if (*p < 0x20) {
+                        fprintf(fp, "\\u%04x", (unsigned)*p);
+                    } else {
+                        fputc((int)*p, fp);
+                    }
+                    break;
+            }
+        }
+    }
+    fputc('"', fp);
+}
+
+static double trace_finite_or_zero(double v) {
+    return isfinite(v) ? v : 0.0;
+}
+
+static uint64_t trace_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static const char *trace_dir_env(void) {
+    const char *d = getenv("KR_HUMAN_TRACE_DIR");
+    return (d && d[0] != '\0') ? d : NULL;
+}
+
+/* Fail-closed defaults (RT-01): unless operator explicitly attests human traffic,
+ * source is "unverified", synthetic is true, and is_human is false. */
+static const char *trace_source_env(void) {
+    const char *src = getenv("KR_HUMAN_TRACE_SOURCE");
+    return (src && src[0] != '\0') ? src : "unverified";
+}
+
+static int trace_synthetic_env(void) {
+    const char *v = getenv("KR_HUMAN_TRACE_SYNTHETIC");
+    if (!v || v[0] == '\0') return 1; /* fail-closed: synthetic unless explicitly "0"/"false" */
+    if (!strcmp(v, "0") || !strcasecmp(v, "false")) return 0;
+    return 1;
+}
+
+static int trace_attested_human_env(void) {
+    const char *allow = getenv("KR_HUMAN_TRACE_ALLOW_HUMAN");
+    if (!allow || strcmp(allow, "1") != 0) return 0;
+    if (trace_synthetic_env() != 0) return 0;
+    return strcmp(trace_source_env(), "server_auth") == 0;
+}
+
+static int trace_origin_is_allowed(const char *origin) {
+    if (!origin || !origin[0]) return 0;
+    return !strcmp(origin, "https://rust.krunk.io") ||
+           !strcmp(origin, "https://beta.krunk.io") ||
+           !strcmp(origin, "https://krunk.io");
+}
+
+static uint16_t trace_pack_input_mask(const NetInputPacket *f) {
+    uint16_t m = 0;
+    /* move_dir in NetInputPacket is (v10_move_dir + 7) % 8: 0=W, 1=WD, 2=D, 3=SD, 4=S, 5=SA, 6=A, 7=WA */
+    switch (f->move_dir) {
+        case 0: m |= 0x0001; break;          /* W */
+        case 1: m |= 0x0001 | 0x0008; break; /* WD */
+        case 2: m |= 0x0008; break;          /* D */
+        case 3: m |= 0x0002 | 0x0008; break; /* SD */
+        case 4: m |= 0x0002; break;          /* S */
+        case 5: m |= 0x0002 | 0x0004; break; /* SA */
+        case 6: m |= 0x0004; break;          /* A */
+        case 7: m |= 0x0001 | 0x0004; break; /* WA */
+        default: break;
+    }
+    if (f->flags & NET_INPUT_JUMP) m |= 0x0010;
+    if (f->flags & NET_INPUT_CROUCH) m |= 0x0020;
+    if (f->flags & NET_INPUT_SHOOT) m |= 0x0040;
+    if (f->flags & NET_INPUT_SCOPE) m |= 0x0080;
+    if (f->flags & NET_INPUT_RELOAD) m |= 0x0100;
+    if (f->flags & NET_INPUT_INTERACT) m |= 0x0200;
+    if (f->swap > 0 || f->scroll != 0) m |= 0x0400;
+    if (f->flags & (NET_INPUT_RESET_LAST | NET_INPUT_RESET_START)) m |= 0x0800;
+    return m;
+}
+
+static void trace_close_session(V10Session *s) {
+    if (s->trace_fp) {
+        if (fflush(s->trace_fp) != 0) {
+            fprintf(stderr, "[v10-bridge] human_trace fflush error on close %s: %s\n",
+                    s->trace_path, strerror(errno));
+            s->trace_dropped++;
+        }
+        fclose(s->trace_fp);
+        s->trace_fp = NULL;
+    }
+    if (s->trace_dropped > 0) {
+        fprintf(stderr, "[v10-bridge] human_trace final rows=%llu bytes=%llu dropped=%llu path=%s\n",
+                (unsigned long long)s->trace_rows, (unsigned long long)s->trace_bytes,
+                (unsigned long long)s->trace_dropped, s->trace_path);
+    }
+}
+
+static void trace_open_if_needed(V10Session *s) {
+    if (s->trace_fp || s->trace_failed) return;
+    const char *dir = trace_dir_env();
+    if (!dir) return;
+    char shards_dir[512];
+    int sn = snprintf(shards_dir, sizeof shards_dir, "%s/shards", dir);
+    if (sn <= 0 || (size_t)sn >= sizeof shards_dir) return;
+    if (mkdir(dir, 0750) != 0 && errno != EEXIST) {
+        fprintf(stderr, "[v10-bridge] human_trace mkdir %s failed: %s\n", dir, strerror(errno));
+        s->trace_failed = 1;
+        return;
+    }
+    if (mkdir(shards_dir, 0750) != 0 && errno != EEXIST) {
+        fprintf(stderr, "[v10-bridge] human_trace mkdir %s failed: %s\n", shards_dir, strerror(errno));
+        s->trace_failed = 1;
+        return;
+    }
+    /* Open shards_dir with O_DIRECTORY | O_NOFOLLOW to prevent symlink-swap redirection. */
+    int dirfd = open(shards_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dirfd < 0) {
+        fprintf(stderr, "[v10-bridge] human_trace refuse shards dir %s: %s\n", shards_dir, strerror(errno));
+        s->trace_failed = 1;
+        return;
+    }
+    char safe_lobby[64];
+    size_t i = 0;
+    for (; s->lobby_id[i] && i + 1 < sizeof safe_lobby; i++) {
+        char c = s->lobby_id[i];
+        safe_lobby[i] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                         (c >= '0' && c <= '9') || c == '-' || c == '_') ? c : '_';
+    }
+    safe_lobby[i] = '\0';
+    if (s->trace_round <= 0) s->trace_round = 1;
+    char filename[160];
+    int fn = snprintf(filename, sizeof filename, "%s_%lld_%s_r%d.jsonl",
+                      safe_lobby, (long long)s->started_ms,
+                      s->socket_id[0] ? s->socket_id : "anon", s->trace_round);
+    int pn = snprintf(s->trace_path, sizeof s->trace_path, "%s/%s", shards_dir, filename);
+    if (fn <= 0 || (size_t)fn >= sizeof filename || pn <= 0 || (size_t)pn >= sizeof s->trace_path) {
+        close(dirfd);
+        s->trace_failed = 1;
+        return;
+    }
+    /* RT-13 + CAP-02: refuse symlinks via O_NOFOLLOW, refuse pre-existing files/collisions via O_EXCL,
+     * restrict mode to 0640, and verify the opened fd is a single-link regular file. */
+    int fd = openat(dirfd, filename, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0640);
+    close(dirfd);
+    if (fd < 0) {
+        fprintf(stderr, "[v10-bridge] human_trace failed to open %s: %s\n", s->trace_path, strerror(errno));
+        s->trace_failed = 1;
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+        fprintf(stderr, "[v10-bridge] human_trace refuse non-regular or hardlinked %s\n", s->trace_path);
+        close(fd);
+        s->trace_failed = 1;
+        return;
+    }
+    s->trace_fp = fdopen(fd, "a");
+    if (!s->trace_fp) {
+        fprintf(stderr, "[v10-bridge] human_trace fdopen failed for %s: %s\n", s->trace_path, strerror(errno));
+        close(fd);
+        s->trace_failed = 1;
+        return;
+    }
+    trace_load_hmac_key(s);
+}
+
+static void trace_on_recon(V10Session *s, const uint8_t *p, size_t n) {
+    if (!trace_dir_env()) return;
+    if (n != 58 && n != 72 && n != 89) return;
+    uint64_t t_ms = trace_now_ms();
+    int prev_g = s->trace_have_recon ? s->trace_on_ground : 1;
+    int prev_dj = s->trace_have_recon ? s->trace_did_jump : 0;
+    int flags = p[57];
+    float fx, fy, fz, vx, vy, vz, yaw, aim, crouch, slide_v1;
+    double slide_ms;
+    int32_t weap;
+    memcpy(&fx, p + 4, 4);
+    memcpy(&fy, p + 8, 4);
+    memcpy(&fz, p + 12, 4);
+    memcpy(&vx, p + 16, 4);
+    memcpy(&vy, p + 20, 4);
+    memcpy(&vz, p + 24, 4);
+    memcpy(&yaw, p + 28, 4);
+    memcpy(&aim, p + 32, 4);
+    memcpy(&crouch, p + 36, 4);
+    memcpy(&weap, p + 40, 4);
+    if (n >= 72) {
+        memcpy(&slide_ms, p + 64, 8);
+    } else {
+        memcpy(&slide_v1, p + 44, 4);
+        slide_ms = (double)slide_v1 * 1000.0;
+    }
+    s->trace_prev_ground = prev_g;
+    s->trace_prev_did_jump = prev_dj;
+    if (!isfinite((double)fx) || !isfinite((double)fy) || !isfinite((double)fz) ||
+        !isfinite((double)vx) || !isfinite((double)vy) || !isfinite((double)vz) ||
+        !isfinite((double)yaw) || !isfinite((double)aim) ||
+        !isfinite((double)crouch) || !isfinite(slide_ms)) {
+        s->trace_dropped++;
+        return;
+    }
+    s->trace_pos[0] = (double)fx;
+    s->trace_pos[1] = (double)fy;
+    s->trace_pos[2] = (double)fz;
+    /* Wire RECON vel is units/ms; v2 schema stores units/s. */
+    s->trace_vel[0] = (double)vx * 1000.0;
+    s->trace_vel[1] = (double)vy * 1000.0;
+    s->trace_vel[2] = (double)vz * 1000.0;
+    s->trace_yaw = (double)yaw;
+    s->trace_aim = trace_finite_or_zero(1.0 - (double)aim);
+    s->trace_crouch = trace_finite_or_zero((double)crouch);
+    s->trace_slide = trace_finite_or_zero(slide_ms / 1000.0);
+    s->trace_on_ground = (flags & 0x01) ? 1 : 0;
+    s->trace_did_jump = (flags & 0x02) ? 1 : 0;
+    s->trace_can_slide = (flags & 0x10) ? 1 : 0;
+    s->trace_weapon = (int)weap;
+    if (!prev_g && s->trace_on_ground) {
+        s->trace_last_land_ms = t_ms;
+        s->trace_have_land = 1;
+    }
+    if (s->trace_slide > 0.0) {
+        s->trace_last_slide_ms = t_ms;
+    }
+    s->trace_have_recon = 1;
+}
+
+static void trace_on_input_frames(V10Session *s, const NetInputPacket *frames, size_t count) {
+    if (!trace_dir_env() || !s->init_sent || !frames || count == 0 || s->trace_failed) return;
+    if (s->trace_bytes >= TRACE_MAX_SESSION_BYTES ||
+        (s->bridge && s->bridge->trace_total_bytes >= TRACE_MAX_TOTAL_BYTES)) {
+        if (!s->trace_cap_logged) {
+            fprintf(stderr, "[v10-bridge] human_trace cap reached (session=%llu total=%llu bytes) for %s; pausing writes\n",
+                    (unsigned long long)s->trace_bytes,
+                    (unsigned long long)(s->bridge ? s->bridge->trace_total_bytes : 0),
+                    s->socket_id[0] ? s->socket_id : "anon");
+            s->trace_cap_logged = 1;
+        }
+        s->trace_dropped += count;
+        return;
+    }
+    trace_ensure_nonce(s);
+    trace_open_if_needed(s);
+    if (!s->trace_fp || s->trace_failed) {
+        s->trace_dropped += count;
+        return;
+    }
+    uint64_t t_ms = trace_now_ms();
+    if (t_ms < s->trace_last_t_ms) t_ms = s->trace_last_t_ms;
+    s->trace_last_t_ms = t_ms;
+    const char *src = trace_source_env();
+    int syn = trace_synthetic_env();
+    int attested = trace_attested_human_env();
+    int is_human = (attested && s->trace_origin_verified) ? 1 : 0;
+    uint32_t tick_hz = s->pending_init.tick_rate > 0 ? s->pending_init.tick_rate : 30;
+    int map_idx = s->pending_init.map_index;
+    int pid = s->client_id > 0 ? s->client_id : 1;
+    const char *sid_str = s->socket_id[0] ? s->socket_id : "anon";
+    char match_id[128];
+    snprintf(match_id, sizeof match_id, "%s_%lld", s->lobby_id, (long long)s->started_ms);
+    char round_id[32];
+    snprintf(round_id, sizeof round_id, "round-%d", s->trace_round);
+    char map_name[32];
+    snprintf(map_name, sizeof map_name, "map-%d", map_idx);
+
+    for (size_t i = 0; i < count; i++) {
+        if (s->trace_bytes >= TRACE_MAX_SESSION_BYTES ||
+            (s->bridge && s->bridge->trace_total_bytes >= TRACE_MAX_TOTAL_BYTES)) {
+            s->trace_dropped++;
+            continue;
+        }
+        const NetInputPacket *f = &frames[i];
+        /* CAP-04: deduplicate repeated input_seq frames within a session. */
+        if (s->trace_have_seq && f->seq == s->trace_last_seq) {
+            s->trace_dropped++;
+            continue;
+        }
+        s->trace_have_seq = 1;
+        s->trace_last_seq = f->seq;
+        double dt_ms = (double)f->delta * 1000.0;
+        double f_yaw = (double)f->y_dir;
+        double f_pitch = (double)f->x_dir;
+        /* RT-08: drop samples with non-finite floats rather than emitting invalid JSON. */
+        if (!isfinite(dt_ms) || !isfinite(f_yaw) || !isfinite(f_pitch) ||
+            !isfinite(s->trace_pos[0]) || !isfinite(s->trace_pos[1]) || !isfinite(s->trace_pos[2]) ||
+            !isfinite(s->trace_vel[0]) || !isfinite(s->trace_vel[1]) || !isfinite(s->trace_vel[2])) {
+            s->trace_dropped++;
+            continue;
+        }
+        int jump = (f->flags & NET_INPUT_JUMP) ? 1 : 0;
+        int crouch = (f->flags & NET_INPUT_CROUCH) ? 1 : 0;
+        int shoot = (f->flags & NET_INPUT_SHOOT) ? 1 : 0;
+        int scope = (f->flags & NET_INPUT_SCOPE) ? 1 : 0;
+        int reload = (f->flags & NET_INPUT_RELOAD) ? 1 : 0;
+        int interact = (f->flags & NET_INPUT_INTERACT) ? 1 : 0;
+        int reset = (f->flags & NET_INPUT_RESET_LAST) ? 2 : (f->flags & NET_INPUT_RESET_START) ? 1 : 0;
+        uint16_t mask = trace_pack_input_mask(f);
+        int v10_dir = (f->move_dir >= 0 && f->move_dir <= 7) ? ((f->move_dir + 1) % 8) : -1;
+        int pitch_mrad = (int)(f_pitch * 1000.0);
+        int yaw_mrad = (int)(f_yaw * 1000.0);
+        double hspd = sqrt(s->trace_vel[0] * s->trace_vel[0] + s->trace_vel[2] * s->trace_vel[2]);
+        int jumped = (!s->trace_prev_did_jump && jump && s->trace_prev_ground && s->trace_have_recon) ? 1 : 0;
+        if (jumped) s->trace_prev_did_jump = 1;
+        else if (!jump) s->trace_prev_did_jump = 0;
+
+        long pos_before = ftell(s->trace_fp);
+        char row_buf[4096];
+        memset(row_buf, 0, sizeof row_buf);
+        FILE *row_fp = fmemopen(row_buf, sizeof row_buf - 2, "w");
+        if (!row_fp) {
+            s->trace_dropped++;
+            continue;
+        }
+        fputs("{\"schema_version\":2,", row_fp);
+        fprintf(row_fp,
+                "\"tick\":%llu,\"t_ms\":%llu,\"tick_rate_hz\":%u,\"send_rate_hz\":%u,\"client_dt_ms\":%.4f,\"match_id\":",
+                (unsigned long long)s->trace_tick++, (unsigned long long)t_ms, tick_hz, (unsigned)V10_STATE_SEND_HZ, dt_ms);
+        fputs_json_str(row_fp, match_id);
+        fputs(",\"room_id\":", row_fp);
+        fputs_json_str(row_fp, s->lobby_id);
+        fputs(",\"round_id\":", row_fp);
+        fputs_json_str(row_fp, round_id);
+        fprintf(row_fp, ",\"map_index\":%d,\"map_name\":", map_idx);
+        fputs_json_str(row_fp, map_name);
+        fprintf(row_fp, ",\"player_id\":%d,\"player_sid\":%d,\"session_id\":", pid, pid);
+        fputs_json_str(row_fp, sid_str);
+        fprintf(row_fp, ",\"is_human\":%s,\"source\":", is_human ? "true" : "false");
+        fputs_json_str(row_fp, src);
+        fprintf(row_fp, ",\"synthetic\":%s,\"dropped_samples\":%llu,\"human_proof\":",
+                syn ? "true" : "false", (unsigned long long)s->trace_dropped);
+        fputs("{", row_fp);
+        if (s->trace_hmac_loaded) {
+            fprintf(row_fp,
+                    "\"attested_env\":%s,\"origin_verified\":%s,\"crypto_verified\":true,\"attestation_kind\":\"hmac_sha256_v1\",\"session_nonce\":",
+                    attested ? "true" : "false", s->trace_origin_verified ? "true" : "false");
+            fputs_json_str(row_fp, s->trace_nonce);
+            fputs(",\"row_sig\":\"0000000000000000000000000000000000000000000000000000000000000000\"", row_fp);
+        } else {
+            fprintf(row_fp,
+                    "\"attested_env\":%s,\"origin_verified\":%s,\"crypto_verified\":false,\"attestation_kind\":\"origin_header_only\",\"session_nonce\":",
+                    attested ? "true" : "false", s->trace_origin_verified ? "true" : "false");
+            fputs_json_str(row_fp, s->trace_nonce);
+        }
+        fputs(",\"source\":", row_fp);
+        fputs_json_str(row_fp, src);
+        fprintf(row_fp, ",\"synthetic\":%s", syn ? "true" : "false");
+        fputs("}", row_fp);
+        fprintf(row_fp,
+                ",\"pos\":[%.5f,%.5f,%.5f],\"vel\":[%.5f,%.5f,%.5f],\"yaw\":%.6f,\"pitch\":%.6f,"
+                "\"input_seq\":%d,\"move_dir\":%d,\"input_mask\":%u,"
+                "\"cmd\":[%d,%.4f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.4f,%d,%d],"
+                "\"on_ground\":%s,\"did_jump\":%s,\"crouch_val\":%.5f,\"slide_timer\":%.5f,\"can_slide\":%s,\"aim_val\":%.5f,"
+                "\"weapon\":%d,\"class_index\":0,\"hp\":100,\"god_mode\":false,\"noclip\":false,\"air_time\":0.00000,\"jump_event\":",
+                s->trace_pos[0], s->trace_pos[1], s->trace_pos[2],
+                s->trace_vel[0], s->trace_vel[1], s->trace_vel[2],
+                f_yaw, f_pitch,
+                f->seq, v10_dir, (unsigned)mask,
+                f->seq, dt_ms, pitch_mrad, yaw_mrad, v10_dir, shoot, scope, jump, reload, crouch,
+                (int)f->scroll, (int)f->swap, (double)f->slowdown / 10.0, reset, interact,
+                s->trace_on_ground ? "true" : "false", s->trace_did_jump ? "true" : "false",
+                trace_finite_or_zero(s->trace_crouch), trace_finite_or_zero(s->trace_slide),
+                s->trace_can_slide ? "true" : "false", trace_finite_or_zero(s->trace_aim),
+                s->trace_weapon);
+        if (jumped) {
+            int slide_recent = (s->trace_last_slide_ms > 0 && t_ms >= s->trace_last_slide_ms && (t_ms - s->trace_last_slide_ms) <= 500) ? 1 : 0;
+            fprintf(row_fp,
+                    "{\"tick\":%llu,\"t_ms\":%llu,\"input_seq\":%d,\"kind\":\"ground\",\"takeoff_y\":%.5f,\"vel_y_post\":%.5f,"
+                    "\"horiz_speed_pre\":%.5f,\"horiz_speed_post\":%.5f,\"crouch_val\":%.5f,\"ground_dwell_ms\":",
+                    (unsigned long long)(s->trace_tick - 1), (unsigned long long)t_ms, f->seq,
+                    s->trace_pos[1], s->trace_vel[1], trace_finite_or_zero(hspd), trace_finite_or_zero(hspd),
+                    trace_finite_or_zero(s->trace_crouch));
+            if (s->trace_have_land) {
+                fprintf(row_fp, "%.3f", (double)(t_ms >= s->trace_last_land_ms ? t_ms - s->trace_last_land_ms : 0));
+            } else {
+                fputs("null", row_fp);
+            }
+            fprintf(row_fp, ",\"slide_boost_recent\":%s}", slide_recent ? "true" : "false");
+        } else {
+            fputs("null", row_fp);
+        }
+        fputs(",\"damage_events\":[],\"events\":[]}", row_fp);
+        int mem_err = ferror(row_fp);
+        if (fclose(row_fp) != 0 || mem_err) {
+            s->trace_dropped++;
+            continue;
+        }
+        size_t row_len = strlen(row_buf);
+        if (s->trace_hmac_loaded) {
+            char *sig_pos = strstr(row_buf, "\"row_sig\":\"");
+            if (!sig_pos) {
+                s->trace_dropped++;
+                continue;
+            }
+            sig_pos += 11;
+            char sig_hex[65];
+            trace_hmac_sha256(s->trace_hmac_key, s->trace_hmac_key_len, row_buf, row_len, sig_hex);
+            memcpy(sig_pos, sig_hex, 64);
+        }
+        row_buf[row_len] = '\n';
+        row_len++;
+        if (fwrite(row_buf, 1, row_len, s->trace_fp) != row_len || ferror(s->trace_fp)) {
+            fprintf(stderr, "[v10-bridge] human_trace write error on %s; disabling session trace\n", s->trace_path);
+            s->trace_failed = 1;
+            s->trace_dropped++;
+            trace_close_session(s);
+            return;
+        }
+        long pos_after = ftell(s->trace_fp);
+        uint64_t delta = (pos_after > pos_before && pos_before >= 0) ? (uint64_t)(pos_after - pos_before) : 512u;
+        s->trace_bytes += delta;
+        if (s->bridge) s->bridge->trace_total_bytes += delta;
+        s->trace_rows++;
+    }
+    if ((s->trace_rows % 30) == 0) {
+        if (fflush(s->trace_fp) != 0) {
+            fprintf(stderr, "[v10-bridge] human_trace fflush error on %s; disabling session trace\n", s->trace_path);
+            s->trace_failed = 1;
+            s->trace_dropped++;
+            trace_close_session(s);
+        }
+    }
+}
+
 static void handle_client(V10Session *s, const char *label, const KrunkerValue *args, uint32_t argc) {
     const KrunkerValue *a0 = argc ? &args[0] : NULL;
     if (!strcmp(label, V10_OUT_LOAD) || !strcmp(label, V10_OUT_SANDBOX_HOST)) {
@@ -776,6 +1385,7 @@ static void handle_client(V10Session *s, const char *label, const KrunkerValue *
         size_t count = 0;
         NetInputPacket *frames = v10_decode_input(&s->input, args, argc, &count);
         if (frames) {
+            trace_on_input_frames(s, frames, count);
             for (size_t i = 0; i < count; i += NET_INPUT_BATCH_MAX) {
                 const size_t n = count - i < NET_INPUT_BATCH_MAX ? count - i : NET_INPUT_BATCH_MAX;
                 uint8_t payload[1 + NET_INPUT_BATCH_MAX * sizeof(NetInputPacket)];
@@ -1902,6 +2512,7 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
     /* RECON: the owner's movement state, the v10 "l" (one argument: see v10_map_recon), with the movement scheme's
      * sendVals and the controlled entity that came right before it */
     if (s->init_sent && type == NET_PACKET_RECON) {
+        trace_on_recon(s, p, n);
         v10_out_init(&o);
         const int vals = s->has_move_vals && n >= 4 && s->move_vals.ack_seq == rd_i32(p, 0);
         v10_map_recon_ping(&o, p, n, vals ? &s->move_vals : NULL, s->controlled, s->last_ping_ms);
@@ -2237,17 +2848,20 @@ static void route_ws(kn_http_req *req, void *ud) {
     s->fd = -1;
     s->target_port = b->native_port;
     snprintf(s->lobby_id, sizeof s->lobby_id, "%s", b->lobby_id);
+    {
+        const char *origin = kn_http_header_get(req, "Origin");
+        s->trace_origin_verified = trace_origin_is_allowed(origin);
+    }
     if (b->native_count > 1) {
         char gid[64] = "";
-        if (kn_http_query_get(req, "gameId", gid, sizeof gid) > 0) {
+        if (kn_http_query_get(req, "gameId", gid, sizeof gid) > 0 && trace_is_safe_lobby_id(gid)) {
             const int off = v10_game_id_port_offset(gid, b->native_count);
             if (off >= 0) {
                 s->target_port = b->native_port + off;
                 snprintf(s->lobby_id, sizeof s->lobby_id, "%s", gid);
             } else if (strchr(gid, ':') != NULL) {
-                /* Echo a region:room gameId (such as VA:fyz64 or SBX:abc12) as inst-id even when port routing
-                 * falls back to native_port, so v10 calls /game-info for the real room instead of
-                 * the bridge's default lobby id ("VA:1"). */
+                /* Echo a validated region:room gameId ([A-Za-z0-9:_-] only) as inst-id even when port
+                 * routing falls back to native_port. */
                 snprintf(s->lobby_id, sizeof s->lobby_id, "%s", gid);
                 if (!strncasecmp(gid, "SBX:", 4)) s->is_sandbox = 1;
             }
