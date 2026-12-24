@@ -186,6 +186,7 @@ typedef struct V10Session {
     uint64_t trace_rows;
     uint64_t trace_bytes;
     uint64_t trace_dropped;
+    uint64_t trace_dedup_skipped;
     int trace_cap_logged;
     int trace_failed;
     int trace_origin_verified;
@@ -1383,10 +1384,11 @@ static void trace_close_session(V10Session *s) {
         fclose(s->trace_fp);
         s->trace_fp = NULL;
     }
-    if (s->trace_dropped > 0) {
-        fprintf(stderr, "[v10-bridge] human_trace final rows=%llu bytes=%llu dropped=%llu path=%s\n",
+    if (s->trace_dropped > 0 || s->trace_dedup_skipped > 0) {
+        fprintf(stderr, "[v10-bridge] human_trace final rows=%llu bytes=%llu dropped=%llu dedup_skipped=%llu path=%s\n",
                 (unsigned long long)s->trace_rows, (unsigned long long)s->trace_bytes,
-                (unsigned long long)s->trace_dropped, s->trace_path);
+                (unsigned long long)s->trace_dropped, (unsigned long long)s->trace_dedup_skipped,
+                s->trace_path);
     }
 }
 
@@ -1552,7 +1554,13 @@ static void trace_on_input_frames(V10Session *s, const NetInputPacket *frames, s
     const char *src = trace_source_env();
     int syn = trace_synthetic_env();
     int attested = trace_attested_human_env();
-    int is_human = (attested && s->trace_origin_verified) ? 1 : 0;
+    /* HTTP Origin is client-settable and cannot attest a human player.
+     * Fail closed (is_human=false, origin_verified=false) until a real
+     * server-verified human attestation is wired into the bridge. */
+    int origin_header_matched = s->trace_origin_verified ? 1 : 0;
+    int human_attestation_verified = 0;
+    int is_human = (attested && human_attestation_verified) ? 1 : 0;
+    const char *human_attestation = origin_header_matched ? "unverified_origin_header_only" : "unverified";
     uint32_t tick_hz = s->pending_init.tick_rate > 0 ? s->pending_init.tick_rate : 30;
     int map_idx = s->pending_init.map_index;
     int pid = s->client_id > 0 ? s->client_id : 1;
@@ -1571,9 +1579,11 @@ static void trace_on_input_frames(V10Session *s, const NetInputPacket *frames, s
             continue;
         }
         const NetInputPacket *f = &frames[i];
-        /* CAP-04: reject negative, duplicate, or regressing input_seq frames. */
+        /* CAP-04: skip negative, duplicate, or regressing input_seq frames.
+         * Track replays separately in trace_dedup_skipped so trace_dropped
+         * only reflects real data loss (queue overflow, non-finite, write error, cap). */
         if (f->seq < 0 || (s->trace_have_seq && f->seq <= s->trace_last_seq)) {
-            s->trace_dropped++;
+            s->trace_dedup_skipped++;
             continue;
         }
         double dt_ms = (double)f->delta * 1000.0;
@@ -1642,19 +1652,25 @@ static void trace_on_input_frames(V10Session *s, const NetInputPacket *frames, s
         fputs_json_str(row_fp, sid_str);
         fprintf(row_fp, ",\"is_human\":%s,\"source\":", is_human ? "true" : "false");
         fputs_json_str(row_fp, src);
-        fprintf(row_fp, ",\"synthetic\":%s,\"dropped_samples\":%llu,\"human_proof\":",
-                syn ? "true" : "false", (unsigned long long)s->trace_dropped);
+        fprintf(row_fp, ",\"synthetic\":%s,\"dropped_samples\":%llu,\"dedup_skipped\":%llu,\"human_proof\":",
+                syn ? "true" : "false",
+                (unsigned long long)s->trace_dropped,
+                (unsigned long long)s->trace_dedup_skipped);
         fputs("{", row_fp);
         if (s->trace_hmac_loaded) {
             fprintf(row_fp,
-                    "\"attested_env\":%s,\"origin_verified\":%s,\"crypto_verified\":true,\"attestation_kind\":\"hmac_sha256_v1\",\"session_nonce\":",
-                    attested ? "true" : "false", s->trace_origin_verified ? "true" : "false");
+                    "\"attested_env\":%s,\"origin_verified\":false,\"origin_header_matched\":%s,\"human_attestation\":\"%s\",\"crypto_verified\":true,\"attestation_kind\":\"hmac_sha256_v1\",\"session_nonce\":",
+                    attested ? "true" : "false",
+                    origin_header_matched ? "true" : "false",
+                    human_attestation);
             fputs_json_str(row_fp, s->trace_nonce);
             fputs(",\"row_sig\":\"0000000000000000000000000000000000000000000000000000000000000000\"", row_fp);
         } else {
             fprintf(row_fp,
-                    "\"attested_env\":%s,\"origin_verified\":%s,\"crypto_verified\":false,\"attestation_kind\":\"origin_header_only\",\"session_nonce\":",
-                    attested ? "true" : "false", s->trace_origin_verified ? "true" : "false");
+                    "\"attested_env\":%s,\"origin_verified\":false,\"origin_header_matched\":%s,\"human_attestation\":\"%s\",\"crypto_verified\":false,\"attestation_kind\":\"unverified\",\"session_nonce\":",
+                    attested ? "true" : "false",
+                    origin_header_matched ? "true" : "false",
+                    human_attestation);
             fputs_json_str(row_fp, s->trace_nonce);
         }
         fputs(",\"source\":", row_fp);
