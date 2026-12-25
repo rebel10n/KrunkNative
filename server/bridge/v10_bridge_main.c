@@ -22,6 +22,9 @@ static void usage(FILE *out) {
             "  --v10-listen   WebSocket port of the v10 client (ws://<bind>:<port>/ws); 0 = ephemeral\n"
             "  --bind         listen address (default 127.0.0.1)\n"
             "  --native       KrunkerBox game server (default KRUNK_NATIVE_HOST:KRUNK_NATIVE_PORT, 127.0.0.1:21015)\n"
+            "  --native-source  source address of the native TCP connection (default: the default route).\n"
+            "                The native server trusts a forwarded address only from a loopback peer, so a\n"
+            "                native server on a routable address needs --native-source=127.0.0.1\n"
             "  --lobby        the lobby id the client shows (default KRUNK_NATIVE_LOBBY_ID, KN:local)\n");
 }
 
@@ -46,6 +49,7 @@ static char g_native_host[256] = "";
 static int g_native_port = 0;
 static int g_native_count = 0;
 static char g_lobby[64] = "";
+static char g_native_source[64] = "";
 
 static void on_signal(kn_loop *loop, int signo, void *ud) {
     (void)signo;
@@ -79,6 +83,8 @@ int main(int argc, char **argv) {
                 return 2;
             }
             g_native_count = (int)c;
+        } else if (!strncmp(arg, "--native-source=", 16)) {
+            snprintf(g_native_source, sizeof g_native_source, "%s", arg + 16);
         } else if (!strncmp(arg, "--lobby=", 8)) {
             snprintf(g_lobby, sizeof g_lobby, "%s", arg + 8);
         } else if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
@@ -120,6 +126,7 @@ int main(int argc, char **argv) {
         .native_port = g_native_port,
         .native_count = g_native_count,
         .lobby_id = g_lobby,
+        .native_source_host = g_native_source,
     };
     V10Bridge *bridge = v10_bridge_new(loop, &cfg);
     if (!bridge) {

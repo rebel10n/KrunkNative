@@ -26,6 +26,9 @@ typedef struct V10BridgeConfig {
     int native_port;          /* default 21015 */
     int native_count;         /* 0 or 1 = single server; >1 routes ?gameId=<prefix>:<1..N> to native_port + (k - 1) */
     const char *lobby_id;     /* the inst-id the client shows, default "KN:local" */
+    const char *native_source_host; /* the source address of the native TCP connection, default none:
+                                       * the native server trusts a forwarded address only from a loopback
+                                       * peer, so a native server on a routable address needs "127.0.0.1" */
 } V10BridgeConfig;
 
 /* Creates the bridge on the loop and routes GET /ws to it. Nothing listens until v10_bridge_listen. */

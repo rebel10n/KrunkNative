@@ -21,6 +21,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -272,6 +273,7 @@ struct V10Bridge {
     int native_port;
     int native_count;
     char lobby_id[64];
+    char native_source_host[64]; /* the source address of the native TCP connection, "" = the default */
     uint64_t trace_total_bytes;
     int trace;          /* KRUNK_NATIVE_V10_TRACE=1: every label each way (the TS trace, the same lines) */
     V10Session *head;
@@ -736,6 +738,28 @@ static int connect_native(V10Session *s) {
     if (fd < 0) {
         freeaddrinfo(res);
         return -1;
+    }
+    /* The source address decides whether the native server trusts the forwarded
+     * address we send first: net_handle_forwarded accepts it only from a peer
+     * whose source is loopback (client->local, set at accept from the 127.x
+     * source). The native server here listens on a routable address (the
+     * box's own 172.16.5.10), so a connect from that address would arrive as a
+     * non-loopback peer and every forwarded address would be refused
+     * ("[gameserver] ignored FORWARDED"). Binding the source to loopback
+     * makes the native server see a 127.x peer, exactly like the loopback
+     * bridge of the TypeScript original. */
+    if (s->bridge->native_source_host[0]) {
+        struct sockaddr_in sin;
+        memset(&sin, 0, sizeof sin);
+        sin.sin_family = AF_INET;
+        sin.sin_port = 0;
+        if (inet_pton(AF_INET, s->bridge->native_source_host, &sin.sin_addr) == 1) {
+            if (bind(fd, (struct sockaddr *)&sin, sizeof sin) != 0) {
+                close(fd);
+                freeaddrinfo(res);
+                return -1;
+            }
+        }
     }
     if (connect(fd, res->ai_addr, res->ai_addrlen) != 0 && errno != EINPROGRESS) {
         close(fd);
@@ -3383,6 +3407,8 @@ V10Bridge *v10_bridge_new(kn_loop *loop, const V10BridgeConfig *cfg) {
     b->native_port = cfg->native_port > 0 ? cfg->native_port : V10_DEFAULT_NATIVE_PORT;
     b->native_count = cfg->native_count > 1 ? cfg->native_count : 1;
     snprintf(b->lobby_id, sizeof b->lobby_id, "%s", cfg->lobby_id ? cfg->lobby_id : V10_DEFAULT_LOBBY);
+    snprintf(b->native_source_host, sizeof b->native_source_host, "%s",
+             cfg->native_source_host ? cfg->native_source_host : "");
     const char *trace = getenv("KRUNK_NATIVE_V10_TRACE");
     b->trace = trace && !strcmp(trace, "1");
     kn_http_config hc;
