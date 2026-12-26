@@ -497,32 +497,9 @@ static int obj_bomb(const Game *game, vec3 *feet, int *lying, int *planted) {
     *lying = *planted = 0;
     const Map *map = game->map;
     if (!map) return -1;
-    static const Map *s_bomb_map = NULL;
-    static size_t s_bomb_obj_count = 0;
-    static const Object *s_bomb_first_obj = NULL;
-    static int s_bomb_idx = -1;
-    const Object *first = map->object_count > 0 ? map->objects[0] : NULL;
-    if (s_bomb_map == map && s_bomb_obj_count == map->object_count && s_bomb_first_obj == first) {
-        if (s_bomb_idx >= 0 && (size_t) s_bomb_idx < map->object_count) {
-            GamePickup k;
-            if (map->objects[s_bomb_idx]->pickup && game_pickup_state(game, s_bomb_idx, &k) && k.weapon == DEFUSE_BOMB_WEAPON) {
-                *lying = k.active;
-                *planted = !k.active;
-                *feet = (vec3) {k.position.x, k.position.y - (k.position.y != k.origin.y ? 1.0f : 0.0f), k.position.z};
-                return s_bomb_idx;
-            }
-        } else if (s_bomb_idx == -1) {
-            return -1;
-        }
-    }
-    s_bomb_map = map;
-    s_bomb_obj_count = map->object_count;
-    s_bomb_first_obj = first;
-    s_bomb_idx = -1;
     for (size_t i = 0; i < map->object_count; i++) {
         GamePickup k;
         if (!map->objects[i]->pickup || !game_pickup_state(game, (int) i, &k) || k.weapon != DEFUSE_BOMB_WEAPON) continue;
-        s_bomb_idx = (int) i;
         *lying = k.active;
         *planted = !k.active;
         // a dropped bomb lies at its drop position (y + 1 over the feet), a bomb at home on the map's spot
