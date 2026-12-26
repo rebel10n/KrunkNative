@@ -65,11 +65,15 @@ perf.data*
 /cfg-*/
 /default/
 /*.png
+/*.ppm
+/.header.json
+/.gemini_*
 /cfkey.txt
 /lmfao.txt
 
-# coordinator zero-config SQLite database (services, database.path)
+# coordinator zero-config SQLite database (services, database.path) and runtime uploads
 /data/coordinator.db*
+/data/user-uploads/
 # kn_brain dev runs: the user-asset mirror's cache (user_assets.cache_dir)
 /cache/
 
@@ -81,5 +85,6 @@ build-sdk-pic/
 sdk/npm/krunknative/native/build/
 sdk/npm/krunknative/prebuilds/
 build-sdk-wasm/
+build-panel-wasm/
 sdk/npm/krunknative/dist/
 build-hw-release/
