@@ -29,6 +29,8 @@ void trigger_queue_update(Game*, float delta);
 // MapManager.resetAll trigger state + globalVals / triggerQueue / playerSounds at init (round start):
 // storage, triggered, trigT, uses, object custVals, the rsc spawn chance, pickups (resetPickups).
 void trigger_round_reset(Game*);
+// Frees game->trigger_rt and all per-object/queue/sound allocations.
+void trigger_runtime_free(Game*);
 // The late-join part of getSyncData the trigger runtime owns: "gbl" (global values), "asnd"
 // (player looping sounds), "pkups" (moved / emptied pickups). Called by game_send_object_state.
 void trigger_send_join_state(Game*, int uid);

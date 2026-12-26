@@ -788,6 +788,16 @@ void trigger_round_reset(Game *game) {
     interact_reset_pickups(game); // resetPickups
 }
 
+void trigger_runtime_free(Game *game) {
+    if (!game || !game->trigger_rt) return;
+    TriggerRuntime *rt = game->trigger_rt;
+    runtime_free_objects(rt);
+    free(rt->queue);
+    free(rt->sounds);
+    free(rt);
+    game->trigger_rt = NULL;
+}
+
 void trigger_send_join_state(Game *game, const int uid) {
     if (!game || !game_is_authority(game)) return;
     // "gbl": the client's globalVals replaced by the server's
