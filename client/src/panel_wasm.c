@@ -90,7 +90,7 @@ typedef struct {
     int weapon_index;
     int weapon_id;
     int shooting;
-    int ads;
+    float ads;
     int reloading;
 } PanelPeerInput;
 
@@ -136,6 +136,7 @@ static int g_self_sid = 0;
 static int g_camera_mode = 0; // 0 = first-person, 1 = orbit
 static double g_last_render_ms = 0.0;
 static unsigned long g_frame_count = 0;
+static int g_texture_warmup_frames = 30;
 static int g_map_bounds_valid = 0;
 static float g_map_min[3] = {0.0f, 0.0f, 0.0f};
 static float g_map_max[3] = {0.0f, 0.0f, 0.0f};
@@ -149,6 +150,25 @@ static unsigned long g_ncomp_decoded_files = 0;
 static unsigned long g_ncomp_wire_bytes = 0;
 static unsigned long g_ncomp_decoded_bytes = 0;
 static double g_ncomp_decode_ms = 0.0;
+
+// Static map batching state (built once per map load, freed on panel_unload_map)
+typedef struct {
+    Mesh *mesh;
+    unsigned int vbo;
+} PanelBatchMesh;
+
+static PanelBatchMesh *g_batch_meshes = NULL;
+static size_t g_batch_mesh_count = 0;
+
+// Compact flat solid-occluder AABBs for fast kn_panel_los_visible ray tests
+typedef struct {
+    float min_x, max_x;
+    float min_y, max_y;
+    float min_z, max_z;
+} PanelLosBox;
+
+static PanelLosBox *g_los_boxes = NULL;
+static size_t g_los_box_count = 0;
 
 #define KN_NCOMP_MAGIC_0 0x4Eu // 'N'
 #define KN_NCOMP_MAGIC_1 0x43u // 'C'
@@ -340,7 +360,7 @@ Player *client_find_player(Client *client, const int uid) {
 }
 void client_force_player_positions(Client *client) { (void) client; }
 void client_mouse_settings_changed(void) {}
-void sandbox_disconnect(void) {}
+void sandbox_disconnect(int reason) { (void) reason; }
 void sandbox_stop(void) {}
 
 // ------------------------------------------------------------------
@@ -451,8 +471,461 @@ static void panel_apply_map_lighting(const Map *map) {
     (void) black;
 }
 
+static void panel_free_map_batches(void) {
+    for (size_t i = 0; i < g_batch_mesh_count; i++) {
+        Mesh *m = g_batch_meshes[i].mesh;
+        if (m) {
+            if (g_client.scene) scene_remove_mesh(g_client.scene, m);
+            if (m->geometry) {
+                if (m->geometry->ebo) glDeleteBuffers(1, &m->geometry->ebo);
+                if (m->geometry->vao) glDeleteVertexArrays(1, &m->geometry->vao);
+                free(m->geometry);
+            }
+            if (m->material) free(m->material);
+            free(m);
+        }
+        if (g_batch_meshes[i].vbo) {
+            glDeleteBuffers(1, &g_batch_meshes[i].vbo);
+        }
+    }
+    free(g_batch_meshes);
+    g_batch_meshes = NULL;
+    g_batch_mesh_count = 0;
+}
+
+static void panel_free_los_boxes(void) {
+    free(g_los_boxes);
+    g_los_boxes = NULL;
+    g_los_box_count = 0;
+}
+
+static void panel_build_los_boxes(const Map *map) {
+    panel_free_los_boxes();
+    if (!map || !map->objects || map->object_count == 0) return;
+    g_los_boxes = (PanelLosBox *) malloc(map->object_count * sizeof(PanelLosBox));
+    if (!g_los_boxes) return;
+    size_t count = 0;
+    for (size_t i = 0; i < map->object_count; i++) {
+        const Object *obj = map->objects[i];
+        if (!obj || obj->pickup || obj->flag || obj->ladder || obj->ramp) continue;
+        switch (obj->prefab) {
+            case PREFAB_TEAM_ZONE:
+            case PREFAB_SPAWN_POINT:
+            case PREFAB_CAMERA_POSITION:
+            case PREFAB_SPECTATE_CAM:
+            case PREFAB_OBJECTIVE:
+            case PREFAB_BOMB_SITE:
+                continue;
+            default:
+                break;
+        }
+        const vec3 sz = object_box_size(obj);
+        if (sz.x < 0.25f || sz.y < 0.25f || sz.z < 0.25f) continue;
+        PanelLosBox *b = &g_los_boxes[count++];
+        b->min_x = obj->position.x - sz.x * 0.5f;
+        b->max_x = obj->position.x + sz.x * 0.5f;
+        b->min_y = obj->position.y;
+        b->max_y = obj->position.y + sz.y;
+        b->min_z = obj->position.z - sz.z * 0.5f;
+        b->max_z = obj->position.z + sz.z * 0.5f;
+    }
+    g_los_box_count = count;
+}
+
+typedef struct {
+    int chunk;
+    unsigned int texture;
+    int double_sided;
+    int unlit;
+    int ambient_enabled;
+    int fog_enabled;
+    int texture_srgb;
+    int cull_front;
+    int alpha_test_milli;
+} PanelBatchKey;
+
+typedef struct {
+    PanelBatchKey key;
+    float *verts; // 8 floats per vertex: x, y, z, u, v, r, g, b
+    size_t vert_count;
+    size_t vert_cap;
+    unsigned int *indices;
+    size_t idx_count;
+    size_t idx_cap;
+    float min_p[3];
+    float max_p[3];
+} PanelBatchAccum;
+
+static void panel_cube_uv(int face, float px, float py, float pz, vec3 s, int flip_sides, int flip_top, float *out_u, float *out_v) {
+    float dx, dy, dz;
+    float dot_u, dot_v, su, sv;
+    if (face == 0) {
+        dx = px; dy = py - 0.5f; dz = pz - 0.5f;
+        if (flip_sides) { dot_u = dy; dot_v = -dx; su = s.y; sv = s.x; }
+        else { dot_u = dx; dot_v = dy; su = s.x; sv = s.y; }
+    } else if (face == 1) {
+        dx = px; dy = py - 0.5f; dz = pz + 0.5f;
+        if (flip_sides) { dot_u = -dy; dot_v = -dx; su = s.y; sv = s.x; }
+        else { dot_u = -dx; dot_v = dy; su = s.x; sv = s.y; }
+    } else if (face == 2) {
+        dx = px + 0.5f; dy = py - 0.5f; dz = pz;
+        if (flip_sides) { dot_u = -dy; dot_v = dz; su = s.y; sv = s.z; }
+        else { dot_u = dz; dot_v = dy; su = s.z; sv = s.y; }
+    } else if (face == 3) {
+        dx = px - 0.5f; dy = py - 0.5f; dz = pz;
+        if (flip_sides) { dot_u = dy; dot_v = dz; su = s.y; sv = s.z; }
+        else { dot_u = -dz; dot_v = dy; su = s.z; sv = s.y; }
+    } else if (face == 4) {
+        dx = px; dy = py - 1.0f; dz = pz;
+        if (flip_top) { dot_u = -dz; dot_v = -dx; su = s.z; sv = s.x; }
+        else { dot_u = dx; dot_v = -dz; su = s.x; sv = s.z; }
+    } else {
+        dx = px; dy = py; dz = pz;
+        if (flip_top) { dot_u = -dz; dot_v = dx; su = s.z; sv = s.x; }
+        else { dot_u = dx; dot_v = dz; su = s.x; sv = s.z; }
+    }
+    *out_u = 0.5f + dot_u * su;
+    *out_v = (dot_v + 0.5f) * sv;
+}
+
+static void panel_cube_color(int face, float px, float py, float pz, const BasicMaterial *bm, float out_rgb[3]) {
+    if (!bm->use_color_gradient || face == 4) {
+        out_rgb[0] = bm->color.x;
+        out_rgb[1] = bm->color.y;
+        out_rgb[2] = bm->color.z;
+        return;
+    }
+    if (face == 5) {
+        out_rgb[0] = bm->color_bottom.x;
+        out_rgb[1] = bm->color_bottom.y;
+        out_rgb[2] = bm->color_bottom.z;
+        return;
+    }
+    float t;
+    if (bm->uv_flip_sides) {
+        t = (face <= 1 ? -px : pz) + 0.5f;
+    } else {
+        t = (py - 0.5f) + 0.5f;
+    }
+    t = CLAMP(t, 0.0f, 1.0f);
+    out_rgb[0] = bm->color_bottom.x + (bm->color.x - bm->color_bottom.x) * t;
+    out_rgb[1] = bm->color_bottom.y + (bm->color.y - bm->color_bottom.y) * t;
+    out_rgb[2] = bm->color_bottom.z + (bm->color.z - bm->color_bottom.z) * t;
+}
+
+static int panel_mesh_is_batchable(const Object *obj, const Mesh *mesh) {
+    if (!obj || !mesh || !mesh->visible) return 0;
+    if (obj->pickup || obj->flag || obj->dynamic || obj->spawned || obj->tex_anim || obj->anim_speed != 0.0f) return 0;
+    const Geometry *g = mesh->geometry;
+    if (!g || !g->tri_positions || !g->tri_indices || g->tri_vertex_count <= 0 || g->index_count <= 0) return 0;
+    if (g->draw_mode != 0 && g->draw_mode != GL_TRIANGLES) return 0;
+    if (!mesh->material || mesh->material->vtable != &basic_material_vtable) return 0;
+    if (mesh->material->transparent || mesh->material->wireframe) return 0;
+    const BasicMaterial *bm = (const BasicMaterial *) mesh->material;
+    if (bm->uv_mode != BASIC_UV_CUBE && bm->uv_mode != BASIC_UV_PLANE) return 0;
+    if (bm->sprite || bm->wave_height != 0.0f || bm->use_vertex_color || bm->use_vertex_normal || bm->use_flat_normal) return 0;
+    if (bm->emissive_texture || bm->light_map || bm->env_map || bm->metal_rough_texture ||
+        bm->normal_texture || bm->ao_texture || bm->specular_texture || bm->paint_enabled ||
+        bm->wear_texture || bm->decal_texture || bm->scene_env_intensity != 0.0f ||
+        bm->projection_uv || bm->ramp_shade_width != 0.0f || bm->ambient_group) return 0;
+    if (bm->emissive.x != 0.0f || bm->emissive.y != 0.0f || bm->emissive.z != 0.0f) return 0;
+    if (bm->color.w < 0.999f) return 0;
+    return 1;
+}
+
+static int panel_scene_mesh_sort_cmp(const void *a, const void *b) {
+    const Mesh *ma = *(const Mesh *const *) a;
+    const Mesh *mb = *(const Mesh *const *) b;
+    const int ta = (ma && ma->material && ma->material->transparent) ? 1 : 0;
+    const int tb = (mb && mb->material && mb->material->transparent) ? 1 : 0;
+    if (ta != tb) return ta - tb;
+    const unsigned int pa = (ma && ma->material) ? ma->material->program : 0;
+    const unsigned int pb = (mb && mb->material) ? mb->material->program : 0;
+    if (pa != pb) return pa < pb ? -1 : 1;
+    const unsigned int texa = (ma && ma->material && ma->material->vtable == &basic_material_vtable)
+                                  ? ((const BasicMaterial *) ma->material)->texture : 0;
+    const unsigned int texb = (mb && mb->material && mb->material->vtable == &basic_material_vtable)
+                                  ? ((const BasicMaterial *) mb->material)->texture : 0;
+    if (texa != texb) return texa < texb ? -1 : 1;
+    const unsigned int va = (ma && ma->geometry) ? ma->geometry->vao : 0;
+    const unsigned int vb = (mb && mb->geometry) ? mb->geometry->vao : 0;
+    if (va != vb) return va < vb ? -1 : 1;
+    return 0;
+}
+
+static void panel_batch_map_scene(Scene *scene, const Map *map) {
+    panel_free_map_batches();
+    if (!scene || !map || !map->objects || map->object_count == 0) return;
+
+    // Build pointer set of batchable map object meshes so we can strip them from scene in O(N).
+    size_t set_cap = 64;
+    while (set_cap < map->object_count * 2) set_cap *= 2;
+    const Mesh **batched_set = (const Mesh **) calloc(set_cap, sizeof(const Mesh *));
+    if (!batched_set) return;
+    const size_t set_mask = set_cap - 1;
+
+    PanelBatchAccum *accums = NULL;
+    size_t accum_count = 0;
+    size_t accum_cap = 0;
+
+    const float span_x = g_map_bounds_valid && (g_map_max[0] > g_map_min[0]) ? (g_map_max[0] - g_map_min[0]) : 1000.0f;
+    const float span_z = g_map_bounds_valid && (g_map_max[2] > g_map_min[2]) ? (g_map_max[2] - g_map_min[2]) : 1000.0f;
+
+    for (size_t i = 0; i < map->object_count; i++) {
+        const Object *obj = map->objects[i];
+        Mesh *mesh = obj ? (Mesh *) obj->mesh : NULL;
+        if (!panel_mesh_is_batchable(obj, mesh)) continue;
+
+        mesh_update_transform_matrix(mesh);
+        const float *m = mesh->transform_matrix;
+        // Skip negatively scaled (mirrored) meshes so front-face winding stays exact.
+        const float det = m[0] * (m[5] * m[10] - m[6] * m[9]) -
+                          m[1] * (m[4] * m[10] - m[6] * m[8]) +
+                          m[2] * (m[4] * m[9] - m[5] * m[8]);
+        if (det <= 1e-9f) continue;
+
+        const Geometry *g = mesh->geometry;
+        const BasicMaterial *bm = (const BasicMaterial *) mesh->material;
+
+        // 4x4 spatial chunk on XZ so frustum culling skips off-screen map quadrants.
+        int cx = 0, cz = 0;
+        if (g_map_bounds_valid) {
+            cx = (int) (((m[3] - g_map_min[0]) / span_x) * 4.0f);
+            cz = (int) (((m[11] - g_map_min[2]) / span_z) * 4.0f);
+            if (cx < 0) cx = 0; else if (cx > 3) cx = 3;
+            if (cz < 0) cz = 0; else if (cz > 3) cz = 3;
+        }
+
+        PanelBatchKey key;
+        memset(&key, 0, sizeof(key));
+        key.chunk = cz * 4 + cx;
+        key.texture = bm->texture;
+        key.double_sided = bm->double_sided ? 1 : 0;
+        key.unlit = bm->unlit ? 1 : 0;
+        key.ambient_enabled = bm->ambient_enabled ? 1 : 0;
+        key.fog_enabled = bm->fog_enabled ? 1 : 0;
+        key.texture_srgb = bm->texture_srgb ? 1 : 0;
+        key.cull_front = bm->cull_front ? 1 : 0;
+        key.alpha_test_milli = (int) lroundf(bm->alpha_test * 1000.0f);
+
+        PanelBatchAccum *acc = NULL;
+        for (size_t a = 0; a < accum_count; a++) {
+            if (memcmp(&accums[a].key, &key, sizeof(key)) == 0) {
+                acc = &accums[a];
+                break;
+            }
+        }
+        if (!acc) {
+            if (accum_count >= accum_cap) {
+                size_t next_cap = accum_cap ? accum_cap * 2 : 32;
+                PanelBatchAccum *grown = (PanelBatchAccum *) realloc(accums, next_cap * sizeof(PanelBatchAccum));
+                if (!grown) continue;
+                accums = grown;
+                accum_cap = next_cap;
+            }
+            acc = &accums[accum_count++];
+            memset(acc, 0, sizeof(*acc));
+            acc->key = key;
+            acc->min_p[0] = acc->min_p[1] = acc->min_p[2] = 1e30f;
+            acc->max_p[0] = acc->max_p[1] = acc->max_p[2] = -1e30f;
+        }
+
+        const size_t need_v = acc->vert_count + (size_t) g->tri_vertex_count;
+        if (need_v > acc->vert_cap) {
+            size_t next_v = acc->vert_cap ? acc->vert_cap * 2 : 256;
+            while (next_v < need_v) next_v *= 2;
+            float *nv = (float *) realloc(acc->verts, next_v * 8 * sizeof(float));
+            if (!nv) continue;
+            acc->verts = nv;
+            acc->vert_cap = next_v;
+        }
+        const size_t need_i = acc->idx_count + (size_t) g->index_count;
+        if (need_i > acc->idx_cap) {
+            size_t next_i = acc->idx_cap ? acc->idx_cap * 2 : 512;
+            while (next_i < need_i) next_i *= 2;
+            unsigned int *ni = (unsigned int *) realloc(acc->indices, next_i * sizeof(unsigned int));
+            if (!ni) continue;
+            acc->indices = ni;
+            acc->idx_cap = next_i;
+        }
+
+        const unsigned int base_v = (unsigned int) acc->vert_count;
+        const float sx = bm->texture_repeat.x;
+        const float sy = bm->texture_repeat.y;
+        const float rc = bm->texture_rotation != 0.0f ? cosf(bm->texture_rotation) : 1.0f;
+        const float rs = bm->texture_rotation != 0.0f ? sinf(bm->texture_rotation) : 0.0f;
+        const float tx = bm->texture_offset.x * sx + bm->texture_base_offset.x;
+        const float ty = bm->texture_offset.y * sy + bm->texture_base_offset.y;
+
+        for (int v = 0; v < g->tri_vertex_count; v++) {
+            const float px = g->tri_positions[v * 3 + 0];
+            const float py = g->tri_positions[v * 3 + 1];
+            const float pz = g->tri_positions[v * 3 + 2];
+
+            const float wx = m[0] * px + m[1] * py + m[2] * pz + m[3];
+            const float wy = m[4] * px + m[5] * py + m[6] * pz + m[7];
+            const float wz = m[8] * px + m[9] * py + m[10] * pz + m[11];
+
+            if (wx < acc->min_p[0]) acc->min_p[0] = wx;
+            if (wy < acc->min_p[1]) acc->min_p[1] = wy;
+            if (wz < acc->min_p[2]) acc->min_p[2] = wz;
+            if (wx > acc->max_p[0]) acc->max_p[0] = wx;
+            if (wy > acc->max_p[1]) acc->max_p[1] = wy;
+            if (wz > acc->max_p[2]) acc->max_p[2] = wz;
+
+            float u = 0.0f, vv = 0.0f;
+            float rgb[3];
+            if (bm->uv_mode == BASIC_UV_CUBE) {
+                const int face = v / 4;
+                panel_cube_uv(face, px, py, pz, bm->uv_size, bm->uv_flip_sides, bm->uv_flip_top, &u, &vv);
+                panel_cube_color(face, px, py, pz, bm, rgb);
+            } else {
+                u = 0.5f + px * bm->uv_size.x;
+                vv = (py + 0.5f) * bm->uv_size.y;
+                if (bm->use_color_gradient && pz >= 1.0f) {
+                    rgb[0] = bm->color_bottom.x;
+                    rgb[1] = bm->color_bottom.y;
+                    rgb[2] = bm->color_bottom.z;
+                } else {
+                    rgb[0] = bm->color.x;
+                    rgb[1] = bm->color.y;
+                    rgb[2] = bm->color.z;
+                }
+            }
+
+            const float tu = sx * (rc * u + rs * vv) + tx;
+            const float tv = sy * (-rs * u + rc * vv) + ty;
+
+            float *dst = acc->verts + (acc->vert_count++) * 8;
+            dst[0] = wx;
+            dst[1] = wy;
+            dst[2] = wz;
+            dst[3] = tu;
+            dst[4] = tv;
+            dst[5] = rgb[0];
+            dst[6] = rgb[1];
+            dst[7] = rgb[2];
+        }
+
+        for (int k = 0; k < g->index_count; k++) {
+            acc->indices[acc->idx_count++] = base_v + g->tri_indices[k];
+        }
+
+        size_t slot = (((uintptr_t) mesh >> 4) * 2654435761u) & set_mask;
+        while (batched_set[slot] && batched_set[slot] != mesh) slot = (slot + 1) & set_mask;
+        batched_set[slot] = mesh;
+    }
+
+    // Remove all batched individual meshes from scene->meshes in a single O(N) pass.
+    size_t write = 0;
+    for (size_t i = 0; i < scene->mesh_count; i++) {
+        Mesh *m = scene->meshes[i];
+        size_t slot = (((uintptr_t) m >> 4) * 2654435761u) & set_mask;
+        int found = 0;
+        while (batched_set[slot]) {
+            if (batched_set[slot] == m) { found = 1; break; }
+            slot = (slot + 1) & set_mask;
+        }
+        if (!found) scene->meshes[write++] = m;
+    }
+    scene->mesh_count = write;
+    free(batched_set);
+
+    if (accum_count > 0) {
+        g_batch_meshes = (PanelBatchMesh *) calloc(accum_count, sizeof(PanelBatchMesh));
+        for (size_t a = 0; a < accum_count; a++) {
+            PanelBatchAccum *acc = &accums[a];
+            if (acc->idx_count == 0 || acc->vert_count == 0 || !g_batch_meshes) {
+                free(acc->verts);
+                free(acc->indices);
+                continue;
+            }
+            Geometry *geo = (Geometry *) calloc(1, sizeof(Geometry));
+            BasicMaterial *mat = basic_material_init();
+            if (!geo || !mat) {
+                free(geo);
+                free(mat);
+                free(acc->verts);
+                free(acc->indices);
+                continue;
+            }
+
+            unsigned int vbo = 0;
+            glGenVertexArrays(1, &geo->vao);
+            glGenBuffers(1, &vbo);
+            glGenBuffers(1, &geo->ebo);
+
+            glBindVertexArray(geo->vao);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo);
+            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) (acc->vert_count * 8 * sizeof(float)), acc->verts, GL_STATIC_DRAW);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, geo->ebo);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr) (acc->idx_count * sizeof(unsigned int)), acc->indices, GL_STATIC_DRAW);
+
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void *) 0);
+            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void *) (3 * sizeof(float)));
+            glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void *) (5 * sizeof(float)));
+            glEnableVertexAttribArray(0);
+            glEnableVertexAttribArray(1);
+            glEnableVertexAttribArray(2);
+            glBindVertexArray(0);
+
+            geo->index_count = (int) acc->idx_count;
+            geo->bound_center[0] = 0.5f * (acc->min_p[0] + acc->max_p[0]);
+            geo->bound_center[1] = 0.5f * (acc->min_p[1] + acc->max_p[1]);
+            geo->bound_center[2] = 0.5f * (acc->min_p[2] + acc->max_p[2]);
+            const float dx = acc->max_p[0] - geo->bound_center[0];
+            const float dy = acc->max_p[1] - geo->bound_center[1];
+            const float dz = acc->max_p[2] - geo->bound_center[2];
+            geo->bound_radius = sqrtf(dx * dx + dy * dy + dz * dz);
+
+            mat->uv_mode = BASIC_UV_MESH;
+            mat->use_vertex_color = 1;
+            mat->use_color_gradient = 0;
+            mat->color = (vec4) {1.0f, 1.0f, 1.0f, 1.0f};
+            mat->texture = acc->key.texture;
+            mat->double_sided = acc->key.double_sided;
+            mat->unlit = acc->key.unlit;
+            mat->ambient_enabled = acc->key.ambient_enabled;
+            mat->fog_enabled = acc->key.fog_enabled;
+            mat->texture_srgb = acc->key.texture_srgb;
+            mat->cull_front = acc->key.cull_front;
+            mat->alpha_test = (float) acc->key.alpha_test_milli * 0.001f;
+
+            Mesh *bmesh = mesh_init(geo, (Material *) mat);
+            if (!bmesh) {
+                glDeleteBuffers(1, &vbo);
+                glDeleteBuffers(1, &geo->ebo);
+                glDeleteVertexArrays(1, &geo->vao);
+                free(geo);
+                free(mat);
+                free(acc->verts);
+                free(acc->indices);
+                continue;
+            }
+            bmesh->visible = 1;
+            mesh_update_transform_matrix(bmesh);
+
+            scene_add_mesh(scene, bmesh);
+            g_batch_meshes[g_batch_mesh_count].mesh = bmesh;
+            g_batch_meshes[g_batch_mesh_count].vbo = vbo;
+            g_batch_mesh_count++;
+
+            free(acc->verts);
+            free(acc->indices);
+        }
+    }
+    free(accums);
+
+    // Sort remaining scene meshes by (transparent, program, texture, vao) to cut GL state changes.
+    if (scene->mesh_count > 1) {
+        qsort(scene->meshes, scene->mesh_count, sizeof(Mesh *), panel_scene_mesh_sort_cmp);
+    }
+}
+
 static void panel_unload_map(void) {
     if (!g_client.game.map) return;
+    panel_free_map_batches();
+    panel_free_los_boxes();
     shadow_unload_map();
     rt_unload_map();
     map_post_unload(g_client.scene);
@@ -549,10 +1022,11 @@ static void panel_sync_arms_visibility(Player *p) {
     if (!p || !p->mesh) return;
     const PlayerMesh *pm = (const PlayerMesh *) p->mesh;
     if (!pm->arms) return;
+    const int scoped_out = p->render_you && p->is_you && p->weapon && p->weapon->scope && p->aim_val >= 1.0f;
     for (int s = 0; s < p->loadout_size; s++) {
         const PlayerArms *arms = pm->arms[s];
         if (!arms) continue;
-        const int vis = (s == p->loadout_index) ? 1 : 0;
+        const int vis = (s == p->loadout_index && !scoped_out) ? 1 : 0;
         if (arms->weapon_right) arms->weapon_right->visible = vis;
         if (arms->weapon_left) arms->weapon_left->visible = vis;
         if (arms->attachment) arms->attachment->visible = vis;
@@ -757,20 +1231,33 @@ static void panel_update_weapon_feel(PanelMatchSlot *slot, Player *p, const floa
         p->crouch_val = CLAMP(p->crouch_val, 0.0f, 1.0f);
     }
 
-    // 7. Smooth ADS ramp and reload timer decay
-    {
-        const float aim_ms = (p->weapon && p->weapon->aim_speed > 0.0f) ? (p->weapon->aim_speed * 1000.0f) : 130.0f;
-        const float aim_step = dt_ms / aim_ms;
-        if (p->aim_val < fs->target_ads) {
-            p->aim_val = fminf(fs->target_ads, p->aim_val + aim_step);
-        } else if (p->aim_val > fs->target_ads) {
-            p->aim_val = fmaxf(fs->target_ads, p->aim_val - aim_step);
-        }
-        p->aim_val = CLAMP(p->aim_val, 0.0f, 1.0f);
-    }
-    p->reload_timer = fmaxf(0.0f, p->reload_timer - dt_ms * 0.001f);
+    // 7. Smooth ADS ramp and reload timer decay (matches shared/src/player.c:2400-2435)
+    p->reload_timer = fmaxf(0.0f, p->reload_timer - delta);
     if (!fs->prev_reloading && p->reload_timer <= 0.0f) {
         p->reload_timer = 0.0f;
+    }
+    if (!p->weapon || p->weapon->no_aim || !p->weapon->zoom) {
+        p->aim_val = 0.0f;
+        p->aim_time = 0.0f;
+    } else {
+        const int can_scope = p->reload_timer <= 0.0f && p->swap_timer <= 0.0f &&
+                              (!p->weapon->melee || (p->can_throw && p->game->config.throwable_melees));
+        const float target_ads = can_scope ? CLAMP(fs->target_ads, 0.0f, 1.0f) : 0.0f;
+        const float aim_speed = p->weapon->aim_speed > 0.0f ? p->weapon->aim_speed : 0.13f;
+        const float aim_step = (1.0f / aim_speed) * delta;
+        if (p->aim_val < target_ads) {
+            p->aim_dir = 0;
+            p->aim_val = fminf(target_ads, p->aim_val + aim_step);
+        } else if (p->aim_val > target_ads) {
+            p->aim_dir = 1;
+            p->aim_val = fmaxf(target_ads, p->aim_val - aim_step);
+        }
+        p->aim_val = CLAMP(p->aim_val, 0.0f, 1.0f);
+        if (p->aim_val >= 1.0f) {
+            p->aim_time += delta;
+        } else {
+            p->aim_time = 0.0f;
+        }
     }
 
     fs->prev_pos[0] = p->position.x;
@@ -835,6 +1322,8 @@ static Player *panel_get_or_create_player(const int sid, const int class_index, 
         if (p->loadout && p->loadout_size > 0) {
             p->loadout[0] = desired_wid;
             p->loadout_index = 0;
+            // Panel only renders the active weapon slot; avoid building/updating hidden secondary/melee slots.
+            p->loadout_size = 1;
         }
         p->weapon = p->game->weapons[desired_wid];
     } else if (weapon_index >= 0 && weapon_index < p->loadout_size) {
@@ -977,6 +1466,17 @@ EM_JS(int, kn_panel_create_webgl2_context, (void), {
         preserveDrawingBuffer: false,
         powerPreference: 'high-performance'
     });
+    if (!gl) {
+        gl = c.getContext('webgl2', {
+            alpha: false,
+            depth: true,
+            stencil: false,
+            antialias: false,
+            premultipliedAlpha: false,
+            preserveDrawingBuffer: false,
+            powerPreference: 'default'
+        });
+    }
     if (!gl) return 0;
     var handle = GL.registerContext(gl, {
         majorVersion: 2,
@@ -1022,9 +1522,10 @@ int kn_panel_init(int width, int height) {
     kn_sdk_client_bind(&g_client);
     client_render_settings_init(&g_client);
 
-    // Enable full KrunkNative rendering quality (high lighting, weapon shine, textures, skybox, viewmodel)
+    // Enable crisp KrunkNative rendering with Lambert lighting (avoids expensive per-fragment
+    // Blinn-Phong specular loops across all tiles while keeping full sun, ambient, textures, fog).
     kn_sdk_client_apply_settings_json(
-        "{\"fov\":90,\"weaponFov\":70,\"shadows\":false,\"antialias\":true,\"lighting\":2,"
+        "{\"fov\":90,\"weaponFov\":70,\"shadows\":false,\"antialias\":true,\"lighting\":1,"
         "\"pbr\":false,\"bloom\":false,\"taa\":false,\"physicalSky\":false,\"rtMode\":0,"
         "\"showViewmodel\":true,\"hideDefaultHud\":true,\"hideCrosshair\":true}"
     );
@@ -1033,6 +1534,9 @@ int kn_panel_init(int width, int height) {
     ui_settings_set_string("weaponOffY", "1");
     ui_settings_set_string("weaponOffZ", "1");
     ui_settings_set_string("weaponADSOffY", "1");
+    ui_settings_set_string("aimAnim", "true");
+    ui_settings_set_string("adsFovMlt", "1");
+    ui_settings_set_string("hideADS", "false");
     ui_settings_set_string("weaponBob", "0.9");
     ui_settings_set_string("weaponLean", "1");
     ui_settings_set_string("showWeapon", "true");
@@ -1140,7 +1644,40 @@ int kn_panel_load_map_json(int map_index, const char *json_str) {
 
     g_client.map_loaded = 1;
     g_loaded_map_index = map_index;
+    g_texture_warmup_frames = 30;
+    panel_batch_map_scene(g_client.scene, map);
+    panel_build_los_boxes(map);
+    texture_placeholders_check();
     return 1;
+}
+
+static float panel_parse_ads_json(const cJSON *obj) {
+    if (!cJSON_IsObject(obj)) return 0.0f;
+    const cJSON *j_aim_val = cJSON_GetObjectItem(obj, "aim_val");
+    if (cJSON_IsNumber(j_aim_val)) {
+        return CLAMP((float) j_aim_val->valuedouble, 0.0f, 1.0f);
+    }
+    const cJSON *j_aim_kr = cJSON_GetObjectItem(obj, "aimVal");
+    if (cJSON_IsNumber(j_aim_kr)) {
+        // Krunker wire convention: 1 = hip, 0 = fully aimed (krunker_link.c:605,698)
+        return CLAMP(1.0f - (float) j_aim_kr->valuedouble, 0.0f, 1.0f);
+    }
+    const cJSON *j_ads = cJSON_GetObjectItem(obj, "ads");
+    if (cJSON_IsNumber(j_ads)) {
+        return CLAMP((float) j_ads->valuedouble, 0.0f, 1.0f);
+    }
+    if (panel_json_truthy(j_ads) || panel_json_truthy(cJSON_GetObjectItem(obj, "scoped"))) {
+        return 1.0f;
+    }
+    const cJSON *j_input = cJSON_GetObjectItem(obj, "input");
+    if (cJSON_IsObject(j_input)) {
+        const cJSON *j_iads = cJSON_GetObjectItem(j_input, "ads");
+        if (cJSON_IsNumber(j_iads)) return CLAMP((float) j_iads->valuedouble, 0.0f, 1.0f);
+        if (panel_json_truthy(j_iads) || panel_json_truthy(cJSON_GetObjectItem(j_input, "scope"))) {
+            return 1.0f;
+        }
+    }
+    return 0.0f;
 }
 
 static int panel_apply_peers(PanelMatchSlot *slot, const PanelPeerInput *peers, int peer_count,
@@ -1218,8 +1755,7 @@ int kn_panel_set_state_json(const char *tick_json, int default_self_sid, int fol
         p.shooting = panel_json_truthy(cJSON_GetObjectItem(root, "shooting")) ||
                      panel_json_truthy(cJSON_GetObjectItem(root, "shoot"));
         const cJSON *j_input = cJSON_GetObjectItem(root, "input");
-        p.ads = panel_json_truthy(cJSON_GetObjectItem(root, "ads")) ||
-                (cJSON_IsObject(j_input) && panel_json_truthy(cJSON_GetObjectItem(j_input, "ads")));
+        p.ads = panel_parse_ads_json(root);
         p.reloading = panel_json_truthy(cJSON_GetObjectItem(root, "reloading")) ||
                       (cJSON_IsObject(j_input) && panel_json_truthy(cJSON_GetObjectItem(j_input, "reload")));
         push_or_update_peer(peers, &peer_count, &p);
@@ -1259,8 +1795,7 @@ int kn_panel_set_state_json(const char *tick_json, int default_self_sid, int fol
             p.shooting = panel_json_truthy(cJSON_GetObjectItem(item, "shooting")) ||
                          panel_json_truthy(cJSON_GetObjectItem(item, "shoot"));
             const cJSON *j_input = cJSON_GetObjectItem(item, "input");
-            p.ads = panel_json_truthy(cJSON_GetObjectItem(item, "ads")) ||
-                    (cJSON_IsObject(j_input) && panel_json_truthy(cJSON_GetObjectItem(j_input, "ads")));
+            p.ads = panel_parse_ads_json(item);
             p.reloading = panel_json_truthy(cJSON_GetObjectItem(item, "reloading")) ||
                           (cJSON_IsObject(j_input) && panel_json_truthy(cJSON_GetObjectItem(j_input, "reload")));
             push_or_update_peer(peers, &peer_count, &p);
@@ -1293,6 +1828,7 @@ int kn_panel_set_state_json(const char *tick_json, int default_self_sid, int fol
                 p.yaw = panel_json_number_or(cJSON_GetArrayItem(stride, idx + 4), 0.0f) * (float) M_PI / 180.0f;
                 p.pitch = panel_json_number_or(cJSON_GetArrayItem(stride, idx + 5), 0.0f) * (float) M_PI / 180.0f;
                 p.crouch = CLAMP(panel_json_number_or(cJSON_GetArrayItem(stride, idx + 8), 0.0f), 0.0f, 1.0f);
+                p.ads = CLAMP(1.0f - panel_json_number_or(cJSON_GetArrayItem(stride, idx + 10), 1.0f), 0.0f, 1.0f);
                 p.hp = 100.0f;
                 p.active = 1;
                 push_or_update_peer(peers, &peer_count, &p);
@@ -1368,7 +1904,7 @@ static int panel_apply_peers(PanelMatchSlot *slot, const PanelPeerInput *peers, 
         // which would otherwise leave the viewmodel permanently lowered off-screen).
         p->swap_timer = 0.0f;
         if (fs) {
-            fs->target_ads = in->ads ? 1.0f : 0.0f;
+            fs->target_ads = CLAMP(in->ads, 0.0f, 1.0f);
         }
 
         if (in->shooting && fs) {
@@ -1411,8 +1947,7 @@ float *kn_panel_get_cam_buf(void) {
 
 EMSCRIPTEN_KEEPALIVE
 int kn_panel_los_visible(float x0, float y0, float z0, float x1, float y1, float z1) {
-    if (!g_client.map_loaded || !g_client.game.map || !g_client.game.map->objects) return 1;
-    const Map *map = g_client.game.map;
+    if (!g_client.map_loaded || g_los_box_count == 0 || !g_los_boxes) return 1;
     const float dx = x1 - x0;
     const float dy = y1 - y0;
     const float dz = z1 - z0;
@@ -1420,63 +1955,41 @@ int kn_panel_los_visible(float x0, float y0, float z0, float x1, float y1, float
     const float inv_dy = fabsf(dy) > 1e-6f ? (1.0f / dy) : 0.0f;
     const float inv_dz = fabsf(dz) > 1e-6f ? (1.0f / dz) : 0.0f;
 
-    for (size_t i = 0; i < map->object_count; i++) {
-        const Object *obj = map->objects[i];
-        if (!obj || obj->pickup || obj->flag || obj->ladder || obj->ramp) continue;
-        switch (obj->prefab) {
-            case PREFAB_TEAM_ZONE:
-            case PREFAB_SPAWN_POINT:
-            case PREFAB_CAMERA_POSITION:
-            case PREFAB_SPECTATE_CAM:
-            case PREFAB_OBJECTIVE:
-            case PREFAB_BOMB_SITE:
-                continue;
-            default:
-                break;
-        }
-        const vec3 sz = object_box_size(obj);
-        if (sz.x < 0.25f || sz.y < 0.25f || sz.z < 0.25f) continue;
-
-        const float min_x = obj->position.x - sz.x * 0.5f;
-        const float max_x = obj->position.x + sz.x * 0.5f;
-        const float min_y = obj->position.y;
-        const float max_y = obj->position.y + sz.y;
-        const float min_z = obj->position.z - sz.z * 0.5f;
-        const float max_z = obj->position.z + sz.z * 0.5f;
-
+    for (size_t i = 0; i < g_los_box_count; i++) {
+        const PanelLosBox *b = &g_los_boxes[i];
         float tmin = 0.01f;
         float tmax = 0.99f;
 
         if (inv_dx != 0.0f) {
-            float t1 = (min_x - x0) * inv_dx;
-            float t2 = (max_x - x0) * inv_dx;
+            float t1 = (b->min_x - x0) * inv_dx;
+            float t2 = (b->max_x - x0) * inv_dx;
             if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
             if (t1 > tmin) tmin = t1;
             if (t2 < tmax) tmax = t2;
             if (tmin > tmax) continue;
-        } else if (x0 < min_x || x0 > max_x) {
+        } else if (x0 < b->min_x || x0 > b->max_x) {
             continue;
         }
 
         if (inv_dy != 0.0f) {
-            float t1 = (min_y - y0) * inv_dy;
-            float t2 = (max_y - y0) * inv_dy;
+            float t1 = (b->min_y - y0) * inv_dy;
+            float t2 = (b->max_y - y0) * inv_dy;
             if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
             if (t1 > tmin) tmin = t1;
             if (t2 < tmax) tmax = t2;
             if (tmin > tmax) continue;
-        } else if (y0 < min_y || y0 > max_y) {
+        } else if (y0 < b->min_y || y0 > b->max_y) {
             continue;
         }
 
         if (inv_dz != 0.0f) {
-            float t1 = (min_z - z0) * inv_dz;
-            float t2 = (max_z - z0) * inv_dz;
+            float t1 = (b->min_z - z0) * inv_dz;
+            float t2 = (b->max_z - z0) * inv_dz;
             if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
             if (t1 > tmin) tmin = t1;
             if (t2 < tmax) tmax = t2;
             if (tmin > tmax) continue;
-        } else if (z0 < min_z || z0 > max_z) {
+        } else if (z0 < b->min_z || z0 > b->max_z) {
             continue;
         }
 
@@ -1495,7 +2008,6 @@ void kn_panel_set_killer_sid(int slot_idx, int killer_sid) {
 EMSCRIPTEN_KEEPALIVE
 int kn_panel_set_state_bin(int slot_idx, int peer_count, int self_sid, int follow_sid, int camera_mode) {
     if (!g_initialized) return 0;
-    panel_drain_arrived_assets();
     panel_bind_slot(slot_idx);
     PanelMatchSlot *slot = panel_get_slot(g_active_slot);
     if (peer_count < 0) peer_count = 0;
@@ -1521,10 +2033,25 @@ int kn_panel_set_state_bin(int slot_idx, int peer_count, int self_sid, int follo
         p->weapon_index = iv[4];
         p->weapon_id = iv[5];
         p->shooting = (iv[6] & 1) != 0;
-        p->ads = (iv[6] & 2) != 0;
+        p->ads = (iv[6] & 2) ? 1.0f : 0.0f;
         p->reloading = (iv[6] & 4) != 0;
     }
     return panel_apply_peers(slot, peers, peer_count, self_sid, follow_sid, camera_mode);
+}
+
+static float panel_compute_aim_zoom(const Player *me) {
+    if (!me || !me->weapon || !me->weapon->zoom) return 1.0f;
+    const Weapon *weapon = me->weapon;
+    const int held = me->loadout && me->loadout_index >= 0 && me->loadout_index < me->loadout_size
+                         ? me->loadout[me->loadout_index] : -1;
+    const float ads_fov_mlt = ui_setting_weapon_float("adsFovMlt", held, menu_ui()->settings.ads_fov_mlt);
+    const float zoom = weapon_aim_zoom(weapon, player_attachment(me));
+    // Matches camera_feel.c:81-84: scope weapons snap to full zoom at aim_val >= 1.0f,
+    // non-scope weapons ease continuously with aim_val.
+    if (weapon->scope) {
+        return me->aim_val >= 1.0f ? 1.0f + (zoom - 1.0f) * ads_fov_mlt : 1.0f;
+    }
+    return 1.0f + (zoom - 1.0f) * me->aim_val * ads_fov_mlt;
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -1538,15 +2065,18 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
 
     PanelMatchSlot *slot = panel_get_slot(g_active_slot);
 
-    // If camera_mode changed between FPS and Orbit, rebuild followed player mesh for FPS vs 3P
+    // If camera_mode changed between FPS and Orbit, or followed player's mesh mode is stale,
+    // rebuild the followed player mesh and keep is_you synchronized for FPS vs 3P rendering.
     const int next_mode = camera_mode ? 1 : 0;
+    const int want_fps = (next_mode == 0);
     if (next_mode != g_camera_mode) {
         g_camera_mode = next_mode;
         slot->camera_mode = next_mode;
-        if (g_client.me) {
-            panel_rebuild_player_mesh(g_client.me, g_camera_mode == 0);
-            player_update_meshes(g_client.me, 0);
-        }
+    }
+    if (g_client.me && (g_client.me->render_you != want_fps || !g_client.me->mesh || g_client.me->is_you != want_fps)) {
+        g_client.me->is_you = want_fps;
+        panel_rebuild_player_mesh(g_client.me, want_fps);
+        player_update_meshes(g_client.me, 0);
     }
 
     const double now_ms = glfwGetTime() * 1000.0;
@@ -1555,12 +2085,22 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
     slot->last_render_ms = now_ms;
     g_last_render_ms = now_ms;
 
-    // Drain all arrived KrunkNative textures & weapon/prop OBJ models immediately
-    // (decoding any .ncomp MEMFS payloads in place before loaders touch them)
-    panel_drain_arrived_assets();
-    texture_placeholders_check();
+    // Drain arrived assets and check texture placeholders at a bounded cadence after initial load.
+    if (g_texture_warmup_frames > 0) {
+        g_texture_warmup_frames--;
+        panel_drain_arrived_assets();
+        texture_placeholders_check();
+    } else {
+        if ((g_frame_count & 3u) == 0u) {
+            panel_drain_arrived_assets();
+        }
+        if ((g_frame_count & 7u) == 0u) {
+            texture_placeholders_check();
+        }
+    }
 
-    // Smooth per-frame player/weapon bobbing, sway, land-bob, recoil, and mesh animation
+    // Smooth per-frame player/weapon bobbing, sway, land-bob, recoil, and mesh animation.
+    // Skip expensive bone/mesh updates for dead or far/behind-camera remote players.
     const PanelFrameDecay decay = {
         .lean_pull = powf(game_constants.lean_pull, dt_ms),
         .lean_pull_z = powf(game_constants.lean_pull_z, dt_ms),
@@ -1571,14 +2111,29 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
         .recoil_pull = powf(0.985f, dt_ms),
         .recoil_y_pull = powf(0.988f, dt_ms),
     };
+    const int have_me_fwd = (g_camera_mode == 0 && g_client.me && g_client.me->active);
+    const float me_x = have_me_fwd ? g_client.me->position.x : 0.0f;
+    const float me_z = have_me_fwd ? g_client.me->position.z : 0.0f;
+    const float fwd_x = have_me_fwd ? -sinf(g_client.me->direction.y) : 0.0f;
+    const float fwd_z = have_me_fwd ? -cosf(g_client.me->direction.y) : 0.0f;
     for (size_t i = 0; i < g_client.game.player_count; i++) {
         Player *p = g_client.game.players[i];
-        if (p && p->mesh) {
-            panel_update_weapon_feel(slot, p, dt_ms, &decay);
-            player_update_height(p);
-            player_update_meshes(p, dt_ms);
-            panel_sync_arms_visibility(p);
+        if (!p || !p->mesh) continue;
+        if (p != g_client.me) {
+            if (!p->active || p->health <= 0.0f) continue;
+            if (have_me_fwd) {
+                const float rx = p->position.x - me_x;
+                const float rz = p->position.z - me_z;
+                const float d2 = rx * rx + rz * rz;
+                if (d2 > 1500.0f * 1500.0f) continue;
+                const float fwd_dot = rx * fwd_x + rz * fwd_z;
+                if (fwd_dot < -20.0f) continue;
+            }
         }
+        panel_update_weapon_feel(slot, p, dt_ms, &decay);
+        player_update_height(p);
+        panel_sync_arms_visibility(p);
+        player_update_meshes(p, dt_ms);
     }
 
     // Update camera from followed player (or map overview fallback if no players yet)
@@ -1673,8 +2228,8 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
         slot->last_cam_pitch = me->direction.x;
         slot->has_last_cam = 1;
         if (g_camera_mode == 0) {
-            const float zoom = (me->weapon && me->weapon->zoom > 1.0f) ? me->weapon->zoom : 1.4f;
-            cam->fov = (90.0f / (1.0f + me->aim_val * (zoom - 1.0f))) * (float) M_PI / 180.0f;
+            cam->fov = 90.0f * (float) M_PI / 180.0f;
+            cam->zoom = panel_compute_aim_zoom(me);
             cam->position.x = me->position.x;
             cam->position.y = eye_y;
             cam->position.z = me->position.z;
@@ -1743,11 +2298,9 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
     camera_update_projection_matrix(cam, aspect);
     camera_update_world_inverse_matrix(cam);
 
-    // Per-frame KrunkNative visual updates
-    skin_fx_tick(dt_ms, 1, 0);
-    if (g_client.game.map) {
+    // Per-frame KrunkNative visual updates (throttled; skip ocean mirror pass which doubles scene draws)
+    if (g_client.game.map && (g_frame_count & 3u) == 0u) {
         map_post_frame(g_client.scene, &g_client.game, cam, dt_ms);
-        ocean_update(g_client.scene, cam, dt_ms);
     }
     sky_tick(dt_ms);
 
@@ -1761,12 +2314,14 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
         scene_render(slot->players_scene, cam);
     }
 
-    // First-person KrunkNative weapon viewmodel pass (hidden when fully scoped, matching vfx.c)
+    // First-person KrunkNative weapon viewmodel pass (hidden when fully scoped, matching vfx.c).
+    // Allow slot->has_last_cam fallback so transient ticks missing pos do not hide the viewmodel.
     const int me_scoped = g_client.me && g_client.me->weapon &&
                           g_client.me->weapon->scope && g_client.me->aim_val >= 1.0f;
-    if (g_camera_mode == 0 && me_pos_ok && !me_scoped &&
-        g_client.me->active && g_client.me->health > 0.0f &&
+    if (g_camera_mode == 0 && (me_pos_ok || slot->has_last_cam) && !me_scoped &&
+        g_client.me && g_client.me->active && g_client.me->health > 0.0f &&
         g_client.me->mesh && g_client.me->render_you && slot->fps_scene) {
+        panel_sync_arms_visibility(g_client.me);
         glClear(GL_DEPTH_BUFFER_BIT);
         Camera fps_cam = *cam;
         fps_cam.fov = 70.0f * (float) M_PI / 180.0f;
@@ -1780,9 +2335,12 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
     g_cam_buf[2] = cam->position.z;
     g_cam_buf[3] = cam->rotation.y;
     g_cam_buf[4] = cam->rotation.x;
-    g_cam_buf[5] = cam->fov;
+    g_cam_buf[5] = cam->fov / (cam->zoom > 0.0f ? cam->zoom : 1.0f);
     g_frame_count++;
-    return (int) g_client.scene->mesh_count;
+    // Return at least 1 after rendering a valid clear+sky+players frame so workers do not drop
+    // frames and leave black rectangles when a map has not loaded yet.
+    const int rendered_meshes = g_client.scene ? (int) g_client.scene->mesh_count : 0;
+    return rendered_meshes > 0 ? rendered_meshes : 1;
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -1792,7 +2350,7 @@ const char *kn_panel_get_peers_json(void) {
     for (size_t i = 0; i < g_client.game.player_count; i++) {
         const Player *p = g_client.game.players[i];
         if (!p) continue;
-        if (pos + 350 >= sizeof(g_peers_json_buf)) break;
+        if (pos + 380 >= sizeof(g_peers_json_buf)) break;
         const int wid = (p->loadout && p->loadout_index >= 0 && p->loadout_index < p->loadout_size)
                             ? p->loadout[p->loadout_index] : 0;
         const char *wname = (p->weapon && p->weapon->name && p->weapon->name[0]) ? p->weapon->name : "Assault Rifle";
@@ -1800,7 +2358,7 @@ const char *kn_panel_get_peers_json(void) {
         pos += (size_t) snprintf(
             g_peers_json_buf + pos,
             sizeof(g_peers_json_buf) - pos,
-            "%s{\"sid\":%d,\"class_index\":%d,\"pos\":[%.2f,%.2f,%.2f],\"vel\":[%.2f,%.2f,%.2f],\"yaw\":%.4f,\"pitch\":%.4f,\"hp\":%.1f,\"active\":%d,\"weapon\":%d,\"weapon_name\":\"%s\",\"max_ammo\":%d}",
+            "%s{\"sid\":%d,\"class_index\":%d,\"pos\":[%.2f,%.2f,%.2f],\"vel\":[%.2f,%.2f,%.2f],\"yaw\":%.4f,\"pitch\":%.4f,\"hp\":%.1f,\"active\":%d,\"weapon\":%d,\"weapon_name\":\"%s\",\"max_ammo\":%d,\"aim_val\":%.4f}",
             i > 0 ? "," : "",
             p->uid,
             p->class_index,
@@ -1811,7 +2369,8 @@ const char *kn_panel_get_peers_json(void) {
             p->active ? 1 : 0,
             wid,
             wname,
-            max_ammo
+            max_ammo,
+            p->aim_val
         );
     }
     snprintf(g_peers_json_buf + pos, sizeof(g_peers_json_buf) - pos, "]");
@@ -1823,14 +2382,19 @@ const char *kn_panel_get_stats_json(void) {
     const Player *me = g_client.me;
     const int wid = (me && me->loadout && me->loadout_index >= 0 && me->loadout_index < me->loadout_size)
                         ? me->loadout[me->loadout_index] : -1;
+    const int me_scoped = (me && me->weapon && me->weapon->scope && me->aim_val >= 1.0f) ? 1 : 0;
+    const float eff_fov = g_client.camera.fov / (g_client.camera.zoom > 0.0f ? g_client.camera.zoom : 1.0f);
     snprintf(
         g_stats_json_buf,
         sizeof(g_stats_json_buf),
-        "{\"initialized\":%d,\"map_index\":%d,\"follow_sid\":%d,\"weapon_id\":%d,\"step_val\":%.4f,\"idle_anim\":%.4f,\"bob_z\":%.4f,\"lean_x\":%.4f,\"scene_meshes\":%zu,\"fps_meshes\":%zu,\"players\":%zu,\"frames\":%lu,\"width\":%d,\"height\":%d,\"cam_mode\":%d,\"ncomp_files\":%lu,\"ncomp_wire_bytes\":%lu,\"ncomp_decoded_bytes\":%lu,\"ncomp_decode_ms\":%.2f,\"cam\":[%.3f,%.3f,%.3f,%.5f,%.5f,%.5f]}",
+        "{\"initialized\":%d,\"map_index\":%d,\"follow_sid\":%d,\"weapon_id\":%d,\"aim_val\":%.4f,\"zoom\":%.4f,\"scoped\":%d,\"step_val\":%.4f,\"idle_anim\":%.4f,\"bob_z\":%.4f,\"lean_x\":%.4f,\"scene_meshes\":%zu,\"fps_meshes\":%zu,\"players\":%zu,\"frames\":%lu,\"width\":%d,\"height\":%d,\"cam_mode\":%d,\"ncomp_files\":%lu,\"ncomp_wire_bytes\":%lu,\"ncomp_decoded_bytes\":%lu,\"ncomp_decode_ms\":%.2f,\"cam\":[%.3f,%.3f,%.3f,%.5f,%.5f,%.5f]}",
         g_initialized,
         g_loaded_map_index,
         g_follow_sid,
         wid,
+        me ? me->aim_val : 0.0f,
+        g_client.camera.zoom,
+        me_scoped,
         me ? me->step_val : 0.0f,
         me ? me->idle_anim : 0.0f,
         me ? me->bob_anim.z : 0.0f,
@@ -1851,7 +2415,7 @@ const char *kn_panel_get_stats_json(void) {
         g_client.camera.position.z,
         g_client.camera.rotation.y,
         g_client.camera.rotation.x,
-        g_client.camera.fov
+        eff_fov
     );
     return g_stats_json_buf;
 }
