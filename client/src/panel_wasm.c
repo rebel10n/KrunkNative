@@ -17,12 +17,14 @@
 #include <kn_sdk_client.h>
 #include <map_environment.h>
 #include <map_post.h>
+#include <mod_pack.h>
 #include <ocean.h>
 #include <pets.h>
 #include <player_class_model.h>
 #include <player_pose_render.h>
 #include <render_settings.h>
 #include <rt.h>
+#include <ui_logic.h>
 #include <vfx.h>
 #include <shadow.h>
 #include <skin_fx.h>
@@ -135,7 +137,10 @@ static int g_fb_height = 180;
 static int g_loaded_map_index = -1;
 static int g_follow_sid = 0;
 static int g_self_sid = 0;
-static int g_camera_mode = 0; // 0 = first-person, 1 = orbit
+static int g_camera_mode = 0; // 0 = first-person, 1 = orbit, 2 = third-person
+static float g_panel_fov = 90.0f;
+static float g_panel_fps_fov = 70.0f;
+static int g_panel_show_weapon = 1;
 static double g_last_render_ms = 0.0;
 static unsigned long g_frame_count = 0;
 static int g_texture_warmup_frames = 30;
@@ -1206,9 +1211,13 @@ static void panel_update_weapon_feel(PanelMatchSlot *slot, Player *p, const floa
     p->land_bob_y *= decay->land_bob_pull;
 
     // 5. Real KrunkNative fire-rate-gated recoil impulse & native vfx.c shot detection
-    // (matches shared/src/player.c:2388-2395; vfx_update detects local shots via
-    // p->reloads[p->loadout_index] rising edge with zero synthetic tracer geometry).
+    // (matches shared/src/player.c:2388-2395; decrement reloads[] so every new shot
+    // creates a rising edge for vfx_update's detect_local_shot()).
     fs->fire_cd_ms = fmaxf(0.0f, fs->fire_cd_ms - dt_ms);
+    if (p->reloads && p->loadout_index >= 0 && p->loadout_index < p->loadout_size &&
+        p->reloads[p->loadout_index] > 0.0f) {
+        p->reloads[p->loadout_index] = fmaxf(0.0f, p->reloads[p->loadout_index] - dt_ms);
+    }
     if (fs->shooting && fs->fire_cd_ms <= 0.0f && p->weapon) {
         const float rate_ms = (p->weapon->rate > 0.0f) ? p->weapon->rate : 110.0f;
         const float rec = (p->weapon->recoil > 0.0f) ? p->weapon->recoil : 0.003f;
@@ -1756,7 +1765,7 @@ int kn_panel_set_state_json(const char *tick_json, int default_self_sid, int fol
         }
     }
     g_self_sid = self_sid;
-    g_camera_mode = camera_mode ? 1 : 0;
+    g_camera_mode = (camera_mode >= 0 && camera_mode <= 2) ? camera_mode : 0;
 
     PanelPeerInput peers[PANEL_MAX_PEERS];
     int peer_count = 0;
@@ -1871,7 +1880,7 @@ int kn_panel_set_state_json(const char *tick_json, int default_self_sid, int fol
 static int panel_apply_peers(PanelMatchSlot *slot, const PanelPeerInput *peers, int peer_count,
                              int self_sid, int follow_sid, int camera_mode) {
     g_self_sid = self_sid;
-    g_camera_mode = camera_mode ? 1 : 0;
+    g_camera_mode = (camera_mode >= 0 && camera_mode <= 2) ? camera_mode : 0;
 
     // Hard-lock follow target strictly to explicit follow_sid (from expanded Follow dropdown)
     // or self_sid. NEVER cut over to random peers or auto-jump via pinned_follow_sid.
@@ -2110,7 +2119,7 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
 
     // If camera_mode changed between FPS and Orbit, or followed player's mesh mode is stale,
     // rebuild the followed player mesh and keep is_you synchronized for FPS vs 3P rendering.
-    const int next_mode = camera_mode ? 1 : 0;
+    const int next_mode = (camera_mode >= 0 && camera_mode <= 2) ? camera_mode : 0;
     const int want_fps = (next_mode == 0);
     if (next_mode != g_camera_mode) {
         g_camera_mode = next_mode;
@@ -2271,13 +2280,27 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
         slot->last_cam_pitch = me->direction.x;
         slot->has_last_cam = 1;
         if (g_camera_mode == 0) {
-            cam->fov = 90.0f * (float) M_PI / 180.0f;
+            cam->fov = g_panel_fov * (float) M_PI / 180.0f;
             cam->zoom = panel_compute_aim_zoom(me);
             cam->position.x = me->position.x;
             cam->position.y = eye_y;
             cam->position.z = me->position.z;
             cam->rotation.x = player_clamp_pitch(me->direction.x + me->recoil_anim_y * game_constants.recoil_mlt + me->land_bob_y * 0.1f);
             cam->rotation.y = me->direction.y;
+            cam->rotation.z = 0.0f;
+        } else if (g_camera_mode == 2) {
+            cam->fov = g_panel_fov * (float) M_PI / 180.0f;
+            cam->zoom = 1.0f;
+            const float cp = cosf(me->direction.x);
+            const float fx = -sinf(me->direction.y) * cp;
+            const float fy = sinf(me->direction.x);
+            const float fz = -cosf(me->direction.y) * cp;
+            const float tps_dist = 22.0f;
+            cam->position.x = me->position.x - fx * tps_dist;
+            cam->position.y = eye_y + 4.5f - fy * tps_dist * 0.65f;
+            cam->position.z = me->position.z - fz * tps_dist;
+            cam->rotation.y = me->direction.y;
+            cam->rotation.x = player_clamp_pitch(me->direction.x * 0.85f);
             cam->rotation.z = 0.0f;
         } else {
             const float dist = 34.0f;
@@ -2303,6 +2326,18 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
             cam->position.z = slot->last_cam_pos[2];
             cam->rotation.x = player_clamp_pitch(slot->last_cam_pitch);
             cam->rotation.y = slot->last_cam_yaw;
+            cam->rotation.z = 0.0f;
+        } else if (g_camera_mode == 2) {
+            const float cp = cosf(slot->last_cam_pitch);
+            const float fx = -sinf(slot->last_cam_yaw) * cp;
+            const float fy = sinf(slot->last_cam_pitch);
+            const float fz = -cosf(slot->last_cam_yaw) * cp;
+            const float tps_dist = 22.0f;
+            cam->position.x = slot->last_cam_pos[0] - fx * tps_dist;
+            cam->position.y = slot->last_cam_eye_y + 4.5f - fy * tps_dist * 0.65f;
+            cam->position.z = slot->last_cam_pos[2] - fz * tps_dist;
+            cam->rotation.y = slot->last_cam_yaw;
+            cam->rotation.x = player_clamp_pitch(slot->last_cam_pitch * 0.85f);
             cam->rotation.z = 0.0f;
         } else {
             const float dist = 34.0f;
@@ -2364,13 +2399,13 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
     const int me_scoped = g_camera_mode == 0 && g_client.me && g_client.me->active &&
                           g_client.me->health > 0.0f && g_client.me->weapon &&
                           g_client.me->weapon->scope && g_client.me->aim_val >= 1.0f;
-    if (g_camera_mode == 0 && (me_pos_ok || slot->has_last_cam) && !me_scoped &&
+    if (g_camera_mode == 0 && g_panel_show_weapon && (me_pos_ok || slot->has_last_cam) && !me_scoped &&
         g_client.me && g_client.me->active && g_client.me->health > 0.0f &&
         g_client.me->mesh && g_client.me->render_you && slot->fps_scene) {
         panel_sync_arms_visibility(g_client.me);
         glClear(GL_DEPTH_BUFFER_BIT);
         Camera fps_cam = *cam;
-        fps_cam.fov = 70.0f * (float) M_PI / 180.0f;
+        fps_cam.fov = g_panel_fps_fov * (float) M_PI / 180.0f;
         camera_update_projection_matrix(&fps_cam, aspect);
         camera_update_world_inverse_matrix(&fps_cam);
         scene_render(slot->fps_scene, &fps_cam);
@@ -2466,4 +2501,30 @@ const char *kn_panel_get_stats_json(void) {
         eff_fov
     );
     return g_stats_json_buf;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int kn_panel_set_setting(const char *key, const char *val) {
+    if (!key || !key[0] || !val) return 0;
+    const int truthy = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+    if (strcmp(key, "fov") == 0) {
+        const float v = (float) atof(val);
+        if (v >= 50.0f && v <= 130.0f) g_panel_fov = v;
+    } else if (strcmp(key, "weaponFOV") == 0 || strcmp(key, "fpsFOV") == 0) {
+        const float v = (float) atof(val);
+        if (v >= 40.0f && v <= 120.0f) g_panel_fps_fov = v;
+    } else if (strcmp(key, "showWeapon") == 0) {
+        g_panel_show_weapon = truthy ? 1 : 0;
+    }
+    if (ui_settings_loaded()) {
+        ui_settings_set_string(key, val);
+    }
+    client_apply_setting(&g_client, key, val);
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int kn_panel_load_mod(const char *url) {
+    if (!url || !url[0]) return 0;
+    return mod_pack_load_user(url);
 }
