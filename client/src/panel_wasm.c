@@ -23,6 +23,7 @@
 #include <player_pose_render.h>
 #include <render_settings.h>
 #include <rt.h>
+#include <vfx.h>
 #include <shadow.h>
 #include <skin_fx.h>
 #include <sky.h>
@@ -56,6 +57,7 @@ typedef struct {
     float target_ads;
     int prev_reloading;
     int sticky_weapon_id;
+    float fire_cd_ms;
 } PanelFeelState;
 
 typedef struct {
@@ -1203,15 +1205,46 @@ static void panel_update_weapon_feel(PanelMatchSlot *slot, Player *p, const floa
     }
     p->land_bob_y *= decay->land_bob_pull;
 
-    // 5. Firing recoil impulse & decay
-    if (fs->shooting) {
-        const float rec = (p->weapon && p->weapon->recoil > 0.0f) ? p->weapon->recoil : 0.003f;
-        p->recoil_anim = fminf(1.0f, p->recoil_anim + 0.35f);
-        p->recoil_anim_y = fminf(0.35f, p->recoil_anim_y + rec * 12.0f);
-        fs->shooting = 0;
+    // 5. Real KrunkNative fire-rate-gated recoil impulse, decay, and bullet tracer VFX
+    // (matches shared/src/player.c:2388-2395 so recoil never spams every frame).
+    fs->fire_cd_ms = fmaxf(0.0f, fs->fire_cd_ms - dt_ms);
+    if (fs->shooting && fs->fire_cd_ms <= 0.0f && p->weapon) {
+        const float rate_ms = (p->weapon->rate > 0.0f) ? p->weapon->rate : 110.0f;
+        const float rec = (p->weapon->recoil > 0.0f) ? p->weapon->recoil : 0.003f;
+        fs->fire_cd_ms = rate_ms;
+        p->recoil_force = fminf(p->recoil_force + rec * 2.2f, rec * 4.0f);
+        p->recoil_anim = fminf(0.45f, p->recoil_anim + rec * 60.0f);
+
+        // Spawn real KrunkNative bullet tracer + muzzle flash in world space.
+        const float range = (p->weapon->range > 0.0f) ? fminf(p->weapon->range, 350.0f) : 350.0f;
+        const float eye_y = p->position.y + p->height - game_constants.camera_height -
+                            p->crouch_val * game_constants.crouch_distance;
+        const float cp = cosf(p->direction.x);
+        const vec3 dir = {-sinf(p->direction.y) * cp, sinf(p->direction.x), -cosf(p->direction.y) * cp};
+        const vec3 hit_pt = {
+            p->position.x + dir.x * range,
+            eye_y + dir.y * range,
+            p->position.z + dir.z * range,
+        };
+        vfx_remote_shot(&g_client, p, hit_pt, 0, 0.0f, 0.0f, 1);
     }
-    p->recoil_anim *= decay->recoil_pull;
-    p->recoil_anim_y *= decay->recoil_y_pull;
+    fs->shooting = 0;
+    if (p->weapon) {
+        if (p->recoil_force) {
+            const float rec_y = !p->weapon->recoil_y ? 1.0f : p->weapon->recoil_y;
+            p->recoil_anim += p->recoil_force * delta;
+            p->recoil_anim_y += p->recoil_force * rec_y * (1.0f - p->crouch_val * 0.3f) * delta;
+            const float rf = (p->weapon->recover_f > 0.0f) ? p->weapon->recover_f : 0.96f;
+            p->recoil_force *= powf(rf, dt_ms);
+        }
+        const float rec_r = (p->weapon->recover > 0.0f) ? p->weapon->recover : 0.985f;
+        const float rec_yr = (p->weapon->recover_y > 0.0f) ? p->weapon->recover_y : rec_r;
+        if (p->recoil_anim) p->recoil_anim *= powf(rec_r, dt_ms);
+        if (p->recoil_anim_y) p->recoil_anim_y *= powf(rec_yr, dt_ms);
+    } else {
+        p->recoil_anim *= decay->recoil_pull;
+        p->recoil_anim_y *= decay->recoil_y_pull;
+    }
 
     // 6. Smooth crouch/slide interpolation (matches shared/src/player.c:2475-2494)
     {
@@ -2323,6 +2356,7 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
         map_post_frame(g_client.scene, &g_client.game, cam, dt_ms);
     }
     sky_tick(dt_ms);
+    vfx_update(&g_client, dt_ms * 0.001f);
 
     glViewport(0, 0, g_fb_width, g_fb_height);
     glClearColor(g_render_lighting.sky_color.x, g_render_lighting.sky_color.y, g_render_lighting.sky_color.z, 1.0f);
@@ -2333,6 +2367,7 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
     if (slot->players_scene) {
         scene_render(slot->players_scene, cam);
     }
+    vfx_render_world(&g_client);
 
     // First-person KrunkNative weapon viewmodel pass (hidden when fully scoped, matching vfx.c).
     // Allow slot->has_last_cam fallback so transient ticks missing pos do not hide the viewmodel.
