@@ -81,7 +81,11 @@ static size_t g_pending_count;
 // (WebGLState emptyTextures: black for opaque materials, nothing for transparent ones);
 // texture_cache_reload() fills it in place when the file arrives (asset_fetch_client.c).
 static unsigned int texture_placeholder(const char *path) {
-    static const unsigned char black[4] = {0, 0, 0, 0};
+#ifdef KN_PANEL_WASM
+    static const unsigned char placeholder_px[4] = {210, 210, 210, 255};
+#else
+    static const unsigned char placeholder_px[4] = {0, 0, 0, 0};
+#endif
     unsigned int texture_id;
     glGenTextures(1, &texture_id);
     glActiveTexture(GL_TEXTURE0);
@@ -91,7 +95,7 @@ static unsigned int texture_placeholder(const char *path) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, black);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, placeholder_px);
 #ifdef __EMSCRIPTEN__
     GLint min_f = GL_NEAREST;
     glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &min_f);

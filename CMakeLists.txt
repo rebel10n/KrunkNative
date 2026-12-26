@@ -110,6 +110,12 @@ file(GLOB_RECURSE CLIENT_HEADERS CONFIGURE_DEPENDS client/include/*.h)
 # client/src/html is added per target below (engine, web_dom.c or stub.c); the C UI
 # logic in client/src/ui is part of every client build.
 list(FILTER CLIENT_SOURCES EXCLUDE REGEX "/client/src/html/")
+option(KN_PANEL_WASM "Build OffscreenCanvas Web Worker KrunkNative C renderer WASM (kn_panel_renderer.{js,wasm})" OFF)
+if (KN_PANEL_WASM)
+    list(FILTER CLIENT_SOURCES EXCLUDE REGEX "/client/src/main\\.c$")
+else ()
+    list(FILTER CLIENT_SOURCES EXCLUDE REGEX "/client/src/panel_wasm\\.c$")
+endif ()
 
 # Network transport: TCP on a background thread natively, WebSocket on the web.
 if (EMSCRIPTEN)
@@ -306,6 +312,49 @@ if (EMSCRIPTEN)
         set(WEB_DIST_DIR ${CMAKE_SOURCE_DIR}/dist/web)
     endif()
 
+    if (KN_PANEL_WASM)
+        add_executable(kn_panel_renderer ${CLIENT_HEADERS} ${CLIENT_SOURCES} ${SHARED_HEADERS} ${SHARED_SOURCES}
+            sdk/include/kn_sdk_client.h sdk/src/kn_sdk_client.c
+            sdk/src/kn_sdk_embed_stubs.c)
+        target_compile_definitions(kn_panel_renderer PRIVATE KRUNKNATIVE_CLIENT KN_SDK_EMBED=1 KN_PANEL_WASM=1)
+        set(KN_EMBED_SHADERS_C "${CMAKE_CURRENT_BINARY_DIR}/kn_embed_shaders.c")
+        file(GLOB_RECURSE KN_EMBED_SHADER_DEPS CONFIGURE_DEPENDS
+            "${CMAKE_SOURCE_DIR}/assets/shaders/*.vert"
+            "${CMAKE_SOURCE_DIR}/assets/shaders/*.frag"
+            "${CMAKE_SOURCE_DIR}/assets/shaders/*.glsl")
+        add_custom_command(
+            OUTPUT "${KN_EMBED_SHADERS_C}"
+            COMMAND python3 "${CMAKE_SOURCE_DIR}/tools/gen_embed_shaders.py"
+                    "${CMAKE_SOURCE_DIR}/assets/shaders" "${KN_EMBED_SHADERS_C}"
+            DEPENDS "${CMAKE_SOURCE_DIR}/tools/gen_embed_shaders.py" ${KN_EMBED_SHADER_DEPS}
+            COMMENT "Generating embedded GLSL shader table"
+            VERBATIM)
+        target_sources(kn_panel_renderer PRIVATE "${KN_EMBED_SHADERS_C}")
+        target_include_directories(kn_panel_renderer PRIVATE client/include server/include sdk/include)
+        target_link_libraries(kn_panel_renderer PRIVATE freetype cJSON pcg_basic kn_build_info m)
+        krunknative_add_opus()
+        target_link_libraries(kn_panel_renderer PRIVATE opus)
+        target_compile_definitions(kn_panel_renderer PRIVATE KRUNKNATIVE_HAVE_OPUS=1)
+        add_subdirectory(client/lib/lexbor EXCLUDE_FROM_ALL)
+        krunknative_add_html_sources(kn_panel_renderer ENGINE SOURCES html_ui.c html_dom_core.c web_dom.c)
+        krunknative_add_html_sources(kn_panel_renderer SOURCES engine/webp.c)
+        target_compile_options(kn_panel_renderer PRIVATE -Oz)
+        target_link_options(kn_panel_renderer PRIVATE
+            -Oz
+            -sUSE_WEBGL2=1
+            -sMIN_WEBGL_VERSION=2
+            -sMAX_WEBGL_VERSION=2
+            -sALLOW_MEMORY_GROWTH=1
+            -sSTACK_SIZE=8388608
+            -sFORCE_FILESYSTEM=1
+            -sMODULARIZE=1
+            -sEXPORT_ES6=1
+            -sENVIRONMENT=worker,web
+            -sERROR_ON_UNDEFINED_SYMBOLS=0
+            -sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAP32,HEAPF32,ccall,cwrap,UTF8ToString,stringToUTF8,stringToNewUTF8,lengthBytesUTF8,FS
+            -sEXPORTED_FUNCTIONS=_malloc,_free,_kn_panel_init,_kn_panel_resize,_kn_panel_load_map_json,_kn_panel_set_state_json,_kn_panel_set_state_bin,_kn_panel_set_killer_sid,_kn_panel_get_state_fbuf,_kn_panel_get_state_ibuf,_kn_panel_get_cam_buf,_kn_panel_los_visible,_kn_panel_render,_kn_panel_get_peers_json,_kn_panel_get_stats_json
+        )
+    else ()
     add_executable(client ${CLIENT_HEADERS} ${CLIENT_SOURCES} ${SHARED_HEADERS} ${SHARED_SOURCES}
         sdk/include/kn_sdk_client.h sdk/src/kn_sdk_client.c
         ${SERVER_CORE_SOURCES} ${SERVER_CORE_STANDALONE_SOURCES}) # the offline sandbox server (server_sandbox.h)
@@ -431,6 +480,7 @@ if (EMSCRIPTEN)
         DEPENDS client
         COMMENT "Assembling web client in ${WEB_DIST_DIR}"
     )
+    endif () # KN_PANEL_WASM
 else ()
     # LIBRARIES
     add_subdirectory(client/lib/freetype)
@@ -769,6 +819,11 @@ else ()
     add_executable(kn_wire_test shared/include/kn_wire.h shared/src/kn_wire.c shared/tests/kn_wire_test.c)
     target_include_directories(kn_wire_test PRIVATE shared/include)
     add_test(NAME kn_wire_test COMMAND kn_wire_test)
+
+    # KNWP2 neural/adaptive + structural + tANS wire protocol (shared/src/knwp2.c)
+    add_executable(knwp2_wire_test shared/include/knwp2.h shared/src/knwp2.c shared/tests/knwp2_wire_test.c)
+    target_include_directories(knwp2_wire_test PRIVATE shared/include)
+    add_test(NAME knwp2_wire_test COMMAND knwp2_wire_test)
 
     # Embeddable KrunkNative Server SDK static library (zero sockets, zero GL) + unit test
     add_library(kn_sdk_server STATIC

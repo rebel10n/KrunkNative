@@ -17,6 +17,7 @@
 //   4. Default: https://play.krunk.io/knet/
 #ifdef __EMSCRIPTEN__
 #include <client.h>
+#include <knwp2.h>
 #include <emscripten.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -311,6 +312,11 @@ EM_JS(void, kn_wisp_describe, (char *out, int size), {
 });
 
 static int wisp_wanted(void) { return kn_wisp_wanted(); }
+/* Raw datagrams pass through with 0 bytes of relay framing; negotiated KNWP2 frames
+ * (magic 0x4B, 0x32) are handled directly inside net_wt.c above this backend. */
+int net_wisp_is_knwp2_datagram(const uint8_t *data, const size_t len) {
+    return knwp2_wire_is_magic(data, len);
+}
 static void wisp_open(const char *target, const int gen) { kn_wisp_open(target ? target : "", gen); }
 static void wisp_send(const uint8_t *data, const int length) { kn_wisp_send(data, length); }
 static void wisp_close(void) { kn_wisp_close(); }

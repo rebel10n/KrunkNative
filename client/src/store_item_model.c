@@ -8,6 +8,10 @@
 #include <string.h>
 
 static char *asset(const char *dir, const char *key, const char *ext) {
+    if (!key || !*key) return NULL;
+    for (const unsigned char *p = (const unsigned char *) key; *p; p++) {
+        if (*p < 0x20 || *p >= 0x7f) return NULL;
+    }
     const size_t n = strlen(assets_path()) + strlen(dir) + strlen(key) + strlen(ext) + 2;
     char *path = malloc(n);
     if (path) snprintf(path, n, "%s%s/%s%s", assets_path(), dir, key, ext);

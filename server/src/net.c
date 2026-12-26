@@ -29,6 +29,7 @@
 #include <comp_lobby.h>     // v7 comp lobby (lobbyPlayers): ranked matches and comp hosts
 #include <net_ext.h>         // NET_PACKET_EXT (254): the v10+ envelope
 #include <net_input_delta.h>
+#include <knwp2.h>
 #include <bot_path_net.h>    // KrunkNative: NET_EXT_KN_BOT_PATH for a spectator following a bot (net_broadcast_bot_paths)
 #include <object_manager.h>  // KrunkNative Object Manager (spawn menu): ids 250-254
 #include <server_demo.h>       // the K.P.D demo recorder (net_add_recorder)
@@ -410,6 +411,7 @@ static int net_live_only_packet(const int type) {
     switch (type) {
         case NET_PACKET_STATE:       // "k"
         case NET_PACKET_STATE_DELTA:
+        case KNWP2_NET_PACKET_TYPE:
         case NET_PACKET_SHOT:        // "9"
         case NET_PACKET_PROJECTILE:  // "pr" (resent on spawn: net_resync_live_world)
         case NET_PACKET_AI_SHOT:     // "pr" of an AI (the AI half of the same launch)
@@ -1663,6 +1665,76 @@ static size_t net_connection_count(void) {
     return n;
 }
 
+// ------------------------------------------------------------------ KNWP2 negotiated codec state
+#define KNWP2_SERVER_MAX_SLOTS 64u
+
+typedef struct {
+    int client_id;
+    uint8_t active;
+    uint8_t cap_bits;
+    uint8_t profile;
+    uint8_t _pad;
+    uint32_t tick;
+    knwp2_pred_config_t cfg;
+    knwp2_s2c_state_t s2c_enc;
+    knwp2_c2s_state_t c2s_dec;
+    knwp2_s2c_frame_t frame_scratch;
+} Knwp2ServerSlot;
+
+static KN_SERVER_TLS Knwp2ServerSlot *g_knwp2_slots[KNWP2_SERVER_MAX_SLOTS];
+
+static Knwp2ServerSlot *knwp2_server_slot_find(const int client_id) {
+    for (size_t i = 0; i < KNWP2_SERVER_MAX_SLOTS; i++) {
+        if (g_knwp2_slots[i] && g_knwp2_slots[i]->active && g_knwp2_slots[i]->client_id == client_id) {
+            return g_knwp2_slots[i];
+        }
+    }
+    return NULL;
+}
+
+static Knwp2ServerSlot *knwp2_server_slot_alloc(const int client_id) {
+    Knwp2ServerSlot *existing = knwp2_server_slot_find(client_id);
+    if (existing) return existing;
+    for (size_t i = 0; i < KNWP2_SERVER_MAX_SLOTS; i++) {
+        if (!g_knwp2_slots[i]) {
+            Knwp2ServerSlot *slot = (Knwp2ServerSlot *) calloc(1, sizeof(*slot));
+            if (!slot) return NULL;
+            slot->client_id = client_id;
+            slot->active = 1;
+            knwp2_default_config(&slot->cfg);
+            knwp2_s2c_reset(&slot->s2c_enc);
+            knwp2_c2s_reset(&slot->c2s_dec);
+            g_knwp2_slots[i] = slot;
+            return slot;
+        }
+    }
+    return NULL;
+}
+
+static void knwp2_server_slot_free(const int client_id) {
+    for (size_t i = 0; i < KNWP2_SERVER_MAX_SLOTS; i++) {
+        if (g_knwp2_slots[i] && g_knwp2_slots[i]->client_id == client_id) {
+            free(g_knwp2_slots[i]);
+            g_knwp2_slots[i] = NULL;
+            return;
+        }
+    }
+}
+
+static int32_t knwp2_f32_to_i32_scaled(const float v, const float scale) {
+    const double s = (double) v * (double) scale;
+    if (s >= 2147483000.0) return 2147483000;
+    if (s <= -2147483000.0) return -2147483000;
+    return (int32_t) llround(s);
+}
+
+static int16_t knwp2_f32_to_i16_scaled(const float v, const float scale) {
+    const double s = (double) v * (double) scale;
+    if (s >= 32767.0) return 32767;
+    if (s <= -32768.0) return -32768;
+    return (int16_t) llround(s);
+}
+
 void net_add_client(ClientConnection *client) {
     if (g_server->config.max_players && net_connection_count() >= g_server->config.max_players) {
         server_log("Rejecting client: server full (%zu/%u)", net_connection_count(), (unsigned int) g_server->config.max_players);
@@ -1766,6 +1838,7 @@ void net_remove_client(ClientConnection *client) {
     if (index == SIZE_MAX) return;
 
     demo_rec_on_leave(client); // a suspect's pending K.P.D demo is cut now
+    knwp2_server_slot_free(client->id);
     accounts_on_disconnect(client); // partial stats commit, player-leave to the brain
     votekick_on_leave(client); // a vote kick's target left (void), or a voter (recounted)
     trade_on_leave(client);    // its trade requests / session end ("NAME left the trade")
@@ -2146,6 +2219,49 @@ static void net_handle_input_delta(ClientConnection *client, const NetPacket *pa
     net_handle_input_batch_frames(client, &batch);
 }
 
+static void net_handle_knwp2(ClientConnection *client, const NetPacket *packet) {
+    if (!packet || !knwp2_wire_is_magic(packet->payload, packet->length)) return;
+    uint8_t flags = 0;
+    const uint8_t kind = knwp2_wire_sniff_kind(packet->payload, packet->length, &flags);
+    (void) flags;
+    if (kind == KNWP2_WIRE_CAP) {
+        uint8_t rx_kind = 0, rx_ver = 0, rx_profile = 0, rx_caps = 0;
+        if (knwp2_wire_cap_decode(packet->payload, packet->length, &rx_kind, &rx_ver, &rx_profile, &rx_caps) < 0) return;
+        Knwp2ServerSlot *slot = knwp2_server_slot_alloc(client->id);
+        if (!slot) return;
+        slot->profile = rx_profile;
+        slot->cap_bits = (uint8_t) (rx_caps & KNWP2_CAP_ALL);
+        slot->tick = 0;
+        knwp2_s2c_reset(&slot->s2c_enc);
+        knwp2_c2s_reset(&slot->c2s_dec);
+        uint8_t ack[KNWP2_WIRE_CAP_SIZE];
+        const int n = knwp2_wire_cap_ack_encode(rx_profile, slot->cap_bits, ack, sizeof(ack));
+        if (n > 0) {
+            net_send_packet(client->fd, KNWP2_NET_PACKET_TYPE, ack, (uint16_t) n);
+        }
+        return;
+    }
+    if (kind == KNWP2_WIRE_C2S) {
+        Knwp2ServerSlot *slot = knwp2_server_slot_find(client->id);
+        if (!slot) {
+            slot = knwp2_server_slot_alloc(client->id);
+            if (!slot) return;
+            slot->cap_bits = (uint8_t) KNWP2_CAP_ALL;
+        }
+        knwp2_c2s_frame_t f;
+        if (knwp2_wire_decode_c2s(&slot->c2s_dec, packet->payload, packet->length, &slot->cfg, &f, NULL) < 0) return;
+        NetInputPacket net_input = {0};
+        net_input.seq = (int32_t) f.input_seq;
+        net_input.delta = (float) f.client_dt_ms_x100 / 100.0f;
+        net_input.x_dir = (float) f.yaw / 100000.0f;
+        net_input.y_dir = (float) f.pitch / 100000.0f;
+        net_input.move_dir = (int) f.move_dir;
+        net_input.flags = f.flags;
+        const double at = net_input_arrival(client);
+        net_handle_input_frame(client, &net_input, at, at);
+    }
+}
+
 // ENT after its fields were stored (also replayed by accounts.c once a deferred join settled).
 // ------------------------------------------------------------------ the K.P.D demo recorder
 // A spectator that never joined as a player (doc/v10/replays.md 2.1): it has the current protocol (as its
@@ -2524,6 +2640,9 @@ int net_handle_packet(ClientConnection *client, const NetPacket *packet) {
             break;
         case NET_PACKET_INPUT_DELTA:
             net_handle_input_delta(client, packet);
+            break;
+        case KNWP2_NET_PACKET_TYPE:
+            net_handle_knwp2(client, packet);
             break;
         case NET_PACKET_CYCLE: // io_cycle -> cmd_cycle: requireDev, like /cycle
             if (!packet->length && net_require_dev(client, CHAT_PERM_DEV, "cycle")) net_cycle_map();
@@ -2950,6 +3069,78 @@ static void net_broadcast_states_delta(ClientConnection *client, NetSendBatch *b
     }
 }
 
+static int net_broadcast_states_knwp2(ClientConnection *client, NetSendBatch *batch, const NetStatePacket *states,
+                                      const Player *const *state_players, const size_t state_count,
+                                      const Player *viewer) {
+    Knwp2ServerSlot *slot = knwp2_server_slot_find(client->id);
+    if (!slot || !(slot->cap_bits & KNWP2_CAP_S2C)) return 0;
+    if (state_count > KNWP2_MAX_PLAYERS) return 0; // fall back to legacy delta for >64 players
+
+    knwp2_s2c_frame_t *frame = &slot->frame_scratch;
+    frame->tick = ++slot->tick;
+    frame->t_ms = (uint64_t) (net_time() * 1000.0);
+    frame->self_sid = (viewer && viewer->uid >= 0 && viewer->uid <= 65535) ? (uint16_t) viewer->uid : 0u;
+    uint16_t pcount = 0;
+
+    for (size_t j = 0; j < state_count; j++) {
+        if (!game_network_relevant(&g_server->game, viewer, state_players[j])) continue;
+        const NetStatePacket *s = &states[j];
+        const Player *p = state_players[j];
+        knwp2_player_state_t *dst = &frame->players[pcount++];
+        memset(dst, 0, sizeof(*dst));
+        dst->sid = (uint16_t) (s->uid & 0xFFFF);
+        dst->weapon = (uint16_t) (s->loadout_index & 0xFFFF);
+        dst->crouch_x1000 = knwp2_f32_to_i16_scaled(s->crouch_val, 1000.0f);
+        dst->streak = (int16_t) p->streak;
+        dst->on_ground = s->on_ground ? 1u : 0u;
+        dst->team = (uint8_t) p->team;
+        dst->class_index = (uint8_t) p->class_index;
+        dst->pos[0] = knwp2_f32_to_i32_scaled(s->position[0], 1000.0f);
+        dst->pos[1] = knwp2_f32_to_i32_scaled(s->position[1], 1000.0f);
+        dst->pos[2] = knwp2_f32_to_i32_scaled(s->position[2], 1000.0f);
+        dst->vel[0] = knwp2_f32_to_i32_scaled(s->velocity[0], 1000.0f);
+        dst->vel[1] = knwp2_f32_to_i32_scaled(s->velocity[1], 1000.0f);
+        dst->vel[2] = knwp2_f32_to_i32_scaled(s->velocity[2], 1000.0f);
+        dst->yaw = knwp2_f32_to_i32_scaled(s->direction[1], 100000.0f);
+        dst->pitch = knwp2_f32_to_i32_scaled(s->direction[0], 100000.0f);
+        dst->hp_x10 = knwp2_f32_to_i32_scaled(s->health, 10.0f);
+        dst->score = (int32_t) p->score;
+        dst->kills = (int32_t) p->kills;
+        dst->deaths = (int32_t) p->deaths;
+        dst->step_val_x256 = knwp2_f32_to_i16_scaled(s->step_val, 256.0f);
+        {
+            const float aim_c = s->aim_val < 0.0f ? 0.0f : (s->aim_val > 1.0f ? 1.0f : s->aim_val);
+            dst->aim_x255 = (uint8_t) llround((double) aim_c * 255.0);
+        }
+        dst->active = s->active ? 1u : 0u;
+        {
+            const int32_t pm = knwp2_f32_to_i32_scaled(s->ping, 1.0f);
+            dst->ping_ms = (uint16_t) (pm < 0 ? 0 : (pm > 65535 ? 65535 : pm));
+        }
+        dst->grapple_active = s->grapple_active ? 1u : 0u;
+        if (dst->grapple_active) {
+            dst->grapple[0] = knwp2_f32_to_i32_scaled(s->grapple[0], 1000.0f);
+            dst->grapple[1] = knwp2_f32_to_i32_scaled(s->grapple[1], 1000.0f);
+            dst->grapple[2] = knwp2_f32_to_i32_scaled(s->grapple[2], 1000.0f);
+        }
+    }
+    frame->player_count = pcount;
+
+    uint8_t pkt[NET_MAX_PAYLOAD];
+    const int force_kf = (slot->tick == 1u) || ((slot->tick % 15u) == 0u);
+    const uint8_t extra_flags = (uint8_t) (KNWP2_WIRE_FLAG_FRAME_START | KNWP2_WIRE_FLAG_V2_EXT);
+    const int n = knwp2_wire_encode_s2c(&slot->s2c_enc, frame, &slot->cfg, force_kf, extra_flags, pkt, sizeof(pkt));
+    if (n <= 0 || n > (int) sizeof(pkt)) return 0; // graceful fallback to legacy path
+
+    batch->length = 0;
+    if (!net_batch_append(batch, KNWP2_NET_PACKET_TYPE, pkt, (uint16_t) n)) {
+        net_batch_flush(client, batch);
+        net_batch_append(batch, KNWP2_NET_PACKET_TYPE, pkt, (uint16_t) n);
+    }
+    net_batch_flush(client, batch);
+    return 1;
+}
+
 static void net_broadcast_states_tick(void) {
     net_send_pings();
     if (g_server->game.end_timer > 0.0f) return;
@@ -2997,6 +3188,9 @@ static void net_broadcast_states_tick(void) {
         // (io_killPlayer camLookAt, killer.interpolate = false) and the killer holds still there.
         if (!net_client_in_live_world(client) || (!spectating && client->player->mode.locked)) continue;
         const Player *viewer = spectating ? NULL : client->player; // spectators see everyone
+        if (net_broadcast_states_knwp2(client, &batch, states, state_players, state_count, viewer)) {
+            continue;
+        }
         if (net_peer_has_state_delta(client->peer_minor, client->peer_patch)) {
             net_broadcast_states_delta(client, &batch, states, state_players, state_count, viewer);
             continue;

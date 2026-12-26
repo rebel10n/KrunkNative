@@ -237,6 +237,9 @@ int ensure_asset_file(const char *path) {
     char redirected[1024];
     path = file_redirect(path, redirected, sizeof(redirected)); // a resource pack's file (mod_pack.c)
     if (!access(path, F_OK)) return 1;
+#ifdef KN_PANEL_WASM
+    return asset_prefetch(path) > 0;
+#endif
     if (web_asset_known_missing(path)) return 0;
 #ifdef KN_SDK_EMBED
     const int require_base = 1;
@@ -430,6 +433,9 @@ int asset_prefetch(const char *path) {
 // Gives up after ~20 s; anything still missing is then fetched on demand as before.
 void asset_prefetch_wait(const char *const *paths, const size_t count) {
     for (size_t i = 0; i < count; i++) asset_prefetch(paths[i]);
+#ifdef KN_PANEL_WASM
+    return;
+#endif
     int hooked = 0;
 
     for (int waited = 0; waited < 20000; waited += 4) {

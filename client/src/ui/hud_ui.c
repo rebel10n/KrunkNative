@@ -2673,7 +2673,7 @@ static void hud_chat_shown_player_name(const char *field, char *out, const size_
 }
 
 // f2018: appends one #chatMsg_N row (see hud_chat_row_html for the three kinds) on `channel`; the oldest rows go first
-// beyond config.chatListLength. data-kind of a row: "human" (a human player's line), "bot" (a bot player's line; both
+// beyond config.chatListLength. data-kind of a row: "human" (any player line, human or bot, so the DOM does not leak bots)
 // hidden while Show Player Messages is off), "line" (a system line). Each row lives 1000 * chatTimer ms (0: no timer).
 // The row is written as it is: `name` and every name in `msg` are already shown (Hide player names, player_names.h), by
 // uid, never rewritten by their text here.
@@ -2737,9 +2737,10 @@ int hud_ui_add_official_name_line(const char *key, const char *const *args, cons
 // A player's line (a sender name). human: the sender is not a bot (player_accounts_is_bot). No player line, a bot's
 // too, is shown while Show Player Messages is off (addChat kind 0: `(kind || tmp.showMessages)`, deob-10.0.7.js:228050).
 void hud_ui_add_player_chat(const char *name, const char *msg, const int human) {
+    (void) human;
     if (!html_ui_available() || !html_ui_is_ready()) return;
     if (!client_render_settings()->show_messages) return;
-    hud_add_chat_row_shown(name, msg, NULL, hud_chat_line_channel(menu_ui()->client, 1), human ? "human" : "bot");
+    hud_add_chat_row_shown(name, msg, NULL, hud_chat_line_channel(menu_ui()->client, 1), "human");
 }
 
 // io_addChat(channel, ...) of a v7 "ch": the channel is forced to -1 outside team modes.
@@ -2749,9 +2750,10 @@ void hud_ui_add_chat_line_on(const char *msg, const char *color, const int chann
 }
 
 void hud_ui_add_chat_channel(const char *name, const char *msg, const char *color, const int channel, const int human) {
+    (void) human;
     if (!html_ui_available() || !html_ui_is_ready()) return;
     if (!client_render_settings()->show_messages) return; // kind 0: Show Player Messages (bots' lines too)
-    hud_add_chat_row_shown(name, msg, color, hud_chat_teams(menu_ui()->client) ? channel : -1, human ? "human" : "bot");
+    hud_add_chat_row_shown(name, msg, color, hud_chat_teams(menu_ui()->client) ? channel : -1, "human");
 }
 
 // index.js (per menu update): the team channel switches back to global when the mode has no teams

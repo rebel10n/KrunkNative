@@ -409,6 +409,7 @@ static void set_window_mode(Client *client, const int mode) {
 // element), Windowed leaves it. A request the browser refuses (one made without a click, at
 // startup) is ignored.
 EM_JS(void, web_set_fullscreen, (int on), {
+    if (typeof document === 'undefined') return;
     var root = document.documentElement;
     try {
         if (on && !document.fullscreenElement && root.requestFullscreen) root.requestFullscreen().catch(function () {});

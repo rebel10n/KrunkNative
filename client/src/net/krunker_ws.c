@@ -2,6 +2,7 @@
 // (through the client's proxy, the game socket's handshake: krunker_net.c), on the web the browser's
 // WebSocket. Events are queued and handed to the main thread by krunker_ws_poll.
 #include <krunker_ws.h>
+#include <knwp2.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -123,6 +124,16 @@ void krunker_ws_poll(KrunkerWs *w, const KrunkerWsFn fn, void *user) {
 }
 
 int krunker_ws_is_open(const KrunkerWs *w) { return w && w->open; }
+
+/* Returns 1 when a binary WebSocket payload carries a negotiated KNWP2 frame
+ * ([0x4B, 0x32, kind|flags, ...]). Legacy MsgPack/JSON frames return 0. */
+int krunker_ws_is_knwp2_frame(const void *data, const size_t len, uint8_t *out_kind, uint8_t *out_flags) {
+    const uint8_t *bytes = (const uint8_t *) data;
+    if (!knwp2_wire_is_magic(bytes, len)) return 0;
+    const uint8_t kind = knwp2_wire_sniff_kind(bytes, len, out_flags);
+    if (out_kind) *out_kind = kind;
+    return kind != 0u;
+}
 
 // ---------------------------------------------------------------- web: the browser's WebSocket
 

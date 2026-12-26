@@ -862,8 +862,12 @@ static const KnPresetValue QUALITY[] = {
     {"lighting", "3"}, {"useDamageOverlay", "true"}, {"bulletCasings", "true"}, {"impactHoles", "true"},
     {"showExplo", "true"},
 };
-// Ray tracing off: Krunker's own frame (the other rt* rows go to their defaults through RT_MAX's keys)
-static const KnPresetValue RT_OFF[] = {{"rtMode", "0"}, {"rtPreset", "0"}};
+// Ray tracing off: Krunker's own frame (every rt* row in ui_client_settings.c reset to its default/off value)
+static const KnPresetValue RT_OFF[] = {
+    {"rtMode", "0"}, {"rtScale", "0.5"}, {"rtSamples", "2"}, {"rtDenoise", "true"},
+    {"rtSunRadius", "0.5"}, {"rtLocalLights", "false"}, {"rtTaa", "false"}, {"rtShafts", "false"},
+    {"rtBloom", "false"}, {"rtSky", "false"}, {"rtSharpen", "0"}, {"rtPreset", "0"},
+};
 // Every Ray Tracing row at its maximum (the option tables of ui_client_settings.c: RT_MODES, RT_SCALES,
 // RT_SAMPLES, RT_SUN_RADII, RT_SHARPEN_LEVELS, RT_PRESETS)
 static const KnPresetValue RT_MAX[] = {
@@ -912,6 +916,14 @@ static int kn_preset_key(const char *key) {
         if (kn_preset_value(PRESET_KN_BASE + i, key)) return 1;
     }
     return 0;
+}
+
+// Off/default JSON literal for KN-only high-fidelity keys (not listed in v10's scraped g_defaults or PRESETS).
+static const char *kn_preset_default_value(const char *key) {
+    for (size_t i = 0; i < sizeof(RT_OFF) / sizeof(RT_OFF[0]); i++) {
+        if (!strcmp(RT_OFF[i].key, key)) return RT_OFF[i].value;
+    }
+    return NULL;
 }
 
 static const SettingPreset *preset_for(const char *key) {
@@ -1001,12 +1013,20 @@ static void preset_visit(const char *key, const cJSON *def, void *user) {
     if (r->target == 0) {
         if (r->from == 2 && val && !loose_equal(val, def)) cJSON_AddItemToObject(r->custom, key, cJSON_Duplicate(val, 1));
         if (def) batch_set(key, def);
-        else cJSON_DeleteItemFromObject(g_settings, key);
+        else {
+            const char *kd = kn_preset_default_value(key);
+            cJSON *kdv = kd ? cJSON_Parse(kd) : NULL;
+            if (kdv) batch_set(key, kdv);
+            else cJSON_DeleteItemFromObject(g_settings, key);
+            cJSON_Delete(kdv);
+        }
         return;
     }
     if (r->from == 2 && val) cJSON_AddItemToObject(r->custom, key, cJSON_Duplicate(val, 1));
     const SettingPreset *p = preset_for(key);
-    const char *lit = is_kn_preset(r->target) ? kn_preset_value(r->target, key) : p ? (r->target == 1 ? p->pro : p->perf) : NULL;
+    const char *lit = is_kn_preset(r->target) ? kn_preset_value(r->target, key)
+                    : p ? (r->target == 1 ? p->pro : p->perf)
+                    : kn_preset_default_value(key);
     cJSON *pv = lit ? cJSON_Parse(lit) : NULL;
     if (pv) batch_set(key, pv);
     else if (def) batch_set(key, def);

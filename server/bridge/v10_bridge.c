@@ -191,6 +191,9 @@ typedef struct V10Session {
     int trace_cap_logged;
     int trace_failed;
     int trace_origin_verified;
+    char trace_title[32];
+    char trace_host[128];
+    char trace_origin[128];
     int trace_have_seq;
     int trace_last_seq;
     uint64_t trace_last_t_ms;
@@ -1373,6 +1376,108 @@ static int trace_origin_is_allowed(const char *origin) {
            !strcmp(origin, "https://krunk.io");
 }
 
+/* Title of the game a trace row belongs to. Without it a krunk.io row and a
+ * krunker.io row are byte-identical in shape, so the shard cannot be attributed
+ * to a title. The canonical ids match the rest of the corpus: "krunk" and
+ * "krunker" (the C11 sleeper writes the same two values).
+ * Resolution order:
+ *   1. KR_HUMAN_TRACE_TITLE, an operator override ("krunk", "krunker", ...).
+ *   2. The request Host header, which the edge reverse proxy sets to $host.
+ *   3. The Origin header, when it is an allowed game origin.
+ *   4. "unknown", so the field is never absent. */
+static void trace_host_only(const char *host, char *out, size_t out_len) {
+    if (!host || !host[0] || out_len == 0) return;
+    /* strip the port: "game.krunk.io:8443" -> "game.krunk.io" */
+    size_t n = 0;
+    for (const char *p = host; *p && n + 1 < out_len; p++) {
+        if (*p == ':') break;
+        out[n++] = *p;
+    }
+    out[n] = '\0';
+    if (!n) out[0] = '\0';
+}
+
+/* Map a hostname to a canonical title id. A hostname that is not one of the
+ * known game zones keeps its own name as the title, so the field still names
+ * the site the shard came from. */
+static void trace_title_from_hostname(const char *host, char *out, size_t out_len) {
+    static const char *const krunk_hosts[] = {
+        "krunk.io", "www.krunk.io", "beta.krunk.io", "rust.krunk.io",
+        "game.rust.krunk.io", "krunker.party", NULL
+    };
+    static const char *const krunker_hosts[] = {
+        "krunker.io", "www.krunker.io", "matchmaker.krunker.io", NULL
+    };
+    if (!host || !host[0] || out_len == 0) return;
+    for (int i = 0; krunk_hosts[i]; i++) {
+        if (!strcasecmp(host, krunk_hosts[i])) {
+            snprintf(out, out_len, "krunk");
+            return;
+        }
+    }
+    for (int i = 0; krunker_hosts[i]; i++) {
+        if (!strcasecmp(host, krunker_hosts[i])) {
+            snprintf(out, out_len, "krunker");
+            return;
+        }
+    }
+    snprintf(out, out_len, "%s", host);
+}
+
+/* A hostname that is a bare IP address or localhost carries no zone meaning, so
+ * the title cannot come from it. */
+static int trace_host_is_address(const char *host) {
+    if (!host || !host[0]) return 1;
+    if (!strcasecmp(host, "localhost")) return 1;
+    int digits = 0;
+    for (const char *p = host; *p; p++) {
+        if (*p == '.') continue;
+        if (*p < '0' || *p > '9') return 0;
+        digits++;
+    }
+    return digits > 0;
+}
+
+static void trace_resolve_title(const char *host, const char *origin,
+                                char *title, size_t title_len,
+                                char *hostout, size_t hostout_len) {
+    if (title_len) title[0] = '\0';
+    if (hostout_len) hostout[0] = '\0';
+    char hn[128];
+    hn[0] = '\0';
+    const char *override = getenv("KR_HUMAN_TRACE_TITLE");
+    if (override && override[0]) {
+        size_t n = 0;
+        for (const char *p = override; *p && n + 1 < title_len; p++) {
+            title[n++] = ((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_' || *p == '-') ? *p : '_';
+        }
+        title[n] = '\0';
+        if (n) {
+            trace_host_only(host, hn, sizeof hn);
+            if (hostout_len) snprintf(hostout, hostout_len, "%s", hn[0] ? hn : "unknown");
+            return;
+        }
+    }
+    /* The Host header is the server-side truth: the edge reverse proxy sets it
+     * to $host, so it names the vhost that served the request. */
+    trace_host_only(host, hn, sizeof hn);
+    if (!hn[0] || trace_host_is_address(hn)) {
+        /* No usable hostname (direct loopback probe): fall back to the Origin
+         * hostname, which names the site the client came from. */
+        if (trace_origin_is_allowed(origin)) {
+            const char *p = strstr(origin, "://");
+            char on[128];
+            trace_host_only(p ? p + 3 : origin, on, sizeof on);
+            if (on[0] && !trace_host_is_address(on)) {
+                snprintf(hn, sizeof hn, "%s", on);
+            }
+        }
+    }
+    if (hn[0] && !trace_host_is_address(hn)) trace_title_from_hostname(hn, title, title_len);
+    else snprintf(title, title_len, "unknown");
+    if (hostout_len) snprintf(hostout, hostout_len, "%s", hn[0] ? hn : "unknown");
+}
+
 static uint16_t trace_pack_input_mask(const NetInputPacket *f) {
     uint16_t m = 0;
     /* move_dir in NetInputPacket is (v10_move_dir + 7) % 8: 0=W, 1=WD, 2=D, 3=SD, 4=S, 5=SA, 6=A, 7=WA */
@@ -1661,7 +1766,13 @@ static void trace_on_input_frames(V10Session *s, const NetInputPacket *frames, s
         int has_ne = trace_find_nearest_enemy(s, f_yaw, f_pitch, t_ms,
                                               &ne_idx, &ne_dist, &ne_yaw_err, &ne_pitch_err,
                                               &ne_in_fov, &ne_vis_ms);
-        fputs("{\"schema_version\":2,", row_fp);
+        fputs("{\"schema_version\":2,\"title\":", row_fp);
+        fputs_json_str(row_fp, s->trace_title[0] ? s->trace_title : "unknown");
+        fputs(",\"host\":", row_fp);
+        fputs_json_str(row_fp, s->trace_host[0] ? s->trace_host : "unknown");
+        fputs(",\"origin\":", row_fp);
+        fputs_json_str(row_fp, s->trace_origin[0] ? s->trace_origin : "");
+        fputs(",", row_fp);
         fprintf(row_fp,
                 "\"tick\":%llu,\"t_ms\":%llu,\"tick_rate_hz\":%u,\"send_rate_hz\":%u,\"client_dt_ms\":%.4f,\"match_id\":",
                 (unsigned long long)s->trace_tick++, (unsigned long long)t_ms, tick_hz, (unsigned)V10_STATE_SEND_HZ, dt_ms);
@@ -3363,6 +3474,10 @@ static void route_ws(kn_http_req *req, void *ud) {
     {
         const char *origin = kn_http_header_get(req, "Origin");
         s->trace_origin_verified = trace_origin_is_allowed(origin);
+        if (origin) snprintf(s->trace_origin, sizeof s->trace_origin, "%s", origin);
+        trace_resolve_title(kn_http_header_get(req, "Host"), origin,
+                            s->trace_title, sizeof s->trace_title,
+                            s->trace_host, sizeof s->trace_host);
     }
     if (b->native_count > 1) {
         char gid[64] = "";

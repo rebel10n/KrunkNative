@@ -1543,6 +1543,15 @@ static Mesh *prefab_build_plane(Object *object, const cJSON *raw_obj, PrefabStyl
     mesh->visible = prefab_mesh_visible(raw_obj);
     mesh->transform.position = object->position;
     if (kind == PLANE_KIND_RUNE) mesh->transform.position.y += 0.01f;
+    if (kind == PLANE_KIND_BILLBOARD) {
+        // Subtle normal offset so billboards mounted flush on walls do not Z-fight.
+        float rot_m[9];
+        map_object_rotation(object, rot_m);
+        const vec3 nrm = prefab_mat3_apply(rot_m, (vec3) {0.0f, 0.0f, 1.0f});
+        mesh->transform.position.x += nrm.x * 0.02f;
+        mesh->transform.position.y += nrm.y * 0.02f;
+        mesh->transform.position.z += nrm.z * 0.02f;
+    }
     mesh->transform.rotation = prefab_object_euler(object);
     mesh->transform.scale = (vec3) {object->scale.x, object->scale.z, 1.0f};
 
@@ -1569,7 +1578,23 @@ static Mesh *prefab_build_plane(Object *object, const cJSON *raw_obj, PrefabStyl
                 if (id < 1) id = 1;
                 if (id > game_constants.billboard_count) id = game_constants.billboard_count;
             } else {
-                id = (int) pcg32_boundedrand((uint32_t) game_constants.billboard_count) + 1;
+                // Keep PCG stream aligned with upstream while selecting a deterministic billboard id
+                // per object transform so map reloads never flicker billboard posters.
+                (void) pcg32_boundedrand((uint32_t) game_constants.billboard_count);
+                uint32_t h = 2166136261u;
+                const uint32_t vals[6] = {
+                    (uint32_t) (int32_t) (object->position.x * 16.0f),
+                    (uint32_t) (int32_t) (object->position.y * 16.0f),
+                    (uint32_t) (int32_t) (object->position.z * 16.0f),
+                    (uint32_t) (int32_t) (object->scale.x * 16.0f),
+                    (uint32_t) (int32_t) (object->scale.y * 16.0f),
+                    (uint32_t) (int32_t) (object->scale.z * 16.0f),
+                };
+                for (int hi = 0; hi < 6; hi++) {
+                    h ^= vals[hi];
+                    h *= 16777619u;
+                }
+                id = (int) (h % (uint32_t) game_constants.billboard_count) + 1;
             }
             snprintf(st->src, sizeof(st->src), "pubs/b_%d", id);
             st->asset = 0;

@@ -16,6 +16,7 @@
 #ifdef __EMSCRIPTEN__
 #include <client.h>
 #include <knet.h>
+#include <knwp2.h>
 #include <emscripten.h>
 #include <emscripten/html5.h>
 #include <stdio.h>
@@ -159,6 +160,10 @@ static struct {
     char active_target[128];
     KnetConn conn;
     KnetSim sim;
+    int knwp2_enabled;
+    knwp2_pred_config_t knwp2_cfg;
+    knwp2_s2c_state_t knwp2_s2c;
+    knwp2_s2c_frame_t knwp2_frame;
 } g_wt;
 
 static double wt_now(void) { return emscripten_get_now() / 1000.0; }
@@ -177,6 +182,8 @@ static void wt_emit(void *user, const uint8_t *data, const size_t length) {
     (void) user;
     if (g_wt.backend) g_wt.backend->send(data, (int) length);
 }
+
+int net_wt_knwp2_active(void) { return g_wt.knwp2_enabled; }
 
 static const char *wt_name(void) { return g_wt.backend ? g_wt.backend->name : "datagram transport"; }
 
@@ -210,9 +217,74 @@ static int wt_backend_index(const NetDgramBackend *backend) {
     return -1;
 }
 
+static void wt_deliver_knwp2_s2c(Client *client, const knwp2_s2c_frame_t *frame, const uint8_t flags) {
+    if (flags & KNWP2_WIRE_FLAG_FRAME_START) {
+        NetPacket marker = {0};
+        marker.type = NET_PACKET_STATE_DELTA;
+        marker.length = 2;
+        marker.payload[0] = (uint8_t) NET_SD_FRAME_START;
+        marker.payload[1] = 0;
+        client_net_queue_packet(client, &marker);
+    }
+    for (uint16_t i = 0; i < frame->player_count; i++) {
+        const knwp2_player_state_t *ps = &frame->players[i];
+        NetStatePacket st = {0};
+        st.uid = (int32_t) ps->sid;
+        st.active = ps->active;
+        st.position[0] = (float) ps->pos[0] / 1000.0f;
+        st.position[1] = (float) ps->pos[1] / 1000.0f;
+        st.position[2] = (float) ps->pos[2] / 1000.0f;
+        st.velocity[0] = (float) ps->vel[0] / 1000.0f;
+        st.velocity[1] = (float) ps->vel[1] / 1000.0f;
+        st.velocity[2] = (float) ps->vel[2] / 1000.0f;
+        st.direction[0] = (float) ps->pitch / 100000.0f;
+        st.direction[1] = (float) ps->yaw / 100000.0f;
+        st.health = (float) ps->hp_x10 / 10.0f;
+        st.loadout_index = (int32_t) ps->weapon;
+        st.aim_val = (float) ps->aim_x255 / 255.0f;
+        st.crouch_val = (float) ps->crouch_x1000 / 1000.0f;
+        st.step_val = (float) ps->step_val_x256 / 256.0f;
+        st.on_ground = ps->on_ground;
+        st.grapple_active = ps->grapple_active;
+        if (ps->grapple_active) {
+            st.grapple[0] = (float) ps->grapple[0] / 1000.0f;
+            st.grapple[1] = (float) ps->grapple[1] / 1000.0f;
+            st.grapple[2] = (float) ps->grapple[2] / 1000.0f;
+        }
+        st.ping = (float) ps->ping_ms;
+        NetPacket p;
+        p.type = NET_PACKET_STATE;
+        p.length = (uint16_t) NET_STATE_PACKET_V2_SIZE;
+        memcpy(p.payload, &st, NET_STATE_PACKET_V2_SIZE);
+        client_net_queue_packet(client, &p);
+    }
+}
+
 static void wt_deliver(void *user, const uint8_t type, const uint8_t *payload, const uint16_t length) {
     Client *client = user;
     if (length > NET_MAX_PAYLOAD) return;
+    if (type == KNWP2_NET_PACKET_TYPE && knwp2_wire_is_magic(payload, length)) {
+        uint8_t flags = 0;
+        const uint8_t kind = knwp2_wire_sniff_kind(payload, length, &flags);
+        (void) flags;
+        if (kind == KNWP2_WIRE_CAP_ACK) {
+            uint8_t rk = 0, rv = 0, rp = 0, rc = 0;
+            if (knwp2_wire_cap_decode(payload, length, &rk, &rv, &rp, &rc) >= 0) {
+                g_wt.knwp2_enabled = 1;
+                knwp2_default_config(&g_wt.knwp2_cfg);
+                knwp2_s2c_reset(&g_wt.knwp2_s2c);
+            }
+            return;
+        }
+        if (kind == KNWP2_WIRE_S2C) {
+            uint8_t s2c_flags = 0;
+            if (knwp2_wire_decode_s2c(&g_wt.knwp2_s2c, payload, length, &g_wt.knwp2_cfg, &g_wt.knwp2_frame, &s2c_flags) >= 0) {
+                wt_deliver_knwp2_s2c(client, &g_wt.knwp2_frame, s2c_flags);
+            }
+            return;
+        }
+        return;
+    }
     NetPacket packet;
     packet.type = type;
     packet.length = length;
@@ -538,6 +610,14 @@ static void wt_handshake_datagram(const uint8_t *data, const size_t length) {
     on_client_socket_connect(client);
     const NetHelloPacket hello = net_hello_make(); // the minor gates the v7 packets (KrunkScript 200-203), the patch WP-C sizes, the mask the rulesets
     client_net_send_packet(WT_FAKE_FD, NET_PACKET_HELLO, &hello, sizeof(hello));
+    {
+        g_wt.knwp2_enabled = 0;
+        knwp2_default_config(&g_wt.knwp2_cfg);
+        knwp2_s2c_reset(&g_wt.knwp2_s2c);
+        uint8_t cap[KNWP2_WIRE_CAP_SIZE];
+        const int cap_len = knwp2_wire_cap_encode((uint8_t) KNWP2_PROFILE_WEBTRANSPORT, (uint8_t) KNWP2_CAP_ALL, cap, sizeof(cap));
+        if (cap_len > 0) client_net_send_packet(WT_FAKE_FD, KNWP2_NET_PACKET_TYPE, cap, (uint16_t) cap_len);
+    }
     client_net_send_join(client, WT_FAKE_FD); // brain ticket / session / guest name (net_join.c)
 }
 

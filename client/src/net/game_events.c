@@ -561,7 +561,7 @@ static void events_chat(Client *client, const NetChatPacket *packet) {
     ui_console_on_chat(packet->kind == NET_CHAT_PLAYER ? sender : NULL, text, packet->kind);
 
     switch (packet->kind) {
-        case NET_CHAT_PLAYER: // a bot's line (the server's bot chat) is never hidden by Show Player Messages
+        case NET_CHAT_PLAYER: // gated by Show Player Messages in hud_ui_add_player_chat (bots included)
             hud_ui_add_player_chat(sender, text, !player_accounts_is_bot(packet->uid));
             break;
         case NET_CHAT_SERVER:
