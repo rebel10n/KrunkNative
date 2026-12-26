@@ -240,11 +240,13 @@ static void run_selftest(void) {
     sense.aim_yaw = 0.1f;
     sense.aim_pitch = 0.0f;
     sense.aim_valid = 1;
+    sense.aim_cur_valid = 0;
     ghost.position = (vec3) {120.0f, 0.0f, -200.0f};
     bot_policy_aim(&net, &sense, &prof, &self, &ghost, 1, fallback, 16.0f, &wy1, &wp1);
     sense.aim_yaw = 0.1f;
     sense.aim_pitch = 0.0f;
     sense.aim_valid = 1;
+    sense.aim_cur_valid = 0;
     ghost.position = (vec3) {-999.0f, 200.0f, 999.0f};
     bot_policy_aim(&net, &sense, &prof, &self, &ghost, 1, fallback, 16.0f, &wy2, &wp2);
     check(wy1 == wy2 && wp1 == wp2, "bot_policy_aim must ignore spoofed raw Player.position");

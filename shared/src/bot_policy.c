@@ -255,8 +255,8 @@ void bot_policy_build_perceived_features(const BotSense *sense, const Player *se
     f.on_ground = 1;
 
     if (self) {
-        const float cur_yaw = (sense && sense->aim_valid) ? sense->aim_yaw : 0.0f;
-        const float cur_pitch = (sense && sense->aim_valid) ? sense->aim_pitch : 0.0f;
+        const float cur_yaw = (sense && sense->aim_cur_valid) ? sense->aim_cur_yaw : ((sense && sense->aim_valid) ? sense->aim_yaw : 0.0f);
+        const float cur_pitch = (sense && sense->aim_cur_valid) ? sense->aim_cur_pitch : ((sense && sense->aim_valid) ? sense->aim_pitch : 0.0f);
         f.self_pos[0] = self->position.x;
         f.self_pos[1] = self->position.y;
         f.self_pos[2] = self->position.z;
