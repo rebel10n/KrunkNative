@@ -1022,7 +1022,8 @@ static void panel_sync_arms_visibility(Player *p) {
     if (!p || !p->mesh) return;
     const PlayerMesh *pm = (const PlayerMesh *) p->mesh;
     if (!pm->arms) return;
-    const int scoped_out = p->render_you && p->is_you && p->weapon && p->weapon->scope && p->aim_val >= 1.0f;
+    const int scoped_out = p->render_you && p->is_you && p->active && p->health > 0.0f &&
+                           p->weapon && p->weapon->scope && p->aim_val >= 1.0f;
     for (int s = 0; s < p->loadout_size; s++) {
         const PlayerArms *arms = pm->arms[s];
         if (!arms) continue;
@@ -1276,6 +1277,8 @@ static Player *panel_get_or_create_player(const int sid, const int class_index, 
         int rebuild = (p->render_you != (render_you ? 1 : 0) || !p->mesh);
         if (class_index >= 0 && (size_t) class_index < g_client.game.class_count && p->class_index != class_index) {
             p->class_index = class_index;
+            p->aim_val = 0.0f;
+            p->aim_time = 0.0f;
             rebuild = 1;
         }
         if (desired_wid >= 0 && p->game->weapons &&
@@ -1284,6 +1287,8 @@ static Player *panel_get_or_create_player(const int sid, const int class_index, 
             if (p->loadout && p->loadout_size > 0) {
                 if (p->loadout[0] != desired_wid) {
                     p->loadout[0] = desired_wid;
+                    p->aim_val = 0.0f;
+                    p->aim_time = 0.0f;
                     rebuild = 1;
                 }
                 p->loadout_index = 0;
@@ -1903,19 +1908,34 @@ static int panel_apply_peers(PanelMatchSlot *slot, const PanelPeerInput *peers, 
         // Keep weapon raised (player_spawn sets swap_timer to weapon->swap_time,
         // which would otherwise leave the viewmodel permanently lowered off-screen).
         p->swap_timer = 0.0f;
-        if (fs) {
-            fs->target_ads = CLAMP(in->ads, 0.0f, 1.0f);
-        }
-
-        if (in->shooting && fs) {
-            fs->shooting = 1;
-        }
-
-        if (fs) {
-            if (in->reloading && !fs->prev_reloading) {
-                p->reload_timer = (p->weapon && p->weapon->reload_time > 0.0f) ? p->weapon->reload_time : 1.2f;
+        if (!p->active || p->health <= 0.0f) {
+            p->aim_val = 0.0f;
+            p->aim_time = 0.0f;
+            p->reload_timer = 0.0f;
+            if (fs) {
+                fs->target_ads = 0.0f;
+                fs->shooting = 0;
+                fs->prev_reloading = 0;
             }
-            fs->prev_reloading = in->reloading ? 1 : 0;
+        } else {
+            if (fs) {
+                if (in->reloading) {
+                    fs->target_ads = 0.0f;
+                } else {
+                    fs->target_ads = (in->sid == target_sid && g_camera_mode != 0) ? 0.0f : CLAMP(in->ads, 0.0f, 1.0f);
+                }
+            }
+
+            if (in->shooting && fs) {
+                fs->shooting = 1;
+            }
+
+            if (fs) {
+                if (in->reloading && !fs->prev_reloading) {
+                    p->reload_timer = (p->weapon && p->weapon->reload_time > 0.0f) ? p->weapon->reload_time : 1.2f;
+                }
+                fs->prev_reloading = in->reloading ? 1 : 0;
+            }
         }
 
         player_update_height(p);
@@ -2040,7 +2060,7 @@ int kn_panel_set_state_bin(int slot_idx, int peer_count, int self_sid, int follo
 }
 
 static float panel_compute_aim_zoom(const Player *me) {
-    if (!me || !me->weapon || !me->weapon->zoom) return 1.0f;
+    if (!me || !me->active || me->health <= 0.0f || !me->weapon || me->weapon->no_aim || !me->weapon->zoom) return 1.0f;
     const Weapon *weapon = me->weapon;
     const int held = me->loadout && me->loadout_index >= 0 && me->loadout_index < me->loadout_size
                          ? me->loadout[me->loadout_index] : -1;
@@ -2316,7 +2336,8 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
 
     // First-person KrunkNative weapon viewmodel pass (hidden when fully scoped, matching vfx.c).
     // Allow slot->has_last_cam fallback so transient ticks missing pos do not hide the viewmodel.
-    const int me_scoped = g_client.me && g_client.me->weapon &&
+    const int me_scoped = g_camera_mode == 0 && g_client.me && g_client.me->active &&
+                          g_client.me->health > 0.0f && g_client.me->weapon &&
                           g_client.me->weapon->scope && g_client.me->aim_val >= 1.0f;
     if (g_camera_mode == 0 && (me_pos_ok || slot->has_last_cam) && !me_scoped &&
         g_client.me && g_client.me->active && g_client.me->health > 0.0f &&
@@ -2382,7 +2403,8 @@ const char *kn_panel_get_stats_json(void) {
     const Player *me = g_client.me;
     const int wid = (me && me->loadout && me->loadout_index >= 0 && me->loadout_index < me->loadout_size)
                         ? me->loadout[me->loadout_index] : -1;
-    const int me_scoped = (me && me->weapon && me->weapon->scope && me->aim_val >= 1.0f) ? 1 : 0;
+    const int me_scoped = (g_camera_mode == 0 && me && me->active && me->health > 0.0f &&
+                           me->weapon && me->weapon->scope && me->aim_val >= 1.0f) ? 1 : 0;
     const float eff_fov = g_client.camera.fov / (g_client.camera.zoom > 0.0f ? g_client.camera.zoom : 1.0f);
     snprintf(
         g_stats_json_buf,
