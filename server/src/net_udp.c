@@ -3,7 +3,12 @@
 #include <server_log.h>
 #include <info_query.h>
 #include <knet.h>
+#include <knwp2.h>
+#include <net_input_delta.h>
 #include <errno.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +46,7 @@ typedef struct {
     size_t inbox_count, inbox_head, inbox_cap;
     int overflow;
     double pong_received_at;      // arrival of the datagram that carried the last PONG
+    double input_received_at;     // arrival of the datagram that carried the last INPUT/KNWP2 frame
     double closed_at;
     char forwarded[KNET_FORWARDED_MAX + 1];
 } UdpPeer;
@@ -130,7 +136,12 @@ static void udp_deliver(void *user, const uint8_t type, const uint8_t *payload, 
         peer->overflow = 1; // the TCP framing refuses it too (net_buffer_next)
         return;
     }
-    if (type == NET_PACKET_PONG) peer->pong_received_at = udp_now();
+    const double rx_now = udp_now();
+    if (type == NET_PACKET_PONG) peer->pong_received_at = rx_now;
+    if (type == NET_PACKET_INPUT || type == NET_PACKET_INPUT_BATCH ||
+        type == NET_PACKET_INPUT_DELTA || type == KNWP2_NET_PACKET_TYPE) {
+        peer->input_received_at = rx_now;
+    }
     if (peer->inbox_count >= NET_UDP_INBOX_MAX) {
         peer->overflow = 1;
         return;
@@ -161,7 +172,7 @@ static int udp_send(const int fd, const uint8_t type, const void *payload, const
     UdpPeer *peer = udp_peer_by_fd(fd);
     int ok = 0;
     if (peer && (peer->state == PEER_ACTIVE || peer->state == PEER_PENDING_ADD)) {
-        ok = knet_conn_send(&peer->conn, type, payload, length, net_packet_channel(type));
+        ok = knet_conn_send(&peer->conn, type, payload, length, net_packet_channel_for(type, payload, length));
         // Krunker answers a "pi" from onmessage at once: probes and their results leave now
         // instead of with the next flush.
         if (ok && (type == NET_PACKET_PING || type == NET_PACKET_PING_RESULT)) knet_conn_flush(&peer->conn, udp_now(), udp_emit, peer);
@@ -171,11 +182,34 @@ static int udp_send(const int fd, const uint8_t type, const void *payload, const
 }
 
 static void udp_random_bytes(uint8_t *out, const size_t length) {
-#ifndef WIN32
-    FILE *f = fopen("/dev/urandom", "rb");
-    if (f) {
-        const size_t got = fread(out, 1, length, f);
-        fclose(f);
+#if defined(__linux__)
+    size_t got = 0;
+    while (got < length) {
+        const ssize_t n = getrandom(out + got, length - got, 0);
+        if (n > 0) {
+            got += (size_t) n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if (got == length) return;
+#elif !defined(WIN32)
+    static int urandom_fd = -1;
+    if (urandom_fd < 0) urandom_fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (urandom_fd >= 0) {
+        size_t got = 0;
+        while (got < length) {
+            const ssize_t n = read(urandom_fd, out + got, length - got);
+            if (n > 0) {
+                got += (size_t) n;
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
         if (got == length) return;
     }
 #endif
@@ -556,7 +590,8 @@ static void udp_transport_send_frames(const int fd, const uint8_t *frames, const
             const uint8_t type = frames[at];
             const uint16_t size = (uint16_t) ((frames[at + 1] << 8) | frames[at + 2]);
             if (at + NET_PACKET_HEADER_SIZE + size > length) break;
-            knet_conn_send(&peer->conn, type, frames + at + NET_PACKET_HEADER_SIZE, size, net_packet_channel(type));
+            knet_conn_send(&peer->conn, type, frames + at + NET_PACKET_HEADER_SIZE, size,
+                           net_packet_channel_for(type, frames + at + NET_PACKET_HEADER_SIZE, size));
             at += NET_PACKET_HEADER_SIZE + size;
         }
     }
@@ -564,8 +599,11 @@ static void udp_transport_send_frames(const int fd, const uint8_t *frames, const
 }
 
 static double udp_transport_input_received_at(const int fd) {
-    (void) fd;
-    return 0.0; // inputs are stamped when the tick handles them
+    pthread_mutex_lock(&g_udp.lock);
+    const UdpPeer *peer = udp_peer_by_fd(fd);
+    const double at = peer ? peer->input_received_at : 0.0;
+    pthread_mutex_unlock(&g_udp.lock);
+    return at;
 }
 
 static const ServerTransport g_udp_transport = {

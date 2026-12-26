@@ -6,6 +6,7 @@
 #include <server_net_udp.h>  // UDP game transport: virtual client fds (net-udp)
 #include <server_config.h>   // g_gs_config.listen_host
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -35,7 +36,7 @@
 // difference: v3.1.1's io_po reads Date.now() when Node's event loop gets to the message,
 // so a running tick is included there.)
 #define NET_READABLE_FDS 1024
-static double g_net_readable_at[NET_READABLE_FDS];
+static _Atomic double g_net_readable_at[NET_READABLE_FDS];
 
 static void net_set_nonblocking(const int fd) {
 #ifdef WIN32
@@ -96,6 +97,11 @@ static int tcp_poll(ClientConnection *client) {
 // would desync the stream; that only waits on a peer that is draining.
 static void tcp_send_frames(const int fd, const uint8_t *frames, const size_t length) {
     size_t sent = 0;
+#ifndef WIN32
+    struct timespec start_ts;
+    clock_gettime(CLOCK_MONOTONIC, &start_ts);
+    const int64_t deadline_ms = (int64_t) start_ts.tv_sec * 1000 + start_ts.tv_nsec / 1000000 + 15;
+#endif
     while (sent < length) {
 #ifdef WIN32
         const int wrote = send(fd, (const char *) frames + sent, (int) (length - sent), 0);
@@ -109,10 +115,18 @@ static void tcp_send_frames(const int fd, const uint8_t *frames, const size_t le
         if (wrote < 0 && WOULD_BLOCK(NET_ERRNO)) {
             if (!sent) break;
 #ifndef WIN32
+            struct timespec now_ts;
+            clock_gettime(CLOCK_MONOTONIC, &now_ts);
+            const int64_t now_ms = (int64_t) now_ts.tv_sec * 1000 + now_ts.tv_nsec / 1000000;
+            const int64_t rem_ms = deadline_ms - now_ms;
+            if (rem_ms <= 0) break;
             struct pollfd pfd = {.fd = fd, .events = POLLOUT};
-            poll(&pfd, 1, 5);
-#endif
+            const int pr = poll(&pfd, 1, (int) (rem_ms > 5 ? 5 : rem_ms));
+            if (pr == 0 || (pr < 0 && errno != EINTR)) break;
             continue;
+#else
+            break;
+#endif
         }
         break; // closed / reset: tcp_poll() removes it on its next recv
     }
@@ -123,7 +137,7 @@ static void tcp_close(const int fd) {
 }
 
 static double tcp_readable_at(const int fd) {
-    return fd >= 0 && fd < NET_READABLE_FDS ? g_net_readable_at[fd] : 0.0;
+    return fd >= 0 && fd < NET_READABLE_FDS ? atomic_load_explicit(&g_net_readable_at[fd], memory_order_relaxed) : 0.0;
 }
 
 static const ServerTransport g_tcp_transport = {
@@ -167,7 +181,9 @@ static void net_wait_readable(const int server_socket) {
 
     const double now = server_time();
     for (nfds_t i = first_client; i < count; i++) {
-        if ((fds[i].revents & POLLIN) && fds[i].fd >= 0 && fds[i].fd < NET_READABLE_FDS) g_net_readable_at[fds[i].fd] = now;
+        if ((fds[i].revents & POLLIN) && fds[i].fd >= 0 && fds[i].fd < NET_READABLE_FDS) {
+            atomic_store_explicit(&g_net_readable_at[fds[i].fd], now, memory_order_relaxed);
+        }
     }
 #endif
 }

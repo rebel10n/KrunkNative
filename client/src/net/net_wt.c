@@ -150,6 +150,7 @@ static struct {
     int seamless_retry_pending;
     int closing;         // net_wt_close: the caller decides what comes next
     int had_live_game;
+    int joined;
     int reconnect_attempts;
     uint64_t resume_key;
     uint64_t migrate_seq;
@@ -290,6 +291,7 @@ static void wt_deliver(void *user, const uint8_t type, const uint8_t *payload, c
     packet.length = length;
     if (length) memcpy(packet.payload, payload, length);
     client_net_log_packet("<=", packet.type, packet.payload, packet.length);
+    if (packet.type == NET_PACKET_INIT) g_wt.joined = 1;
     if (packet.type == NET_PACKET_PING && packet.length == sizeof(NetPingPacket)) { // "pi" -> "po" at once
         client_net_log_packet("=>", NET_PACKET_PONG, packet.payload, packet.length);
         knet_conn_send(&g_wt.conn, NET_PACKET_PONG, packet.payload, packet.length, KNET_SEND_REDUNDANT);
@@ -328,6 +330,8 @@ static void wt_explain(Client *client, const char *why) {
         if (n && reason[n - 1] == ')') reason[n - 1] = 0;
         client_net_set_drop(client, "gateway", 0, "the connection gateway closed the connection: %s (%s)", reason, label);
     } else if (strstr(why, "no datagram")) client_net_set_drop(client, "timeout", 0, "no data from the server for %.0f s (%s)", KNET_TIMEOUT, label);
+    else if (strstr(why, "no join answer"))
+        client_net_set_drop(client, "join", 0, "Lost connection to the server (no answer to the join within %d s)", NET_JOIN_TIMEOUT_SECONDS);
     else if (strstr(why, "server closed")) client_net_set_drop(client, "closed", 0, "the server closed the connection");
     else if (strstr(why, "ICE") || strstr(why, "peer connection") || strstr(why, "DTLS"))
         client_net_set_drop(client, "ice", 0, "the network path to the connection gateway was lost (%s: %s)", label, why);
@@ -358,6 +362,7 @@ static void wt_finish(const char *why) {
     }
     g_wt.state = WT_IDLE;
     g_wt.had_live_game = 0;
+    g_wt.joined = 0;
     g_wt.resume_key = 0;
     if (g_wt.closing) wt_backend_close();
     else wt_backend_abort();
@@ -387,7 +392,7 @@ static void wt_finish(const char *why) {
         }
     } else if (was_attempt) {
         const int index = wt_backend_index(g_wt.backend);
-        if (g_wt.backend == &net_wisp_backend && WT_BACKEND_COUNT == 1) {
+        if (g_wt.backend == &net_wisp_backend) {
             int failures = 1;
             if (index >= 0) {
                 failures = ++g_wt.health[index].failures;
@@ -525,6 +530,10 @@ static void wt_tick(void *user) {
         return;
     }
     if (g_wt.state != WT_UP) return;
+    if (!g_wt.joined && now - g_wt.up_at >= (double) NET_JOIN_TIMEOUT_SECONDS) {
+        wt_finish("no join answer");
+        return;
+    }
     if (now - g_wt.conn.last_received_at >= WT_STALL_RECONNECT_S) {
         wt_begin_reconnect("no datagram from the server for 3 s");
         return;
@@ -594,6 +603,7 @@ static void wt_handshake_datagram(const uint8_t *data, const size_t length) {
     knet_sim_from_env(&g_wt.sim, ((uint64_t) token << 32) | g_wt.salt);
     g_wt.state = WT_UP;
     g_wt.up_at = wt_now();
+    g_wt.joined = 0;
     g_wt.resume_key = resume_key;
     g_wt.had_live_game = 1;
     g_wt.reconnect_attempts = 0;

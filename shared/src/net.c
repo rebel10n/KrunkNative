@@ -33,6 +33,8 @@ _Static_assert(NET_INPUT_PACKET_V1_SIZE == 22 && NET_INPUT_PACKET_V2_SIZE == 23 
 #else
 #include <sys/socket.h>
 #include <errno.h>
+#include <poll.h>
+#include <time.h>
 // A peer that closed its socket must not kill the process with SIGPIPE: Linux
 // takes MSG_NOSIGNAL per call, macOS/BSD set SO_NOSIGPIPE on the socket instead.
 #ifdef MSG_NOSIGNAL
@@ -69,12 +71,31 @@ int net_send_packet(const int fd, const NetPacketType type, const void *payload,
 
     size_t sent = 0;
     const size_t total = NET_PACKET_HEADER_SIZE + length;
+#ifndef WIN32
+    struct timespec start_ts;
+    clock_gettime(CLOCK_MONOTONIC, &start_ts);
+    const int64_t deadline_ms = (int64_t) start_ts.tv_sec * 1000 + start_ts.tv_nsec / 1000000 + 15;
+#endif
 
     while (sent < total) {
-        const int wrote = NET_SEND(fd, frame + sent, total - sent);
+        const int wrote = (int) NET_SEND(fd, frame + sent, total - sent);
 
         if (wrote <= 0) {
-            if (wrote < 0 && NET_WOULD_BLOCK(NET_ERRNO)) continue;
+            if (wrote < 0 && NET_WOULD_BLOCK(NET_ERRNO)) {
+#ifndef WIN32
+                struct timespec now_ts;
+                clock_gettime(CLOCK_MONOTONIC, &now_ts);
+                const int64_t now_ms = (int64_t) now_ts.tv_sec * 1000 + now_ts.tv_nsec / 1000000;
+                const int64_t rem_ms = deadline_ms - now_ms;
+                if (rem_ms <= 0) return 0;
+                struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+                const int pr = poll(&pfd, 1, (int) (rem_ms > 5 ? 5 : rem_ms));
+                if (pr == 0 || (pr < 0 && errno != EINTR)) return 0;
+                continue;
+#else
+                return 0;
+#endif
+            }
             return 0;
         }
 

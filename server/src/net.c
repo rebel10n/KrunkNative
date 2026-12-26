@@ -1297,6 +1297,8 @@ static void net_send_enter_failed(ClientConnection *client, const char *text) {
     if (n) net_send_packet(client->fd, NET_PACKET_EXT, buf, n);
 }
 
+static void knwp2_server_slot_reset(const int client_id);
+
 static void net_free_players() {
     for (size_t i = 0; i < g_server->client_count; i++) {
         if (g_server->clients[i].player) g_server->clients[i].custom_values = g_server->clients[i].player->custom_values; // WP-C
@@ -1307,6 +1309,7 @@ static void net_free_players() {
         g_server->clients[i].last_significant_move_at = g_server->now; // markPlayerUnspawned: a new idle clock
         g_server->clients[i].has_idle_position = 0;
         memset(g_server->clients[i].state_baselines, 0, sizeof(g_server->clients[i].state_baselines));
+        knwp2_server_slot_reset(g_server->clients[i].id);
     }
 
     for (size_t i = 0; i < g_server->game.player_count; i++) {
@@ -1709,6 +1712,14 @@ static Knwp2ServerSlot *knwp2_server_slot_alloc(const int client_id) {
         }
     }
     return NULL;
+}
+
+static void knwp2_server_slot_reset(const int client_id) {
+    Knwp2ServerSlot *slot = knwp2_server_slot_find(client_id);
+    if (!slot) return;
+    slot->tick = 0;
+    knwp2_s2c_reset(&slot->s2c_enc);
+    knwp2_c2s_reset(&slot->c2s_dec);
 }
 
 static void knwp2_server_slot_free(const int client_id) {
@@ -2227,6 +2238,7 @@ static void net_handle_knwp2(ClientConnection *client, const NetPacket *packet) 
     if (kind == KNWP2_WIRE_CAP) {
         uint8_t rx_kind = 0, rx_ver = 0, rx_profile = 0, rx_caps = 0;
         if (knwp2_wire_cap_decode(packet->payload, packet->length, &rx_kind, &rx_ver, &rx_profile, &rx_caps) < 0) return;
+        if (rx_kind != KNWP2_WIRE_CAP || rx_ver != KNWP2_ABI_VERSION) return;
         Knwp2ServerSlot *slot = knwp2_server_slot_alloc(client->id);
         if (!slot) return;
         slot->profile = rx_profile;
@@ -2243,16 +2255,12 @@ static void net_handle_knwp2(ClientConnection *client, const NetPacket *packet) 
     }
     if (kind == KNWP2_WIRE_C2S) {
         Knwp2ServerSlot *slot = knwp2_server_slot_find(client->id);
-        if (!slot) {
-            slot = knwp2_server_slot_alloc(client->id);
-            if (!slot) return;
-            slot->cap_bits = (uint8_t) KNWP2_CAP_ALL;
-        }
+        if (!slot || !(slot->cap_bits & KNWP2_CAP_C2S)) return;
         knwp2_c2s_frame_t f;
         if (knwp2_wire_decode_c2s(&slot->c2s_dec, packet->payload, packet->length, &slot->cfg, &f, NULL) < 0) return;
         NetInputPacket net_input = {0};
         net_input.seq = (int32_t) f.input_seq;
-        net_input.delta = (float) f.client_dt_ms_x100 / 100.0f;
+        net_input.delta = (float) f.client_dt_ms_x100 / 100000.0f;
         net_input.x_dir = (float) f.yaw / 100000.0f;
         net_input.y_dir = (float) f.pitch / 100000.0f;
         net_input.move_dir = (int) f.move_dir;
@@ -3077,7 +3085,8 @@ static int net_broadcast_states_knwp2(ClientConnection *client, NetSendBatch *ba
     if (state_count > KNWP2_MAX_PLAYERS) return 0; // fall back to legacy delta for >64 players
 
     knwp2_s2c_frame_t *frame = &slot->frame_scratch;
-    frame->tick = ++slot->tick;
+    const uint32_t next_tick = slot->tick + 1u;
+    frame->tick = next_tick;
     frame->t_ms = (uint64_t) (net_time() * 1000.0);
     frame->self_sid = (viewer && viewer->uid >= 0 && viewer->uid <= 65535) ? (uint16_t) viewer->uid : 0u;
     uint16_t pcount = 0;
@@ -3127,10 +3136,13 @@ static int net_broadcast_states_knwp2(ClientConnection *client, NetSendBatch *ba
     frame->player_count = pcount;
 
     uint8_t pkt[NET_MAX_PAYLOAD];
-    const int force_kf = (slot->tick == 1u) || ((slot->tick % 15u) == 0u);
+    const int force_kf = (next_tick == 1u) || ((next_tick % 15u) == 0u);
     const uint8_t extra_flags = (uint8_t) (KNWP2_WIRE_FLAG_FRAME_START | KNWP2_WIRE_FLAG_V2_EXT);
-    const int n = knwp2_wire_encode_s2c(&slot->s2c_enc, frame, &slot->cfg, force_kf, extra_flags, pkt, sizeof(pkt));
+    knwp2_s2c_state_t enc_snapshot = slot->s2c_enc;
+    const int n = knwp2_wire_encode_s2c(&enc_snapshot, frame, &slot->cfg, force_kf, extra_flags, pkt, sizeof(pkt));
     if (n <= 0 || n > (int) sizeof(pkt)) return 0; // graceful fallback to legacy path
+    slot->s2c_enc = enc_snapshot;
+    slot->tick = next_tick;
 
     batch->length = 0;
     if (!net_batch_append(batch, KNWP2_NET_PACKET_TYPE, pkt, (uint16_t) n)) {

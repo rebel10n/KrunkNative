@@ -348,32 +348,41 @@ int net_udp_client_session(Client *client, const struct sockaddr_in *address) {
     const char *why = "closed";
     while (!client->net_should_quit && !g_cu.close_requested && !closed) {
         cu_wait(5); // acks, resends and keepalives need a few-ms cadence
-        pthread_mutex_lock(&g_cu.lock);
-        for (int budget = 0; budget < 4096 && !closed; budget++) {
-            const long got = cu_recv(in, sizeof(in));
-            if (got <= 0) break;
-            knet_sim_filter(&g_cu.sim, in, (size_t) got, cu_sim_receive, &closed);
+        int drained = 0;
+        while (drained < 4096 && !closed && !client->net_should_quit && !g_cu.close_requested) {
+            pthread_mutex_lock(&g_cu.lock);
+            int batch = 0;
+            for (; batch < 64 && drained < 4096 && !closed; batch++, drained++) {
+                const long got = cu_recv(in, sizeof(in));
+                if (got <= 0) {
+                    drained = 4096;
+                    break;
+                }
+                knet_sim_filter(&g_cu.sim, in, (size_t) got, cu_sim_receive, &closed);
+            }
+            if (drained >= 4096 || closed || client->net_should_quit || g_cu.close_requested) {
+                const double now = cu_now();
+                if (closed) {
+                    why = "server closed the session";
+                    client_net_set_drop(client, "closed", 0, "the server closed the connection");
+                } else if (knet_conn_timed_out(&g_cu.conn, now)) {
+                    closed = 1;
+                    why = "timed out";
+                    client_net_set_drop(client, "timeout", 0, "Lost connection to the server (no data for %.0f s)", KNET_TIMEOUT);
+                } else if (!g_cu.joined && now - session_started >= NET_JOIN_TIMEOUT_SECONDS) {
+                    closed = 1;
+                    why = "no join answer";
+                    client_net_set_drop(client, "join", 0, "Lost connection to the server (no answer to the join within %d s)", NET_JOIN_TIMEOUT_SECONDS);
+                } else if (g_cu.conn.failed) {
+                    closed = 1;
+                    why = "transport overflow";
+                    client_net_set_drop(client, "overflow", 0, "the connection fell too far behind (transport overflow)");
+                } else {
+                    knet_conn_flush(&g_cu.conn, now, cu_emit, NULL);
+                }
+            }
+            pthread_mutex_unlock(&g_cu.lock);
         }
-        const double now = cu_now();
-        if (closed) {
-            why = "server closed the session";
-            client_net_set_drop(client, "closed", 0, "the server closed the connection");
-        } else if (knet_conn_timed_out(&g_cu.conn, now)) {
-            closed = 1;
-            why = "timed out";
-            client_net_set_drop(client, "timeout", 0, "Lost connection to the server (no data for %.0f s)", KNET_TIMEOUT);
-        } else if (!g_cu.joined && now - session_started >= NET_JOIN_TIMEOUT_SECONDS) {
-            closed = 1;
-            why = "no join answer";
-            client_net_set_drop(client, "join", 0, "Lost connection to the server (no answer to the join within %d s)", NET_JOIN_TIMEOUT_SECONDS);
-        } else if (g_cu.conn.failed) {
-            closed = 1;
-            why = "transport overflow";
-            client_net_set_drop(client, "overflow", 0, "the connection fell too far behind (transport overflow)");
-        } else {
-            knet_conn_flush(&g_cu.conn, now, cu_emit, NULL);
-        }
-        pthread_mutex_unlock(&g_cu.lock);
     }
 
     pthread_mutex_lock(&client->net_lock);

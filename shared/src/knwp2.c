@@ -499,6 +499,7 @@ int knwp2_encode_s2c_fast(
         st->initialized = 1;
         st->last_tick = frame->tick;
         st->last_t_ms = frame->t_ms;
+        st->last_dt_ms = 16;
         st->last_self_sid = frame->self_sid;
         st->last_count = n;
         return (int)w.pos;
@@ -781,6 +782,7 @@ int knwp2_decode_s2c_fast(
         st->initialized = 1;
         st->last_tick = tick;
         st->last_t_ms = t_ms;
+        st->last_dt_ms = 16;
         st->last_self_sid = (uint16_t)self_u;
         st->last_count = n;
         return (int)r.pos;
@@ -1178,8 +1180,9 @@ void knwp2_udp_mark_acked(knwp2_udp_endpoint_t *ep, uint32_t seq) {
     }
 }
 
-int knwp2_udp_encode(
+static int udp_encode_profile(
     knwp2_udp_endpoint_t *ep,
+    knwp2_transport_profile_t profile,
     uint32_t seq,
     uint8_t ack_seq,
     uint8_t ack_bitmap,
@@ -1197,7 +1200,7 @@ int knwp2_udp_encode(
             use_delta = 1;
         }
     }
-    uint8_t tag = (uint8_t)((KNWP2_ABI_VERSION << 6) | ((uint32_t)KNWP2_PROFILE_PLAIN_UDP << 3) | (use_delta ? 1u : 0u));
+    uint8_t tag = (uint8_t)((KNWP2_ABI_VERSION << 6) | (((uint32_t)profile & 0x7u) << 3) | (use_delta ? 1u : 0u));
     out[0] = tag;
     out[1] = (uint8_t)(seq & 0xFFu);
     out[2] = ack_seq;
@@ -1218,6 +1221,19 @@ int knwp2_udp_encode(
     ep->ring_valid[slot] = 1;
     ep->ring_frames[slot] = *frame;
     return (int)(pos + (size_t)n);
+}
+
+int knwp2_udp_encode(
+    knwp2_udp_endpoint_t *ep,
+    uint32_t seq,
+    uint8_t ack_seq,
+    uint8_t ack_bitmap,
+    const knwp2_s2c_frame_t *frame,
+    const knwp2_pred_config_t *cfg,
+    uint8_t *out,
+    size_t out_cap
+) {
+    return udp_encode_profile(ep, KNWP2_PROFILE_PLAIN_UDP, seq, ack_seq, ack_bitmap, frame, cfg, out, out_cap);
 }
 
 int knwp2_udp_decode(
@@ -1736,19 +1752,21 @@ int knwp2_stream_send_s2c(knwp2_stream_t *s, const knwp2_s2c_frame_t *frame, int
     case KNWP2_PROFILE_WEBRTC_DC:
     case KNWP2_PROFILE_PLAIN_UDP: {
         uint32_t seq = s->tx_seq++;
-        n = knwp2_udp_encode(&s->udp_tx, seq, s->rx_ack_seq, s->rx_ack_bitmap, frame, &s->cfg, s->tx_buf, sizeof(s->tx_buf));
+        n = udp_encode_profile(&s->udp_tx, s->profile, seq, s->rx_ack_seq, s->rx_ack_bitmap, frame, &s->cfg, s->tx_buf, sizeof(s->tx_buf));
         if (n < 0) return n;
         int rc = s->send_cb(s->io_ctx, s->tx_buf, (size_t)n, 0);
         if (rc < 0) return rc;
         uint32_t k = knwp2_afec_k(&s->afec);
         if (k > 0u) {
             if (knwp2_fec_feed(&s->fec_tx, s->tx_buf, (size_t)n) == KNWP2_OK && s->fec_tx.count >= k) {
-                /* Emit lightweight parity packet tagged with 0xFE on unreliable channel. */
-                if (s->fec_tx.max_len + 2u <= sizeof(s->tx_buf)) {
+                /* Emit lightweight parity packet tagged with 0xFE + uint16_t LE length on unreliable channel. */
+                if (s->fec_tx.max_len + 3u <= sizeof(s->tx_buf) && s->fec_tx.len_parity <= 0xFFFFu) {
+                    uint16_t lp = (uint16_t)s->fec_tx.len_parity;
                     s->tx_buf[0] = 0xFEu;
-                    s->tx_buf[1] = (uint8_t)s->fec_tx.len_parity;
-                    memcpy(s->tx_buf + 2u, s->fec_tx.parity, s->fec_tx.max_len);
-                    (void)s->send_cb(s->io_ctx, s->tx_buf, s->fec_tx.max_len + 2u, 0);
+                    s->tx_buf[1] = (uint8_t)(lp & 0xFFu);
+                    s->tx_buf[2] = (uint8_t)((lp >> 8) & 0xFFu);
+                    memcpy(s->tx_buf + 3u, s->fec_tx.parity, s->fec_tx.max_len);
+                    (void)s->send_cb(s->io_ctx, s->tx_buf, s->fec_tx.max_len + 3u, 0);
                 }
                 knwp2_fec_reset(&s->fec_tx);
             }
@@ -1928,6 +1946,20 @@ static knwp2_v2_ext_slot_t *v2_ext_slot_for(knwp2_s2c_state_t *st, uint16_t sid,
     return &st->v2_ext[fallback_idx % KNWP2_MAX_PLAYERS];
 }
 
+static void v2_ext_prune(knwp2_s2c_state_t *st, const knwp2_player_state_t *players, uint16_t count) {
+    for (uint32_t i = 0; i < KNWP2_MAX_PLAYERS; i++) {
+        if (!st->v2_ext[i].valid) continue;
+        int present = 0;
+        for (uint16_t j = 0; j < count; j++) {
+            if (players[j].sid == st->v2_ext[i].sid) {
+                present = 1;
+                break;
+            }
+        }
+        if (!present) memset(&st->v2_ext[i], 0, sizeof(st->v2_ext[i]));
+    }
+}
+
 int knwp2_wire_encode_s2c(
     knwp2_s2c_state_t *st,
     const knwp2_s2c_frame_t *frame,
@@ -1938,17 +1970,18 @@ int knwp2_wire_encode_s2c(
     size_t out_cap
 ) {
     if (!st || !frame || !out || out_cap <= KNWP2_WIRE_HDR_SIZE) return KNWP2_ERR_BAD_ARG;
+    const int is_kf = force_keyframe || !st->initialized;
     int n = knwp2_encode_s2c_fast(st, frame, cfg, force_keyframe, out + KNWP2_WIRE_HDR_SIZE, out_cap - KNWP2_WIRE_HDR_SIZE);
     if (n < 0) return n;
     size_t pos = (size_t) KNWP2_WIRE_HDR_SIZE + (size_t) n;
     uint8_t flags = (uint8_t) (extra_flags & ~KNWP2_WIRE_KIND_MASK);
-    if (force_keyframe) flags |= KNWP2_WIRE_FLAG_KF;
+    if (is_kf) flags |= KNWP2_WIRE_FLAG_KF;
 
     if (flags & KNWP2_WIRE_FLAG_V2_EXT) {
         for (uint16_t i = 0; i < frame->player_count; i++) {
             const knwp2_player_state_t *p = &frame->players[i];
             knwp2_v2_ext_slot_t *base = v2_ext_slot_for(st, p->sid, i);
-            int full = force_keyframe || !st->v2_ext_valid || !base->valid || base->sid != p->sid;
+            int full = is_kf || !st->v2_ext_valid || !base->valid || base->sid != p->sid;
             uint8_t m = 0u;
             if (p->active) m |= KNWP2_V2E_ACTIVE;
             if (p->grapple_active) m |= KNWP2_V2E_GRAPPLE_ACTIVE;
@@ -1989,6 +2022,7 @@ int knwp2_wire_encode_s2c(
                 base->grapple[0] = base->grapple[1] = base->grapple[2] = 0;
             }
         }
+        v2_ext_prune(st, frame->players, frame->player_count);
         st->v2_ext_valid = 1u;
     }
 
@@ -2070,6 +2104,7 @@ int knwp2_wire_decode_s2c(
             base->grapple[1] = p->grapple[1];
             base->grapple[2] = p->grapple[2];
         }
+        v2_ext_prune(st, out_frame->players, out_frame->player_count);
         st->v2_ext_valid = 1u;
     } else {
         for (uint16_t i = 0; i < out_frame->player_count; i++) {

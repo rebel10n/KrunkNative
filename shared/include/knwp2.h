@@ -471,6 +471,9 @@ int  knwp2_stream_flush(knwp2_stream_t *s);
 /* Returns 1 if [data, data+len) begins with the KNWP2 magic prefix [0x4B, 0x32]. */
 int knwp2_wire_is_magic(const uint8_t *data, size_t len);
 
+/* Payload-aware knet channel selector: KNWP2 CAP/CAP_ACK stay reliable, S2C/C2S use unreliable. */
+int net_packet_channel_for(uint8_t type, const uint8_t *payload, uint16_t length);
+
 /* Returns the wire kind (KNWP2_WIRE_*) or 0 if not a valid KNWP2 wire frame. */
 uint8_t knwp2_wire_sniff_kind(const uint8_t *in, size_t in_len, uint8_t *out_flags);
 

@@ -232,6 +232,52 @@ void krunker_ws_close(KrunkerWs *w) {
 // ---------------------------------------------------------------- native: a thread over http_conn
 
 #elif defined(WS_NATIVE)
+typedef struct {
+    uint8_t buf[4096];
+    size_t pos;
+    size_t len;
+} WsRxBuf;
+
+static void ws_random_bytes(uint8_t *out, const size_t len) {
+    static _Thread_local uint64_t rng_state = 0;
+    if (!rng_state) {
+        uint64_t seed = 0;
+        const int fd = open("/dev/urandom", O_RDONLY);
+        if (fd >= 0) {
+            const ssize_t got = read(fd, &seed, sizeof(seed));
+            (void) got;
+            close(fd);
+        }
+        if (!seed) {
+            seed = (uint64_t) (uintptr_t) &rng_state ^ ((uint64_t) getpid() << 32) ^ 0x9e3779b97f4a7c15ULL;
+        }
+        rng_state = seed ? seed : 1ULL;
+    }
+    for (size_t i = 0; i < len;) {
+        uint64_t x = rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        rng_state = x;
+        const uint64_t r = x * 0x2545f4914f6cdd1dULL;
+        for (int b = 0; b < 8 && i < len; b++) {
+            out[i++] = (uint8_t) (r >> (b * 8));
+        }
+    }
+}
+
+static int ws_wait_readable(KrunkerWs *w, HttpConn *c) {
+    struct pollfd pfd[2] = {{c->fd, POLLIN, 0}, {w->wake[0], POLLIN, 0}};
+    const nfds_t nfds = (w->wake[0] >= 0) ? 2 : 1;
+    const int ready = poll(pfd, nfds, 100);
+    if (ready < 0 && errno != EINTR) return 0;
+    if (nfds == 2 && (pfd[1].revents & POLLIN)) {
+        char drain[64];
+        while (read(w->wake[0], drain, sizeof(drain)) > 0) {}
+    }
+    return 1;
+}
+
 static int send_frame(HttpConn *c, const int opcode, const void *data, const size_t len) {
     uint8_t head[14];
     size_t n = 0;
@@ -247,23 +293,38 @@ static int send_frame(HttpConn *c, const int opcode, const void *data, const siz
         for (int i = 7; i >= 0; i--) head[n++] = (uint8_t) ((uint64_t) len >> (i * 8));
     }
     uint8_t mask[4];
-    for (int i = 0; i < 4; i++) mask[i] = (uint8_t) (rand() & 0xff);
+    ws_random_bytes(mask, sizeof(mask));
     memcpy(head + n, mask, 4);
     n += 4;
-    uint8_t *masked = malloc(len ? len : 1);
-    if (!masked) return 0;
-    for (size_t i = 0; i < len; i++) masked[i] = ((const uint8_t *) data)[i] ^ mask[i & 3];
-    const int ok = http_conn_send(c, head, n) && (!len || http_conn_send(c, masked, len));
-    free(masked);
+    uint8_t stack_buf[4096 + 14];
+    uint8_t *frame = (len <= 4096) ? stack_buf : malloc(n + len);
+    if (!frame) return 0;
+    memcpy(frame, head, n);
+    for (size_t i = 0; i < len; i++) frame[n + i] = ((const uint8_t *) data)[i] ^ mask[i & 3];
+    const int ok = http_conn_send(c, frame, n + len);
+    if (frame != stack_buf) free(frame);
     return ok;
 }
 
-static int recv_exact(KrunkerWs *w, HttpConn *c, void *out, size_t len) {
+static int recv_exact(KrunkerWs *w, HttpConn *c, WsRxBuf *rb, void *out, size_t len) {
     uint8_t *p = out;
+    if (rb && rb->pos < rb->len) {
+        const size_t avail = rb->len - rb->pos;
+        const size_t take = avail < len ? avail : len;
+        memcpy(p, rb->buf + rb->pos, take);
+        rb->pos += take;
+        p += take;
+        len -= take;
+        if (rb->pos == rb->len) rb->pos = rb->len = 0;
+    }
     while (len) {
         if (w->quit) return 0;
         const ssize_t r = http_conn_recv(c, p, len);
-        if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (!ws_wait_readable(w, c)) return 0;
+            continue;
+        }
         if (r <= 0) return 0;
         p += r;
         len -= (size_t) r;
@@ -300,11 +361,11 @@ static int url_split(const char *url, HttpAddr *a, char *target, const size_t n)
     return 1;
 }
 
-static int handshake(KrunkerWs *w, HttpConn *c, const HttpAddr *a, const char *target) {
+static int handshake(KrunkerWs *w, HttpConn *c, WsRxBuf *rb, const HttpAddr *a, const char *target) {
     static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     uint8_t raw[16];
     char key[25];
-    for (int i = 0; i < 16; i++) raw[i] = (uint8_t) (rand() & 0xff);
+    ws_random_bytes(raw, sizeof(raw));
     int k = 0;
     for (int i = 0; i < 16; i += 3) {
         const unsigned v = (unsigned) raw[i] << 16 | (i + 1 < 16 ? (unsigned) raw[i + 1] << 8 : 0) | (i + 2 < 16 ? raw[i + 2] : 0);
@@ -327,12 +388,38 @@ static int handshake(KrunkerWs *w, HttpConn *c, const HttpAddr *a, const char *t
     if (!sent) return 0;
     char resp[4096];
     size_t n = 0;
+    size_t header_end = 0;
     while (n + 1 < sizeof(resp)) {
-        if (!recv_exact(w, c, resp + n, 1)) return 0;
-        n++;
-        if (n >= 4 && !memcmp(resp + n - 4, "\r\n\r\n", 4)) break;
+        if (w->quit) return 0;
+        const ssize_t r = http_conn_recv(c, resp + n, sizeof(resp) - 1 - n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (!ws_wait_readable(w, c)) return 0;
+            continue;
+        }
+        if (r <= 0) return 0;
+        const size_t prev_n = n;
+        n += (size_t) r;
+        const size_t scan_start = prev_n >= 3 ? prev_n - 3 : 0;
+        for (size_t i = scan_start; i + 4 <= n; i++) {
+            if (!memcmp(resp + i, "\r\n\r\n", 4)) {
+                header_end = i + 4;
+                break;
+            }
+        }
+        if (header_end) break;
     }
-    resp[n] = 0;
+    if (!header_end) {
+        fprintf(stderr, "[%s] upgrade response incomplete or too large\n", w->tag);
+        return 0;
+    }
+    if (n > header_end) {
+        const size_t extra = n - header_end;
+        memcpy(rb->buf, resp + header_end, extra);
+        rb->pos = 0;
+        rb->len = extra;
+    }
+    resp[header_end] = 0;
     int status = 0;
     if (sscanf(resp, "HTTP/%*s %d", &status) != 1 || status != 101) {
         fprintf(stderr, "[%s] upgrade refused: %.*s\n", w->tag, (int) strcspn(resp, "\r\n"), resp);
@@ -360,6 +447,7 @@ static void *ws_thread(void *arg) {
     HttpAddr a;
     char target[WS_URL_MAX];
     HttpConn c = {.fd = -1};
+    WsRxBuf rb = {.pos = 0, .len = 0};
     int code = 1006;
     const int split = url_split(w->url, &a, target, sizeof(target));
     wipe(w->url, sizeof(w->url));
@@ -367,7 +455,7 @@ static void *ws_thread(void *arg) {
         fprintf(stderr, "[%s] bad socket URL\n", w->tag);
     } else if (!http_conn_open(&c, &a, WS_TIMEOUT_MS)) {
         fprintf(stderr, "[%s] cannot reach %s: %s\n", w->tag, a.host, http_conn_error());
-    } else if (handshake(w, &c, &a, target) && !w->quit) {
+    } else if (handshake(w, &c, &rb, &a, target) && !w->quit) {
         w->open = 1;
         printf("[%s] connected to %s\n", w->tag, a.host);
         deliver(w, generation, KRUNKER_WS_OPEN, NULL, 0, 0, 0);
@@ -387,34 +475,35 @@ static void *ws_thread(void *arg) {
                 out = next;
             }
             if (!ok) break;
+            const int has_buffered = rb.pos < rb.len || http_conn_pending(&c);
             struct pollfd pfd[2] = {{c.fd, POLLIN, 0}, {w->wake[0], POLLIN, 0}};
-            const int ready = http_conn_pending(&c) ? 1 : poll(pfd, 2, 100);
+            const int ready = has_buffered ? 1 : poll(pfd, 2, 100);
             if (ready < 0 && errno == EINTR) continue;
             if (ready < 0) break;
-            if (pfd[1].revents & POLLIN) {
+            if (!has_buffered && (pfd[1].revents & POLLIN)) {
                 char drain[64];
                 while (read(w->wake[0], drain, sizeof(drain)) > 0) {}
             }
-            if (!http_conn_pending(&c) && !(pfd[0].revents & (POLLIN | POLLERR | POLLHUP))) continue;
+            if (!has_buffered && !(pfd[0].revents & (POLLIN | POLLERR | POLLHUP))) continue;
             uint8_t head[2];
-            if (!recv_exact(w, &c, head, 2)) break;
+            if (!recv_exact(w, &c, &rb, head, 2)) break;
             const int fin = head[0] & 0x80, opcode = head[0] & 0x0f;
             uint64_t len = head[1] & 0x7f;
             if (len == 126) {
                 uint8_t ext[2];
-                if (!recv_exact(w, &c, ext, 2)) break;
+                if (!recv_exact(w, &c, &rb, ext, 2)) break;
                 len = (uint64_t) ext[0] << 8 | ext[1];
             } else if (len == 127) {
                 uint8_t ext[8];
-                if (!recv_exact(w, &c, ext, 8)) break;
+                if (!recv_exact(w, &c, &rb, ext, 8)) break;
                 len = 0;
                 for (int i = 0; i < 8; i++) len = len << 8 | ext[i];
             }
             uint8_t mask[4] = {0};
-            if ((head[1] & 0x80) && !recv_exact(w, &c, mask, 4)) break;
+            if ((head[1] & 0x80) && !recv_exact(w, &c, &rb, mask, 4)) break;
             if (len > WS_MAX_MESSAGE || message_len + len > WS_MAX_MESSAGE) break;
             uint8_t *payload = malloc((size_t) len + 1);
-            if (!payload || (len && !recv_exact(w, &c, payload, (size_t) len))) {
+            if (!payload || (len && !recv_exact(w, &c, &rb, payload, (size_t) len))) {
                 free(payload);
                 break;
             }

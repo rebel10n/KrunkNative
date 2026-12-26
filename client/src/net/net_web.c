@@ -18,6 +18,7 @@
 #include <krunker_net.h>
 #include <knwp2.h>
 #include <emscripten.h>
+#include <emscripten/html5.h>
 #include <emscripten/websocket.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,8 @@ static int g_web_reconnect_pending;  // an emscripten_async_call reconnect is sc
 static int g_web_switching;          // client_net_switch_server closed the socket: reconnect at once
 static int g_web_failures;           // consecutive failed connects / short sessions (backoff)
 static double g_web_opened_at;       // emscripten_get_now() of the last open
+static int g_web_joined;             // NET_PACKET_INIT received on this session
+static long g_web_join_timer;        // emscripten_set_timeout id for NET_JOIN_TIMEOUT_SECONDS
 static int g_web_knwp2_enabled;
 static knwp2_pred_config_t g_web_knwp2_cfg;
 static knwp2_s2c_state_t g_web_knwp2_s2c;
@@ -159,6 +162,21 @@ void net_web_target_url(char *out, const size_t size, const char *host, const in
     free(url);
 }
 
+static void net_web_stop_join_timer(void) {
+    if (g_web_join_timer) {
+        emscripten_clear_timeout(g_web_join_timer);
+        g_web_join_timer = 0;
+    }
+}
+
+static void net_web_join_timeout(void *user_data) {
+    Client *client = user_data;
+    g_web_join_timer = 0;
+    if (g_web_joined || !g_web_socket || !client || client->net_should_quit || client->offline) return;
+    client_net_set_drop(client, "join", 0, "Lost connection to the server (no answer to the join within %d s)", NET_JOIN_TIMEOUT_SECONDS);
+    emscripten_websocket_close(g_web_socket, 1000, "no join answer");
+}
+
 static bool net_web_on_open(int event_type, const EmscriptenWebSocketOpenEvent *event, void *user_data) {
     (void) event_type;
     (void) event;
@@ -177,6 +195,9 @@ static bool net_web_on_open(int event_type, const EmscriptenWebSocketOpenEvent *
     pthread_mutex_unlock(&client->net_lock);
 
     g_web_opened_at = emscripten_get_now();
+    g_web_joined = 0;
+    net_web_stop_join_timer();
+    g_web_join_timer = emscripten_set_timeout(net_web_join_timeout, (double) NET_JOIN_TIMEOUT_SECONDS * 1000.0, client);
     on_client_socket_connect(client);
 
     const NetHelloPacket hello = net_hello_make(); // the minor gates the v7 packets (KrunkScript 200-203), the patch WP-C sizes, the mask the rulesets
@@ -244,6 +265,10 @@ static bool net_web_on_message(int event_type, const EmscriptenWebSocketMessageE
                 continue;
             }
             client_net_log_packet("<=", packet.type, packet.payload, packet.length);
+            if (packet.type == NET_PACKET_INIT) {
+                g_web_joined = 1;
+                net_web_stop_join_timer();
+            }
             // "pi" -> "po" from onmessage like Krunker (not after the next frame's drain, net.c)
             if (packet.type == NET_PACKET_PING && packet.length == sizeof(NetPingPacket)) {
                 client_net_send_packet(NET_WEB_FAKE_FD, NET_PACKET_PONG, packet.payload, packet.length);
@@ -285,6 +310,8 @@ static void net_web_explain_close(Client *client, const int code, const char *re
     else if (code == 1006)
         client_net_set_drop(client, "lost", code, "the connection was lost without a close (a network drop, or a proxy closed it)");
     else if (strstr(reason, "native tcp closed")) client_net_set_drop(client, "closed", code, "the server closed the connection");
+    else if (strstr(reason, "no join answer"))
+        client_net_set_drop(client, "join", code, "Lost connection to the server (no answer to the join within %d s)", NET_JOIN_TIMEOUT_SECONDS);
     else if (strstr(reason, "idle timeout")) client_net_set_drop(client, "timeout", code, "the connection gateway closed it after no data for a while");
     else if (strstr(reason, "native tcp")) client_net_set_drop(client, "unreachable", code, "the game server is unreachable (%s)", reason);
     else client_net_set_drop(client, "closed", code, "the WebSocket closed (code %d%s%s)", code, reason[0] ? ": " : "", reason);
@@ -330,6 +357,8 @@ static bool net_web_on_close(int event_type, const EmscriptenWebSocketCloseEvent
         emscripten_websocket_delete(g_web_socket);
         g_web_socket = 0;
     }
+    net_web_stop_join_timer();
+    g_web_joined = 0;
 
     client_net_note(client->net_should_quit || g_web_switching ? NET_NOTE_INFO : NET_NOTE_WARN, "websocket closed (code %d%s%s)", event->code,
                     event->reason[0] ? ": " : "", event->reason);

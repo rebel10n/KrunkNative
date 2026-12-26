@@ -40,7 +40,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define PANEL_MAX_PEERS 32
+#define PANEL_MAX_PEERS 64
 #define PANEL_MAX_SLOTS 16
 
 typedef struct {
@@ -140,7 +140,7 @@ static int g_map_bounds_valid = 0;
 static float g_map_min[3] = {0.0f, 0.0f, 0.0f};
 static float g_map_max[3] = {0.0f, 0.0f, 0.0f};
 static float g_map_center[3] = {0.0f, 25.0f, 0.0f};
-static char g_peers_json_buf[12288];
+static char g_peers_json_buf[24576];
 static char g_stats_json_buf[768];
 static float g_state_fbuf[PANEL_MAX_PEERS * 9];
 static int32_t g_state_ibuf[PANEL_MAX_PEERS * 7];
@@ -524,8 +524,10 @@ static void panel_clear_slot(const int slot_idx) {
     s->player_count = 0;
     s->me = NULL;
     s->pinned_follow_sid = 0;
+    s->killer_sid = 0;
     s->camera_mode = 0;
     s->has_last_cam = 0;
+    memset(s->feel, 0, sizeof(s->feel));
     if (g_active_slot == slot_idx) {
         g_client.game.players = NULL;
         g_client.game.player_count = 0;
@@ -631,7 +633,18 @@ static PanelFeelState *panel_get_feel(PanelMatchSlot *slot, const int sid) {
 
 extern void player_step(Player *player, float distance);
 
-static void panel_update_weapon_feel(PanelMatchSlot *slot, Player *p, const float dt_ms) {
+typedef struct {
+    float lean_pull;
+    float lean_pull_z;
+    float bob_pull_y;
+    float bob_pull_z;
+    float step_pull;
+    float land_bob_pull;
+    float recoil_pull;
+    float recoil_y_pull;
+} PanelFrameDecay;
+
+static void panel_update_weapon_feel(PanelMatchSlot *slot, Player *p, const float dt_ms, const PanelFrameDecay *decay) {
     if (!slot || !p || !p->active) return;
     const float delta = dt_ms * 0.001f;
 
@@ -666,15 +679,15 @@ static void panel_update_weapon_feel(PanelMatchSlot *slot, Player *p, const floa
         p->lean_anim.y -= pitch_delta * game_constants.lean_sensitivity;
         p->lean_anim.y = CLAMP(p->lean_anim.y, -game_constants.lean_max, game_constants.lean_max);
 
-        p->lean_anim.x *= powf(game_constants.lean_pull, dt_ms);
-        p->lean_anim.y *= powf(game_constants.lean_pull, dt_ms);
-        p->lean_anim.z *= powf(game_constants.lean_pull_z, dt_ms);
+        p->lean_anim.x *= decay->lean_pull;
+        p->lean_anim.y *= decay->lean_pull;
+        p->lean_anim.z *= decay->lean_pull_z;
 
-        p->bob_anim.y *= powf(game_constants.bob_pull_y, dt_ms);
-        p->bob_anim.z *= powf(game_constants.bob_pull_z, dt_ms);
+        p->bob_anim.y *= decay->bob_pull_y;
+        p->bob_anim.z *= decay->bob_pull_z;
 
-        p->recoil.x *= powf(game_constants.lean_pull, dt_ms);
-        p->recoil.z *= powf(game_constants.lean_pull, dt_ms);
+        p->recoil.x *= decay->lean_pull;
+        p->recoil.z *= decay->lean_pull;
     }
 
     // 3. Real KrunkNative movement step bob & strafe lean (shared/src/player.c:2740-2765)
@@ -704,7 +717,7 @@ static void panel_update_weapon_feel(PanelMatchSlot *slot, Player *p, const floa
             p->lean_anim.z = CLAMP(p->lean_anim.z, -game_constants.lean_max, game_constants.lean_max);
         }
     } else if (p->render_you) {
-        p->step_val *= powf(game_constants.step_pull, dt_ms);
+        p->step_val *= decay->step_pull;
     }
     const float chase_alpha = fminf(1.0f, 0.15f * (dt_ms / 16.667f));
     p->step_chase += (p->step_val - p->step_chase) * chase_alpha;
@@ -713,7 +726,7 @@ static void panel_update_weapon_feel(PanelMatchSlot *slot, Player *p, const floa
     if (!fs->prev_on_ground && p->on_ground && fs->prev_vy < -0.05f) {
         p->land_bob_y = CLAMP(fs->prev_vy * 0.25f, -0.45f, 0.0f);
     }
-    p->land_bob_y *= powf(0.988f, dt_ms);
+    p->land_bob_y *= decay->land_bob_pull;
 
     // 5. Firing recoil impulse & decay
     if (fs->shooting) {
@@ -722,8 +735,8 @@ static void panel_update_weapon_feel(PanelMatchSlot *slot, Player *p, const floa
         p->recoil_anim_y = fminf(0.35f, p->recoil_anim_y + rec * 12.0f);
         fs->shooting = 0;
     }
-    p->recoil_anim *= powf(0.985f, dt_ms);
-    p->recoil_anim_y *= powf(0.988f, dt_ms);
+    p->recoil_anim *= decay->recoil_pull;
+    p->recoil_anim_y *= decay->recoil_y_pull;
 
     // 6. Smooth crouch/slide interpolation (matches shared/src/player.c:2475-2494)
     {
@@ -769,13 +782,34 @@ static void panel_update_weapon_feel(PanelMatchSlot *slot, Player *p, const floa
     fs->prev_on_ground = p->on_ground;
 }
 
-static Player *panel_get_or_create_player(const int sid, const int class_index, const int render_you) {
+static Player *panel_get_or_create_player(const int sid, const int class_index, const int render_you,
+                                          const int desired_wid, const int weapon_index) {
     Player *p = panel_find_player(sid);
     if (p) {
         int rebuild = (p->render_you != (render_you ? 1 : 0) || !p->mesh);
         if (class_index >= 0 && (size_t) class_index < g_client.game.class_count && p->class_index != class_index) {
             p->class_index = class_index;
             rebuild = 1;
+        }
+        if (desired_wid >= 0 && p->game->weapons &&
+            (size_t) desired_wid < p->game->weapon_count &&
+            p->game->weapons[desired_wid]) {
+            if (p->loadout && p->loadout_size > 0) {
+                if (p->loadout[0] != desired_wid) {
+                    p->loadout[0] = desired_wid;
+                    rebuild = 1;
+                }
+                p->loadout_index = 0;
+            }
+            p->weapon = p->game->weapons[desired_wid];
+        } else if (weapon_index >= 0 && weapon_index < p->loadout_size) {
+            p->loadout_index = weapon_index;
+            if (p->loadout && p->game->weapons) {
+                const int wid = p->loadout[p->loadout_index];
+                if (wid >= 0 && (size_t) wid < p->game->weapon_count && p->game->weapons[wid]) {
+                    p->weapon = p->game->weapons[wid];
+                }
+            }
         }
         if (rebuild) {
             panel_rebuild_player_mesh(p, render_you);
@@ -794,6 +828,24 @@ static Player *panel_get_or_create_player(const int sid, const int class_index, 
     p->reload_timer = 0.0f;
     p->aim_val = 0.0f;
     p->active = 1;
+
+    if (desired_wid >= 0 && p->game->weapons &&
+        (size_t) desired_wid < p->game->weapon_count &&
+        p->game->weapons[desired_wid]) {
+        if (p->loadout && p->loadout_size > 0) {
+            p->loadout[0] = desired_wid;
+            p->loadout_index = 0;
+        }
+        p->weapon = p->game->weapons[desired_wid];
+    } else if (weapon_index >= 0 && weapon_index < p->loadout_size) {
+        p->loadout_index = weapon_index;
+        if (p->loadout && p->game->weapons) {
+            const int wid = p->loadout[p->loadout_index];
+            if (wid >= 0 && (size_t) wid < p->game->weapon_count && p->game->weapons[wid]) {
+                p->weapon = p->game->weapons[wid];
+            }
+        }
+    }
 
     Player **next = realloc(g_client.game.players, (g_client.game.player_count + 1) * sizeof(Player *));
     if (!next) {
@@ -830,6 +882,13 @@ static void panel_retain_players(const int *sids, const int count) {
                 player_meshes_fini(p);
             }
             if (g_client.me == p) g_client.me = NULL;
+            for (int f = 0; f < PANEL_MAX_PEERS; f++) {
+                if (slot->feel[f].valid && slot->feel[f].sid == p->uid) {
+                    memset(&slot->feel[f], 0, sizeof(slot->feel[f]));
+                    break;
+                }
+            }
+            if (slot->killer_sid == p->uid) slot->killer_sid = 0;
             free(p->loadout);
             free(p->ammo);
             free(p->reloads);
@@ -1227,6 +1286,7 @@ int kn_panel_set_state_json(const char *tick_json, int default_self_sid, int fol
                 PanelPeerInput p;
                 memset(&p, 0, sizeof(p));
                 p.sid = sid;
+                p.weapon_id = -1;
                 p.pos[0] = panel_json_number_or(cJSON_GetArrayItem(stride, idx + 1), 0.0f);
                 p.pos[1] = panel_json_number_or(cJSON_GetArrayItem(stride, idx + 2), 0.0f);
                 p.pos[2] = panel_json_number_or(cJSON_GetArrayItem(stride, idx + 3), 0.0f);
@@ -1268,7 +1328,17 @@ static int panel_apply_peers(PanelMatchSlot *slot, const PanelPeerInput *peers, 
     for (int i = 0; i < peer_count; i++) {
         const PanelPeerInput *in = &peers[i];
         const int is_followed_fps = (in->sid == target_sid && g_camera_mode == 0);
-        Player *p = panel_get_or_create_player(in->sid, in->class_index, is_followed_fps);
+        PanelFeelState *fs = panel_get_feel(slot, in->sid);
+        int resolved_wid = panel_resolve_weapon_id(in->class_index, in->weapon_id);
+        if (in->weapon_id <= 0 && fs && fs->sticky_weapon_id >= 0 && in->class_index != 1) {
+            resolved_wid = fs->sticky_weapon_id;
+        }
+        if (resolved_wid >= 0 && g_client.game.weapons &&
+            (size_t) resolved_wid < g_client.game.weapon_count &&
+            g_client.game.weapons[resolved_wid] && fs) {
+            fs->sticky_weapon_id = resolved_wid;
+        }
+        Player *p = panel_get_or_create_player(in->sid, in->class_index, is_followed_fps, resolved_wid, in->weapon_index);
         if (!p) continue;
 
         p->position.x = in->pos[0];
@@ -1282,7 +1352,6 @@ static int panel_apply_peers(PanelMatchSlot *slot, const PanelPeerInput *peers, 
         p->health = in->hp;
         p->active = in->active ? 1 : 0;
         p->is_you = is_followed_fps ? 1 : 0;
-        PanelFeelState *fs = panel_get_feel(slot, p->uid);
         {
             const float target_c = CLAMP(in->crouch, 0.0f, 1.0f);
             if (fs) {
@@ -1304,33 +1373,6 @@ static int panel_apply_peers(PanelMatchSlot *slot, const PanelPeerInput *peers, 
 
         if (in->shooting && fs) {
             fs->shooting = 1;
-        }
-
-        int resolved_wid = panel_resolve_weapon_id(p->class_index, in->weapon_id);
-        if (in->weapon_id <= 0 && fs && fs->sticky_weapon_id >= 0 && p->class_index != 1) {
-            resolved_wid = fs->sticky_weapon_id;
-        }
-        if (resolved_wid >= 0 && p->game->weapons &&
-            (size_t) resolved_wid < p->game->weapon_count &&
-            p->game->weapons[resolved_wid]) {
-            if (fs) fs->sticky_weapon_id = resolved_wid;
-            const int need_rebuild = (p->loadout && p->loadout_size > 0 && p->loadout[0] != resolved_wid);
-            if (p->loadout && p->loadout_size > 0) {
-                p->loadout[0] = resolved_wid;
-                p->loadout_index = 0;
-            }
-            p->weapon = p->game->weapons[resolved_wid];
-            if (need_rebuild) {
-                panel_rebuild_player_mesh(p, is_followed_fps);
-            }
-        } else if (in->weapon_index >= 0 && in->weapon_index < p->loadout_size) {
-            p->loadout_index = in->weapon_index;
-            if (p->loadout && p->game->weapons) {
-                const int wid = p->loadout[p->loadout_index];
-                if (wid >= 0 && (size_t) wid < p->game->weapon_count && p->game->weapons[wid]) {
-                    p->weapon = p->game->weapons[wid];
-                }
-            }
         }
 
         if (fs) {
@@ -1519,10 +1561,20 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
     texture_placeholders_check();
 
     // Smooth per-frame player/weapon bobbing, sway, land-bob, recoil, and mesh animation
+    const PanelFrameDecay decay = {
+        .lean_pull = powf(game_constants.lean_pull, dt_ms),
+        .lean_pull_z = powf(game_constants.lean_pull_z, dt_ms),
+        .bob_pull_y = powf(game_constants.bob_pull_y, dt_ms),
+        .bob_pull_z = powf(game_constants.bob_pull_z, dt_ms),
+        .step_pull = powf(game_constants.step_pull, dt_ms),
+        .land_bob_pull = powf(0.988f, dt_ms),
+        .recoil_pull = powf(0.985f, dt_ms),
+        .recoil_y_pull = powf(0.988f, dt_ms),
+    };
     for (size_t i = 0; i < g_client.game.player_count; i++) {
         Player *p = g_client.game.players[i];
         if (p && p->mesh) {
-            panel_update_weapon_feel(slot, p, dt_ms);
+            panel_update_weapon_feel(slot, p, dt_ms, &decay);
             player_update_height(p);
             player_update_meshes(p, dt_ms);
             panel_sync_arms_visibility(p);
@@ -1545,7 +1597,7 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
     const int me_pos_ok = g_client.me && panel_pos_nonzero(me_pos);
     const int me_dead = g_client.me && (!g_client.me->active || g_client.me->health <= 0.0f);
     Player *killer_cam_p = NULL;
-    if (me_dead) {
+    if (g_camera_mode == 0 && me_dead) {
         if (slot->killer_sid > 0 && slot->killer_sid != g_follow_sid) {
             Player *cand = panel_find_player(slot->killer_sid);
             if (cand && cand->active && cand->health > 0.0f) {
@@ -1555,7 +1607,11 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
         }
         // Fallback: if killer_sid is missing or dead, smoothly look toward the nearest live enemy.
         if (!killer_cam_p) {
-            float best_d2 = 1e30f;
+            Player *best_enemy = NULL;
+            Player *best_any = NULL;
+            float best_enemy_d2 = 1e30f;
+            float best_any_d2 = 1e30f;
+            const int my_team = g_client.me ? g_client.me->team : 0;
             const float ref_x = slot->has_last_cam ? slot->last_cam_pos[0] : me_pos[0];
             const float ref_y = slot->has_last_cam ? slot->last_cam_pos[1] : me_pos[1];
             const float ref_z = slot->has_last_cam ? slot->last_cam_pos[2] : me_pos[2];
@@ -1568,11 +1624,17 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
                 const float dy = kpos[1] - ref_y;
                 const float dz = kpos[2] - ref_z;
                 const float d2 = dx * dx + dy * dy + dz * dz;
-                if (d2 < best_d2) {
-                    best_d2 = d2;
-                    killer_cam_p = cand;
+                const int is_enemy = (my_team <= 0 || cand->team != my_team);
+                if (is_enemy && d2 < best_enemy_d2) {
+                    best_enemy_d2 = d2;
+                    best_enemy = cand;
+                }
+                if (d2 < best_any_d2) {
+                    best_any_d2 = d2;
+                    best_any = cand;
                 }
             }
+            killer_cam_p = best_enemy ? best_enemy : best_any;
         }
     }
 
@@ -1699,8 +1761,11 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
         scene_render(slot->players_scene, cam);
     }
 
-    // First-person KrunkNative weapon viewmodel pass
-    if (g_camera_mode == 0 && me_pos_ok && g_client.me->active && g_client.me->health > 0.0f &&
+    // First-person KrunkNative weapon viewmodel pass (hidden when fully scoped, matching vfx.c)
+    const int me_scoped = g_client.me && g_client.me->weapon &&
+                          g_client.me->weapon->scope && g_client.me->aim_val >= 1.0f;
+    if (g_camera_mode == 0 && me_pos_ok && !me_scoped &&
+        g_client.me->active && g_client.me->health > 0.0f &&
         g_client.me->mesh && g_client.me->render_you && slot->fps_scene) {
         glClear(GL_DEPTH_BUFFER_BIT);
         Camera fps_cam = *cam;
@@ -1710,7 +1775,6 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
         scene_render(slot->fps_scene, &fps_cam);
     }
 
-    glFlush();
     g_cam_buf[0] = cam->position.x;
     g_cam_buf[1] = cam->position.y;
     g_cam_buf[2] = cam->position.z;
