@@ -1944,14 +1944,25 @@ static int gc_map_features(const cJSON *map) {
 
 static int gc_slot_modes(const Game *game, const size_t slot, int *out, const int max) {
     const int cat_id = game_map_catalog_id(game, slot);
-    if (cat_id >= 0) return map_catalog_modes((size_t) cat_id, out, max);
+    if (cat_id >= 0) {
+        const MapCatalogMeta *meta = map_catalog_meta((size_t) cat_id);
+        if (meta) {
+            int n = 0;
+            for (int i = 0; i < (int) meta->mode_count && n < max; i++) out[n++] = meta->modes[i];
+            if (!n && max > 0) out[n++] = MODE_ID_FFA;
+            return n;
+        }
+    }
     if (game->maps && game->maps[slot]) return gc_map_modes(game->maps[slot], out, max);
     return gc_map_modes(NULL, out, max);
 }
 
 static int gc_slot_features(const Game *game, const size_t slot) {
     const int cat_id = game_map_catalog_id(game, slot);
-    if (cat_id >= 0) return map_catalog_features((size_t) cat_id);
+    if (cat_id >= 0) {
+        const MapCatalogMeta *meta = map_catalog_meta((size_t) cat_id);
+        if (meta) return (int) meta->features;
+    }
     if (game->maps && game->maps[slot]) return gc_map_features(game->maps[slot]);
     return 0;
 }

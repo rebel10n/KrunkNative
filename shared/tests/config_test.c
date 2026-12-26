@@ -7,6 +7,7 @@
 // Run from the repository root: ./<build>/config_test
 #include <shared.h>
 #include <game_config.h>
+#include <map_catalog.h>
 #include <account.h>
 #include <modes.h>
 #include <math.h>
@@ -949,6 +950,121 @@ static void test_network(const cJSON *map) {
     game_off(&game);
 }
 
+static void test_catalog_fallback_and_equivalence(void) {
+    printf("catalog lookup fallback and metadata equivalence...\n");
+    load_default_maps();
+    const cJSON *kanji = g_maps[10], *arena = g_maps[21], *lostworld = g_maps[7];
+    CHECK(kanji && arena && lostworld, "official maps load");
+    if (!kanji || !arena || !lostworld) return;
+
+    // Cold-cache / failed catalog lookup must fall back to the resident JSON on game->maps[slot].
+    const int bad_cat_id = (int) map_catalog_count() + 100;
+    CHECK(map_catalog_meta((size_t) bad_cat_id) == NULL, "out-of-range catalog meta returns NULL");
+
+    const cJSON *maps_bad[1] = {kanji};
+    int cat_ids_bad[2] = {bad_cat_id, MAP_CATALOG_ID_END};
+    int ctf_only[1] = {MODE_ID_CTF};
+
+    Game game;
+    memset(&game, 0, sizeof(game));
+    game.maps = maps_bad;
+    game.map_count = 1;
+    game.map_catalog_ids = cat_ids_bad;
+    game.modes = ctf_only;
+    game.mode_count = 1;
+    game.hooks.send = test_send;
+    CHECK(game_map_catalog_id(&game, 0) == bad_cat_id, "slot reports failing catalog id");
+
+    int map_index = -1, mode_index = -1;
+    CHECK(game_pick_rotation_pair(&game, &map_index, &mode_index) && map_index == 0 && mode_index == 0,
+          "rotation pair falls back to resident JSON when catalog lookup fails");
+
+    g_sent_count = 0;
+    game_match_list_build(&game);
+    const NetMatchVoteStatePacket *v = votes_to(NET_TARGET_ALL);
+    CHECK(v && v->count == 1 && v->entries[0].map_index == 0 && v->entries[0].mode_id == MODE_ID_CTF,
+          "match list falls back to resident JSON when catalog lookup fails (count=%d)", v ? v->count : -1);
+    game.maps = NULL;
+    game.map_count = 0;
+    game.map_catalog_ids = NULL;
+    game.modes = NULL;
+    game.mode_count = 0;
+    game_off(&game);
+
+    // Metadata equivalence: cached catalog metadata agrees with resident JSON across sample official maps.
+    const cJSON *sample[3] = {kanji, arena, lostworld};
+    for (int s = 0; s < 3; s++) {
+        const int cat_id = map_catalog_index_of_json(sample[s]);
+        CHECK(cat_id >= 0, "sample map %d has catalog index", s);
+        if (cat_id < 0) continue;
+        const MapCatalogMeta *meta = map_catalog_meta((size_t) cat_id);
+        CHECK(meta != NULL, "sample map %d catalog meta loads", s);
+        if (!meta) continue;
+        int modes[64];
+        const int n = map_catalog_modes((size_t) cat_id, modes, 64);
+        const int features = map_catalog_features((size_t) cat_id);
+        for (size_t r = 0; r < sizeof(g_rotation_modes) / sizeof(g_rotation_modes[0]); r++) {
+            const int mid = g_rotation_modes[r];
+            const GameModeConfig *mc = mode_config(mid);
+            int listed = 0;
+            for (int k = 0; k < n; k++) listed |= modes[k] == mid;
+            int fits = mc != NULL;
+            if (fits && mc->objective && !(features & MAP_FEATURE_OBJECTIVE)) fits = 0;
+            if (fits && mc->flags && !(features & MAP_FEATURE_FLAG)) fits = 0;
+            if (fits && mc->dom && !(features & MAP_FEATURE_DOM)) fits = 0;
+            if (fits && mc->site && !(features & MAP_FEATURE_SITE)) fits = 0;
+            CHECK((listed && fits) == (game_map_offers_mode(sample[s], mid) != 0),
+                  "sample map %d mode %d catalog matches resident JSON", s, mid);
+        }
+    }
+
+    // Both cached catalog slot and resident-only custom slot agree on game_pick_rotation_pair and gc_gen_match_list.
+    const int kanji_cat = map_catalog_index_of_json(kanji);
+    CHECK(kanji_cat >= 0, "kanji catalog index valid");
+    if (kanji_cat >= 0) {
+        const cJSON *maps_kanji[1] = {kanji};
+        int ids_cached[2] = {kanji_cat, MAP_CATALOG_ID_END};
+        int ids_custom[2] = {-1, MAP_CATALOG_ID_END};
+        int pair_ok_cached = 0, pair_ok_custom = 0;
+        int count_cached = -1, count_custom = -1;
+        int mode_cached = -1, mode_custom = -1;
+
+        for (int which = 0; which < 2; which++) {
+            Game g;
+            memset(&g, 0, sizeof(g));
+            g.maps = maps_kanji;
+            g.map_count = 1;
+            g.map_catalog_ids = which == 0 ? ids_cached : ids_custom;
+            g.modes = ctf_only;
+            g.mode_count = 1;
+            g.hooks.send = test_send;
+            int mi = -1, mo = -1;
+            const int ok = game_pick_rotation_pair(&g, &mi, &mo);
+            g_sent_count = 0;
+            game_match_list_build(&g);
+            const NetMatchVoteStatePacket *vp = votes_to(NET_TARGET_ALL);
+            if (which == 0) {
+                pair_ok_cached = ok && mi == 0 && mo == 0;
+                count_cached = vp ? vp->count : -1;
+                mode_cached = (vp && vp->count > 0) ? vp->entries[0].mode_id : -1;
+            } else {
+                pair_ok_custom = ok && mi == 0 && mo == 0;
+                count_custom = vp ? vp->count : -1;
+                mode_custom = (vp && vp->count > 0) ? vp->entries[0].mode_id : -1;
+            }
+            g.maps = NULL;
+            g.map_count = 0;
+            g.map_catalog_ids = NULL;
+            g.modes = NULL;
+            g.mode_count = 0;
+            game_off(&g);
+        }
+        CHECK(pair_ok_cached && pair_ok_custom, "cached and custom slots both pick Kanji CTF");
+        CHECK(count_cached == 1 && count_custom == 1 && mode_cached == MODE_ID_CTF && mode_custom == MODE_ID_CTF,
+              "cached and custom slots produce equivalent match list");
+    }
+}
+
 static void test_account_hook(void) {
     printf("account_info without a hook...\n");
     Game game = {0};
@@ -977,6 +1093,7 @@ int main(void) {
     test_sync(sandstorm);
     test_votes();
     test_rotation();
+    test_catalog_fallback_and_equivalence();
     test_network(sandstorm);
     test_account_hook();
     cJSON_Delete(sandstorm);
