@@ -1205,28 +1205,18 @@ static void panel_update_weapon_feel(PanelMatchSlot *slot, Player *p, const floa
     }
     p->land_bob_y *= decay->land_bob_pull;
 
-    // 5. Real KrunkNative fire-rate-gated recoil impulse, decay, and bullet tracer VFX
-    // (matches shared/src/player.c:2388-2395 so recoil never spams every frame).
+    // 5. Real KrunkNative fire-rate-gated recoil impulse & native vfx.c shot detection
+    // (matches shared/src/player.c:2388-2395; vfx_update detects local shots via
+    // p->reloads[p->loadout_index] rising edge with zero synthetic tracer geometry).
     fs->fire_cd_ms = fmaxf(0.0f, fs->fire_cd_ms - dt_ms);
     if (fs->shooting && fs->fire_cd_ms <= 0.0f && p->weapon) {
         const float rate_ms = (p->weapon->rate > 0.0f) ? p->weapon->rate : 110.0f;
         const float rec = (p->weapon->recoil > 0.0f) ? p->weapon->recoil : 0.003f;
         fs->fire_cd_ms = rate_ms;
-        p->recoil_force = fminf(p->recoil_force + rec * 2.2f, rec * 4.0f);
-        p->recoil_anim = fminf(0.45f, p->recoil_anim + rec * 60.0f);
-
-        // Spawn real KrunkNative bullet tracer + muzzle flash in world space.
-        const float range = (p->weapon->range > 0.0f) ? fminf(p->weapon->range, 350.0f) : 350.0f;
-        const float eye_y = p->position.y + p->height - game_constants.camera_height -
-                            p->crouch_val * game_constants.crouch_distance;
-        const float cp = cosf(p->direction.x);
-        const vec3 dir = {-sinf(p->direction.y) * cp, sinf(p->direction.x), -cosf(p->direction.y) * cp};
-        const vec3 hit_pt = {
-            p->position.x + dir.x * range,
-            eye_y + dir.y * range,
-            p->position.z + dir.z * range,
-        };
-        vfx_remote_shot(&g_client, p, hit_pt, 0, 0.0f, 0.0f, 1);
+        p->recoil_force = fminf(p->recoil_force + rec * 1.2f, rec * 2.5f);
+        if (p->render_you && p->reloads && p->loadout_index >= 0 && p->loadout_index < p->loadout_size) {
+            p->reloads[p->loadout_index] = rate_ms;
+        }
     }
     fs->shooting = 0;
     if (p->weapon) {
@@ -2384,6 +2374,7 @@ int kn_panel_render(int width, int height, int camera_mode, float orbit_angle) {
         camera_update_projection_matrix(&fps_cam, aspect);
         camera_update_world_inverse_matrix(&fps_cam);
         scene_render(slot->fps_scene, &fps_cam);
+        vfx_render_fps(&g_client, &fps_cam);
     }
 
     g_cam_buf[0] = cam->position.x;
