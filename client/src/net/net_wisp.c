@@ -150,10 +150,21 @@ EM_JS(void, kn_wisp_open, (const char *target_c, int gen), {
     const deliverRaw = (pkt) => {
         if (s.closed || s.paused || Module.knKnet !== s || !pkt || !pkt.length) return;
         s.hadRx = true;
-        const p = _malloc(pkt.length);
+        const RX_SCRATCH_CAP = 2048;
+        let p = 0;
+        let owned = false;
+        if (pkt.length <= RX_SCRATCH_CAP) {
+            if (!Module.knKnetRxBuf) Module.knKnetRxBuf = _malloc(RX_SCRATCH_CAP);
+            p = Module.knKnetRxBuf;
+        }
+        if (!p) {
+            p = _malloc(pkt.length);
+            owned = true;
+        }
+        if (!p) return;
         HEAPU8.set(pkt, p);
         _kn_dg_on_datagram(s.gen, p, pkt.length);
-        _free(p);
+        if (owned) _free(p);
     };
 
     const fail = (why) => {

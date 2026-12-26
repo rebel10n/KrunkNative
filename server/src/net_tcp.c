@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -154,14 +155,29 @@ static const ServerTransport g_tcp_transport = {
 // Block until the listen socket or a client socket has data (5 ms at most, so pending kicks
 // and should_quit are still seen promptly). A fixed 1 ms sleep here delayed every PONG
 // (and input) by up to a millisecond plus timer slack.
-#define NET_WAIT_MAX_FDS 256
 #define NET_WAIT_TIMEOUT_MS 5
 static void net_wait_readable(const int server_socket) {
 #ifdef WIN32
     (void) server_socket;
     SLEEP_MILLIS(1);
 #else
-    struct pollfd fds[NET_WAIT_MAX_FDS];
+    static struct pollfd *fds = NULL;
+    static size_t fds_cap = 0;
+
+    pthread_mutex_lock(&g_server->lock);
+    const size_t needed = g_server->client_count + 2;
+    if (needed > fds_cap) {
+        struct pollfd *grown = realloc(fds, needed * sizeof(*grown));
+        if (grown) {
+            fds = grown;
+            fds_cap = needed;
+        }
+    }
+    if (!fds || fds_cap < 2) {
+        pthread_mutex_unlock(&g_server->lock);
+        return;
+    }
+
     nfds_t count = 0;
     fds[count++] = (struct pollfd) {.fd = server_socket, .events = POLLIN};
 
@@ -169,8 +185,7 @@ static void net_wait_readable(const int server_socket) {
     if (udp_fd >= 0) fds[count++] = (struct pollfd) {.fd = udp_fd, .events = POLLIN};
     const nfds_t first_client = count;
 
-    pthread_mutex_lock(&g_server->lock);
-    for (size_t i = 0; i < g_server->client_count && count < NET_WAIT_MAX_FDS; i++) {
+    for (size_t i = 0; i < g_server->client_count && count < fds_cap; i++) {
         if (g_server->clients[i].transport != &g_tcp_transport) continue; // UDP peers share udp_fd
         fds[count++] = (struct pollfd) {.fd = g_server->clients[i].fd, .events = POLLIN};
     }

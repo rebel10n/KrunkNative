@@ -809,10 +809,11 @@ static void net_handle_map_request(ClientConnection *client, const NetPacket *pa
     for (size_t i = 0; i < g_server->game.map_count; i++) {
         const cJSON *map = g_server->game.maps[i];
         size_t size = 0;
-        if (net_map_hash(map, NULL, &size) != request.hash) continue;
-
         char *json = NULL;
-        net_map_hash(map, &json, &size);
+        if (net_map_hash(map, &json, &size) != request.hash) {
+            cJSON_free(json);
+            continue;
+        }
         if (!json) return;
 
         if (size > NET_MAP_MAX_SIZE) {
@@ -1669,7 +1670,7 @@ static size_t net_connection_count(void) {
 }
 
 // ------------------------------------------------------------------ KNWP2 negotiated codec state
-#define KNWP2_SERVER_MAX_SLOTS 64u
+#define KNWP2_SERVER_MAX_SLOTS 256u
 
 typedef struct {
     int client_id;

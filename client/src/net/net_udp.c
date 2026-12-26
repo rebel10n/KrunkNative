@@ -72,7 +72,7 @@ static int net_udp_client_send(const int fd, const uint8_t type, const void *pay
     pthread_mutex_lock(&g_cu.lock);
     int ok = 0;
     if (g_cu.active) {
-        ok = knet_conn_send(&g_cu.conn, type, payload, length, net_packet_channel(type));
+        ok = knet_conn_send(&g_cu.conn, type, payload, length, net_packet_channel_for(type, payload, length));
         if (ok) knet_conn_flush(&g_cu.conn, cu_now(), cu_emit, NULL);
     }
     pthread_mutex_unlock(&g_cu.lock);

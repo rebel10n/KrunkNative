@@ -227,21 +227,19 @@ static int net_connect_with_timeout(Client *client, const int client_socket, con
         if (client->net_should_quit) return ECONNABORTED;
 #endif
 
-        fd_set write_set, error_set;
-        FD_ZERO(&write_set);
-        FD_ZERO(&error_set);
-        FD_SET(client_socket, &write_set);
-        FD_SET(client_socket, &error_set);
-
-        struct timeval timeout = {0, 100 * 1000};
-        const int ready = select(client_socket + 1, NULL, &write_set, &error_set, &timeout);
+        struct pollfd pfd = {.fd = client_socket, .events = POLLOUT};
+#ifdef WIN32
+        const int ready = WSAPoll(&pfd, 1, 100);
+#else
+        const int ready = poll(&pfd, 1, 100);
+#endif
 
         if (ready < 0) {
-            const int select_error = NET_ERRNO;
+            const int poll_error = NET_ERRNO;
 #ifndef WIN32
-            if (select_error == EINTR) continue;
+            if (poll_error == EINTR) continue;
 #endif
-            return select_error;
+            return poll_error;
         }
 
         if (ready == 0) continue;

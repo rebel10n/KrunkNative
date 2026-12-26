@@ -68,11 +68,21 @@ EM_JS(void, kn_sdk_dg_open, (const char *target_c, int gen), {
                     : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
                     : new Uint8Array(data);
                 if (u8.byteLength <= 0) return;
-                const ptr = _malloc(u8.byteLength);
+                const RX_SCRATCH_CAP = 2048;
+                let ptr = 0;
+                let owned = false;
+                if (u8.byteLength <= RX_SCRATCH_CAP) {
+                    if (!Module.knSdkRxBuf) Module.knSdkRxBuf = _malloc(RX_SCRATCH_CAP);
+                    ptr = Module.knSdkRxBuf;
+                }
+                if (!ptr) {
+                    ptr = _malloc(u8.byteLength);
+                    owned = true;
+                }
                 if (!ptr) return;
                 HEAPU8.set(u8, ptr);
                 _kn_dg_on_datagram(gen, ptr, u8.byteLength);
-                _free(ptr);
+                if (owned) _free(ptr);
             },
             onClose: () => {
                 if (Module.knSdkTransportGen === gen) _kn_dg_on_close(gen);
@@ -351,7 +361,8 @@ static void wt_finish(const char *why) {
     if (was_up) {
         if (g_wt.conn.token) {
             uint8_t bye[8];
-            wt_emit(NULL, bye, knet_build_disconnect(bye, g_wt.conn.token));
+            const size_t bye_len = knet_build_disconnect(bye, g_wt.conn.token);
+            for (int i = 0; i < 3; i++) wt_emit(NULL, bye, bye_len);
         }
         client_net_note(g_wt.closing ? NET_NOTE_INFO : NET_NOTE_WARN,
                         "%s session ended after %.0f s (%s; sent %llu / received %llu datagrams, %llu resent segments, rtt %d ms)", wt_name(),
@@ -706,7 +717,8 @@ EMSCRIPTEN_KEEPALIVE void kn_dg_bye(void) {
     if (g_wt.state != WT_UP && g_wt.state != WT_MIGRATING) return;
     if (!g_wt.conn.token) return;
     uint8_t bye[8];
-    wt_emit(NULL, bye, knet_build_disconnect(bye, g_wt.conn.token));
+    const size_t bye_len = knet_build_disconnect(bye, g_wt.conn.token);
+    for (int i = 0; i < 3; i++) wt_emit(NULL, bye, bye_len);
 }
 
 // The backend's own verdict (net_rtc.c: signaling refused, UDP blocked, ICE lost, ...), as a
@@ -810,7 +822,7 @@ int net_wt_busy(void) { return g_wt.state != WT_IDLE; }
 
 int net_wt_send(const NetPacketType type, const void *payload, const uint16_t length) {
     if (!net_wt_active() || length > NET_MAX_PAYLOAD) return 0;
-    const int channel = net_packet_channel((uint8_t) type);
+    const int channel = net_packet_channel_for((uint8_t) type, payload, length);
     if (g_wt.state != WT_UP && channel != KNET_SEND_RELIABLE) return 1; // drop stale unreliable inputs while migrating
     client_net_log_packet("=>", type, payload, length);
     const int ok = knet_conn_send(&g_wt.conn, (uint8_t) type, payload, length, channel);
