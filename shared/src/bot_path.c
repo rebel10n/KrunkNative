@@ -309,9 +309,14 @@ static int bp_aligned(const Player *self, const vec3 dir) {
     return speed < BP_SLOW || (vx * dir.x + vz * dir.z) >= 0.8f * speed;
 }
 
+// Spatial-index helper defined in shared/src/bot_nav.c.
+extern int bot_nav_ladder_away(const Game *game, vec3 p, float height, float *yaw);
+
 // The world yaw away from the ladder the body hangs on (the nearest one it touches): 1 and *yaw.
 static int bp_ladder_away(const Game *game, const Player *self, float *yaw) {
     if (!game->map) return 0;
+    const int indexed = bot_nav_ladder_away(game, self->position, BP_HEIGHT, yaw);
+    if (indexed >= 0) return indexed;
     const vec3 p = self->position;
     float best = 1e9f;
     for (size_t i = 0; i < game->map->object_count; i++) {

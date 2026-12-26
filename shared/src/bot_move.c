@@ -93,16 +93,29 @@ const char *bot_move_reason_name(const int reason) {
 
 // ---------------------------------------------------------------- solids
 
+// Spatial-index helper defined in shared/src/bot_nav.c.
+extern int bot_nav_visit_boxes(const Game *game, const float lo[3], const float hi[3],
+                               int (*cb)(int box_index, const float b_lo[3], const float b_hi[3], int ramp, int cyl, float cx, float cz, float rad, void *ctx),
+                               void *ctx);
+
 typedef struct {
     float lo[3], hi[3];
     unsigned char ramp;
+    unsigned char cyl;
+    float cx, cz, rad;
 } BmBox;
 
 typedef struct {
     BmBox boxes[BM_BOX_MAX];
     int count;                  // -1: too many, scan the map per test
+    const Game *game;
     const Map *map;
 } BmSolids;
+
+typedef struct {
+    BmSolids *out;
+    int seen[BM_BOX_MAX];
+} BmCollectCtx;
 
 static void bm_object_box(const Object *o, BmBox *b) {
     const vec3 size = object_box_size(o);
@@ -113,17 +126,54 @@ static void bm_object_box(const Object *o, BmBox *b) {
     b->lo[2] = o->position.z - size.z * 0.5f;
     b->hi[2] = o->position.z + size.z * 0.5f;
     b->ramp = (unsigned char) (o->ramp != 0);
+    if (o->collision_type == COLLISION_TYPE_CYLINDER && !o->ramp) {
+        b->cyl = 1;
+        b->cx = o->position.x;
+        b->cz = o->position.z;
+        b->rad = MIN(size.x, size.z) * 0.5f;
+    } else {
+        b->cyl = 0;
+        b->cx = b->cz = b->rad = 0.0f;
+    }
 }
 
 static int bm_box_overlaps(const BmBox *b, const float lo[3], const float hi[3]) {
-    return !(hi[0] < b->lo[0] || lo[0] > b->hi[0] || hi[1] < b->lo[1] || lo[1] > b->hi[1] || hi[2] < b->lo[2] || lo[2] > b->hi[2]);
+    if (hi[0] < b->lo[0] || lo[0] > b->hi[0] || hi[1] < b->lo[1] || lo[1] > b->hi[1] || hi[2] < b->lo[2] || lo[2] > b->hi[2]) return 0;
+    if (b->cyl) {
+        const float qx = CLAMP(b->cx, lo[0], hi[0]) - b->cx, qz = CLAMP(b->cz, lo[2], hi[2]) - b->cz;
+        if (qx * qx + qz * qz >= b->rad * b->rad) return 0;
+    }
+    return 1;
+}
+
+static int bm_collect_cb(const int box_index, const float b_lo[3], const float b_hi[3], const int ramp, const int cyl, const float cx, const float cz, const float rad, void *ctx) {
+    BmCollectCtx *c = ctx;
+    BmSolids *out = c->out;
+    for (int i = 0; i < out->count; i++) {
+        if (c->seen[i] == box_index) return 0;
+    }
+    if (out->count >= BM_BOX_MAX) {
+        out->count = -1;
+        return 1;
+    }
+    BmBox *b = &out->boxes[out->count];
+    b->lo[0] = b_lo[0]; b->lo[1] = b_lo[1]; b->lo[2] = b_lo[2];
+    b->hi[0] = b_hi[0]; b->hi[1] = b_hi[1]; b->hi[2] = b_hi[2];
+    b->ramp = (unsigned char) (ramp != 0);
+    b->cyl = (unsigned char) (cyl != 0);
+    b->cx = cx; b->cz = cz; b->rad = rad;
+    c->seen[out->count++] = box_index;
+    return 0;
 }
 
 // The solids touching the world box lo..hi.
 static void bm_collect(const Game *game, const float lo[3], const float hi[3], BmSolids *out) {
     out->count = 0;
+    out->game = game;
     out->map = game->map;
     if (!game->map) return;
+    BmCollectCtx ctx = {.out = out};
+    if (bot_nav_visit_boxes(game, lo, hi, bm_collect_cb, &ctx) >= 0) return;
     for (size_t i = 0; i < game->map->object_count; i++) {
         const Object *o = game->map->objects[i];
         if (!bot_object_blocks_player(o)) continue;
@@ -138,6 +188,24 @@ static void bm_collect(const Game *game, const float lo[3], const float hi[3], B
     }
 }
 
+typedef struct {
+    int ramps;
+    BmBox *scratch;
+} BmHitCtx;
+
+static int bm_hit_cb(const int box_index, const float b_lo[3], const float b_hi[3], const int ramp, const int cyl, const float cx, const float cz, const float rad, void *ctx) {
+    (void) box_index;
+    BmHitCtx *h = ctx;
+    if (!h->ramps && ramp) return 0;
+    BmBox *s = h->scratch;
+    s->lo[0] = b_lo[0]; s->lo[1] = b_lo[1]; s->lo[2] = b_lo[2];
+    s->hi[0] = b_hi[0]; s->hi[1] = b_hi[1]; s->hi[2] = b_hi[2];
+    s->ramp = (unsigned char) (ramp != 0);
+    s->cyl = (unsigned char) (cyl != 0);
+    s->cx = cx; s->cz = cz; s->rad = rad;
+    return 1;
+}
+
 // The first solid (ramps: include ramps) overlapping lo..hi, NULL for none; *scratch holds a
 // scanned object's box when the gathered list overflowed.
 static const BmBox *bm_hit(const BmSolids *s, const float lo[3], const float hi[3], const int ramps, BmBox *scratch) {
@@ -146,6 +214,11 @@ static const BmBox *bm_hit(const BmSolids *s, const float lo[3], const float hi[
             if ((ramps || !s->boxes[i].ramp) && bm_box_overlaps(&s->boxes[i], lo, hi)) return &s->boxes[i];
         }
         return NULL;
+    }
+    if (s->game) {
+        BmHitCtx ctx = {.ramps = ramps, .scratch = scratch};
+        const int r = bot_nav_visit_boxes(s->game, lo, hi, bm_hit_cb, &ctx);
+        if (r >= 0) return r > 0 ? scratch : NULL;
     }
     if (!s->map) return NULL;
     for (size_t i = 0; i < s->map->object_count; i++) {

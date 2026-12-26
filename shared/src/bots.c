@@ -23,7 +23,8 @@
 // - Objectives (KrunkNative addition, shared/src/bot_objective.c): v7's NextBot only roams and
 //   fights; here Hunt walks the mode's objective (flags, hills, zones, tags, sites: state
 //   Objective) with team roles by rank, and a carrier / a holder keeps to it while fighting.
-// - Slide hopping (shared/src/bot_move.c): NextBots slideHop by default; the hop is simulated and
+// - Slide hopping (shared/src/bot_move.c): slideHop is off by default (slideHop=on turns it on);
+//   when enabled, the hop is simulated and
 //   swept against the map first (no hops into ceilings / walls, off ledges or past route corners),
 //   fired on the first frame after a landing that can jump, and every landing slides. AI jumps
 //   (ledges, dodges, randomJump) are refused under a ceiling they would hit. Hopping is a per-bot
@@ -1514,8 +1515,13 @@ void game_bots_on_init(Game *game) {
 
 #define bot_object_solid bot_object_blocks_player // shared/src/bot_nav.c
 
+// Spatial-index helper defined in shared/src/bot_nav.c.
+extern int bot_nav_segment_hit(const Game *game, vec3 a, vec3 d, int ramps);
+
 // Segment a -> a + d against every solid box (lineInRect slabs). ramps: include ramps.
 static int bot_segment_hits(const Game *game, const vec3 a, const vec3 d, const int ramps) {
+    const int indexed = bot_nav_segment_hit(game, a, d, ramps);
+    if (indexed >= 0) return indexed;
     const Map *map = game->map;
     if (!map) return 0;
     const float min_x = MIN(a.x, a.x + d.x), max_x = MAX(a.x, a.x + d.x);
@@ -1530,6 +1536,13 @@ static int bot_segment_hits(const Game *game, const vec3 a, const vec3 d, const 
         const float by0 = o->position.y, by1 = o->position.y + size.y;
         const float bz0 = o->position.z - hz, bz1 = o->position.z + hz;
         if (max_x < bx0 || min_x > bx1 || max_y < by0 || min_y > by1 || max_z < bz0 || min_z > bz1) continue;
+        const int is_cyl = o->collision_type == COLLISION_TYPE_CYLINDER && !o->ramp;
+        const float rad = MIN(size.x, size.z) * 0.5f;
+        if (is_cyl) {
+            const float qx = CLAMP(o->position.x, min_x, max_x) - o->position.x;
+            const float qz = CLAMP(o->position.z, min_z, max_z) - o->position.z;
+            if (qx * qx + qz * qz >= rad * rad) continue;
+        }
         float t0 = 0.0f, t1 = 1.0f;
         const float org[3] = {a.x, a.y, a.z}, dir[3] = {d.x, d.y, d.z};
         const float lo[3] = {bx0, by0, bz0}, hi[3] = {bx1, by1, bz1};
@@ -1545,7 +1558,20 @@ static int bot_segment_hits(const Game *game, const vec3 a, const vec3 d, const 
             if (f < t1) t1 = f;
             if (t0 > t1) hit = 0;
         }
-        if (hit) return 1;
+        if (hit && is_cyl) {
+            const float ox = a.x - o->position.x, oz = a.z - o->position.z, qa = d.x * d.x + d.z * d.z;
+            const float qb = 2.0f * (ox * d.x + oz * d.z), qc = ox * ox + oz * oz - rad * rad;
+            const float disc = qb * qb - 4.0f * qa * qc;
+            if (qa < 1e-8f) hit = qc < 0.0f;
+            else if (disc <= 0.0f) hit = 0;
+            else {
+                const float sq = sqrtf(disc);
+                t0 = MAX(t0, (-qb - sq) / (2.0f * qa));
+                t1 = MIN(t1, (-qb + sq) / (2.0f * qa));
+                hit = t0 <= t1;
+            }
+        }
+        if (hit && t1 > 0.0f && t0 < 1.0f) return 1;
     }
     return 0;
 }

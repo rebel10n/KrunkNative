@@ -22,8 +22,67 @@ static const BotSquadBoard *sq_board_const(const GameBots *bots, const int team)
     return &bots->squad_boards[team];
 }
 
-static const Player *sq_find_player(const Game *game, const int uid) {
-    if (!game || uid < 0) return NULL;
+#define SQ_PLAYER_MAP_CAP 256 // power of 2 open-addressed UID table built per tick
+#define SQ_ROLE_PUSH_INTERVAL_MS 250.0f
+
+static float s_role_push_timer_ms[BOT_SQUAD_TEAMS];
+
+typedef struct {
+    int uid; // -1 = empty
+    const Player *player;
+} SqPlayerEntry;
+
+typedef struct {
+    SqPlayerEntry entries[SQ_PLAYER_MAP_CAP];
+    int overflow;
+} SqPlayerMap;
+
+static unsigned int sq_uid_hash(const int uid) {
+    return ((unsigned int) uid * 2654435761u) & (SQ_PLAYER_MAP_CAP - 1);
+}
+
+static void sq_player_map_build(SqPlayerMap *map, const Game *game) {
+    for (int i = 0; i < SQ_PLAYER_MAP_CAP; i++) {
+        map->entries[i].uid = -1;
+        map->entries[i].player = NULL;
+    }
+    map->overflow = 0;
+    if (!game) return;
+    for (size_t i = 0; i < game->player_count; i++) {
+        const Player *p = game->players[i];
+        if (!p || p->uid < 0) continue;
+        unsigned int slot = sq_uid_hash(p->uid);
+        int inserted = 0;
+        for (int probe = 0; probe < SQ_PLAYER_MAP_CAP; probe++) {
+            SqPlayerEntry *e = &map->entries[slot];
+            if (e->uid < 0 || e->uid == p->uid) {
+                e->uid = p->uid;
+                e->player = p;
+                inserted = 1;
+                break;
+            }
+            slot = (slot + 1) & (SQ_PLAYER_MAP_CAP - 1);
+        }
+        if (!inserted) map->overflow = 1;
+    }
+}
+
+static const Player *sq_find_player(const Game *game, const SqPlayerMap *map, const int uid) {
+    if (uid < 0) return NULL;
+    if (map) {
+        unsigned int slot = sq_uid_hash(uid);
+        for (int probe = 0; probe < SQ_PLAYER_MAP_CAP; probe++) {
+            const SqPlayerEntry *e = &map->entries[slot];
+            if (e->uid < 0) {
+                if (!map->overflow) return NULL;
+                break;
+            }
+            if (e->uid == uid) return e->player;
+            slot = (slot + 1) & (SQ_PLAYER_MAP_CAP - 1);
+        }
+        if (!map->overflow) return NULL;
+    }
+    if (!game) return NULL;
     for (size_t i = 0; i < game->player_count; i++) {
         const Player *p = game->players[i];
         if (p && p->uid == uid) return p;
@@ -62,13 +121,14 @@ void bot_squad_member_reset(BotSquadMember *m, const int bot_id) {
     m->state = BOT_SQUAD_STATE_ADVANCING;
     m->behaviour = BOT_BEH_NONE;
     m->flank_side = (bot_id & 1) ? 1.0f : -1.0f;
-    m->flank_timer_ms = 6000.0f;
+    m->flank_timer_ms = 3000.0f + (float) ((bot_id >= 0 ? bot_id : -bot_id) % 8) * 500.0f;
     m->claimed_target_uid = -1;
 }
 
 void bot_squad_reset(GameBots *bots) {
     if (!bots) return;
     for (int t = 0; t < BOT_SQUAD_TEAMS; t++) {
+        s_role_push_timer_ms[t] = 0.0f;
         BotSquadBoard *b = &bots->squad_boards[t];
         memset(b, 0, sizeof(*b));
         b->team = t;
@@ -315,6 +375,9 @@ static void sq_assign_roles(const Game *game, GameBots *bots, BotSquadBoard *boa
 void bot_squad_tick(Game *game, GameBots *bots, const float dt_ms) {
     if (!sq_is_team_mode(game) || !bots) return;
 
+    SqPlayerMap pmap;
+    sq_player_map_build(&pmap, game);
+
     for (int t = 1; t < BOT_SQUAD_TEAMS; t++) {
         BotSquadBoard *board = &bots->squad_boards[t];
         board->team = t;
@@ -368,7 +431,7 @@ void bot_squad_tick(Game *game, GameBots *bots, const float dt_ms) {
             for (int j = 0; j < BOT_SENSE_THREATS; j++) {
                 const BotThreat *th = &b->sense.threats[j];
                 if (th->uid < 0 || th->aware_at < 0.0f || th->given_up) continue;
-                const Player *ep = sq_find_player(game, th->uid);
+                const Player *ep = sq_find_player(game, &pmap, th->uid);
                 if (!ep || !ep->active || ep->team == t) continue;
                 BotSquadEnemy *e = sq_upsert_enemy(board, th->uid);
                 if (!e) continue;
@@ -394,7 +457,7 @@ void bot_squad_tick(Game *game, GameBots *bots, const float dt_ms) {
         int fresh_n = 0;
         for (int i = 0; i < board->enemy_count; i++) {
             const BotSquadEnemy *e = &board->enemies[i];
-            const Player *ep = sq_find_player(game, e->uid);
+            const Player *ep = sq_find_player(game, &pmap, e->uid);
             if (!ep || !ep->active || (board->now_ms - e->seen_at_ms) > BOT_SQUAD_MEMORY_MS) continue;
             if ((board->now_ms - e->seen_at_ms) <= BOT_SQUAD_CALLOUT_FRESH_MS) fresh_n++;
             if (ew != i) board->enemies[ew] = *e;
@@ -403,15 +466,22 @@ void bot_squad_tick(Game *game, GameBots *bots, const float dt_ms) {
         board->enemy_count = ew;
         board->known_enemy_count = fresh_n;
 
+        // Throttle push_detected and role assignment to 250 ms cadence per team.
+        s_role_push_timer_ms[t] -= dt_ms;
+        const int run_role_push = (s_role_push_timer_ms[t] <= 0.0f);
+        if (run_role_push) s_role_push_timer_ms[t] = SQ_ROLE_PUSH_INTERVAL_MS;
+
         // Detect coordinated enemy push (2+ fresh enemies within 185 u).
-        board->push_detected = 0;
-        for (int i = 0; i < board->enemy_count && !board->push_detected; i++) {
-            if ((board->now_ms - board->enemies[i].seen_at_ms) > BOT_SQUAD_FOCUS_FRESH_MS) continue;
-            for (int j = i + 1; j < board->enemy_count; j++) {
-                if ((board->now_ms - board->enemies[j].seen_at_ms) > BOT_SQUAD_FOCUS_FRESH_MS) continue;
-                if (sq_d2d(board->enemies[i].last_seen, board->enemies[j].last_seen) <= 185.0f) {
-                    board->push_detected = 1;
-                    break;
+        if (run_role_push) {
+            board->push_detected = 0;
+            for (int i = 0; i < board->enemy_count && !board->push_detected; i++) {
+                if ((board->now_ms - board->enemies[i].seen_at_ms) > BOT_SQUAD_FOCUS_FRESH_MS) continue;
+                for (int j = i + 1; j < board->enemy_count; j++) {
+                    if ((board->now_ms - board->enemies[j].seen_at_ms) > BOT_SQUAD_FOCUS_FRESH_MS) continue;
+                    if (sq_d2d(board->enemies[i].last_seen, board->enemies[j].last_seen) <= 185.0f) {
+                        board->push_detected = 1;
+                        break;
+                    }
                 }
             }
         }
@@ -429,8 +499,8 @@ void bot_squad_tick(Game *game, GameBots *bots, const float dt_ms) {
         int cw = 0;
         for (int i = 0; i < board->claim_count; i++) {
             const BotSquadClaim *c = &board->claims[i];
-            const Player *cl = sq_find_player(game, c->claimant_uid);
-            const Player *tg = sq_find_player(game, c->target_uid);
+            const Player *cl = sq_find_player(game, &pmap, c->claimant_uid);
+            const Player *tg = sq_find_player(game, &pmap, c->target_uid);
             if (!cl || !cl->active || !tg || !tg->active || board->now_ms >= c->expires_at_ms) continue;
             if (cw != i) board->claims[cw] = *c;
             cw++;
@@ -460,7 +530,7 @@ void bot_squad_tick(Game *game, GameBots *bots, const float dt_ms) {
         board->focus_uid = best_uid;
 
         // 5. Assign roles deterministically from room state.
-        sq_assign_roles(game, bots, board);
+        if (run_role_push) sq_assign_roles(game, bots, board);
     }
 }
 
@@ -501,6 +571,7 @@ int bot_squad_select_target(const Game *game, GameBots *bots, GameBot *bot,
             const BotThreat *th = &bot->sense.threats[j];
             if (th->uid < 0 || th->uid == ignore_uid || !th->visible) continue;
             if (!bot_squad_is_claimed_by_other(board, self->uid, th->uid)) {
+                bot_squad_release_claims_by(board, self->uid);
                 bot_squad_try_claim(board, self->uid, th->uid);
                 bot->squad.claimed_target_uid = th->uid;
                 return th->uid;

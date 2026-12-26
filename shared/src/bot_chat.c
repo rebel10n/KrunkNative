@@ -587,7 +587,8 @@ void bot_chat_on_kill(Game *game, const Player *victim, const Player *killer) {
         event = BOT_CHAT_DEATH;
     }
     if (!bot || !other) return;
-    if (game->now - bc->last_global_line < BOT_CHAT_GLOBAL_COOLDOWN) return;
+    if (bc->last_global_line >= 0.0f && game->now - bc->last_global_line < BOT_CHAT_GLOBAL_COOLDOWN) return;
+    if (bc->pending_count > 0) return;
     BotChatSpeaker *sp = speaker_of(bc, bot);
     if (game->now - sp->last_line < BOT_CHAT_BOT_COOLDOWN || sp->lines_round >= BOT_CHAT_LINES_PER_ROUND) return;
     if (frand(bc) >= chance) return;
@@ -608,8 +609,7 @@ void bot_chat_on_kill(Game *game, const Player *victim, const Player *killer) {
     }
     const int before = bc->pending_count;
     queue_line(game, bc, bot, sp, event, other, frange(bc, BOT_CHAT_KILL_DELAY_MIN, BOT_CHAT_KILL_DELAY_MAX), 1, sorted, count);
-    if (bc->pending_count > before) { // the cooldowns start when the line is decided, not sent
-        bc->last_global_line = game->now;
+    if (bc->pending_count > before) { // global cooldown is enforced and updated at send time
         sp->last_line = game->now;
     }
 }
@@ -660,11 +660,16 @@ void bot_chat_tick(Game *game, const float delta_s) {
                 bc->stats.ai_timeouts++;
             }
         }
+        if (ready && game->end_timer <= 0.0f && bc->last_global_line >= 0.0f &&
+            (game->now - bc->last_global_line) < BOT_CHAT_GLOBAL_COOLDOWN) {
+            ready = 0;
+        }
         if (ready) {
             if (pd->named) send_named_line(game, pd);
             else send_line(game, pd->bot_uid, pd->text);
             bc->stats.lines++;
             if (pd->from_ai) bc->stats.ai_lines++;
+            if (game->end_timer <= 0.0f) bc->last_global_line = game->now;
         }
         if (ready || drop) {
             memmove(pd, pd + 1, sizeof(*pd) * (size_t) (bc->pending_count - i - 1));

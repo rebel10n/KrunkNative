@@ -28,9 +28,6 @@
 
 // ---------------------------------------------------------------- helpers
 
-static float bs_rand(void) { return ldexpf((float) pcg32_random(), -32); }
-static float bs_rand_range(const float lo, const float hi) { return lo + (hi - lo) * bs_rand(); }
-
 static uint32_t bs_pcg32_next(BotSense *sense) {
     if (!sense->rng_seeded) {
         const uint32_t auto_seed = (uint32_t) (((uintptr_t) sense >> 4) ^ 0x9e3779b9u);
@@ -359,9 +356,9 @@ float bot_sense_shot_climb(const Player *self, const float dt) {
 }
 
 // Hearing: a position error that grows with the distance (easy ears are vaguer).
-static vec3 bs_heard_at(const Player *other, const float distance, const float range) {
+static vec3 bs_heard_at(BotSense *sense, const Player *other, const float distance, const float range) {
     const float err = 6.0f + 40.0f * (distance / (range > 1.0f ? range : 1.0f));
-    const float a = bs_rand_range(-BS_PI, BS_PI);
+    const float a = bs_rand_range_sense(sense, -BS_PI, BS_PI);
     return (vec3) {other->position.x + cosf(a) * err, other->position.y, other->position.z + sinf(a) * err};
 }
 
@@ -440,7 +437,7 @@ static void bs_scan(Game *game, BotSense *sense, const Player *self, const float
             t->sample_at = -1.0f;
             if (heard) {
                 const float range = fired ? profile->hear_shots : profile->hear_steps;
-                t->known = bs_heard_at(o, distance, range);
+                t->known = bs_heard_at(sense, o, distance, range);
                 t->known_at = now;
                 t->known_seen = 0;
                 t->stimulus = BOT_STIMULUS_HEARD;
@@ -489,6 +486,10 @@ static void bs_hit_stimulus(Game *game, BotSense *sense, const Player *self, con
 }
 
 void bot_sense_update(Game *game, BotSense *sense, const Player *self, const float yaw, const BotSenseProfile *profile, const BotSenseRules *rules, const int hurt, const float dt) {
+    // Stagger initial scan phase per bot uid so LOS raycasts spread across ticks.
+    if (sense->time == 0.0f && sense->scan_timer == 0.0f && self) {
+        sense->scan_timer = (float) (((unsigned int) self->uid) & 7u) * (BOT_SENSE_SCAN_MS / 8.0f);
+    }
     sense->time += dt;
     sense->scan_timer -= dt;
     if (sense->reaction_left > 0.0f) sense->reaction_left -= dt;
@@ -605,11 +606,11 @@ int bot_sense_search(Game *game, BotSense *sense, const int uid, const Player *s
         sense->search_step++;
         sense->search_timer = BOT_SENSE_SEARCH_STEP_MS;
         const float speed = hypotf(t->velocity.x, t->velocity.z);
-        float heading = speed > 5.0f ? atan2f(t->velocity.z, t->velocity.x) : bs_rand_range(-BS_PI, BS_PI);
+        float heading = speed > 5.0f ? atan2f(t->velocity.z, t->velocity.x) : bs_rand_range_sense(sense, -BS_PI, BS_PI);
         if (sense->search_step % 4 == 0) {
             sense->search_point = predicted;
         } else {
-            heading += bs_rand_range(-1.0f, 1.0f) * BS_DEG(70);
+            heading += bs_rand_range_sense(sense, -1.0f, 1.0f) * BS_DEG(70);
             const float reach = 60.0f + 50.0f * (float) ((sense->search_step - 1) % 4);
             vec3 spot = {predicted.x + cosf(heading) * reach, predicted.y, predicted.z + sinf(heading) * reach};
             vec3 walkable;
@@ -689,7 +690,9 @@ void bot_sense_aim(BotSense *sense, const BotSenseProfile *profile, const Player
         if (sense->unseen_ms > 300.0f) sense->lock_ms = 0.0f;
     }
 
-    const float target_h = self->height > 1.0f ? self->height : 1.0f;
+    const float target_h = (really_visible && target && target->height > 1.0f)
+        ? target->height
+        : (self->height > 1.0f ? self->height : 1.0f);
     vec3 point;
     if (really_visible) {
         const BotAimPart part = t->part < BOT_AIM_PARTS ? (BotAimPart) t->part : BOT_AIM_CHEST;
@@ -839,7 +842,7 @@ int bot_sense_fire(BotSense *sense, const BotSenseProfile *profile, const Player
     }
     if (profile->burst_shots > 0 && sense->burst_count >= profile->burst_shots) {
         sense->burst_count = 0;
-        sense->burst_rest = profile->burst_rest_ms * bs_rand_range(0.7f, 1.3f);
+        sense->burst_rest = profile->burst_rest_ms * bs_rand_range_sense(sense, 0.7f, 1.3f);
         sense->trigger = 0;
         return 0;
     }

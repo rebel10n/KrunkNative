@@ -24,6 +24,7 @@ int mode_player_collides(const Player*, vec3 center, vec3 half); // shared/src/m
 #define OBJ_THINK_MIN_MS 350.0f
 #define OBJ_THINK_MAX_MS 550.0f
 #define OBJ_CALLOUT_RANGE 150.0f     // team target callout reach (heard stimulus, never wallhack LOS)
+#define OBJ_AUX_INTERVAL_MS 250.0f   // contested-zone and team-callout loop cadence per bot
 #define OBJ_ESCORT_OFFSET 14.0f      // lateral flank offset so escorts do not body-block the carrier
 #define OBJ_HUNT_THINK_MS 2000.0f    // elimination: how stale the hunted enemy's position may be
 #define OBJ_FAIL_MS 4000.0f          // an unreachable goal: roam instead for this long
@@ -494,9 +495,34 @@ static int obj_carries_bomb(const Player *p) {
 // The bomb's pickup (uid, -1 none) and where it lies; *planted: inactive (on a site), else lying when it holds the bomb.
 static int obj_bomb(const Game *game, vec3 *feet, int *lying, int *planted) {
     *lying = *planted = 0;
-    for (size_t i = 0; game->map && i < game->map->object_count; i++) {
+    const Map *map = game->map;
+    if (!map) return -1;
+    static const Map *s_bomb_map = NULL;
+    static size_t s_bomb_obj_count = 0;
+    static const Object *s_bomb_first_obj = NULL;
+    static int s_bomb_idx = -1;
+    const Object *first = map->object_count > 0 ? map->objects[0] : NULL;
+    if (s_bomb_map == map && s_bomb_obj_count == map->object_count && s_bomb_first_obj == first) {
+        if (s_bomb_idx >= 0 && (size_t) s_bomb_idx < map->object_count) {
+            GamePickup k;
+            if (map->objects[s_bomb_idx]->pickup && game_pickup_state(game, s_bomb_idx, &k) && k.weapon == DEFUSE_BOMB_WEAPON) {
+                *lying = k.active;
+                *planted = !k.active;
+                *feet = (vec3) {k.position.x, k.position.y - (k.position.y != k.origin.y ? 1.0f : 0.0f), k.position.z};
+                return s_bomb_idx;
+            }
+        } else if (s_bomb_idx == -1) {
+            return -1;
+        }
+    }
+    s_bomb_map = map;
+    s_bomb_obj_count = map->object_count;
+    s_bomb_first_obj = first;
+    s_bomb_idx = -1;
+    for (size_t i = 0; i < map->object_count; i++) {
         GamePickup k;
-        if (!game->map->objects[i]->pickup || !game_pickup_state(game, (int) i, &k) || k.weapon != DEFUSE_BOMB_WEAPON) continue;
+        if (!map->objects[i]->pickup || !game_pickup_state(game, (int) i, &k) || k.weapon != DEFUSE_BOMB_WEAPON) continue;
+        s_bomb_idx = (int) i;
         *lying = k.active;
         *planted = !k.active;
         // a dropped bomb lies at its drop position (y + 1 over the feet), a bomb at home on the map's spot
@@ -717,10 +743,23 @@ int bot_objective_update(Game *game, GameBot *bot, Player *self, const float dt)
         GamePickup k;
         if (game_pickup_state(game, o->index, &k) && k.active && k.weapon == DEFUSE_BOMB_WEAPON) game_player_interact_v7(game, self, GAME_INTERACT_PICKUP, o->index, 0);
     }
+    // Throttle contested-zone and team-callout loops to a 250 ms cadence per bot.
+    static float s_aux_timer[GAME_BOTS_MAX];
+    const int bslot = (bot >= game->bots->list && bot < game->bots->list + GAME_BOTS_MAX)
+        ? (int) (bot - game->bots->list) : -1;
+    int run_aux = 1;
+    if (bslot >= 0) {
+        s_aux_timer[bslot] -= dt;
+        if (s_aux_timer[bslot] > 0.0f) {
+            run_aux = 0;
+        } else {
+            s_aux_timer[bslot] = OBJ_AUX_INTERVAL_MS;
+        }
+    }
     // the point is contested: an enemy standing in the volume we hold is known to us (the HUD's
     // contested state tells a player as much), wherever we are looking. Without it two holders on one
     // zone could sweep their looks away from each other for good and the zone never fell
-    if (o->arrived && o->hold && o->has_zone) {
+    if (run_aux && o->arrived && o->hold && o->has_zone) {
         for (size_t i = 0; i < game->player_count; i++) {
             const Player *p = game->players[i];
             if (p != self && obj_alive(p) && obj_enemy(game, self, p) && mode_player_collides(p, o->zone_center, o->zone_half)) {
@@ -730,7 +769,7 @@ int bot_objective_update(Game *game, GameBot *bot, Player *self, const float dt)
     }
     // team target callout: share a currently visible enemy's approximate position with nearby
     // squadmates who do not already see it (BOT_STIMULUS_HEARD only, so teammates still need LOS).
-    if (obj_teams(game) && game->bots) {
+    if (run_aux && obj_teams(game) && game->bots) {
         const BotThreat *best_t = NULL;
         const Player *best_p = NULL;
         for (int i = 0; i < BOT_SENSE_THREATS; i++) {

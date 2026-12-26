@@ -345,8 +345,8 @@ void bot_policy_aim(const BotPolicyNet *net, BotSense *sense, const BotSenseProf
     const BotThreat *t = target ? bot_sense_threat(sense, target->uid) : NULL;
     // Perception invariant (AC-01): refuse to aim at any target missing from the perceived BotThreat set.
     if (!t) {
-        *want_yaw = sense->aim_valid ? sense->aim_yaw : 0.0f;
-        *want_pitch = sense->aim_valid ? sense->aim_pitch : 0.0f;
+        *want_yaw = sense->aim_cur_valid ? sense->aim_cur_yaw : (sense->aim_valid ? sense->aim_yaw : 0.0f);
+        *want_pitch = sense->aim_cur_valid ? sense->aim_cur_pitch : (sense->aim_valid ? sense->aim_pitch : 0.0f);
         return;
     }
     if (sense->aim_uid != t->uid) {
@@ -374,13 +374,16 @@ void bot_policy_aim(const BotPolicyNet *net, BotSense *sense, const BotSenseProf
     dyaw = bp_clamp_finite(dyaw, -BP_HALF_PI, BP_HALF_PI);
     dpitch = bp_clamp_finite(dpitch, -BP_HALF_PI, BP_HALF_PI);
 
-    const float base_yaw = sense->aim_valid ? sense->aim_yaw : 0.0f;
-    const float base_pitch = sense->aim_valid ? sense->aim_pitch : 0.0f;
+    const float base_yaw = sense->aim_cur_valid ? sense->aim_cur_yaw : (sense->aim_valid ? sense->aim_yaw : 0.0f);
+    const float base_pitch = sense->aim_cur_valid ? sense->aim_cur_pitch : (sense->aim_valid ? sense->aim_pitch : 0.0f);
     const float ny = base_yaw + dyaw;
     sense->aim_yaw = atan2f(sinf(ny), cosf(ny));
     sense->aim_pitch = bp_clamp_finite(base_pitch + dpitch, -BP_HALF_PI, BP_HALF_PI);
     sense->aim_valid = 1;
+    sense->aim_cur_yaw = sense->aim_yaw;
+    sense->aim_cur_pitch = sense->aim_pitch;
+    sense->aim_cur_valid = 1;
 
-    *want_yaw = sense->aim_yaw;
-    *want_pitch = sense->aim_pitch;
+    *want_yaw = sense->aim_cur_yaw;
+    *want_pitch = sense->aim_cur_pitch;
 }
