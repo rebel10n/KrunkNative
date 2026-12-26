@@ -1943,23 +1943,16 @@ static int gc_map_features(const cJSON *map) {
 }
 
 static int gc_slot_modes(const Game *game, const size_t slot, int *out, const int max) {
-    if (game->maps && game->maps[slot]) return gc_map_modes(game->maps[slot], out, max);
     const int cat_id = game_map_catalog_id(game, slot);
-    return cat_id >= 0 ? map_catalog_modes((size_t) cat_id, out, max) : gc_map_modes(NULL, out, max);
+    if (cat_id >= 0) return map_catalog_modes((size_t) cat_id, out, max);
+    if (game->maps && game->maps[slot]) return gc_map_modes(game->maps[slot], out, max);
+    return gc_map_modes(NULL, out, max);
 }
 
 static int gc_slot_features(const Game *game, const size_t slot) {
-    if (game->maps && game->maps[slot]) return gc_map_features(game->maps[slot]);
     const int cat_id = game_map_catalog_id(game, slot);
-    return cat_id >= 0 ? map_catalog_features((size_t) cat_id) : 0;
-}
-
-static int gc_slot_lists_mode(const Game *game, const size_t slot, const int mode_id) {
-    int modes[64];
-    const int n = gc_slot_modes(game, slot, modes, 64);
-    for (int k = 0; k < n; k++) {
-        if (modes[k] == mode_id) return 1;
-    }
+    if (cat_id >= 0) return map_catalog_features((size_t) cat_id);
+    if (game->maps && game->maps[slot]) return gc_map_features(game->maps[slot]);
     return 0;
 }
 
@@ -1996,11 +1989,21 @@ int game_pick_rotation_pair(const Game *game, int *map_index, int *mode_index) {
     int eligible = 0, pick_map = -1, pick_mode = -1;
     for (size_t i = 0; i < game->map_count; i++) {
         const int features = gc_slot_features(game, i);
+        int slot_modes[64];
+        const int slot_mode_count = gc_slot_modes(game, i, slot_modes, 64);
         int candidates = 0, chosen = -1;
         for (size_t m = 0; m < game->mode_count; m++) {
             const GameModeConfig *mode = gc_mode(game->modes[m]);
             if (!mode || (strict && mode->prevent_custom)) continue;
-            if (!gc_slot_lists_mode(game, i, game->modes[m]) || !gc_mode_fits(mode, features)) continue;
+            if (!gc_mode_fits(mode, features)) continue;
+            int offered = 0;
+            for (int k = 0; k < slot_mode_count; k++) {
+                if (slot_modes[k] == game->modes[m]) {
+                    offered = 1;
+                    break;
+                }
+            }
+            if (!offered) continue;
             int dup = 0; // a mode listed twice in game->modes counts once
             for (size_t d = 0; d < m; d++) dup |= game->modes[d] == game->modes[m];
             if (dup) continue;
