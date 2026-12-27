@@ -966,9 +966,9 @@ int main(void) {
         const KrunkerValue mrec = v10_player_add_record(&o, &mine, NULL, 0, "SOCKET");
         CHECK(vequal(&mrec.u.items[0], &KRUNKER_V_STR("SOCKET")), "our id is the socket id");
         KrunkerValue start[8];
-        v10_start_game(&mine, 300, 1, start);
-        const KrunkerValue want_start[8] = {N(300), N(0), N(0), N(1), N(0), N(1), NIL, N(4)};
-        CHECK(memcmp(start, want_start, 0) == 0 && vequal(&start[0], &want_start[0]) && vequal(&start[3], &want_start[3]) &&
+        v10_start_game(&o, &mine, 300, 1, start);
+        const KrunkerValue want_start[8] = {KRUNKER_V_STR("05:00"), N(0), N(0), N(1), N(0), N(1), NIL, N(4)};
+        CHECK(vequal(&start[0], &want_start[0]) && vequal(&start[3], &want_start[3]) &&
                   vequal(&start[7], &want_start[7]) && start[6].type == KRUNKER_NIL, "buildStartGame(mine, 300, 1)");
         v10_out_free(&o);
         CHECK(!v10_parse_spawn(buf, 78, &other), "a short SPAWN is refused");

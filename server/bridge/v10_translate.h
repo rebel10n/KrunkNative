@@ -32,6 +32,10 @@
 #define V10_OUT_ENTER_GAME "en"
 #define V10_OUT_CHAT_MESSAGE "ct"
 #define V10_OUT_INPUT "q"
+#define V10_OUT_PING "po"
+
+#define V10_IN_SOCKET_PING "pi"
+#define V10_IN_SOCKET_PING_RESULT "pir"
 
 #define V10_IN_IO_INIT "io-init"
 #define V10_IN_INIT_LOAD "load"
@@ -606,8 +610,8 @@ int v10_parse_spawn(const uint8_t *p, size_t n, V10Spawn *out);
  * [12] and melee [19]) or a cosmetic slot whose copy carries anything is v10's {i: index, m}, m with the copy's paint /
  * paintShader, seed, wear, serial, name, style and counter stat; the plain index otherwise. */
 KrunkerValue v10_player_add_record(V10Out *o, const V10Spawn *spawn, const V10Skins *skins, int has_skins, const char *socket_id);
-/* START_GAME ("start") for our own spawn: gameTimer, team, spectating, challMode, moveLock, 1, null, classIndex. */
-void v10_start_game(const V10Spawn *spawn, int32_t game_timer, int32_t chall_mode, KrunkerValue out[8]);
+/* START_GAME ("start") for our own spawn: formatted MM:SS gameTimer, team, spectating, challMode, moveLock, 1, null, classIndex. */
+void v10_start_game(V10Out *o, const V10Spawn *spawn, int32_t game_timer, int32_t chall_mode, KrunkerValue out[8]);
 
 /* LEADERBOARD: the rows (uid, score, kills, deaths) are copied into `rows` (room for 64 int32), the count via *count. A
  * mode whose leaderStats are score, kills, deaths (mode_columns.h) gets "7" here, flat [uid, score, kills, deaths] per row;

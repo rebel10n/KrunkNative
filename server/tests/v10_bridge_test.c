@@ -676,14 +676,18 @@ int main(void) {
     CHECK(client_get("asnd", 1, &asnd) && asnd.argc == 3 && is_str(&asnd.args[1], "inspect_monte_carlo_spin"), "a 79-byte PLAYER_SOUND is an asnd");
     krunker_frame_free(&asnd);
 
-    // the round timer is a t [seconds, end]
+    // 1b. server sent initial browser WS ping ("pi") on connect
+    WAIT_FOR(client_count("pi") >= 1);
+
+    // the round timer is a t ["MM:SS", end, ms]
     uint8_t timer[5];
     w_i32(timer, 0, 300);
     timer[4] = 0;
     native_send(&g_native, NET_PACKET_TIMER, timer, 5);
     WAIT_FOR(client_count("t") == 1);
     KrunkerFrame t;
-    CHECK(client_get("t", 0, &t) && t.argc == 2 && vequal(&t.args[0], &KRUNKER_V_NUM(300)) && vequal(&t.args[1], &KRUNKER_V_NUM(0)), "t is [300, 0]");
+    CHECK(client_get("t", 0, &t) && t.argc == 3 && is_str(&t.args[0], "05:00") && vequal(&t.args[1], &KRUNKER_V_NUM(0)) &&
+          vequal(&t.args[2], &KRUNKER_V_NUM(300000.0)), "t is [\"05:00\", 0, 300000]");
     krunker_frame_free(&t);
 
     // the joiner's mode snapshot: team scores, lives and the lock, then the object list
@@ -786,8 +790,8 @@ int main(void) {
     }
     CHECK(found_mine && is_str(&addm.args[0].u.items[0], socket_id), "our add record's id is the io-init socket id");
     if (found_mine) krunker_frame_free(&addm);
-    CHECK(client_get("start", 0, &st) && st.argc == 8 && vequal(&st.args[0], &KRUNKER_V_NUM(300)) && vequal(&st.args[7], &KRUNKER_V_NUM(4)) &&
-          st.args[6].type == KRUNKER_NIL && vequal(&st.args[5], &KRUNKER_V_NUM(1)), "start is [300, 0, 0, 0, 0, 1, null, 4]");
+    CHECK(client_get("start", 0, &st) && st.argc == 8 && is_str(&st.args[0], "05:00") && vequal(&st.args[7], &KRUNKER_V_NUM(4)) &&
+          st.args[6].type == KRUNKER_NIL && vequal(&st.args[5], &KRUNKER_V_NUM(1)), "start is [\"05:00\", 0, 0, 0, 0, 1, null, 4]");
     krunker_frame_free(&st);
     // the held add goes out after our start: the record of uid 2 with its SKINS (field 12), ADD_PLAYERS takes 1
     WAIT_FOR(client_count("0") >= 2);
@@ -1155,6 +1159,25 @@ int main(void) {
               vequal(&lf.args[0].u.items[1], &KRUNKER_V_NUM(0x40)), "l carries inputSN at slot 0 and PING_RESULT (64) at slot 1");
         CHECK(v10_bridge_untranslated("RECON") == 0, "RECON is translated");
         krunker_frame_free(&lf);
+
+        // browser WebSocket ping ("pi" -> "po" -> "pir") measures RTT >= 1 and is not overwritten by loopback PING_RESULT=0
+        pump(15);
+        client_send("po", NULL, 0);
+        WAIT_FOR(client_count("pir") == 1);
+        KrunkerFrame pirf;
+        CHECK(client_get("pir", 0, &pirf) && pirf.argc == 1 && pirf.args[0].type == KRUNKER_NUM && pirf.args[0].u.num >= 1.0,
+              "pi -> po -> pir returns RTT >= 1");
+        const double measured_rtt = pirf.args[0].u.num;
+        krunker_frame_free(&pirf);
+        const uint8_t pir0[4] = {0, 0, 0, 0};
+        native_send(&g_native, NET_PACKET_PING_RESULT, pir0, 4);
+        w_i32(rc, 0, 4);
+        native_send(&g_native, NET_PACKET_RECON, rc, 89);
+        WAIT_FOR(client_count("l") == 2);
+        CHECK(client_get("l", 1, &lf) && lf.argc == 1 && lf.args[0].type == KRUNKER_ARRAY && lf.args[0].len == 26 &&
+              vequal(&lf.args[0].u.items[1], &KRUNKER_V_NUM(measured_rtt)),
+              "l slot 1 keeps browser WS RTT after loopback PING_RESULT=0");
+        krunker_frame_free(&lf);
         // v10.0.3: the movement scheme's sendVals of the same ack (NET_EXT_PLAYER_MOVE_VALS) and the controlled entity before
         // the RECON: "l" carries them after the 26 slots (deob-10.0.3.js:222397-222405), SRM's tmpVel as one {x, y, z}
         uint8_t mv[2 + sizeof(NetPlayerMoveValsPacket)];
@@ -1166,8 +1189,8 @@ int main(void) {
         send_entity_ext(NET_EXT_ENTITY_CONTROLLED, "[7,40,{\"x\":6}]");
         w_i32(rc, 0, 5);
         native_send(&g_native, NET_PACKET_RECON, rc, 89);
-        WAIT_FOR(client_count("l") == 2);
-        CHECK(client_get("l", 1, &lf) && lf.args[0].type == KRUNKER_ARRAY && lf.args[0].len == 33 && vequal(&lf.args[0].u.items[26], &KRUNKER_V_NUM(1)) &&
+        WAIT_FOR(client_count("l") == 3);
+        CHECK(client_get("l", 2, &lf) && lf.args[0].type == KRUNKER_ARRAY && lf.args[0].len == 33 && vequal(&lf.args[0].u.items[26], &KRUNKER_V_NUM(1)) &&
                   vequal(&lf.args[0].u.items[29], &KRUNKER_V_NUM(30)) && vequal(map_get(&lf.args[0].u.items[31], "z"), &KRUNKER_V_NUM(-1)) &&
                   lf.args[0].u.items[32].type == KRUNKER_ARRAY && vequal(&lf.args[0].u.items[32].u.items[1], &KRUNKER_V_NUM(40)),
               "l: SRM's six sendVals at 26.. (tmpVel {x, y, z}), then the controlled entity (%u slots)", lf.args[0].len);

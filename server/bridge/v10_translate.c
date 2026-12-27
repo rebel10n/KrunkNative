@@ -3231,8 +3231,11 @@ KrunkerValue v10_player_add_record(V10Out *o, const V10Spawn *s, const V10Skins 
     return v10_arr(o, f, V10_ADD_RECORD_FIELDS);
 }
 
-void v10_start_game(const V10Spawn *spawn, int32_t game_timer, int32_t chall_mode, KrunkerValue out[8]) {
-    out[0] = KRUNKER_V_NUM(game_timer);
+void v10_start_game(V10Out *o, const V10Spawn *spawn, int32_t game_timer, int32_t chall_mode, KrunkerValue out[8]) {
+    const int32_t s = game_timer > 0 ? game_timer : 0;
+    char buf[32];
+    const int len = snprintf(buf, sizeof buf, "%02d:%02d", s / 60, s % 60);
+    out[0] = v10_text(o, (const uint8_t *)buf, len > 0 ? (size_t)len : 0);
     out[1] = KRUNKER_V_NUM(spawn->team);
     out[2] = KRUNKER_V_NUM(0);
     out[3] = KRUNKER_V_NUM(chall_mode);

@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 440" width="980" height="440" role="img" aria-label="KrunkNative 1080p RTX 2070 SUPER multi-map scaling" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<title>KrunkNative 1080p RTX 2070 SUPER multi-map scaling</title>
+<desc>Avg FPS, 1% low FPS, and p50 frame time across 5 official maps rendered offline by KrunkNative.</desc>
+<rect x="1" y="1" width="978" height="438" rx="12" fill="#0f172a" stroke="#24324d" stroke-width="1.5"/>
+<text x="32.0" y="38.0" font-size="20" fill="#f1f5f9" font-weight="700" text-anchor="start">KrunkNative Multi-Map Scaling (1080p, RTX 2070 SUPER)</text>
+<text x="32.0" y="60.0" font-size="12" fill="#94a3b8" font-weight="400" text-anchor="start">Headless EGL/NVIDIA offline rendering across 5 official maps, median of 3 rounds (2026-12-27).</text>
+<rect x="32.0" y="77.0" width="11.0" height="11.0" fill="#38bdf8" rx="3.0"/>
+<text x="48.0" y="86.0" font-size="12" fill="#94a3b8" font-weight="500" text-anchor="start">Avg FPS</text>
+<rect x="117.6" y="77.0" width="11.0" height="11.0" fill="#0284c7" rx="3.0"/>
+<text x="133.6" y="86.0" font-size="12" fill="#94a3b8" font-weight="500" text-anchor="start">1% Low FPS</text>
+<rect x="223.6" y="77.0" width="11.0" height="11.0" fill="#22d3ee" rx="3.0"/>
+<text x="239.6" y="86.0" font-size="12" fill="#94a3b8" font-weight="500" text-anchor="start">p50 Frame Time (ms)</text>
+<rect x="32.0" y="108.0" width="540.0" height="294.0" fill="#131c31" rx="8.0" stroke="#24324d" stroke-width="1"/>
+<text x="48.0" y="132.0" font-size="13" fill="#f1f5f9" font-weight="700" text-anchor="start">Avg FPS and 1% Low FPS (Higher is better)</text>
+<text x="70.0" y="360.0" font-size="10.5" fill="#64748b" font-weight="400" text-anchor="end">0</text>
+<line x1="78.0" y1="305.5" x2="556.0" y2="305.5" stroke="#1e293b" stroke-width="1"/>
+<text x="70.0" y="309.5" font-size="10.5" fill="#64748b" font-weight="400" text-anchor="end">50</text>
+<line x1="78.0" y1="255.0" x2="556.0" y2="255.0" stroke="#1e293b" stroke-width="1"/>
+<text x="70.0" y="259.0" font-size="10.5" fill="#64748b" font-weight="400" text-anchor="end">100</text>
+<line x1="78.0" y1="204.5" x2="556.0" y2="204.5" stroke="#1e293b" stroke-width="1"/>
+<text x="70.0" y="208.5" font-size="10.5" fill="#64748b" font-weight="400" text-anchor="end">150</text>
+<line x1="78.0" y1="154.0" x2="556.0" y2="154.0" stroke="#1e293b" stroke-width="1"/>
+<text x="70.0" y="158.0" font-size="10.5" fill="#64748b" font-weight="400" text-anchor="end">200</text>
+<rect x="96.8" y="272.8" width="26.0" height="83.2" fill="#38bdf8" rx="3.0"/>
+<text x="109.8" y="267.8" font-size="10" fill="#f1f5f9" font-weight="600" text-anchor="middle">82.3</text>
+<rect x="128.8" y="315.9" width="26.0" height="40.1" fill="#0284c7" rx="3.0"/>
+<text x="141.8" y="310.9" font-size="10" fill="#f1f5f9" font-weight="600" text-anchor="middle">39.7</text>
+<text x="125.8" y="374.0" font-size="10.5" fill="#94a3b8" font-weight="500" text-anchor="middle">00_burg</text>
+<text x="125.8" y="389.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">337 MiB</text>
+<rect x="192.4" y="201.7" width="26.0" height="154.3" fill="#38bdf8" rx="3.0"/>
+<text x="205.4" y="196.7" font-size="10" fill="#f1f5f9" font-weight="600" text-anchor="middle">153</text>
+<rect x="224.4" y="282.6" width="26.0" height="73.4" fill="#0284c7" rx="3.0"/>
+<text x="237.4" y="277.6" font-size="10" fill="#f1f5f9" font-weight="600" text-anchor="middle">72.7</text>
+<text x="221.4" y="374.0" font-size="10.5" fill="#94a3b8" font-weight="500" text-anchor="middle">01_littletown</text>
+<text x="221.4" y="389.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">369 MiB</text>
+<rect x="288.0" y="206.9" width="26.0" height="149.1" fill="#38bdf8" rx="3.0"/>
+<text x="301.0" y="201.9" font-size="10" fill="#f1f5f9" font-weight="600" text-anchor="middle">148</text>
+<rect x="320.0" y="265.8" width="26.0" height="90.2" fill="#0284c7" rx="3.0"/>
+<text x="333.0" y="260.8" font-size="10" fill="#f1f5f9" font-weight="600" text-anchor="middle">89.3</text>
+<text x="317.0" y="374.0" font-size="10.5" fill="#94a3b8" font-weight="500" text-anchor="middle">02_sandstorm</text>
+<text x="317.0" y="389.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">318 MiB</text>
+<rect x="383.6" y="241.5" width="26.0" height="114.5" fill="#38bdf8" rx="3.0"/>
+<text x="396.6" y="236.5" font-size="10" fill="#f1f5f9" font-weight="600" text-anchor="middle">113</text>
+<rect x="415.6" y="292.8" width="26.0" height="63.2" fill="#0284c7" rx="3.0"/>
+<text x="428.6" y="287.8" font-size="10" fill="#f1f5f9" font-weight="600" text-anchor="middle">62.6</text>
+<text x="412.6" y="374.0" font-size="10.5" fill="#94a3b8" font-weight="500" text-anchor="middle">03_subzero</text>
+<text x="412.6" y="389.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">379 MiB</text>
+<rect x="479.2" y="275.4" width="26.0" height="80.6" fill="#38bdf8" rx="3.0"/>
+<text x="492.2" y="270.4" font-size="10" fill="#f1f5f9" font-weight="600" text-anchor="middle">79.8</text>
+<rect x="511.2" y="313.3" width="26.0" height="42.7" fill="#0284c7" rx="3.0"/>
+<text x="524.2" y="308.3" font-size="10" fill="#f1f5f9" font-weight="600" text-anchor="middle">42.3</text>
+<text x="508.2" y="374.0" font-size="10.5" fill="#94a3b8" font-weight="500" text-anchor="middle">10_kanji</text>
+<text x="508.2" y="389.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">326 MiB</text>
+<rect x="592.0" y="108.0" width="356.0" height="294.0" fill="#131c31" rx="8.0" stroke="#24324d" stroke-width="1"/>
+<text x="608.0" y="132.0" font-size="13" fill="#f1f5f9" font-weight="700" text-anchor="start">p50 Frame Time (ms, lower is better)</text>
+<text x="694.0" y="392.0" font-size="10" fill="#64748b" font-weight="400" text-anchor="middle">0</text>
+<line x1="740.5" y1="156.0" x2="740.5" y2="378.0" stroke="#1e293b" stroke-width="1"/>
+<text x="740.5" y="392.0" font-size="10" fill="#64748b" font-weight="400" text-anchor="middle">4</text>
+<line x1="787.0" y1="156.0" x2="787.0" y2="378.0" stroke="#1e293b" stroke-width="1"/>
+<text x="787.0" y="392.0" font-size="10" fill="#64748b" font-weight="400" text-anchor="middle">8</text>
+<line x1="833.5" y1="156.0" x2="833.5" y2="378.0" stroke="#1e293b" stroke-width="1"/>
+<text x="833.5" y="392.0" font-size="10" fill="#64748b" font-weight="400" text-anchor="middle">11</text>
+<line x1="880.0" y1="156.0" x2="880.0" y2="378.0" stroke="#1e293b" stroke-width="1"/>
+<text x="880.0" y="392.0" font-size="10" fill="#64748b" font-weight="400" text-anchor="middle">15</text>
+<text x="684.0" y="183.2" font-size="10.5" fill="#94a3b8" font-weight="500" text-anchor="end">00_burg</text>
+<rect x="694.0" y="168.2" width="137.1" height="22.0" fill="#22d3ee" rx="3.0"/>
+<text x="838.1" y="183.2" font-size="10.5" fill="#f1f5f9" font-weight="600" text-anchor="start">11.05 ms</text>
+<text x="684.0" y="225.6" font-size="10.5" fill="#94a3b8" font-weight="500" text-anchor="end">01_littletown</text>
+<rect x="694.0" y="210.6" width="77.0" height="22.0" fill="#22d3ee" rx="3.0"/>
+<text x="778.0" y="225.6" font-size="10.5" fill="#f1f5f9" font-weight="600" text-anchor="start">6.21 ms</text>
+<text x="684.0" y="268.0" font-size="10.5" fill="#94a3b8" font-weight="500" text-anchor="end">02_sandstorm</text>
+<rect x="694.0" y="253.0" width="84.3" height="22.0" fill="#22d3ee" rx="3.0"/>
+<text x="785.3" y="268.0" font-size="10.5" fill="#f1f5f9" font-weight="600" text-anchor="start">6.79 ms</text>
+<text x="684.0" y="310.4" font-size="10.5" fill="#94a3b8" font-weight="500" text-anchor="end">03_subzero</text>
+<rect x="694.0" y="295.4" width="101.9" height="22.0" fill="#22d3ee" rx="3.0"/>
+<text x="802.9" y="310.4" font-size="10.5" fill="#f1f5f9" font-weight="600" text-anchor="start">8.22 ms</text>
+<text x="684.0" y="352.8" font-size="10.5" fill="#94a3b8" font-weight="500" text-anchor="end">10_kanji</text>
+<rect x="694.0" y="337.8" width="141.3" height="22.0" fill="#22d3ee" rx="3.0"/>
+<text x="842.3" y="352.8" font-size="10.5" fill="#f1f5f9" font-weight="600" text-anchor="start">11.40 ms</text>
+<text x="32.0" y="422.0" font-size="10.5" fill="#64748b" font-weight="400" text-anchor="start">Source: bench/results/2026-12-27/results.json (cat4_multimap) | KrunkNative uses 6 threads, 1 process, ~6.19 CPU core-s per 6 s run</text>
+</svg>

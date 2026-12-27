@@ -59,6 +59,8 @@
 #define V10_FORWARDED_MAX 48
 #define V10_DEFAULT_NATIVE_PORT 21015
 #define V10_DEFAULT_LOBBY "KN:local"
+#define V10_WS_PING_INTERVAL_MS 5000u
+#define V10_WS_PING_TICK_MS 1000u
 #define V10_MAX_SEND_BUFFER ((size_t)64 * 1024 * 1024)
 #define V10_MAX_MESSAGE ((size_t)100 * 1024 * 1024) /* the ws library's default maxPayload (the TS bridge) */
 
@@ -131,7 +133,11 @@ typedef struct V10Session {
     int32_t chall_mode;
     int32_t self_ammo[NET_LOADOUT_MAX]; /* last server-authoritative ammo per slot from LOADOUT */
     int32_t self_ammo_count;
-    int32_t last_ping_ms;    /* smoothed RTT from NET_PACKET_PING_RESULT (19), emitted in "l" slot 1 */
+    int32_t last_ping_ms;    /* measured browser WS RTT ("pi" -> "po") or fallback NET_PACKET_PING_RESULT, emitted in "l" slot 1 */
+    uint64_t ws_ping_sent_ms;
+    uint64_t ws_next_ping_ms;
+    int ws_ping_inflight;
+    int ws_ping_measured;
     int ranked_received;
     int ranked;
     V10Init pending_init;
@@ -270,6 +276,7 @@ typedef struct V10Session {
 struct V10Bridge {
     kn_loop *loop;
     kn_http_server *http;
+    kn_timer_id ping_timer;
     char bind_host[64];
     int listen_port;
     char native_host[256];
@@ -2022,8 +2029,19 @@ static void handle_client(V10Session *s, const char *label, const KrunkerValue *
         } else if (n) {
             write_native(s, NET_PACKET_CHAT_SEND, text, n);
         }
+    } else if (!strcmp(label, V10_OUT_PING)) {
+        if (s->ws_ping_inflight) {
+            const uint64_t now = kn_now_ms();
+            uint64_t rtt = now >= s->ws_ping_sent_ms ? (now - s->ws_ping_sent_ms) : 0;
+            if (rtt < 1) rtt = 1;
+            if (rtt > 60000) rtt = 60000;
+            s->ws_ping_inflight = 0;
+            s->ws_ping_measured = 1;
+            s->last_ping_ms = (int32_t)rtt;
+            send_ws(s, V10_IN_SOCKET_PING_RESULT, (KrunkerValue[]){KRUNKER_V_NUM((double)rtt)}, 1);
+        }
     }
-    /* anything else (movement input, pings, the rest of the v10 labels) is not translated yet: dropped */
+    /* anything else (movement input, the rest of the v10 labels) is not translated yet: dropped */
 }
 
 /* ---- the native packets (handleNativePacket) */
@@ -2301,7 +2319,11 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
     if (type == NET_PACKET_PING_RESULT) {
         if (n != sizeof(NetPingResultPacket)) { stop_at(s, "PING_RESULT", "malformed"); return; }
         const int32_t ms = rd_i32(p, 0);
-        s->last_ping_ms = ms > 0 ? ms : 0;
+        if (!s->ws_ping_inflight && !s->ws_ping_measured) {
+            s->last_ping_ms = ms > 0 ? ms : 0;
+        } else if (ms > 0 && s->last_ping_ms <= 0) {
+            s->last_ping_ms = ms;
+        }
         return;
     }
     if (s->stopped) return;
@@ -2839,7 +2861,7 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
         if (spawn.active && spawn.is_you) {
             s->self_ammo_count = 0;
             KrunkerValue start[8];
-            v10_start_game(&spawn, s->game_timer, s->chall_mode, start);
+            v10_start_game(&o, &spawn, s->game_timer, s->chall_mode, start);
             v10_push(&o, V10_IN_START_GAME, start, 8);
             s->started = 1;
         }
@@ -2861,9 +2883,16 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
         V10Timer timer;
         if (!v10_parse_timer(p, n, &timer)) { stop_at(s, "TIMER", "malformed"); return; }
         s->game_timer = timer.seconds;
+        const int32_t sec = timer.seconds > 0 ? timer.seconds : 0;
+        char buf[32];
+        const int blen = snprintf(buf, sizeof buf, "%02d:%02d", sec / 60, sec % 60);
         v10_out_init(&o);
-        const KrunkerValue args[2] = {KRUNKER_V_NUM(timer.seconds), KRUNKER_V_NUM(timer.end ? 1 : 0)};
-        v10_push(&o, V10_IN_UPDATE_TIMER, args, 2);
+        const KrunkerValue args[3] = {
+            v10_text(&o, (const uint8_t *)buf, blen > 0 ? (size_t)blen : 0),
+            KRUNKER_V_NUM(timer.end ? 1 : 0),
+            KRUNKER_V_NUM((double)sec * 1000.0),
+        };
+        v10_push(&o, V10_IN_UPDATE_TIMER, args, 3);
         finish_out(s, &o, "TIMER");
         return;
     }
@@ -3348,6 +3377,13 @@ static void on_ws_open(kn_ws *ws, void *ud) {
     send_ws(s, V10_IN_IO_INIT, (KrunkerValue[]){KRUNKER_V_STR(s->socket_id)}, 1);
     send_ws(s, V10_IN_INIT_LOAD, (KrunkerValue[]){KRUNKER_V_NUM(V10_INIT_LOAD_ARG), KRUNKER_V_STR(s->socket_id)}, 2);
     send_ws(s, V10_IN_GAME_INSTANCE_ID, (KrunkerValue[]){KRUNKER_V_STR(s->lobby_id[0] ? s->lobby_id : s->bridge->lobby_id)}, 1);
+    {
+        const uint64_t now = kn_now_ms();
+        s->ws_ping_sent_ms = now;
+        s->ws_ping_inflight = 1;
+        s->ws_next_ping_ms = now + V10_WS_PING_INTERVAL_MS;
+        send_ws(s, V10_IN_SOCKET_PING, NULL, 0);
+    }
     /* the forwarded address first: the server accepts it only from the bridge's loopback peer */
     const size_t alen = strlen(s->forwarded_addr);
     const uint8_t head[V10_NET_HEADER] = {NET_PACKET_FORWARDED, (uint8_t)(alen >> 8), (uint8_t)alen};
@@ -3510,6 +3546,21 @@ static void route_ws(kn_http_req *req, void *ud) {
     s->ws = ws;
 }
 
+static void on_ping_timer(kn_loop *loop, void *ud) {
+    (void)loop;
+    V10Bridge *b = ud;
+    const uint64_t now = kn_now_ms();
+    for (V10Session *s = b->head; s; s = s->next) {
+        if (s->closed || s->dead || !s->ws) continue;
+        if (s->ws_next_ping_ms && now >= s->ws_next_ping_ms) {
+            s->ws_ping_sent_ms = now;
+            s->ws_ping_inflight = 1;
+            s->ws_next_ping_ms = now + V10_WS_PING_INTERVAL_MS;
+            send_ws(s, V10_IN_SOCKET_PING, NULL, 0);
+        }
+    }
+}
+
 /* ---- the bridge */
 
 V10Bridge *v10_bridge_new(kn_loop *loop, const V10BridgeConfig *cfg) {
@@ -3539,6 +3590,7 @@ V10Bridge *v10_bridge_new(kn_loop *loop, const V10BridgeConfig *cfg) {
         free(b);
         return NULL;
     }
+    b->ping_timer = kn_loop_add_timer(loop, V10_WS_PING_TICK_MS, V10_WS_PING_TICK_MS, on_ping_timer, b);
     return b;
 }
 
@@ -3557,6 +3609,10 @@ void v10_bridge_close_all(V10Bridge *b) {
 }
 
 void v10_bridge_free(V10Bridge *b) {
+    if (b->ping_timer) {
+        kn_loop_cancel_timer(b->loop, b->ping_timer);
+        b->ping_timer = 0;
+    }
     while (b->head) {
         V10Session *s = b->head;
         hold(s);

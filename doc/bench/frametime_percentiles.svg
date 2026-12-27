@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 560" width="980" height="560" role="img" aria-label="Frame time percentiles and 1% low FPS" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<title>Frame time percentiles and 1% low FPS</title>
+<desc>Comparison of p50, p95, p99 frame times (ms) and 1% low FPS at 1080p RTX 2070 SUPER and Chromebook 2-core software profiles.</desc>
+<rect x="1" y="1" width="978" height="558" rx="12" fill="#0f172a" stroke="#24324d" stroke-width="1.5"/>
+<text x="32.0" y="38.0" font-size="20" fill="#f1f5f9" font-weight="700" text-anchor="start">Frame Time Percentiles and 1% Low FPS</text>
+<text x="32.0" y="60.0" font-size="12" fill="#94a3b8" font-weight="400" text-anchor="start">p50 / p95 / p99 frame times (ms, lower is better) and 1% low FPS (higher is better) on 1080p RTX and Chromebook 2-core profiles.</text>
+<rect x="32.0" y="77.0" width="11.0" height="11.0" fill="#38bdf8" rx="3.0"/>
+<text x="48.0" y="86.0" font-size="12" fill="#94a3b8" font-weight="500" text-anchor="start">KrunkNative</text>
+<rect x="146.8" y="77.0" width="11.0" height="11.0" fill="#f97316" rx="3.0"/>
+<text x="162.8" y="86.0" font-size="12" fill="#94a3b8" font-weight="500" text-anchor="start">Krunker Rust Desktop</text>
+<rect x="322.8" y="77.0" width="11.0" height="11.0" fill="#a855f7" rx="3.0"/>
+<text x="338.8" y="86.0" font-size="12" fill="#94a3b8" font-weight="500" text-anchor="start">rays-nova</text>
+<rect x="32.0" y="108.0" width="520.0" height="200.0" fill="#131c31" rx="8.0" stroke="#24324d" stroke-width="1"/>
+<text x="48.0" y="132.0" font-size="13" fill="#f1f5f9" font-weight="700" text-anchor="start">1080p RTX 2070 SUPER - Frame Time (ms)</text>
+<text x="48.0" y="148.0" font-size="10.5" fill="#64748b" font-weight="400" text-anchor="start">Lower is better</text>
+<text x="84.0" y="300.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">0.00</text>
+<line x1="184.0" y1="162.0" x2="184.0" y2="286.0" stroke="#1e293b" stroke-width="1"/>
+<text x="184.0" y="300.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">25.0</text>
+<line x1="284.0" y1="162.0" x2="284.0" y2="286.0" stroke="#1e293b" stroke-width="1"/>
+<text x="284.0" y="300.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">50.0</text>
+<line x1="384.0" y1="162.0" x2="384.0" y2="286.0" stroke="#1e293b" stroke-width="1"/>
+<text x="384.0" y="300.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">75.0</text>
+<line x1="484.0" y1="162.0" x2="484.0" y2="286.0" stroke="#1e293b" stroke-width="1"/>
+<text x="484.0" y="300.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">100</text>
+<text x="74.0" y="194.0" font-size="11.5" fill="#94a3b8" font-weight="600" text-anchor="end">p50</text>
+<rect x="84.0" y="172.0" width="43.7" height="11.0" fill="#38bdf8" rx="2.5"/>
+<text x="133.7" y="181.5" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">10.9 ms</text>
+<rect x="84.0" y="186.0" width="7.4" height="11.0" fill="#f97316" rx="2.5"/>
+<text x="97.4" y="195.5" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">1.86 ms</text>
+<rect x="84.0" y="200.0" width="43.3" height="11.0" fill="#a855f7" rx="2.5"/>
+<text x="133.3" y="209.5" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">10.8 ms</text>
+<text x="74.0" y="234.7" font-size="11.5" fill="#94a3b8" font-weight="600" text-anchor="end">p95</text>
+<rect x="84.0" y="212.7" width="85.7" height="11.0" fill="#38bdf8" rx="2.5"/>
+<text x="175.7" y="222.2" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">21.4 ms</text>
+<rect x="84.0" y="226.7" width="11.0" height="11.0" fill="#f97316" rx="2.5"/>
+<text x="101.0" y="236.2" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">2.74 ms</text>
+<rect x="84.0" y="240.7" width="117.6" height="11.0" fill="#a855f7" rx="2.5"/>
+<text x="207.6" y="250.2" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">29.4 ms</text>
+<text x="74.0" y="275.3" font-size="11.5" fill="#94a3b8" font-weight="600" text-anchor="end">p99</text>
+<rect x="84.0" y="253.3" width="95.5" height="11.0" fill="#38bdf8" rx="2.5"/>
+<text x="185.5" y="262.8" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">23.9 ms</text>
+<rect x="84.0" y="267.3" width="17.1" height="11.0" fill="#f97316" rx="2.5"/>
+<text x="107.1" y="276.8" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">4.28 ms</text>
+<rect x="84.0" y="281.3" width="287.8" height="11.0" fill="#a855f7" rx="2.5"/>
+<text x="377.8" y="290.8" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">71.9 ms</text>
+<rect x="572.0" y="108.0" width="376.0" height="200.0" fill="#131c31" rx="8.0" stroke="#24324d" stroke-width="1"/>
+<text x="588.0" y="132.0" font-size="13" fill="#f1f5f9" font-weight="700" text-anchor="start">1080p RTX 2070 SUPER - 1% Low FPS</text>
+<text x="588.0" y="148.0" font-size="10.5" fill="#64748b" font-weight="400" text-anchor="start">Higher is better</text>
+<text x="704.0" y="300.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">0.00</text>
+<line x1="748.5" y1="166.0" x2="748.5" y2="286.0" stroke="#1e293b" stroke-width="1"/>
+<text x="748.5" y="300.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">75.0</text>
+<line x1="793.0" y1="166.0" x2="793.0" y2="286.0" stroke="#1e293b" stroke-width="1"/>
+<text x="793.0" y="300.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">150</text>
+<line x1="837.5" y1="166.0" x2="837.5" y2="286.0" stroke="#1e293b" stroke-width="1"/>
+<text x="837.5" y="300.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">225</text>
+<line x1="882.0" y1="166.0" x2="882.0" y2="286.0" stroke="#1e293b" stroke-width="1"/>
+<text x="882.0" y="300.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">300</text>
+<text x="694.0" y="192.0" font-size="11" fill="#94a3b8" font-weight="500" text-anchor="end">KrunkNative</text>
+<rect x="704.0" y="178.0" width="24.9" height="20.0" fill="#38bdf8" rx="3.0"/>
+<text x="734.9" y="192.0" font-size="10.5" fill="#f1f5f9" font-weight="600" text-anchor="start">41.9 FPS</text>
+<text x="694.0" y="228.0" font-size="11" fill="#94a3b8" font-weight="500" text-anchor="end">Krunker Rust</text>
+<rect x="704.0" y="214.0" width="138.8" height="20.0" fill="#f97316" rx="3.0"/>
+<text x="848.8" y="228.0" font-size="10.5" fill="#f1f5f9" font-weight="600" text-anchor="start">234 FPS</text>
+<text x="694.0" y="264.0" font-size="11" fill="#94a3b8" font-weight="500" text-anchor="end">rays-nova</text>
+<rect x="704.0" y="250.0" width="8.2" height="20.0" fill="#a855f7" rx="3.0"/>
+<text x="718.2" y="264.0" font-size="10.5" fill="#f1f5f9" font-weight="600" text-anchor="start">13.9 FPS</text>
+<rect x="32.0" y="326.0" width="520.0" height="200.0" fill="#131c31" rx="8.0" stroke="#24324d" stroke-width="1"/>
+<text x="48.0" y="350.0" font-size="13" fill="#f1f5f9" font-weight="700" text-anchor="start">Chromebook 2-core (1366x768) - Frame Time (ms)</text>
+<text x="48.0" y="366.0" font-size="10.5" fill="#64748b" font-weight="400" text-anchor="start">CPU software rasterizer, lower is better</text>
+<text x="84.0" y="518.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">0.00</text>
+<line x1="184.0" y1="380.0" x2="184.0" y2="504.0" stroke="#1e293b" stroke-width="1"/>
+<text x="184.0" y="518.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">500</text>
+<line x1="284.0" y1="380.0" x2="284.0" y2="504.0" stroke="#1e293b" stroke-width="1"/>
+<text x="284.0" y="518.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">1,000</text>
+<line x1="384.0" y1="380.0" x2="384.0" y2="504.0" stroke="#1e293b" stroke-width="1"/>
+<text x="384.0" y="518.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">1,500</text>
+<line x1="484.0" y1="380.0" x2="484.0" y2="504.0" stroke="#1e293b" stroke-width="1"/>
+<text x="484.0" y="518.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">2,000</text>
+<text x="74.0" y="412.0" font-size="11.5" fill="#94a3b8" font-weight="600" text-anchor="end">p50</text>
+<rect x="84.0" y="390.0" width="91.4" height="11.0" fill="#38bdf8" rx="2.5"/>
+<text x="181.4" y="399.5" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">457 ms</text>
+<rect x="84.0" y="404.0" width="2.2" height="11.0" fill="#f97316" rx="2.5"/>
+<text x="92.2" y="413.5" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">11.1 ms</text>
+<rect x="84.0" y="418.0" width="13.2" height="11.0" fill="#a855f7" rx="2.5"/>
+<text x="103.2" y="427.5" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">65.8 ms</text>
+<text x="74.0" y="452.7" font-size="11.5" fill="#94a3b8" font-weight="600" text-anchor="end">p95</text>
+<rect x="84.0" y="430.7" width="111.9" height="11.0" fill="#38bdf8" rx="2.5"/>
+<text x="201.9" y="440.2" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">559 ms</text>
+<rect x="84.0" y="444.7" width="3.8" height="11.0" fill="#f97316" rx="2.5"/>
+<text x="93.8" y="454.2" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">19.0 ms</text>
+<rect x="84.0" y="458.7" width="198.4" height="11.0" fill="#a855f7" rx="2.5"/>
+<text x="288.4" y="468.2" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">992 ms</text>
+<text x="74.0" y="493.3" font-size="11.5" fill="#94a3b8" font-weight="600" text-anchor="end">p99</text>
+<rect x="84.0" y="471.3" width="137.7" height="11.0" fill="#38bdf8" rx="2.5"/>
+<text x="227.7" y="480.8" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">689 ms</text>
+<rect x="84.0" y="485.3" width="4.1" height="11.0" fill="#f97316" rx="2.5"/>
+<text x="94.1" y="494.8" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">20.6 ms</text>
+<rect x="84.0" y="499.3" width="282.5" height="11.0" fill="#a855f7" rx="2.5"/>
+<text x="372.5" y="508.8" font-size="10" fill="#f1f5f9" font-weight="500" text-anchor="start">1,412 ms</text>
+<rect x="572.0" y="326.0" width="376.0" height="200.0" fill="#131c31" rx="8.0" stroke="#24324d" stroke-width="1"/>
+<text x="588.0" y="350.0" font-size="13" fill="#f1f5f9" font-weight="700" text-anchor="start">Chromebook 2-core (1366x768) - 1% Low FPS</text>
+<text x="588.0" y="366.0" font-size="10.5" fill="#64748b" font-weight="400" text-anchor="start">Higher is better</text>
+<text x="704.0" y="518.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">0.00</text>
+<line x1="748.5" y1="384.0" x2="748.5" y2="504.0" stroke="#1e293b" stroke-width="1"/>
+<text x="748.5" y="518.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">15.0</text>
+<line x1="793.0" y1="384.0" x2="793.0" y2="504.0" stroke="#1e293b" stroke-width="1"/>
+<text x="793.0" y="518.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">30.0</text>
+<line x1="837.5" y1="384.0" x2="837.5" y2="504.0" stroke="#1e293b" stroke-width="1"/>
+<text x="837.5" y="518.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">45.0</text>
+<line x1="882.0" y1="384.0" x2="882.0" y2="504.0" stroke="#1e293b" stroke-width="1"/>
+<text x="882.0" y="518.0" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="middle">60.0</text>
+<text x="694.0" y="410.0" font-size="11" fill="#94a3b8" font-weight="500" text-anchor="end">KrunkNative</text>
+<rect x="704.0" y="396.0" width="4.3" height="20.0" fill="#38bdf8" rx="3.0"/>
+<text x="714.3" y="410.0" font-size="10.5" fill="#f1f5f9" font-weight="600" text-anchor="start">1.45 FPS</text>
+<text x="694.0" y="446.0" font-size="11" fill="#94a3b8" font-weight="500" text-anchor="end">Krunker Rust</text>
+<rect x="704.0" y="432.0" width="143.9" height="20.0" fill="#f97316" rx="3.0"/>
+<text x="853.9" y="446.0" font-size="10.5" fill="#f1f5f9" font-weight="600" text-anchor="start">48.5 FPS</text>
+<text x="694.0" y="482.0" font-size="11" fill="#94a3b8" font-weight="500" text-anchor="end">rays-nova</text>
+<rect x="704.0" y="468.0" width="2.5" height="20.0" fill="#a855f7" rx="3.0"/>
+<text x="712.5" y="482.0" font-size="10.5" fill="#f1f5f9" font-weight="600" text-anchor="start">0.71 FPS</text>
+<text x="32.0" y="542.0" font-size="10.5" fill="#64748b" font-weight="400" text-anchor="start">Source: bench/results/2026-12-27/results.json | Medians of 3 rotated 6 s rounds on host-bench (2026-12-27)</text>
+</svg>

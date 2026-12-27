@@ -254,6 +254,25 @@ the web-only glue `js/kn-shim.js` and `js/loader.js`. It is ordinary source:
 edit it directly. [ui/README.md](/ui/README.md) records what was imported and
 how.
 
+## Benchmarks
+
+Measured on 2026-12-27 on `host-bench` (`AMD Ryzen 9 7950X`, `NVIDIA GeForce RTX 2070 SUPER 8 GiB`, driver `620.85.02`, Fedora 44, medians of 3 rotated 6 s rounds). Full tables, multi-map scaling, software CPU profiles, and caveats are in [BENCHMARKS.md](BENCHMARKS.md).
+
+| Metric (`1080p`, RTX 2070 SUPER) | KrunkNative | Krunker Rust Desktop | rays-nova |
+| --- | --- | --- | --- |
+| Avg / 1% Low FPS | 79.60 / 41.90 | **506.58** / **233.92** | 75.45 / 13.90 |
+| p50 / p99 frame time (ms) | 10.93 / 23.87 | **1.86** / **4.28** | 10.82 / 71.94 |
+| Cold startup to first frame (ms) | **242.78** | 630.23 | 6,741.08 |
+| Peak RSS (MiB) | 336.34 | **291.04** | 2,469.88 |
+| CPU core-s / FPS per core-s | **6.19** / **12.86** | 89.28 / 5.67 | 51.96 / 1.44 |
+| Main binary / install dir (MiB) | **23.67** / **47** | 50.54 / 66 | 131.43 / 189 |
+
+Note: workloads differ across clients (`KrunkNative` renders `offline_map:00_burg`, `Krunker Rust Desktop` renders `live_menu_scene`, and `rays-nova` renders `live_krunker_io_menu`).
+
+![Average FPS across RTX 2070 SUPER resolutions and software CPU profiles](doc/bench/fps_resolutions_and_chromebook.svg)
+
+![Memory, cold startup, and binary/install footprint](doc/bench/memory_startup_footprint.svg)
+
 ## Acknowledgements
 
 - OpenGL - graphics backend
