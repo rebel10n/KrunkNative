@@ -283,6 +283,17 @@ void scene_remove_map_meshes(Scene *scene, const Map *map) {
 
 static const Scene *sort_scene;
 
+// qsort comparator over the opaque meshes' indices: front to back (largest / least-negative
+// camera-space z first) so GPU early-Z rejects occluded fragments before running basic.frag.
+// Equal depths keep scene order so coplanar GL_LEQUAL layers stay deterministic.
+static int scene_opaque_sort(const void *p_a_idx, const void *p_b_idx) {
+    const size_t ia = *(const size_t *) p_a_idx, ib = *(const size_t *) p_b_idx;
+    const float a_depth = sort_scene->meshes[ia]->_camera_space_matrix[11];
+    const float b_depth = sort_scene->meshes[ib]->_camera_space_matrix[11];
+    if (a_depth != b_depth) return a_depth > b_depth ? -1 : 1;
+    return ia < ib ? -1 : ia > ib;
+}
+
 // qsort comparator over the transparent meshes' indices: back to front (camera-space z, the
 // farthest first), equal depths in scene order. The exact `int (*)(const void *, const void *)`
 // type (calling it through a cast function pointer is UB, -fsanitize=function).
@@ -470,10 +481,11 @@ void scene_render(const Scene *scene, Camera *camera) {
             continue;
         }
 
+        // Compute camera-space depth (row 2 of view * model, translation column) for front-to-back
+        // opaque sorting (early-Z rejection) and back-to-front transparent sorting.
+        const float *v = camera->world_inverse_matrix, *m = mesh->transform_matrix;
+        mesh->_camera_space_matrix[11] = v[8] * m[3] + v[9] * m[7] + v[10] * m[11] + v[11] * m[15];
         if (mesh->material->transparent) {
-            // only the camera-space depth (row 2 of view * model, translation column) is sorted on
-            const float *v = camera->world_inverse_matrix, *m = mesh->transform_matrix;
-            mesh->_camera_space_matrix[11] = v[8] * m[3] + v[9] * m[7] + v[10] * m[11] + v[11] * m[15];
             transparent[transparent_count++] = i;
         } else {
             indices[draw_count++] = i;
@@ -481,6 +493,7 @@ void scene_render(const Scene *scene, Camera *camera) {
     }
 
     sort_scene = scene;
+    if (draw_count > 1) qsort(indices, draw_count, sizeof(size_t), scene_opaque_sort);
     if (transparent_count > 1) qsort(transparent, transparent_count, sizeof(size_t), scene_depth_sort);
     memcpy(&indices[draw_count], transparent, transparent_count * sizeof(size_t));
     const size_t opaque_count = draw_count; // Box Office RT water / glass: the opaque frame is copied here (rt.h)

@@ -182,6 +182,8 @@ struct GlBackend {
     int window_stencil_clean; /* the window target's stencil was cleared this frame (window_stencil_clear) */
     int cull_was_on;
     GLint blend_eq_rgb, blend_eq_a; /* the client's blend equation, given back at glb_end */
+    int clear_saved;
+    GLfloat saved_clear[4]; /* saved once on first offscreen clear, restored at glb_end */
     Target target;
 
     Mat2D xform;
@@ -648,14 +650,16 @@ static void begin_offscreen(GlBackend *b, int i, float ox, float oy, int bw, int
 
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_STENCIL_TEST);
-    // Clear to transparent without leaking the clear colour: the client clears the
-    // world with the map's sky colour and must find it unchanged after the UI pass.
-    GLfloat prev_clear[4];
-    glGetFloatv(GL_COLOR_CLEAR_VALUE, prev_clear);
+    // Clear to transparent without leaking the clear colour: save the client's clear colour
+    // once per frame (avoiding a synchronous glGetFloatv on every offscreen group) and restore
+    // it in glb_end().
+    if (!b->clear_saved) {
+        glGetFloatv(GL_COLOR_CLEAR_VALUE, b->saved_clear);
+        b->clear_saved = 1;
+    }
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClearStencil(0);
     glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-    glClearColor(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
 
     memset(&b->clip, 0, sizeof(b->clip));
     const float r[4] = {0.0f, 0.0f, (float) bw, (float) bh};
@@ -2361,6 +2365,7 @@ void glb_begin(GlBackend *b, int fb_w, int fb_h, float device_scale) {
     // (window_stencil_clear): most frames (the in-game HUD) use none, and a full-window clear
     // of the packed depth/stencil buffer was the largest single GPU cost of the page pass.
     b->window_stencil_clean = 0;
+    b->clear_saved = 0;
     b->stencil_pass = 0;
     glUniform1i(b->loc_stencil_pass, 0);
 
@@ -2537,6 +2542,10 @@ void glb_end(GlBackend *b) {
     glDisable(GL_STENCIL_TEST);
     glColorMask(1, 1, 1, 1);
     if (b->cull_was_on) glEnable(GL_CULL_FACE);
+    if (b->clear_saved) {
+        glClearColor(b->saved_clear[0], b->saved_clear[1], b->saved_clear[2], b->saved_clear[3]);
+        b->clear_saved = 0;
+    }
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glBlendEquationSeparate((GLenum) b->blend_eq_rgb, (GLenum) b->blend_eq_a);
     glBindVertexArray(0);
