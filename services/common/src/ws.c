@@ -272,16 +272,21 @@ static void ws_update_events(kn_ws *ws) {
 }
 
 static int ws_flush(kn_ws *ws) {
-    while (ws->out.len) {
-        ssize_t n = ws_io_send(ws, ws->out.data, ws->out.len);
+    size_t sent = 0;
+    int err = 0;
+    while (sent < ws->out.len) {
+        ssize_t n = ws_io_send(ws, ws->out.data + sent, ws->out.len - sent);
         if (n > 0) {
-            kn_buf_consume(&ws->out, (size_t)n);
+            sent += (size_t)n;
             continue;
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        return -1;
+        err = -1;
+        break;
     }
+    if (sent) kn_buf_consume(&ws->out, sent);
+    if (err) return -1;
     ws_update_events(ws);
     if (ws->drain_armed && ws->out.len < ws->opts.max_send_buffer / 4 && ws->state == ST_OPEN) {
         ws->drain_armed = 0;
@@ -326,7 +331,7 @@ static void ws_fail(kn_ws *ws, int code, const char *reason) {
 
 static int ws_send(kn_ws *ws, int opcode, const void *data, size_t len) {
     if (!ws || ws->state != ST_OPEN) return -1;
-    if (ws->out.len + len > ws->opts.max_send_buffer) {
+    if (len > ws->opts.max_send_buffer || ws->out.len > ws->opts.max_send_buffer - len) {
         KN_WARN("ws", "%s: send buffer overflow (%zu bytes queued), closing", ws->remote, ws->out.len);
         ws_enter(ws);
         ws_fail(ws, KN_WS_CLOSE_POLICY, "send buffer overflow");
@@ -889,8 +894,7 @@ kn_ws *kn_ws_accept(kn_http_req *req, const kn_ws_callbacks *cb, const kn_ws_opt
     }
     ws_enter(ws);
     if (ws_flush(ws) != 0) {
-        ws->state = ST_OPEN;
-        ws_finish(ws, KN_WS_CLOSE_ABNORMAL, "write failed");
+        ws->dead = 1;
         ws_leave(ws);
         return NULL;
     }

@@ -40,7 +40,20 @@ int kn_ws_frame_parse(const uint8_t *d, size_t len, kn_ws_frame *f) {
 }
 
 void kn_ws_mask(uint8_t *data, size_t len, const uint8_t mask[4], size_t offset) {
-    for (size_t i = 0; i < len; i++) data[i] ^= mask[(i + offset) & 3];
+    size_t i = 0;
+    if (len >= 8) {
+        uint8_t m8[8];
+        for (size_t k = 0; k < 8; k++) m8[k] = mask[(offset + k) & 3];
+        uint64_t m64;
+        memcpy(&m64, m8, 8);
+        for (; i + 8 <= len; i += 8) {
+            uint64_t v;
+            memcpy(&v, data + i, 8);
+            v ^= m64;
+            memcpy(data + i, &v, 8);
+        }
+    }
+    for (; i < len; i++) data[i] ^= mask[(i + offset) & 3];
 }
 
 int kn_ws_frame_encode(kn_buf *out, int opcode, int fin, const void *payload, size_t len, const uint8_t mask[4]) {

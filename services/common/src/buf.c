@@ -71,6 +71,7 @@ int kn_buf_appendf(kn_buf *b, const char *fmt, ...) {
 }
 
 void kn_buf_consume(kn_buf *b, size_t n) {
+    if (!n) return;
     if (n >= b->len) {
         kn_buf_reset(b);
         return;

@@ -212,10 +212,11 @@ void main() {
     } else {
         float center_depth = current.b;
         float depth_scale = 1.0 / max(center_depth * 0.02, 1e-3);
-        vec2 sum = vec2(0.0);
-        vec2 weight_sum = vec2(0.0);
+        vec2 sum = current.rg * 0.25;
+        vec2 weight_sum = vec2(0.25);
         for (int y = -1; y <= 1; y++) {
             for (int x = -1; x <= 1; x++) {
+                if (x == 0 && y == 0) continue;
                 vec2 at = uv + vec2(float(x), float(y)) * float(step_size) * rt_texel;
                 vec4 s = texture(rt_input, at);
                 if (s.b <= 0.0) continue;

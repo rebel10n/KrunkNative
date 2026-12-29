@@ -71,6 +71,7 @@ typedef struct {
     // phase 5, local light shadows (rt.h RT_LOCAL_*): the trace pass's second colour attachment
     // (packed visibilities, RGBA32F nearest), its temporal history, and this frame's light set
     int local_supported;       // the RGBA32F attachment completed (0: the effect stays off, logged once)
+    int trace_draw_buffers;    // cached glDrawBuffers count on trace_fbo (1 without local lights, 2 with)
     unsigned int local_texture;
     unsigned int local_history_fbo[2], local_history_texture[2];
     unsigned int local_result_texture; // what basic.frag reads (not owned)
@@ -475,6 +476,7 @@ static void delete_targets(void) {
     g_rt.result_texture = g_rt.local_result_texture = 0;
     g_rt.width = g_rt.height = 0;
     g_rt.history_valid = 0;
+    g_rt.trace_draw_buffers = 0;
 }
 
 // The prepass FBO's draw buffer list from whatever is attached (attachment 0 the normal, 1 the
@@ -646,6 +648,7 @@ static void ensure_local_targets(const int width, const int height) {
     }
     if (ok) {
         g_rt.local_supported = 1;
+        g_rt.trace_draw_buffers = 2;
         return;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, g_rt.trace_fbo);
@@ -1048,6 +1051,14 @@ static void trace(const float inverse_view_projection[16], const Camera *camera,
     gl_uniform_2f(&u_rt_texel, program, 1.0f / (float) g_rt.width, 1.0f / (float) g_rt.height);
     // local light shadows (phase 5): the lights were selected before the effects were decided
     const int local_count = effects & RT_EFFECT_LOCAL_LIGHTS ? g_rt.local_count : 0;
+    if (g_rt.local_supported) {
+        const int want = local_count > 0 ? 2 : 1;
+        if (g_rt.trace_draw_buffers != want) {
+            const unsigned int bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+            glDrawBuffers(want, bufs);
+            g_rt.trace_draw_buffers = want;
+        }
+    }
     g_rt.local_mask = local_count ? local_frame_mask(local_count, s->rt_denoise) : 0;
     gl_uniform_1i(&u_rt_local_count, program, local_count);
     gl_uniform_1f(&u_rt_local_radius, program, RT_LOCAL_LIGHT_RADIUS);

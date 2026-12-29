@@ -1020,6 +1020,7 @@ static void bot_free_player(Game *game, Player *p) {
     free(p->ammo);
     free(p->reloads);
     free(p->input_queue);
+    free(p->ramp_fix);
     free(p);
     game->leaders_dirty = 1;
 }

@@ -76,7 +76,7 @@ static struct {
     int laced_loc_scene, laced_loc_time, laced_loc_intensity, laced_loc_filtered, laced_loc_saturate, laced_loc_hue;
     int max_size, max_samples;                           // GL_MAX_RENDERBUFFER_SIZE, GL_MAX_SAMPLES
 
-    unsigned int fbo, color_tex, depth_rb;              // resolve / single-sample target
+    unsigned int fbo, color_tex, depth_tex, depth_rb;    // resolve / single-sample target (depth_tex preferred, depth_rb fallback)
     unsigned int msaa_fbo, msaa_color_rb, msaa_depth_rb; // antiAlias target
     int width, height, samples;                          // allocated size
     int active;                                          // between begin() and end()
@@ -383,25 +383,27 @@ static int taa_allocate(const int width, const int height, const int hdr) {
     }
     glBindTexture(GL_TEXTURE_2D, 0);
     g_active_texture = 0;
-    // The scene depth as a texture (the scene's own depth is a renderbuffer, MSAA or not): taa_resolve() blits it
-    // here so rt_taa.frag can tell the first-person viewmodel apart (main.c clears depth before the fps scene, so
-    // after the frame only viewmodel pixels have depth < 1). Same format as the scene's depth: a legal blit / resolve.
-    glGenTextures(1, &rt.taa_depth_tex);
-    glBindTexture(GL_TEXTURE_2D, rt.taa_depth_tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, width, height, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glGenFramebuffers(1, &rt.taa_depth_fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, rt.taa_depth_fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, rt.taa_depth_tex, 0);
-    if (!rt_complete(rt.taa_depth_fbo)) { // no viewmodel test then (rt_taa.frag treats every pixel as the world)
-        glDeleteFramebuffers(1, &rt.taa_depth_fbo);
-        gl_release_texture(rt.taa_depth_tex);
-        glDeleteTextures(1, &rt.taa_depth_tex);
-        rt.taa_depth_fbo = rt.taa_depth_tex = 0;
+    // The scene depth as a texture when MSAA is active (when single-sample, rt.depth_tex is sampled directly):
+    // taa_resolve() blits it here so rt_taa.frag can tell the first-person viewmodel apart (main.c clears depth
+    // before the fps scene, so after the frame only viewmodel pixels have depth < 1).
+    if (!rt.depth_tex) {
+        glGenTextures(1, &rt.taa_depth_tex);
+        glBindTexture(GL_TEXTURE_2D, rt.taa_depth_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, width, height, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glGenFramebuffers(1, &rt.taa_depth_fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, rt.taa_depth_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, rt.taa_depth_tex, 0);
+        if (!rt_complete(rt.taa_depth_fbo)) { // no viewmodel test then (rt_taa.frag treats every pixel as the world)
+            glDeleteFramebuffers(1, &rt.taa_depth_fbo);
+            gl_release_texture(rt.taa_depth_tex);
+            glDeleteTextures(1, &rt.taa_depth_tex);
+            rt.taa_depth_fbo = rt.taa_depth_tex = 0;
+        }
     }
     rt.taa_width = width;
     rt.taa_height = height;
@@ -435,13 +437,15 @@ static unsigned int taa_resolve(void) {
         rt.taa_valid = 0;
     }
     const int write = rt.taa_index, read = rt.taa_index ^ 1;
-    const int has_vm_depth = rt.viewmodel_drawn && rt.taa_depth_fbo && rt.taa_depth_tex;
-    if (has_vm_depth) { // this frame's depth (the MSAA one resolved): only the viewmodel's pixels are < 1
+    const int direct_depth = !rt.samples && rt.depth_tex;
+    const int has_vm_depth = rt.viewmodel_drawn && (direct_depth || (rt.taa_depth_fbo && rt.taa_depth_tex));
+    if (has_vm_depth && !direct_depth) { // this frame's depth (MSAA or renderbuffer): only the viewmodel's pixels are < 1
         gl_release_texture(rt.taa_depth_tex);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, rt.samples ? rt.msaa_fbo : rt.fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, rt.taa_depth_fbo);
         glBlitFramebuffer(0, 0, rt.width, rt.height, 0, 0, rt.width, rt.height, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
     }
+    const unsigned int depth_src = direct_depth ? rt.depth_tex : rt.taa_depth_tex;
     gl_release_texture(rt.taa_tex[write]);
     glBindFramebuffer(GL_FRAMEBUFFER, rt.taa_fbo[write]);
     glViewport(0, 0, rt.width, rt.height);
@@ -453,7 +457,7 @@ static unsigned int taa_resolve(void) {
     glActiveTexture(GL_TEXTURE0 + TAA_VELOCITY_UNIT);
     glBindTexture(GL_TEXTURE_2D, velocity);
     glActiveTexture(GL_TEXTURE0 + TAA_DEPTH_UNIT);
-    glBindTexture(GL_TEXTURE_2D, rt.taa_depth_tex); // 0 without the copy: depth_valid 0 then
+    glBindTexture(GL_TEXTURE_2D, has_vm_depth ? depth_src : 0); // 0 without viewmodel depth: depth_valid 0 then
     glActiveTexture(GL_TEXTURE0 + TAA_HISTORY_UNIT);
     glBindTexture(GL_TEXTURE_2D, rt.taa_valid ? rt.taa_tex[read] : rt.color_tex);
     glActiveTexture(GL_TEXTURE0 + RT_SCENE_TEXTURE_UNIT);
@@ -596,11 +600,12 @@ int render_target_bloom_active(void) {
 static void rt_delete_targets(void) {
     if (rt.fbo) glDeleteFramebuffers(1, &rt.fbo);
     if (rt.color_tex) glDeleteTextures(1, &rt.color_tex);
+    if (rt.depth_tex) { gl_release_texture(rt.depth_tex); glDeleteTextures(1, &rt.depth_tex); }
     if (rt.depth_rb) glDeleteRenderbuffers(1, &rt.depth_rb);
     if (rt.msaa_fbo) glDeleteFramebuffers(1, &rt.msaa_fbo);
     if (rt.msaa_color_rb) glDeleteRenderbuffers(1, &rt.msaa_color_rb);
     if (rt.msaa_depth_rb) glDeleteRenderbuffers(1, &rt.msaa_depth_rb);
-    rt.fbo = rt.color_tex = rt.depth_rb = 0;
+    rt.fbo = rt.color_tex = rt.depth_tex = rt.depth_rb = 0;
     rt.msaa_fbo = rt.msaa_color_rb = rt.msaa_depth_rb = 0;
     rt.width = rt.height = rt.samples = 0;
     rt.hdr = 0;
@@ -678,18 +683,32 @@ static int rt_allocate(const int width, const int height, int samples, const int
     glBindTexture(GL_TEXTURE_2D, 0); // the scene draws into it next: not left on unit 0
     g_active_texture = 0;            // loaders.c's unit-0 binding cache
 
-    glGenRenderbuffers(1, &rt.depth_rb);
-    glBindRenderbuffer(GL_RENDERBUFFER, rt.depth_rb);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
-
+    // Prefer a depth-stencil texture on the single-sample FBO so TAA can read viewmodel depth directly without a blit.
     glGenFramebuffers(1, &rt.fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, rt.fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt.color_tex, 0);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rt.depth_rb);
+    glGenTextures(1, &rt.depth_tex);
+    glBindTexture(GL_TEXTURE_2D, rt.depth_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, width, height, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, rt.depth_tex, 0);
     if (!rt_complete(rt.fbo)) {
-        fprintf(stderr, "render_target: %dx%d framebuffer incomplete\n", width, height);
-        rt_delete_targets();
-        return 0;
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+        glDeleteTextures(1, &rt.depth_tex);
+        rt.depth_tex = 0;
+        glGenRenderbuffers(1, &rt.depth_rb);
+        glBindRenderbuffer(GL_RENDERBUFFER, rt.depth_rb);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rt.depth_rb);
+        if (!rt_complete(rt.fbo)) {
+            fprintf(stderr, "render_target: %dx%d framebuffer incomplete\n", width, height);
+            rt_delete_targets();
+            return 0;
+        }
     }
 
     if (samples > 0) {
@@ -743,8 +762,11 @@ int render_target_begin(Client *client) {
     const int taa = s->rt_taa && taa_init_program(); // TAA resolves the scene target
     rt.taa_jittered = 0;
     if (!taa) { taa_delete_targets(); camera_set_jitter(0.0f, 0.0f); }
+    // Gate 4x MSAA off while TAA is active: TAA already handles anti-aliasing, so skipping MSAA avoids
+    // ~100MB of RGBA16F+D24S8 multisample bandwidth and the full-screen MSAA resolve blit.
+    const int msaa_wanted = s->anti_alias && !taa;
     int samples = 0;
-    if (s->anti_alias) samples = rt.max_samples < RT_MAX_SAMPLES ? rt.max_samples : RT_MAX_SAMPLES;
+    if (msaa_wanted && rt.initialized) samples = rt.max_samples < RT_MAX_SAMPLES ? rt.max_samples : RT_MAX_SAMPLES;
     if (rt.bloom_failed && rt.bloom_failed_samples != samples) {
         rt.bloom_failed = 0;
     }
@@ -761,6 +783,13 @@ int render_target_begin(Client *client) {
         return 0;
     }
     if (!rt_init_program()) return 0;
+    if (msaa_wanted) {
+        samples = rt.max_samples < RT_MAX_SAMPLES ? rt.max_samples : RT_MAX_SAMPLES;
+        if (rt.bloom_failed && rt.bloom_failed_samples != samples) {
+            rt.bloom_failed = 0;
+            bloom = s->rt_bloom && rt_supported() && bloom_init_program();
+        }
+    }
     const int max_size = rt.max_size;
 
     int height = (int) lroundf((float) fb_h * scale);
@@ -789,7 +818,8 @@ int render_target_begin(Client *client) {
     }
     rt.bloom = bloom;
 
-    gl_release_texture(rt.color_tex); // no unit may hold the texture the scene draws into
+    gl_release_texture(rt.color_tex); // no unit may hold the textures the scene draws into
+    if (rt.depth_tex) gl_release_texture(rt.depth_tex);
     glBindFramebuffer(GL_FRAMEBUFFER, rt.samples ? rt.msaa_fbo : rt.fbo);
     glViewport(0, 0, width, height);
     glDepthMask(GL_TRUE);

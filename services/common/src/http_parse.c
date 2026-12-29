@@ -141,7 +141,7 @@ static long long parse_content_length(const kn_http_parsed *p) {
 
 /* Decode a chunked body starting at d[0]. Returns 1 done, 0 incomplete, -status error. */
 static int decode_chunked(const char *d, size_t len, size_t max_body, char **body, size_t *body_len, size_t *used) {
-    size_t pos = 0, total = 0;
+    size_t pos = 0, total = 0, cap = 0;
     char *out = NULL;
     for (;;) {
         const char *nl = memchr(d + pos, '\n', len - pos);
@@ -178,12 +178,19 @@ static int decode_chunked(const char *d, size_t len, size_t max_body, char **bod
             free(out);
             return 0;
         }
-        char *n = realloc(out, total + size + 1);
-        if (!n) {
-            free(out);
-            return -500;
+        size_t need = total + (size_t)size + 1;
+        if (need > cap) {
+            size_t ncap = cap ? cap : 256;
+            while (ncap < need) ncap *= 2;
+            if (ncap > max_body + 1) ncap = max_body + 1;
+            char *n = realloc(out, ncap);
+            if (!n) {
+                free(out);
+                return -500;
+            }
+            out = n;
+            cap = ncap;
         }
-        out = n;
         memcpy(out + total, d + pos, size);
         total += size;
         pos += size;

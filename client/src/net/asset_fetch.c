@@ -351,6 +351,7 @@ void asset_fetch_forget(const char *path) {
 
 int asset_fetch_poll(void (*fn)(void *user, const char *path), void *user) {
     if (!F.running) return 0;
+    if (__atomic_load_n(&F.arrived_count, __ATOMIC_ACQUIRE) == 0) return 0;
     pthread_mutex_lock(&F.lock);
     if (!F.arrived_count) {
         pthread_mutex_unlock(&F.lock);
@@ -359,7 +360,8 @@ int asset_fetch_poll(void (*fn)(void *user, const char *path), void *user) {
     char **paths = F.arrived;
     const size_t n = F.arrived_count;
     F.arrived = NULL;
-    F.arrived_count = F.arrived_cap = 0;
+    __atomic_store_n(&F.arrived_count, 0, __ATOMIC_RELEASE);
+    F.arrived_cap = 0;
     for (size_t i = 0; i < n; i++) {
         Entry *e = entry_find(paths[i] + F.dir_len, fnv1a(paths[i] + F.dir_len));
         if (e && e->state == ENTRY_ARRIVED) e->state = ENTRY_DONE;
@@ -764,8 +766,10 @@ static void fetch_one(KnHttp *http, size_t index, char *rel) {
                 F.arrived_cap = cap;
             }
         }
-        if (copy && F.arrived_count < F.arrived_cap) F.arrived[F.arrived_count++] = copy;
-        else free(copy);
+        if (copy && F.arrived_count < F.arrived_cap) {
+            F.arrived[F.arrived_count] = copy;
+            __atomic_store_n(&F.arrived_count, F.arrived_count + 1, __ATOMIC_RELEASE);
+        } else free(copy);
         fprintf(stderr, "[assets] fetched %s from %s\n", rel, last);
     } else if (stopping) {
         e->state = ENTRY_DEAD;

@@ -436,6 +436,29 @@ U(u_sky_color, "sky_color");
 
 static unsigned int g_scene_env_texture, g_scene_env_dfg;
 
+// Per-unit GL_TEXTURE_2D binding cache for texture units 0..15, valid within one scene_render()
+// call. Eliminates redundant glActiveTexture/glBindTexture calls for persistent units such as
+// g_scene_env_texture (9), g_scene_env_dfg (10), normal_texture (6), etc. Reset by scene_render()
+// at pass boundaries and after any non-basic material or RT water copy.
+#define BASIC_TEX_CACHE_UNITS 16
+static unsigned int g_bound_textures[BASIC_TEX_CACHE_UNITS];
+static int g_active_tex_unit = 0;
+
+void basic_material_reset_texture_cache(void) {
+    memset(g_bound_textures, 0, sizeof(g_bound_textures));
+    g_active_tex_unit = 0;
+}
+
+static void basic_bind_texture_unit(const int unit, const unsigned int tex) {
+    if (unit >= 0 && unit < BASIC_TEX_CACHE_UNITS && tex != 0 && g_bound_textures[unit] == tex) return;
+    if (g_active_tex_unit != unit) {
+        glActiveTexture(GL_TEXTURE0 + (GLenum) unit);
+        g_active_tex_unit = unit;
+    }
+    glBindTexture(GL_TEXTURE_2D, tex);
+    if (unit >= 0 && unit < BASIC_TEX_CACHE_UNITS) g_bound_textures[unit] = tex;
+}
+
 // Sky ambient energy match: the scale that makes the sky irradiance of an upward normal as bright (Rec. 709
 // luminance) as Krunker's AmbientLight, ambient_color * ambientI (* light units; the shader's legacy PI applies
 // to both), so turning the effect on changes the hue and direction dependence of the indirect light, not the
@@ -586,11 +609,15 @@ void basic_material_update_uniforms(Material *base) {
     const ClientRenderSettings *render_settings = client_render_settings();
 
     gl_uniform_1i(&u_uv_mode, program, (int) material->uv_mode);
-    gl_uniform_3f(&u_uv_size, program, material->uv_size.x, material->uv_size.y, material->uv_size.z);
-    gl_uniform_1i(&u_uv_flip_sides, program, material->uv_flip_sides);
-    gl_uniform_1i(&u_uv_flip_top, program, material->uv_flip_top);
+    if (material->uv_mode != BASIC_UV_MESH) {
+        gl_uniform_3f(&u_uv_size, program, material->uv_size.x, material->uv_size.y, material->uv_size.z);
+        gl_uniform_1i(&u_uv_flip_sides, program, material->uv_flip_sides);
+        gl_uniform_1i(&u_uv_flip_top, program, material->uv_flip_top);
+    }
     gl_uniform_1i(&u_use_color_gradient, program, material->use_color_gradient);
-    gl_uniform_4f(&u_color_bottom, program, material->color_bottom.x, material->color_bottom.y, material->color_bottom.z, material->color_bottom.w);
+    if (material->use_color_gradient) {
+        gl_uniform_4f(&u_color_bottom, program, material->color_bottom.x, material->color_bottom.y, material->color_bottom.z, material->color_bottom.w);
+    }
     gl_uniform_1i(&u_use_vertex_color, program, material->use_vertex_color);
     // ambientShading off: 134.js toggleMeshGroup("ambient_0"/"ambient_1", false) hides the AO planes.
     // Box Office RT AO (rt.h RT_EFFECT_AO) hides them too: the traced occlusion replaces them, so
@@ -604,7 +631,9 @@ void basic_material_update_uniforms(Material *base) {
     gl_uniform_1i(&u_material_fog_enabled, program, material->fog_enabled);
     gl_uniform_1i(&u_use_flat_normal, program, material->use_flat_normal);
     gl_uniform_1i(&u_use_vertex_normal, program, material->use_vertex_normal);
-    gl_uniform_3f(&u_flat_normal, program, material->flat_normal.x, material->flat_normal.y, material->flat_normal.z);
+    if (material->use_flat_normal) {
+        gl_uniform_3f(&u_flat_normal, program, material->flat_normal.x, material->flat_normal.y, material->flat_normal.z);
+    }
 
     // three.js Texture.updateMatrix: setUvTransform(offset, repeat, rotation, center (0, 0)):
     //   u' = sx * (c * u + s * v) + tx,  v' = sy * (-s * u + c * v) + ty
@@ -676,22 +705,19 @@ void basic_material_update_uniforms(Material *base) {
 
     // liquids: 55.js render() adds delta * 0.003 to liquidVal every frame and re-displaces the
     // vertices every liquidFreq (50) ms; objectAnim off never displaces them (flat)
-    // (basic.vert reads liquid_value only when wave_height != 0: skip the clock otherwise)
+    // (basic.vert reads liquid_value and wave_speed only when wave_height != 0)
     const float wave_height = render_settings->object_anim ? material->wave_height : 0.0f;
     gl_uniform_1f(&u_wave_height, program, wave_height);
-    gl_uniform_1f(&u_wave_speed, program, material->wave_speed);
     if (wave_height != 0.0f) {
+        gl_uniform_1f(&u_wave_speed, program, material->wave_speed);
         const double now_ms = glfwGetTime() * 1000.0;
         gl_uniform_1f(&u_liquid_value, program, (float) (floor(now_ms / 50.0) * 50.0 * 0.003));
     }
 
     gl_uniform_1i(&u_use_emissive_map, program, material->emissive_texture != 0);
-    gl_uniform_1i(&u_emissive_map, program, BASIC_EMISSIVE_TEXTURE_UNIT);
-
     if (material->emissive_texture) {
-        glActiveTexture(GL_TEXTURE0 + BASIC_EMISSIVE_TEXTURE_UNIT);
-        glBindTexture(GL_TEXTURE_2D, material->emissive_texture);
-        glActiveTexture(GL_TEXTURE0); // g_active_texture tracks unit 0 only
+        gl_uniform_1i(&u_emissive_map, program, BASIC_EMISSIVE_TEXTURE_UNIT);
+        basic_bind_texture_unit(BASIC_EMISSIVE_TEXTURE_UNIT, material->emissive_texture);
     }
 
     // lightMap: legacy lights upload lightMapIntensity * PI (three r150 refreshUniformsCommon);
@@ -701,9 +727,7 @@ void basic_material_update_uniforms(Material *base) {
         gl_uniform_1i(&u_light_map, program, BASIC_LIGHT_MAP_TEXTURE_UNIT);
         gl_uniform_1f(&u_light_map_intensity, program,
                       material->light_map_intensity * (g_render_lighting.correct_lights ? 1.0f : (float) M_PI) * light_units);
-        glActiveTexture(GL_TEXTURE0 + BASIC_LIGHT_MAP_TEXTURE_UNIT);
-        glBindTexture(GL_TEXTURE_2D, material->light_map);
-        glActiveTexture(GL_TEXTURE0);
+        basic_bind_texture_unit(BASIC_LIGHT_MAP_TEXTURE_UNIT, material->light_map);
     }
 
     // WP-F: skin env map (texture unit 4) and projection
@@ -711,9 +735,7 @@ void basic_material_update_uniforms(Material *base) {
     if (material->env_map) {
         gl_uniform_1i(&u_env_map, program, BASIC_ENV_MAP_TEXTURE_UNIT);
         gl_uniform_1f(&u_env_map_intensity, program, material->env_map_intensity);
-        glActiveTexture(GL_TEXTURE0 + BASIC_ENV_MAP_TEXTURE_UNIT);
-        glBindTexture(GL_TEXTURE_2D, material->env_map);
-        glActiveTexture(GL_TEXTURE0);
+        basic_bind_texture_unit(BASIC_ENV_MAP_TEXTURE_UNIT, material->env_map);
     }
     gl_uniform_1i(&u_projection_uv, program, material->projection_uv);
 
@@ -733,14 +755,10 @@ void basic_material_update_uniforms(Material *base) {
         gl_uniform_1i(&u_paint_mask, program, BASIC_PAINT_MASK_TEXTURE_UNIT);
         gl_uniform_1i(&u_paint_env_map, program, BASIC_PAINT_ENV_TEXTURE_UNIT);
         if (material->paint_mask_texture) {
-            glActiveTexture(GL_TEXTURE0 + BASIC_PAINT_MASK_TEXTURE_UNIT);
-            glBindTexture(GL_TEXTURE_2D, material->paint_mask_texture);
-            glActiveTexture(GL_TEXTURE0);
+            basic_bind_texture_unit(BASIC_PAINT_MASK_TEXTURE_UNIT, material->paint_mask_texture);
         }
         if (material->paint_env_texture) {
-            glActiveTexture(GL_TEXTURE0 + BASIC_PAINT_ENV_TEXTURE_UNIT);
-            glBindTexture(GL_TEXTURE_2D, material->paint_env_texture);
-            glActiveTexture(GL_TEXTURE0);
+            basic_bind_texture_unit(BASIC_PAINT_ENV_TEXTURE_UNIT, material->paint_env_texture);
         }
     }
 
@@ -749,9 +767,7 @@ void basic_material_update_uniforms(Material *base) {
     if (material->wear_texture) {
         gl_uniform_1f(&u_wear_level, program, material->wear_level);
         gl_uniform_1i(&u_wear_map, program, BASIC_WEAR_TEXTURE_UNIT);
-        glActiveTexture(GL_TEXTURE0 + BASIC_WEAR_TEXTURE_UNIT);
-        glBindTexture(GL_TEXTURE_2D, material->wear_texture);
-        glActiveTexture(GL_TEXTURE0);
+        basic_bind_texture_unit(BASIC_WEAR_TEXTURE_UNIT, material->wear_texture);
     }
 
     gl_uniform_1i(&u_use_scene_env, program, scene_env);
@@ -778,9 +794,7 @@ void basic_material_update_uniforms(Material *base) {
         gl_uniform_3f(&u_sky_color, program, g_render_lighting.sky_color.x, g_render_lighting.sky_color.y, g_render_lighting.sky_color.z);
         if (sky_ambient_mode == 1 && !scene_env) {
             gl_uniform_1i(&u_scene_env_map, program, BASIC_SCENE_ENV_TEXTURE_UNIT);
-            glActiveTexture(GL_TEXTURE0 + BASIC_SCENE_ENV_TEXTURE_UNIT);
-            glBindTexture(GL_TEXTURE_2D, g_scene_env_texture);
-            glActiveTexture(GL_TEXTURE0);
+            basic_bind_texture_unit(BASIC_SCENE_ENV_TEXTURE_UNIT, g_scene_env_texture);
         }
     }
     if (rt_program) {
@@ -791,11 +805,8 @@ void basic_material_update_uniforms(Material *base) {
         gl_uniform_1i(&u_scene_env_map, program, BASIC_SCENE_ENV_TEXTURE_UNIT);
         gl_uniform_1i(&u_scene_env_dfg, program, BASIC_SCENE_ENV_DFG_TEXTURE_UNIT);
         gl_uniform_1f(&u_scene_env_intensity, program, eff_scene_env);
-        glActiveTexture(GL_TEXTURE0 + BASIC_SCENE_ENV_TEXTURE_UNIT);
-        glBindTexture(GL_TEXTURE_2D, g_scene_env_texture);
-        glActiveTexture(GL_TEXTURE0 + BASIC_SCENE_ENV_DFG_TEXTURE_UNIT);
-        glBindTexture(GL_TEXTURE_2D, g_scene_env_dfg);
-        glActiveTexture(GL_TEXTURE0);
+        basic_bind_texture_unit(BASIC_SCENE_ENV_TEXTURE_UNIT, g_scene_env_texture);
+        basic_bind_texture_unit(BASIC_SCENE_ENV_DFG_TEXTURE_UNIT, g_scene_env_dfg);
     }
 
     // glTF PBR maps: a material without them is lit by the lighting setting, as before (an env material is
@@ -807,9 +818,7 @@ void basic_material_update_uniforms(Material *base) {
     }
     if (material->metal_rough_texture) {
         gl_uniform_1i(&u_metal_rough_map, program, BASIC_METAL_ROUGHNESS_TEXTURE_UNIT);
-        glActiveTexture(GL_TEXTURE0 + BASIC_METAL_ROUGHNESS_TEXTURE_UNIT);
-        glBindTexture(GL_TEXTURE_2D, material->metal_rough_texture);
-        glActiveTexture(GL_TEXTURE0);
+        basic_bind_texture_unit(BASIC_METAL_ROUGHNESS_TEXTURE_UNIT, material->metal_rough_texture);
     }
     const int ao_in_mr = material->ao_texture != 0 && material->ao_texture == material->metal_rough_texture;
     const int ao_separate = material->ao_texture != 0 && !ao_in_mr && !material->light_map;
@@ -821,9 +830,7 @@ void basic_material_update_uniforms(Material *base) {
         if (ao_separate) {
             // Reuse unit 3 (light_map) when no Krunker lightMap is bound so zero extra samplers are declared.
             gl_uniform_1i(&u_light_map, program, BASIC_LIGHT_MAP_TEXTURE_UNIT);
-            glActiveTexture(GL_TEXTURE0 + BASIC_LIGHT_MAP_TEXTURE_UNIT);
-            glBindTexture(GL_TEXTURE_2D, material->ao_texture);
-            glActiveTexture(GL_TEXTURE0);
+            basic_bind_texture_unit(BASIC_LIGHT_MAP_TEXTURE_UNIT, material->ao_texture);
         }
     }
     // Box Office tone mapping and bloom (doc/raytracing.md "Tone mapping and bloom"): the filmic shoulder replaces
@@ -856,9 +863,7 @@ void basic_material_update_uniforms(Material *base) {
         gl_uniform_1f(&u_rt_mat_f0, program, material->rt_f0);
         if (!scene_env && g_scene_env_dfg) { // the class specular (traced or sky fallback) needs the DFG LUT
             gl_uniform_1i(&u_scene_env_dfg, program, BASIC_SCENE_ENV_DFG_TEXTURE_UNIT);
-            glActiveTexture(GL_TEXTURE0 + BASIC_SCENE_ENV_DFG_TEXTURE_UNIT);
-            glBindTexture(GL_TEXTURE_2D, g_scene_env_dfg);
-            glActiveTexture(GL_TEXTURE0);
+            basic_bind_texture_unit(BASIC_SCENE_ENV_DFG_TEXTURE_UNIT, g_scene_env_dfg);
         }
     }
     unsigned int normal_texture = material->normal_texture;
@@ -891,9 +896,7 @@ void basic_material_update_uniforms(Material *base) {
     if (normal_texture) {
         gl_uniform_1i(&u_normal_map, program, BASIC_NORMAL_TEXTURE_UNIT);
         gl_uniform_1f(&u_normal_scale, program, normal_scale * g_sdk_pbr.normal_scale);
-        glActiveTexture(GL_TEXTURE0 + BASIC_NORMAL_TEXTURE_UNIT);
-        glBindTexture(GL_TEXTURE_2D, normal_texture);
-        glActiveTexture(GL_TEXTURE0);
+        basic_bind_texture_unit(BASIC_NORMAL_TEXTURE_UNIT, normal_texture);
     }
     gl_uniform_1i(&u_use_specular_map, program, material->specular_texture != 0);
     gl_uniform_1i(&u_maps_flip_v, program, material->maps_flip_v);
@@ -904,21 +907,26 @@ void basic_material_update_uniforms(Material *base) {
     }
     if (material->specular_texture) {
         gl_uniform_1i(&u_specular_map, program, BASIC_SPECULAR_TEXTURE_UNIT);
-        glActiveTexture(GL_TEXTURE0 + BASIC_SPECULAR_TEXTURE_UNIT);
-        glBindTexture(GL_TEXTURE_2D, material->specular_texture);
-        glActiveTexture(GL_TEXTURE0);
+        basic_bind_texture_unit(BASIC_SPECULAR_TEXTURE_UNIT, material->specular_texture);
     }
     gl_uniform_1i(&u_decal_enabled, program, material->decal_texture != 0);
     if (material->decal_texture) {
         gl_uniform_1i(&u_decal_map, program, BASIC_DECAL_TEXTURE_UNIT);
         gl_uniform_3f(&u_decal_position, program, material->decal_position.x, material->decal_position.y, material->decal_position.z);
         gl_uniform_3f(&u_decal_half_scale, program, material->decal_half_scale.x, material->decal_half_scale.y, material->decal_half_scale.z);
-        glActiveTexture(GL_TEXTURE0 + BASIC_DECAL_TEXTURE_UNIT);
-        glBindTexture(GL_TEXTURE_2D, material->decal_texture);
-        glActiveTexture(GL_TEXTURE0);
+        basic_bind_texture_unit(BASIC_DECAL_TEXTURE_UNIT, material->decal_texture);
     }
 
-    if (material->texture && g_active_texture == material->texture || !material->texture && g_blank_texture && g_active_texture == g_blank_texture) return;
+    if (g_active_tex_unit != 0) {
+        glActiveTexture(GL_TEXTURE0);
+        g_active_tex_unit = 0;
+    }
+
+    if ((material->texture && g_active_texture == material->texture) ||
+        (!material->texture && g_blank_texture && g_active_texture == g_blank_texture)) {
+        g_bound_textures[0] = g_active_texture;
+        return;
+    }
 
     if (material->texture) {
         glBindTexture(GL_TEXTURE_2D, material->texture);
@@ -935,6 +943,7 @@ void basic_material_update_uniforms(Material *base) {
         glBindTexture(GL_TEXTURE_2D, g_blank_texture);
         g_active_texture = g_blank_texture;
     }
+    g_bound_textures[0] = g_active_texture;
 }
 
 const MaterialVTable basic_material_vtable = { basic_material_update_uniforms };

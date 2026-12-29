@@ -117,9 +117,16 @@ static struct {
 
     AudioClip clips[AUDIO_MAX_CLIPS];
     int clip_count;
+    int queued_clips;
     AudioVoice voices[AUDIO_MAX_VOICES];
+    int active_voices;
     PendingPlay pending[AUDIO_MAX_PENDING];
     int pending_count;
+
+    int listener_valid;
+    vec3 listener_pos;
+    float listener_yaw;
+    float listener_pitch;
 
     FILE *capture;
     ma_uint64 capture_frames;
@@ -372,13 +379,19 @@ static int clip_prefetched(const AudioClip *clip) {
     return state != 0;
 }
 
+static void clip_set_state(AudioClip *clip, const ClipState state) {
+    if (clip->state == CLIP_QUEUED && state != CLIP_QUEUED) g_audio.queued_clips--;
+    else if (clip->state != CLIP_QUEUED && state == CLIP_QUEUED) g_audio.queued_clips++;
+    clip->state = state;
+}
+
 // Read and (for short clips) decode assets/sound/<name>.mp3. Can block on the web
 // (ensure_asset_file fetch): only called from audio_update().
 static int clip_load(AudioClip *clip) {
     if (clip->state == CLIP_READY) return 1;
     if (clip->state == CLIP_FAILED) return 0;
     if (sound_never_shipped(clip->name)) {
-        clip->state = CLIP_FAILED; // silent, as in Krunker
+        clip_set_state(clip, CLIP_FAILED); // silent, as in Krunker
         return 0;
     }
 
@@ -395,7 +408,7 @@ static int clip_load(AudioClip *clip) {
     }
     if (pstate < 0) {
         free(path);
-        clip->state = CLIP_FAILED;
+        clip_set_state(clip, CLIP_FAILED);
         return 0;
     }
 #endif
@@ -414,7 +427,7 @@ static int clip_load(AudioClip *clip) {
     if (read_error || !data || !size) {
         free(data);
         fprintf(stderr, "[audio] missing sound %s\n", clip->name);
-        clip->state = CLIP_FAILED;
+        clip_set_state(clip, CLIP_FAILED);
         return 0;
     }
 
@@ -426,7 +439,7 @@ static int clip_load(AudioClip *clip) {
         if (ma_decoder_init_memory(data, size, &config, &probe) != MA_SUCCESS) {
             free(data);
             fprintf(stderr, "[audio] cannot decode %s\n", clip->name);
-            clip->state = CLIP_FAILED;
+            clip_set_state(clip, CLIP_FAILED);
             return 0;
         }
         clip->channels = probe.outputChannels;
@@ -444,7 +457,7 @@ static int clip_load(AudioClip *clip) {
         if (result != MA_SUCCESS || !pcm || !frames) {
             if (pcm) ma_free(pcm, NULL);
             fprintf(stderr, "[audio] cannot decode %s\n", clip->name);
-            clip->state = CLIP_FAILED;
+            clip_set_state(clip, CLIP_FAILED);
             return 0;
         }
 
@@ -454,7 +467,7 @@ static int clip_load(AudioClip *clip) {
         clip->sample_rate = config.sampleRate;
     }
 
-    clip->state = CLIP_READY;
+    clip_set_state(clip, CLIP_READY);
     return 1;
 }
 
@@ -463,7 +476,7 @@ static void clip_free(AudioClip *clip) {
     free(clip->file);
     clip->pcm = NULL;
     clip->file = NULL;
-    clip->state = CLIP_UNLOADED;
+    clip_set_state(clip, CLIP_UNLOADED);
 }
 
 // ---------------------------------------------------------------- voices
@@ -474,6 +487,7 @@ static void voice_release(AudioVoice *voice) {
     if (voice->streamed) ma_decoder_uninit(&voice->decoder);
     else ma_audio_buffer_ref_uninit(&voice->buffer);
     voice->in_use = 0;
+    g_audio.active_voices--;
 }
 
 // miniaudio's spatializer pans linearly: a sound straight ahead reaches each speaker at
@@ -580,6 +594,7 @@ static void voice_start(const PendingPlay *play) {
     }
 
     voice->in_use = 1;
+    g_audio.active_voices++;
 
     if (play->kind != VOICE_2D) {
         ma_sound_set_position(&voice->sound, play->position.x, play->position.y, play->position.z);
@@ -666,7 +681,7 @@ static void play_request_fade(const char *name, const VoiceKind kind, const int 
 
     // Not decoded yet: audio_update() loads it (outside any UI event handler) and plays it.
     if (g_audio.pending_count < AUDIO_MAX_PENDING) g_audio.pending[g_audio.pending_count++] = play;
-    if (g_audio.clips[clip].state == CLIP_UNLOADED) g_audio.clips[clip].state = CLIP_QUEUED;
+    if (g_audio.clips[clip].state == CLIP_UNLOADED) clip_set_state(&g_audio.clips[clip], CLIP_QUEUED);
 }
 
 static void play_request_handle(const char *name, const VoiceKind kind, const int loop, const vec3 position,
@@ -948,7 +963,10 @@ void audio_fini(void) {
 
     for (int i = 0; i < g_audio.clip_count; i++) clip_free(&g_audio.clips[i]);
     g_audio.clip_count = 0;
+    g_audio.queued_clips = 0;
+    g_audio.active_voices = 0;
     g_audio.pending_count = 0;
+    g_audio.listener_valid = 0;
 
     if (g_audio.capture) {
         capture_write_header(g_audio.capture, sample_rate, g_audio.capture_frames);
@@ -1001,13 +1019,26 @@ void audio_update(const vec3 listener_position, const float yaw, const float pit
     if (!g_audio.ready) return;
 
     // Howler.pos(camera) / Howler.orientation(forward): three.js YXZ camera, -Z forward.
-    ma_engine_listener_set_position(&g_audio.engine, 0, listener_position.x, listener_position.y, listener_position.z);
-    ma_engine_listener_set_direction(&g_audio.engine, 0,
-        -sinf(yaw) * cosf(pitch), sinf(pitch), -cosf(yaw) * cosf(pitch));
+    if (!g_audio.listener_valid ||
+        g_audio.listener_pos.x != listener_position.x ||
+        g_audio.listener_pos.y != listener_position.y ||
+        g_audio.listener_pos.z != listener_position.z) {
+        ma_engine_listener_set_position(&g_audio.engine, 0, listener_position.x, listener_position.y, listener_position.z);
+        g_audio.listener_pos = listener_position;
+    }
+    if (!g_audio.listener_valid || g_audio.listener_yaw != yaw || g_audio.listener_pitch != pitch) {
+        const float cp = cosf(pitch);
+        ma_engine_listener_set_direction(&g_audio.engine, 0, -sinf(yaw) * cp, sinf(pitch), -cosf(yaw) * cp);
+        g_audio.listener_yaw = yaw;
+        g_audio.listener_pitch = pitch;
+    }
+    g_audio.listener_valid = 1;
 
-    for (int i = 0; i < AUDIO_MAX_VOICES; i++) {
-        AudioVoice *voice = &g_audio.voices[i];
-        if (voice->in_use && !voice->loop && ma_sound_at_end(&voice->sound)) voice_release(voice);
+    if (g_audio.active_voices > 0) {
+        for (int i = 0; i < AUDIO_MAX_VOICES; i++) {
+            AudioVoice *voice = &g_audio.voices[i];
+            if (voice->in_use && !voice->loop && ma_sound_at_end(&voice->sound)) voice_release(voice);
+        }
     }
 
     // Deferred plays first (each loads its clip), then idle preloading.
@@ -1035,11 +1066,13 @@ void audio_update(const vec3 listener_position, const float yaw, const float pit
     // Idle preloads download in the background first (asset_prefetch; web only, all queued
     // clips in parallel) and are decoded once their file is in MEMFS, so the menu never
     // waits on the network for a clip nobody is playing yet.
-    for (int i = 0; i < g_audio.clip_count && loads < AUDIO_LOADS_PER_FRAME; i++) {
-        if (g_audio.clips[i].state == CLIP_QUEUED) {
-            if (!clip_prefetched(&g_audio.clips[i])) continue;
-            clip_load(&g_audio.clips[i]);
-            loads++;
+    if (g_audio.queued_clips > 0) {
+        for (int i = 0; i < g_audio.clip_count && loads < AUDIO_LOADS_PER_FRAME; i++) {
+            if (g_audio.clips[i].state == CLIP_QUEUED) {
+                if (!clip_prefetched(&g_audio.clips[i])) continue;
+                clip_load(&g_audio.clips[i]);
+                loads++;
+            }
         }
     }
 }
@@ -1111,7 +1144,7 @@ void audio_preload(const char *name) {
 #endif
     char key[AUDIO_NAME_MAX];
     const int clip = clip_find(sound_key(name, key, sizeof(key)), 1);
-    if (clip >= 0 && g_audio.clips[clip].state == CLIP_UNLOADED) g_audio.clips[clip].state = CLIP_QUEUED;
+    if (clip >= 0 && g_audio.clips[clip].state == CLIP_UNLOADED) clip_set_state(&g_audio.clips[clip], CLIP_QUEUED);
 }
 
 void audio_set_rate(const float rate) {
@@ -1197,7 +1230,10 @@ void audio_play_3d_fade(const char *name, const vec3 position, const float range
 
     const ma_vec3f listener = ma_engine_listener_get_position(&g_audio.engine, 0);
     const float dx = position.x - listener.x, dy = position.y - listener.y, dz = position.z - listener.z;
-    const float fade = 1.0f - sqrtf(dx * dx + dy * dy + dz * dz) / range;
+    const float dist_sq = dx * dx + dy * dy + dz * dz;
+    const float max_dist = 0.9f * range;
+    if (dist_sq >= max_dist * max_dist) return;
+    const float fade = 1.0f - sqrtf(dist_sq) / range;
     if (fade <= 0.1f) return;
 
     const vec3 origin = {0};

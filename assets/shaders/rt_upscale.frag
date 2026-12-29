@@ -16,8 +16,7 @@ uniform sampler2D scene;       // the scene target or the TAA resolve, scene siz
 uniform vec2 input_size;       // scene target size in texels
 uniform vec2 output_size;      // window framebuffer size
 
-vec3 tap(ivec2 p) {
-    ivec2 limit = ivec2(input_size) - 1;
+vec3 tap(ivec2 p, ivec2 limit) {
     return min(texelFetch(scene, clamp(p, ivec2(0), limit), 0).rgb, vec3(1.0));
 }
 
@@ -57,11 +56,12 @@ void main() {
     vec2 base = floor(pos);
     vec2 f = pos - base;
     ivec2 p = ivec2(base);
+    ivec2 limit = ivec2(input_size) - 1;
 
-    vec3 cb = tap(p + ivec2(0, -1)), cc = tap(p + ivec2(1, -1));
-    vec3 ce = tap(p + ivec2(-1, 0)), cf = tap(p), cg = tap(p + ivec2(1, 0)), ch = tap(p + ivec2(2, 0));
-    vec3 ci = tap(p + ivec2(-1, 1)), cj = tap(p + ivec2(0, 1)), ck = tap(p + ivec2(1, 1)), cl = tap(p + ivec2(2, 1));
-    vec3 cn = tap(p + ivec2(0, 2)), co = tap(p + ivec2(1, 2));
+    vec3 cb = tap(p + ivec2(0, -1), limit), cc = tap(p + ivec2(1, -1), limit);
+    vec3 ce = tap(p + ivec2(-1, 0), limit), cf = tap(p, limit), cg = tap(p + ivec2(1, 0), limit), ch = tap(p + ivec2(2, 0), limit);
+    vec3 ci = tap(p + ivec2(-1, 1), limit), cj = tap(p + ivec2(0, 1), limit), ck = tap(p + ivec2(1, 1), limit), cl = tap(p + ivec2(2, 1), limit);
+    vec3 cn = tap(p + ivec2(0, 2), limit), co = tap(p + ivec2(1, 2), limit);
 
     // flat neighbourhood (sky gradients, untextured walls): every tap within 1/1024 of the others, so any
     // normalised weighting of them, clamped to the quad, lands within a quarter of an 8-bit step of cf; the edge

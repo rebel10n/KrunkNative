@@ -136,11 +136,11 @@ static void udp_deliver(void *user, const uint8_t type, const uint8_t *payload, 
         peer->overflow = 1; // the TCP framing refuses it too (net_buffer_next)
         return;
     }
-    const double rx_now = udp_now();
-    if (type == NET_PACKET_PONG) peer->pong_received_at = rx_now;
-    if (type == NET_PACKET_INPUT || type == NET_PACKET_INPUT_BATCH ||
-        type == NET_PACKET_INPUT_DELTA || type == KNWP2_NET_PACKET_TYPE) {
-        peer->input_received_at = rx_now;
+    if (type == NET_PACKET_PONG) {
+        peer->pong_received_at = udp_now();
+    } else if (type == NET_PACKET_INPUT || type == NET_PACKET_INPUT_BATCH ||
+               type == NET_PACKET_INPUT_DELTA || type == KNWP2_NET_PACKET_TYPE) {
+        peer->input_received_at = udp_now();
     }
     if (peer->inbox_count >= NET_UDP_INBOX_MAX) {
         peer->overflow = 1;

@@ -201,12 +201,14 @@ void player_spawn(Player *player) {
     free(player->ammo);
     free(player->reloads);
     free(player->input_queue);
+    free(player->ramp_fix);
 
     player->loadout = NULL;
     player->ammo = NULL;
     player->reloads = NULL;
     player->input_queue = NULL;
     player->input_queue_size = 0;
+    player->ramp_fix = NULL;
     // A new life: no input processed yet (gameserver.ts addPlayer / respawn: _lastDecodedSN = -1,
     // inputSN 0 = no "l" until procInputs drained one); the client restarts its counter at 0.
     player->input_seq = -1;
@@ -3225,19 +3227,38 @@ typedef struct {
     Hit *items;
     size_t count;
     size_t capacity;
+    Hit inline_items[16];
 } HitList;
 
 static void hit_list_push(HitList *list, const Hit hit) {
+    if (!list->items) {
+        list->items = list->inline_items;
+        list->capacity = sizeof(list->inline_items) / sizeof(list->inline_items[0]);
+    }
     if (list->count == list->capacity) {
-        const size_t capacity = list->capacity ? list->capacity * 2 : 16;
-        Hit *items = realloc(list->items, capacity * sizeof(Hit));
-        if (!items) return;
+        const size_t capacity = list->capacity * 2;
+        Hit *items;
+        if (list->items == list->inline_items) {
+            items = malloc(capacity * sizeof(Hit));
+            if (!items) return;
+            memcpy(items, list->inline_items, list->count * sizeof(Hit));
+        } else {
+            items = realloc(list->items, capacity * sizeof(Hit));
+            if (!items) return;
+        }
 
         list->items = items;
         list->capacity = capacity;
     }
 
     list->items[list->count++] = hit;
+}
+
+static void hit_list_free(HitList *list) {
+    if (list->items && list->items != list->inline_items) free(list->items);
+    list->items = NULL;
+    list->count = 0;
+    list->capacity = 0;
 }
 
 // UTILS.orderByDst (insertion sort keeps equal distances in push order like V8's stable sort).
@@ -4064,7 +4085,7 @@ void player_melee(Player *player) {
         damage -= player->weapon->pierce ? player->weapon->damage * COMBAT_DENSITY_FLESH * player->weapon->pierce : damage;
     }
 
-    free(hits.items);
+    hit_list_free(&hits);
 }
 
 // Krunker "9" to everyone but the shooter: where the ray ended (12 cm before the
@@ -4268,7 +4289,7 @@ static void combat_fire_ray(Player *player, const int ray, const float pitch, co
 
     if (ray >= 0) combat_send_shot(player, ray, pitch, yaw, shot_height, range, last);
 
-    free(hits.items);
+    hit_list_free(&hits);
 }
 
 // v7.1.4 removeOnEmpty: the emptied streak equipment leaves the loadout (the Juggernaut's Minigun
@@ -4300,7 +4321,7 @@ static void combat_try_deploy(Player *player, const int weapon_id) {
                          roundf((origin.z + dir.z * t) * 10.0f) / 10.0f};
         spawnable_drop(game, weapon->deployable - 1, player, 0, at);
     }
-    free(hits.items);
+    hit_list_free(&hits);
     if (player->ammo[player->loadout_index] <= 0) player_remove_weapon(player, weapon_id);
 }
 
@@ -4451,7 +4472,7 @@ static int stream_ground(Player *player, const float x, const float from_y, cons
     combat_trace(player, origin, down, 0, &hits);
     float t = 2.0f;
     for (size_t i = 0; i < hits.count; i++) t = fminf(t, hits.items[i].t);
-    free(hits.items);
+    hit_list_free(&hits);
     const float terrain_t = world_terrain_fraction(player->game, origin, down);
     if (terrain_t > 0.0f) t = fminf(t, terrain_t);
     if (t > 1.0f) return 0;
@@ -4495,7 +4516,7 @@ int player_stream_trace(Player *player, const float pitch, const float yaw, cons
             out->time = t0 + (t1 - t0) * t;
             out->end = (vec3) {a.x + seg.x * t, a.y + seg.y * t, a.z + seg.z * t};
         }
-        free(hits.items);
+        hit_list_free(&hits);
     }
 
     // a landing: the puddle on the ground below, a step back from a wall (buildMustardPuddle +

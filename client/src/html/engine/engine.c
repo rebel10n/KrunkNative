@@ -2845,8 +2845,10 @@ void html_ui_backend_render(UI *ui, const int layers)
 
     /* restyle -> layout -> observers/hover -> paint (only when dirty) */
     engine_flush_layout(g);
-    run_after_layout(g);
-    engine_flush_layout(g); /* observers may have mutated the page */
+    if (g->observe_pending) {
+        run_after_layout(g);
+        engine_flush_layout(g); /* observers may have mutated the page */
+    }
     /* this frame's time starts the animations its styles created, and those a style read created
      * between frames at the last frame's clock: both show local time 0 now, as in Chrome */
     anim_start_pending(&g->anim, engine_now_ms());

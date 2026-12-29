@@ -180,6 +180,10 @@ struct GlBackend {
     float scale;
     GLint window_fbo;
     int window_stencil_clean; /* the window target's stencil was cleared this frame (window_stencil_clear) */
+    int window_samples;       /* -1 = unknown this frame, >= 0 = cached GL_SAMPLES of window_fbo */
+    int gl_scissor_on;
+    int gl_scissor[4];        /* applied GL scissor (x, y, w, h) in bottom-left coords */
+    int gl_stencil_ref;       /* 0 = GL_STENCIL_TEST disabled, > 0 = enabled (GL_EQUAL, ref, GL_KEEP) */
     int cull_was_on;
     GLint blend_eq_rgb, blend_eq_a; /* the client's blend equation, given back at glb_end */
     int clear_saved;
@@ -488,9 +492,11 @@ static void emit_textured_quad(GlBackend *b, const GlbVertex *tmpl, DlRect r, co
 // ---------------------------------------------------------------------------
 
 static void apply_scissor(GlBackend *b) {
-    flush(b);
     if (!b->clip.scissor_on) {
+        if (!b->gl_scissor_on) return;
+        flush(b);
         glDisable(GL_SCISSOR_TEST);
+        b->gl_scissor_on = 0;
         return;
     }
     const int x0 = (int) floorf(b->clip.scissor[0]);
@@ -499,19 +505,32 @@ static void apply_scissor(GlBackend *b) {
     const int y1 = (int) ceilf(b->clip.scissor[3]);
     const int w = x1 > x0 ? x1 - x0 : 0;
     const int h = y1 > y0 ? y1 - y0 : 0;
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(x0, b->target.h - y1, w, h);  // GL scissor origin is bottom-left
+    const int gy = b->target.h - y1;  // GL scissor origin is bottom-left
+    if (b->gl_scissor_on && b->gl_scissor[0] == x0 && b->gl_scissor[1] == gy &&
+        b->gl_scissor[2] == w && b->gl_scissor[3] == h) return;
+    flush(b);
+    if (!b->gl_scissor_on) glEnable(GL_SCISSOR_TEST);
+    glScissor(x0, gy, w, h);
+    b->gl_scissor_on = 1;
+    b->gl_scissor[0] = x0;
+    b->gl_scissor[1] = gy;
+    b->gl_scissor[2] = w;
+    b->gl_scissor[3] = h;
 }
 
 static void apply_stencil(GlBackend *b) {
+    const int want = b->clip.stencil_ref > 0 ? b->clip.stencil_ref : 0;
+    if (want == b->gl_stencil_ref) return;
     flush(b);
-    if (b->clip.stencil_ref <= 0) {
+    if (want <= 0) {
         glDisable(GL_STENCIL_TEST);
+        b->gl_stencil_ref = 0;
         return;
     }
-    glEnable(GL_STENCIL_TEST);
-    glStencilFunc(GL_EQUAL, b->clip.stencil_ref, 0xFF);
+    if (b->gl_stencil_ref <= 0) glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_EQUAL, want, 0xFF);
     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    b->gl_stencil_ref = want;
 }
 
 static void intersect_scissor(GlBackend *b, const float r[4]) {
@@ -640,16 +659,19 @@ static void fbo_release(GlBackend *b, int i) {
     if (i >= 0 && i < b->n_fbos) b->fbos[i].in_use = 0;
 }
 
-// Switches rendering to pool entry `i` with device origin (ox, oy), clears it
-// (whole texture, so blur taps outside the content read transparent) and
-// resets the clip state to the content rect (bw x bh).
-static void begin_offscreen(GlBackend *b, int i, float ox, float oy, int bw, int bh) {
+// Switches rendering to pool entry `i` with device origin (ox, oy), clears the
+// active content region (bw x bh) plus `clear_margin` pixels (for blur / bilinear
+// taps outside content, respecting OpenGL bottom-left Y-flip), and resets the
+// clip state to the content rect (bw x bh).
+static void begin_offscreen_ex(GlBackend *b, int i, float ox, float oy, int bw, int bh, int clear_margin, int clear_stencil) {
     const FboEntry *e = &b->fbos[i];
     Target t = {e->fbo, e->w, e->h, ox, oy, i};
     set_target(b, &t);
 
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_STENCIL_TEST);
+    if (b->gl_stencil_ref != 0) {
+        glDisable(GL_STENCIL_TEST);
+        b->gl_stencil_ref = 0;
+    }
     // Clear to transparent without leaking the clear colour: save the client's clear colour
     // once per frame (avoiding a synchronous glGetFloatv on every offscreen group) and restore
     // it in glb_end().
@@ -657,9 +679,28 @@ static void begin_offscreen(GlBackend *b, int i, float ox, float oy, int bw, int
         glGetFloatv(GL_COLOR_CLEAR_VALUE, b->saved_clear);
         b->clear_saved = 1;
     }
+    const int cw = bw + clear_margin < e->w ? bw + clear_margin : e->w;
+    const int ch = bh + clear_margin < e->h ? bh + clear_margin : e->h;
+    if (cw < e->w || ch < e->h) {
+        const int gy = e->h - ch;
+        if (!b->gl_scissor_on) glEnable(GL_SCISSOR_TEST);
+        glScissor(0, gy, cw, ch);
+        b->gl_scissor_on = 1;
+        b->gl_scissor[0] = 0;
+        b->gl_scissor[1] = gy;
+        b->gl_scissor[2] = cw;
+        b->gl_scissor[3] = ch;
+    } else if (b->gl_scissor_on) {
+        glDisable(GL_SCISSOR_TEST);
+        b->gl_scissor_on = 0;
+    }
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-    glClearStencil(0);
-    glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    GLbitfield mask = GL_COLOR_BUFFER_BIT;
+    if (clear_stencil) {
+        glClearStencil(0);
+        mask |= GL_STENCIL_BUFFER_BIT;
+    }
+    glClear(mask);
 
     memset(&b->clip, 0, sizeof(b->clip));
     const float r[4] = {0.0f, 0.0f, (float) bw, (float) bh};
@@ -734,11 +775,15 @@ static int blur_entry_ex(GlBackend *b, int src, int bw, int bh, float sigma, int
     const uint8_t white[4] = {255, 255, 255, 255};
     float uv[4];
 
+    const int pass0_margin = clamp ? 2 : (int) ceilf(3.0f * step) + 2;
     for (int pass = 0; pass < 2; pass++) {
         const int from = pass ? tmp : src;
         const int to = pass ? dst : tmp;
-        begin_offscreen(b, to, 0.0f, 0.0f, bw, bh);
-        glDisable(GL_SCISSOR_TEST);
+        begin_offscreen_ex(b, to, 0.0f, 0.0f, bw, bh, pass ? 2 : pass0_margin, 0);
+        if (b->gl_scissor_on) {
+            glDisable(GL_SCISSOR_TEST);
+            b->gl_scissor_on = 0;
+        }
         b->clip.scissor_on = 0;
         const FboEntry *fe = &b->fbos[from];
         glUniform2f(b->loc_blur_dir, pass ? 0.0f : step / (float) fe->w, pass ? step / (float) fe->h : 0.0f);
@@ -769,8 +814,11 @@ static int resample_entry(GlBackend *b, int src, int sw, int sh, float span_w, f
     if (dst < 0) return -1;
     const uint8_t white[4] = {255, 255, 255, 255};
     float uv[4];
-    begin_offscreen(b, dst, 0.0f, 0.0f, dw, dh);
-    glDisable(GL_SCISSOR_TEST);
+    begin_offscreen_ex(b, dst, 0.0f, 0.0f, dw, dh, 2, 0);
+    if (b->gl_scissor_on) {
+        glDisable(GL_SCISSOR_TEST);
+        b->gl_scissor_on = 0;
+    }
     b->clip.scissor_on = 0;
     glUniform2f(b->loc_blur_dir, 0.0f, 0.0f);
     set_blur_clamp(b, src, sw, sh, 1);
@@ -1336,13 +1384,10 @@ static void emit_polygon(GlBackend *b, const float *pts, const int n, const int 
     if (ne < 2) return;
     // slab boundaries: the vertices and the edge crossings
     const int cap_y = n + ne * (ne - 1) / 2;
-    float *ys = malloc((size_t) cap_y * sizeof *ys);
-    SlabEdge *slab = malloc((size_t) ne * sizeof *slab);
-    if (!ys || !slab) {
-        free(ys);
-        free(slab);
-        return;
-    }
+    float ys_stack[256];
+    float *ys = cap_y <= 256 ? ys_stack : malloc((size_t) cap_y * sizeof *ys);
+    SlabEdge slab[GLB_MAX_POLY];
+    if (!ys) return;
     int ny = 0;
     for (int i = 0; i < n; i++) ys[ny++] = pts[i * 2 + 1];
     for (int i = 0; i < ne; i++) {
@@ -1389,8 +1434,7 @@ static void emit_polygon(GlBackend *b, const float *pts, const int n, const int 
             }
         }
     }
-    free(ys);
-    free(slab);
+    if (ys != ys_stack) free(ys);
 }
 
 // ---------------------------------------------------------------------------
@@ -1426,11 +1470,11 @@ static void emit_clip_shape(GlBackend *b, const ClipFrame *f) {
 static void window_stencil_clear(GlBackend *b) {
     if (b->target.entry >= 0 || b->window_stencil_clean) return;
     b->window_stencil_clean = 1;
-    glDisable(GL_SCISSOR_TEST);
+    if (b->gl_scissor_on) glDisable(GL_SCISSOR_TEST);
     glStencilMask(0xFF);
     glClearStencil(0);
     glClear(GL_STENCIL_BUFFER_BIT);
-    if (b->clip.scissor_on) glEnable(GL_SCISSOR_TEST);
+    if (b->gl_scissor_on) glEnable(GL_SCISSOR_TEST);
 }
 
 static void stencil_push(GlBackend *b, ClipFrame *f) {
@@ -1444,6 +1488,7 @@ static void stencil_push(GlBackend *b, ClipFrame *f) {
     set_stencil_pass(b, 0);
     b->clip.stencil_ref++;
     f->stencil = 1;
+    b->gl_stencil_ref = -1;
     apply_stencil(b);
 }
 
@@ -1456,6 +1501,7 @@ static void stencil_pop(GlBackend *b, const ClipFrame *f) {
     emit_clip_shape(b, f);
     set_stencil_pass(b, 0);
     b->clip.stencil_ref--;
+    b->gl_stencil_ref = -1;
     apply_stencil(b);
 }
 
@@ -1600,19 +1646,27 @@ static int item_is_primitive(DlOp op) {
            op == DL_GLYPHS || op == DL_BOX_SHADOW || op == DL_TEXT_SHADOW;
 }
 
-// Index of the POP_GROUP matching the PUSH_GROUP at `start`, or list->n.
-static int find_group_end(const DisplayList *list, int start, int *n_primitives) {
+// Returns 1 if the group starting at `start` holds at most one primitive.
+static int group_has_at_most_one_prim(const DisplayList *list, int start) {
     int depth = 0, prims = 0;
     for (int i = start; i < list->n; i++) {
         const DlOp op = list->items[i].op;
         if (op == DL_PUSH_GROUP) depth++;
-        else if (op == DL_POP_GROUP && --depth == 0) {
-            *n_primitives = prims;
-            return i;
-        } else if (item_is_primitive(op)) prims++;
+        else if (op == DL_POP_GROUP && --depth == 0) return 1;
+        else if (item_is_primitive(op) && ++prims > 1) return 0;
     }
-    *n_primitives = prims;
-    return list->n;
+    return 1;
+}
+
+// Clear margin (px) beyond content bounds needed by any drop-shadow blur in filters[from_idx..].
+static int drop_shadow_clear_margin(const DlGroup *g, int from_idx, float k) {
+    int margin = 2;
+    for (int i = from_idx; i < g->n_filters && i < CSS_MAX_FILTER_OPS; i++) {
+        if (g->filters[i].kind != CSS_FILTER_DROP_SHADOW) continue;
+        const int m = (int) ceilf(maxf(g->filters[i].shadow.blur, 0.0f) * k) + 2;
+        if (m > margin) margin = m;
+    }
+    return margin;
 }
 
 
@@ -1707,9 +1761,8 @@ static void push_group(GlBackend *b, const DisplayList *list, int index) {
 
     f->mask_entry = -1;
 
-    int prims = 0;
-    find_group_end(list, index, &prims);
-    if (prims <= 1 && g->n_filters == 0 && !g->masked && !g->projective && g->blend == CSS_BLEND_NORMAL) {
+    if (g->n_filters == 0 && !g->masked && !g->projective && g->blend == CSS_BLEND_NORMAL &&
+        group_has_at_most_one_prim(list, index)) {
         f->fast = 1;
         b->opacity_mul *= f->opacity;
         return;
@@ -1759,7 +1812,7 @@ static void push_group(GlBackend *b, const DisplayList *list, int index) {
         f->oy = r.y * pk;
         const Mat2D content = {pk / b->scale, 0.0f, 0.0f, pk / b->scale, 0.0f, 0.0f};
         b->xform = content;
-        begin_offscreen(b, entry, f->ox, f->oy, pw, ph);
+        begin_offscreen_ex(b, entry, f->ox, f->oy, pw, ph, drop_shadow_clear_margin(g, 0, pk), 1);
         return;
     }
 
@@ -1802,7 +1855,7 @@ static void push_group(GlBackend *b, const DisplayList *list, int index) {
     f->ox = b->target.ox + f->bx;
     f->oy = b->target.oy + f->by;
 
-    begin_offscreen(b, entry, f->ox, f->oy, bw, bh);
+    begin_offscreen_ex(b, entry, f->ox, f->oy, bw, bh, drop_shadow_clear_margin(g, 0, group_device_scale(b)), 1);
 }
 
 // DL_MASK_BEGIN: the rest of the innermost group draws its mask, into a
@@ -1818,7 +1871,7 @@ static void begin_mask(GlBackend *b) {
         b->skip_depth = 1;      // no room: drop the mask items, composite unmasked
         return;
     }
-    begin_offscreen(b, f->mask_entry, f->ox, f->oy, (int) f->bw, (int) f->bh);
+    begin_offscreen_ex(b, f->mask_entry, f->ox, f->oy, (int) f->bw, (int) f->bh, 2, 1);
 }
 
 // Device px per CSS px in the group's local space (device scale x transform).
@@ -1845,14 +1898,14 @@ static void filter_matrix_range(const DlGroup *g, int i0, int i1, float m[16], f
 
 // One filter pass: src (bw x bh pool entry) -> new entry.  Returns the new
 // entry and releases src, or returns src unchanged when out of FBOs.
-static int filter_pass_matrix(GlBackend *b, int src, int bw, int bh, const DlGroup *g, int i0, int i1) {
+static int filter_pass_matrix(GlBackend *b, int src, int bw, int bh, const DlGroup *g, int i0, int i1, int clear_margin) {
     float m[16], off[4], uv[4];
     filter_matrix_range(g, i0, i1, m, off);
     const Target st = b->target;
     const ClipState sc = b->clip;
     const int dst = fbo_acquire(b, bw, bh);
     if (dst < 0) return src;
-    begin_offscreen(b, dst, 0.0f, 0.0f, bw, bh);
+    begin_offscreen_ex(b, dst, 0.0f, 0.0f, bw, bh, clear_margin, 0);
     set_group_uniforms(b, m, off, 1.0f);
     const uint8_t white[4] = {255, 255, 255, 255};
     batch_texture(b, b->fbos[src].tex, -1);
@@ -1867,7 +1920,7 @@ static int filter_pass_matrix(GlBackend *b, int src, int bw, int bh, const DlGro
 
 // drop-shadow(dx dy blur color) applied to src: tinted (blurred) copy at the
 // offset, src over it.  blur 0 -> plain offset + tint (no Gaussian pass).
-static int filter_pass_drop_shadow(GlBackend *b, int src, int bw, int bh, const CssFilterOp *ds, float k) {
+static int filter_pass_drop_shadow(GlBackend *b, int src, int bw, int bh, const CssFilterOp *ds, float k, int clear_margin) {
     if (!color_visible(ds->shadow.color)) return src;
     float uv[4];
     int shadow = src;
@@ -1882,7 +1935,7 @@ static int filter_pass_drop_shadow(GlBackend *b, int src, int bw, int bh, const 
         if (shadow != src) fbo_release(b, shadow);
         return src;
     }
-    begin_offscreen(b, dst, 0.0f, 0.0f, bw, bh);
+    begin_offscreen_ex(b, dst, 0.0f, 0.0f, bw, bh, clear_margin, 0);
     static const float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     static const float zero[4] = {0, 0, 0, 0};
     set_group_uniforms(b, ident, zero, 1.0f);
@@ -1923,8 +1976,8 @@ static int filter_chain(GlBackend *b, int cur, int bw, int bh, const DlGroup *g,
     for (int i = 0; i < g->n_filters && i < CSS_MAX_FILTER_OPS; i++) {
         const uint8_t kind = g->filters[i].kind;
         if (kind != CSS_FILTER_DROP_SHADOW && kind != CSS_FILTER_BLUR) continue;
-        if (i > seg) cur = filter_pass_matrix(b, cur, bw, bh, g, seg, i);
-        if (kind == CSS_FILTER_DROP_SHADOW) cur = filter_pass_drop_shadow(b, cur, bw, bh, &g->filters[i], k);
+        if (i > seg) cur = filter_pass_matrix(b, cur, bw, bh, g, seg, i, drop_shadow_clear_margin(g, i, k));
+        if (kind == CSS_FILTER_DROP_SHADOW) cur = filter_pass_drop_shadow(b, cur, bw, bh, &g->filters[i], k, drop_shadow_clear_margin(g, i + 1, k));
         else if (g->filters[i].amount > 0.0f) cur = filter_pass_blur(b, cur, bw, bh, g->filters[i].amount * k);
         seg = i + 1;
     }
@@ -2003,13 +2056,32 @@ static void pop_group(GlBackend *b) {
         if (x1 > x0 && y1 > y0) backdrop = fbo_acquire(b, bw, bh);
         if (backdrop >= 0) {
             const FboEntry *e = &b->fbos[backdrop];
-            GLfloat cc[4];
-            glGetFloatv(GL_COLOR_CLEAR_VALUE, cc);
-            glDisable(GL_SCISSOR_TEST);
+            if (!b->clear_saved) {
+                glGetFloatv(GL_COLOR_CLEAR_VALUE, b->saved_clear);
+                b->clear_saved = 1;
+            }
+            const int cw = bw + 2 < e->w ? bw + 2 : e->w;
+            const int ch = bh + 2 < e->h ? bh + 2 : e->h;
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->fbo);
+            if (cw < e->w || ch < e->h) {
+                const int gy = e->h - ch;
+                if (!b->gl_scissor_on) glEnable(GL_SCISSOR_TEST);
+                glScissor(0, gy, cw, ch);
+                b->gl_scissor_on = 1;
+                b->gl_scissor[0] = 0;
+                b->gl_scissor[1] = gy;
+                b->gl_scissor[2] = cw;
+                b->gl_scissor[3] = ch;
+            } else if (b->gl_scissor_on) {
+                glDisable(GL_SCISSOR_TEST);
+                b->gl_scissor_on = 0;
+            }
             glClearColor(0, 0, 0, 0);
             glClear(GL_COLOR_BUFFER_BIT);
-            glClearColor(cc[0], cc[1], cc[2], cc[3]);
+            if (b->gl_scissor_on) {
+                glDisable(GL_SCISSOR_TEST);
+                b->gl_scissor_on = 0;
+            }
             glBindFramebuffer(GL_READ_FRAMEBUFFER, b->target.fbo);
             // target rows are y-down; the copy keeps the group entry's layout (entry pixel (0, 0) =
             // target pixel (bx, by)), so the shader samples it with the group's own uv
@@ -2107,13 +2179,25 @@ static void draw_backdrop(GlBackend *b, const DlItem *it) {
     const int sx0 = x0 + (int) sdx, sy0 = y0 + (int) sdy, sx1 = x1 + (int) sdx, sy1 = y1 + (int) sdy;
 
     flush(b);
-    GLint samples = 0;
-    glGetIntegerv(GL_SAMPLES, &samples);
+    int samples = 0;
+    if (src_t.entry < 0) {
+        if (b->window_samples < 0) {
+            GLint s = 0;
+            if (b->target.fbo != src_t.fbo) glBindFramebuffer(GL_FRAMEBUFFER, src_t.fbo);
+            glGetIntegerv(GL_SAMPLES, &s);
+            if (b->target.fbo != src_t.fbo) glBindFramebuffer(GL_FRAMEBUFFER, b->target.fbo);
+            b->window_samples = (int) s;
+        }
+        samples = b->window_samples;
+    }
     if (samples > 0) return;   // multisampled target: a resolving blit cannot move the region
     const int src = fbo_acquire(b, rw, rh);
     if (src < 0) return;
     const FboEntry *e = &b->fbos[src];
-    glDisable(GL_SCISSOR_TEST);
+    if (b->gl_scissor_on) {
+        glDisable(GL_SCISSOR_TEST);
+        b->gl_scissor_on = 0;
+    }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, src_t.fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->fbo);
     // target rows are y-down from the top; GL rows count from the bottom
@@ -2160,7 +2244,8 @@ static void draw_text_shadow_blurred(GlBackend *b, const DlItem *it) {
     const ClipState saved_clip = b->clip;
     const float saved_op = b->opacity_mul;
 
-    begin_offscreen(b, entry, b->target.ox + bounds[0], b->target.oy + bounds[1], bw, bh);
+    const int clear_margin = (int) ceilf(maxf(it->u.text_shadow.blur, 0.0f) * b->scale) + 2;
+    begin_offscreen_ex(b, entry, b->target.ox + bounds[0], b->target.oy + bounds[1], bw, bh, clear_margin, 0);
     b->opacity_mul = 1.0f;
     draw_glyphs(b, it->u.text_shadow.quads, it->u.text_shadow.n, it->u.text_shadow.color, it->u.text_shadow.dx, it->u.text_shadow.dy);
     flush(b);
@@ -2365,6 +2450,9 @@ void glb_begin(GlBackend *b, int fb_w, int fb_h, float device_scale) {
     // (window_stencil_clear): most frames (the in-game HUD) use none, and a full-window clear
     // of the packed depth/stencil buffer was the largest single GPU cost of the page pass.
     b->window_stencil_clean = 0;
+    b->window_samples = -1;
+    b->gl_scissor_on = 0;
+    b->gl_stencil_ref = 0;
     b->clear_saved = 0;
     b->stencil_pass = 0;
     glUniform1i(b->loc_stencil_pass, 0);

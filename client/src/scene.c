@@ -7,8 +7,11 @@
 #include <rt.h> // rt_apply_mesh_uniforms: the ray-traced result of the world pass
 #include <skin_counter.h> // the arms' counter skin meshes
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern void basic_material_reset_texture_cache(void);
 
 Scene *scene_init() {
     Scene *scene = calloc(1, sizeof(Scene));
@@ -281,28 +284,45 @@ void scene_remove_map_meshes(Scene *scene, const Map *map) {
     free(table);
 }
 
-static const Scene *sort_scene;
+typedef struct {
+    uint64_t key;
+    size_t index;
+} SceneOpaqueItem;
 
-// qsort comparator over the opaque meshes' indices: front to back (largest / least-negative
-// camera-space z first) so GPU early-Z rejects occluded fragments before running basic.frag.
-// Equal depths keep scene order so coplanar GL_LEQUAL layers stay deterministic.
-static int scene_opaque_sort(const void *p_a_idx, const void *p_b_idx) {
-    const size_t ia = *(const size_t *) p_a_idx, ib = *(const size_t *) p_b_idx;
-    const float a_depth = sort_scene->meshes[ia]->_camera_space_matrix[11];
-    const float b_depth = sort_scene->meshes[ib]->_camera_space_matrix[11];
-    if (a_depth != b_depth) return a_depth > b_depth ? -1 : 1;
-    return ia < ib ? -1 : ia > ib;
+typedef struct {
+    float depth;
+    size_t index;
+} SceneTransparentItem;
+
+// Coarse front-to-back depth bucket (0 = nearest, 63 = farthest) from camera-space z.
+// Fine buckets near the camera keep GPU early-Z occlusion effective; coarser buckets farther
+// out let opaque draws group by (program, VAO, texture, normal_texture) to cut state switches.
+static uint64_t scene_opaque_depth_bucket(const float cam_z) {
+    const float dist = -cam_z;
+    if (dist <= 0.0f) return 0u;
+    if (dist < 32.0f) return (uint64_t) (dist * 0.25f);
+    if (dist < 128.0f) return 8u + (uint64_t) ((dist - 32.0f) * 0.0625f);
+    if (dist < 512.0f) return 14u + (uint64_t) ((dist - 128.0f) * 0.015625f);
+    const uint64_t b = 20u + (uint64_t) ((dist - 512.0f) * 0.00390625f);
+    return b < 63u ? b : 63u;
 }
 
-// qsort comparator over the transparent meshes' indices: back to front (camera-space z, the
-// farthest first), equal depths in scene order. The exact `int (*)(const void *, const void *)`
-// type (calling it through a cast function pointer is UB, -fsanitize=function).
-static int scene_depth_sort(const void *p_a_idx, const void *p_b_idx) {
-    const size_t ia = *(const size_t *) p_a_idx, ib = *(const size_t *) p_b_idx;
-    const float a_depth = sort_scene->meshes[ia]->_camera_space_matrix[11];
-    const float b_depth = sort_scene->meshes[ib]->_camera_space_matrix[11];
-    if (a_depth != b_depth) return a_depth < b_depth ? -1 : 1;
-    return ia < ib ? -1 : ia > ib;
+// qsort comparator over opaque items: coarse front-to-back bucket, then program/VAO/texture
+// secondary key, then scene index so ties remain deterministic.
+static int scene_opaque_item_cmp(const void *pa, const void *pb) {
+    const SceneOpaqueItem *a = (const SceneOpaqueItem *) pa;
+    const SceneOpaqueItem *b = (const SceneOpaqueItem *) pb;
+    if (a->key != b->key) return a->key < b->key ? -1 : 1;
+    return a->index < b->index ? -1 : a->index > b->index;
+}
+
+// qsort comparator over transparent items: back to front (farthest camera-space z first),
+// equal depths in scene order.
+static int scene_transparent_item_cmp(const void *pa, const void *pb) {
+    const SceneTransparentItem *a = (const SceneTransparentItem *) pa;
+    const SceneTransparentItem *b = (const SceneTransparentItem *) pb;
+    if (a->depth != b->depth) return a->depth < b->depth ? -1 : 1;
+    return a->index < b->index ? -1 : a->index > b->index;
 }
 
 // Per-draw GL state of scene_render(), filtered against what the previous draw set.
@@ -449,6 +469,7 @@ void scene_render(const Scene *scene, Camera *camera) {
     glDepthFunc(GL_LEQUAL); // three.js LessEqualDepth: coplanar layers (stacked liquids, decals) all draw
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glActiveTexture(GL_TEXTURE0); // materials bind their base map to unit 0
+    basic_material_reset_texture_cache();
     glCullFace(GL_BACK);          // FrontSide materials (scene_draw_state cull_back)
     glFrontFace(GL_CCW);
     g_draw_current = (SceneDrawState) {-1, -1, -1, -1, 0, 0}; // cull_front 0: glCullFace(GL_BACK) above; depth test on
@@ -463,11 +484,11 @@ void scene_render(const Scene *scene, Camera *camera) {
 
     // A VLA must have a positive size (C11 6.7.6.2p5): an empty scene (a fresh map, a cleared
     // preview) still runs the camera / GL state setup and teardown around the draw loop.
-    // Draw order: the visible opaque meshes in scene order, then the visible transparent ones back
-    // to front (only those are sorted; hidden meshes are left out).
-    size_t indices[scene->mesh_count ? scene->mesh_count : 1];
-    size_t transparent[scene->mesh_count ? scene->mesh_count : 1];
-    size_t draw_count = 0, transparent_count = 0;
+    // Draw order: visible opaque meshes by coarse depth bucket + state batch key, then visible
+    // transparent meshes back to front (hidden meshes are left out).
+    SceneOpaqueItem opaque[scene->mesh_count ? scene->mesh_count : 1];
+    SceneTransparentItem transparent[scene->mesh_count ? scene->mesh_count : 1];
+    size_t opaque_count = 0, transparent_count = 0;
     int last_transparent = -1; // GL_BLEND as the last visible mesh leaves it, culled or not
 
     for (size_t i = 0; i < scene->mesh_count; i++) {
@@ -475,29 +496,45 @@ void scene_render(const Scene *scene, Camera *camera) {
         mesh_update_transform_matrix(mesh); // hidden ones too: other code reads their matrix (cached: cheap)
         if (!mesh->visible && !mesh->prewarm) continue; // a hidden mesh still to prewarm draws once out of view (below)
 
-        // Cull non-prewarm meshes before sorting transparents so off-screen geometry never enters qsort().
+        // Cull non-prewarm meshes before sorting so off-screen geometry never enters qsort().
         if (!mesh->prewarm && g_frustum_culling && scene_mesh_culled(mesh, frustum)) {
             if (mesh->visible) last_transparent = mesh->material->transparent ? 1 : 0;
             continue;
         }
 
+        // Select basic.frag variant before sorting so opaque meshes can batch by final program id.
+        basic_material_select_program(mesh->material);
+
         // Compute camera-space depth (row 2 of view * model, translation column) for front-to-back
-        // opaque sorting (early-Z rejection) and back-to-front transparent sorting.
+        // opaque bucketing (early-Z rejection) and back-to-front transparent sorting.
         const float *v = camera->world_inverse_matrix, *m = mesh->transform_matrix;
-        mesh->_camera_space_matrix[11] = v[8] * m[3] + v[9] * m[7] + v[10] * m[11] + v[11] * m[15];
+        const float cam_z = v[8] * m[3] + v[9] * m[7] + v[10] * m[11] + v[11] * m[15];
+        mesh->_camera_space_matrix[11] = cam_z;
         if (mesh->material->transparent) {
-            transparent[transparent_count++] = i;
+            transparent[transparent_count++] = (SceneTransparentItem) {
+                .depth = cam_z,
+                .index = i,
+            };
         } else {
-            indices[draw_count++] = i;
+            const uint64_t bucket = scene_opaque_depth_bucket(cam_z);
+            const uint64_t prog = (uint64_t) (mesh->material->program & 0x3FFu);
+            const uint64_t vao = (uint64_t) ((mesh->geometry ? mesh->geometry->vao : 0u) & 0xFFFFu);
+            unsigned int tex = 0u, ntex = 0u;
+            if (mesh->material->vtable == &basic_material_vtable) {
+                const BasicMaterial *bm = (const BasicMaterial *) mesh->material;
+                tex = bm->texture;
+                ntex = bm->normal_texture ? bm->normal_texture : bm->rt_bump_texture;
+            }
+            opaque[opaque_count++] = (SceneOpaqueItem) {
+                .key = (bucket << 58) | (prog << 48) | (vao << 32) | ((uint64_t) (tex & 0xFFFFu) << 16) | (uint64_t) (ntex & 0xFFFFu),
+                .index = i,
+            };
         }
     }
 
-    sort_scene = scene;
-    if (draw_count > 1) qsort(indices, draw_count, sizeof(size_t), scene_opaque_sort);
-    if (transparent_count > 1) qsort(transparent, transparent_count, sizeof(size_t), scene_depth_sort);
-    memcpy(&indices[draw_count], transparent, transparent_count * sizeof(size_t));
-    const size_t opaque_count = draw_count; // Box Office RT water / glass: the opaque frame is copied here (rt.h)
-    draw_count += transparent_count;
+    if (opaque_count > 1) qsort(opaque, opaque_count, sizeof(SceneOpaqueItem), scene_opaque_item_cmp);
+    if (transparent_count > 1) qsort(transparent, transparent_count, sizeof(SceneTransparentItem), scene_transparent_item_cmp);
+    const size_t draw_count = opaque_count + transparent_count;
 
     int entry_blend = -1;      // GL_BLEND before a hidden mesh's prewarm draw, when no visible mesh sets it afterwards
     // The camera uniforms are the same for every draw of this call: each program gets them once
@@ -505,14 +542,20 @@ void scene_render(const Scene *scene, Camera *camera) {
     // per draw). Nothing else writes them on a program while this loop runs.
     unsigned int camera_programs[16];
     int camera_program_count = 0;
+    unsigned int last_camera_program = 0;
 
     // the VAO (and with it the element buffer) only changes between draws of different geometry: consecutive map
     // cubes share g_cube_geometry's. Hooks that bind another VAO restore the one they found (rt_masks.c, rt_normals.c);
     // the water copy below may not, so the tracking restarts after it.
     unsigned int vao_bound = 0;
     for (size_t i = 0; i < draw_count; i++) {
-        if (i == opaque_count) { rt_water_copy_scene(scene); vao_bound = 0; } // the first transparent draw: refraction source (no-op unless traced water / glass is in view)
-        Mesh *mesh = scene->meshes[indices[i]];
+        if (i == opaque_count) {
+            rt_water_copy_scene(scene);
+            vao_bound = 0;
+            basic_material_reset_texture_cache();
+        } // the first transparent draw: refraction source (no-op unless traced water / glass is in view)
+        const size_t mesh_idx = i < opaque_count ? opaque[i].index : transparent[i - opaque_count].index;
+        Mesh *mesh = scene->meshes[mesh_idx];
         if (mesh->visible) last_transparent = mesh->material->transparent ? 1 : 0;
         if (mesh->prewarm) {
             // v10.0.7 prewarm (deob-10.0.7.js:206036-206075): the object compiles while hidden or out of view. Here the
@@ -534,7 +577,6 @@ void scene_render(const Scene *scene, Camera *camera) {
             vao_bound = mesh->geometry->vao;
         }
 
-        basic_material_select_program(mesh->material); // basic.frag's KN_RT variant (traced passes only)
         const unsigned int program = mesh->material->program;
         if (!program) continue; // a shader that did not build (basic_material_failed): nothing to draw with
         if (g_active_shader != program) {
@@ -546,18 +588,22 @@ void scene_render(const Scene *scene, Camera *camera) {
         // blending, depthWrite: false) inside material_update_uniforms()
         g_draw_pending = (SceneDrawState) {mesh->material->transparent ? 1 : 0, 0, 0, 1, 0, 0};
         material_update_uniforms(mesh->material);
+        if (mesh->material->vtable != &basic_material_vtable) basic_material_reset_texture_cache();
         scene_apply_draw_state();
         shadow_apply_mesh_uniforms(mesh); // sun shadow receiver uniforms (shadow.c)
         rt_apply_mesh_uniforms(mesh);     // Box Office ray tracing: rt_effects for this draw (rt.h)
 
         gl_uniform_mat4(&u_transform, program, GL_TRUE, mesh->transform_matrix);
-        int camera_set = 0;
-        for (int p = 0; p < camera_program_count && !camera_set; p++) camera_set = camera_programs[p] == program;
-        if (!camera_set) {
-            gl_uniform_mat4(&u_camera_world_inverse, program, GL_TRUE, camera->world_inverse_matrix);
-            gl_uniform_mat4(&u_camera_projection, program, GL_TRUE, camera->projection_matrix);
-            gl_uniform_3f(&u_camera_position, program, camera->position.x, camera->position.y, camera->position.z); // Phong view vector
-            if (camera_program_count < 16) camera_programs[camera_program_count++] = program;
+        if (program != last_camera_program) {
+            int camera_set = 0;
+            for (int p = 0; p < camera_program_count && !camera_set; p++) camera_set = camera_programs[p] == program;
+            if (!camera_set) {
+                gl_uniform_mat4(&u_camera_world_inverse, program, GL_TRUE, camera->world_inverse_matrix);
+                gl_uniform_mat4(&u_camera_projection, program, GL_TRUE, camera->projection_matrix);
+                gl_uniform_3f(&u_camera_position, program, camera->position.x, camera->position.y, camera->position.z); // Phong view vector
+                if (camera_program_count < 16) camera_programs[camera_program_count++] = program;
+            }
+            last_camera_program = program;
         }
 
         // Wireframe materials (skin wireframe flag, editor wireframe). OBJ models draw their
@@ -598,6 +644,7 @@ void scene_render(const Scene *scene, Camera *camera) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_TRUE);
     glDepthFunc(GL_LESS);
+    basic_material_reset_texture_cache();
 }
 
 void scene_fini(Scene *scene) {

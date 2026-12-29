@@ -581,7 +581,6 @@ static int load_primitive(GltfModel *model, const cgltf_node *node, const cgltf_
         glGenBuffers(1, &out->normal_vbo);
         glBindBuffer(GL_ARRAY_BUFFER, out->normal_vbo);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) (count * 3 * sizeof(float)), normals, GL_STATIC_DRAW);
-        out->base_normals = normals;
     }
 
     // morph targets (positions only)
@@ -615,6 +614,11 @@ static int load_primitive(GltfModel *model, const cgltf_node *node, const cgltf_
         out->skin = -1;
     }
 
+    // Only skinned primitives deform normals on the CPU; static and morph-only primitives
+    // bind out->normal_vbo directly and do not need a persistent CPU copy.
+    if (out->skin >= 0) out->base_normals = normals;
+    else free(normals);
+
     out->dynamic = out->morph_count > 0 || out->skin >= 0;
     out->index_count = (int) index_count;
 
@@ -646,6 +650,10 @@ static int load_primitive(GltfModel *model, const cgltf_node *node, const cgltf_
     } else {
         Geometry *geometry = calloc(1, sizeof(Geometry));
         if (!geometry) {
+            if (out->color_vbo) glDeleteBuffers(1, &out->color_vbo);
+            if (out->normal_vbo) glDeleteBuffers(1, &out->normal_vbo);
+            out->color_vbo = 0;
+            out->normal_vbo = 0;
             free(vertices);
             free(indices);
             return 0;
@@ -1155,7 +1163,12 @@ static Mesh *instance_mesh(const GltfModel *model, const GltfPrimitive *prim, Ge
     return mesh;
 }
 
-static void dynamic_upload(GltfInstance *instance, GltfDynamicPrimitive *d) {
+static void instance_update_skin_nodes(GltfInstance *instance) {
+    const size_t nodes_count = instance->model->data->nodes_count;
+    for (size_t n = 0; n < nodes_count; n++) node_local_from_transform(&instance->nodes[n]);
+}
+
+static void dynamic_upload(GltfInstance *instance, GltfDynamicPrimitive *d, const int update_nodes) {
     const GltfPrimitive *prim = d->primitive;
     const GltfInstanceNode *node = &instance->nodes[prim->node];
     const size_t count = prim->vertex_count;
@@ -1175,48 +1188,44 @@ static void dynamic_upload(GltfInstance *instance, GltfDynamicPrimitive *d) {
     }
 
     if (prim->skin >= 0) {
-        for (size_t n = 0; n < instance->model->data->nodes_count; n++) node_local_from_transform(&instance->nodes[n]);
+        if (update_nodes) instance_update_skin_nodes(instance);
         const cgltf_skin *skin = &instance->model->data->skins[prim->skin];
         const float *inverse_bind = instance->model->inverse_bind[prim->skin];
-        float *joint = malloc(skin->joints_count * 16 * sizeof(float));
+        float joint_stack[128 * 16];
+        float *joint = skin->joints_count <= 128 ? joint_stack : malloc(skin->joints_count * 16 * sizeof(float));
         if (joint && inverse_bind) {
             for (size_t j = 0; j < skin->joints_count; j++)
                 m4_mul(node_root_matrix(instance, (int) cgltf_node_index(instance->model->data, skin->joints[j])), &inverse_bind[j * 16], &joint[j * 16]);
-            for (size_t i = 0; i < count; i++) {
-                const vec3 p = d->scratch[i].position;
-                float out[3] = {0}, total = 0.0f;
-                for (int k = 0; k < GLTF_MAX_JOINT_INFLUENCES; k++) {
-                    const float w = prim->weights[i * 4 + k];
-                    const unsigned short j = prim->joints[i * 4 + k];
-                    if (w == 0.0f || j >= skin->joints_count) continue;
-                    const float *m = &joint[j * 16];
-                    out[0] += w * (m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3]);
-                    out[1] += w * (m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7]);
-                    out[2] += w * (m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]);
-                    total += w;
-                }
-                if (total > 0.0f) d->scratch[i].position = (vec3) {out[0] / total, out[1] / total, out[2] / total};
-            }
-            if (prim->base_normals && d->normal_scratch && d->normal_vbo) {
+            const int skin_normals = prim->base_normals && d->normal_scratch && d->normal_vbo;
+            if (skin_normals) {
                 for (size_t i = 0; i < count; i++) {
+                    const vec3 p = d->scratch[i].position;
                     const float *n = &prim->base_normals[i * 3];
-                    float nx = 0.0f, ny = 0.0f, nz = 0.0f, total = 0.0f;
+                    float px = 0.0f, py = 0.0f, pz = 0.0f;
+                    float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+                    float total = 0.0f;
                     for (int k = 0; k < GLTF_MAX_JOINT_INFLUENCES; k++) {
                         const float w = prim->weights[i * 4 + k];
                         const unsigned short j = prim->joints[i * 4 + k];
                         if (w == 0.0f || j >= skin->joints_count) continue;
                         const float *m = &joint[j * 16];
+                        px += w * (m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3]);
+                        py += w * (m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7]);
+                        pz += w * (m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]);
                         nx += w * (m[0] * n[0] + m[1] * n[1] + m[2] * n[2]);
                         ny += w * (m[4] * n[0] + m[5] * n[1] + m[6] * n[2]);
                         nz += w * (m[8] * n[0] + m[9] * n[1] + m[10] * n[2]);
                         total += w;
                     }
                     if (total > 0.0f) {
+                        const float inv_total = 1.0f / total;
+                        d->scratch[i].position = (vec3) {px * inv_total, py * inv_total, pz * inv_total};
                         const float len = sqrtf(nx * nx + ny * ny + nz * nz);
                         if (len > 1e-6f) {
-                            d->normal_scratch[i * 3] = nx / len;
-                            d->normal_scratch[i * 3 + 1] = ny / len;
-                            d->normal_scratch[i * 3 + 2] = nz / len;
+                            const float inv_len = 1.0f / len;
+                            d->normal_scratch[i * 3] = nx * inv_len;
+                            d->normal_scratch[i * 3 + 1] = ny * inv_len;
+                            d->normal_scratch[i * 3 + 2] = nz * inv_len;
                         } else {
                             d->normal_scratch[i * 3] = 0.0f;
                             d->normal_scratch[i * 3 + 1] = 1.0f;
@@ -1230,9 +1239,28 @@ static void dynamic_upload(GltfInstance *instance, GltfDynamicPrimitive *d) {
                 }
                 glBindBuffer(GL_ARRAY_BUFFER, d->normal_vbo);
                 glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr) (count * 3 * sizeof(float)), d->normal_scratch);
+            } else {
+                for (size_t i = 0; i < count; i++) {
+                    const vec3 p = d->scratch[i].position;
+                    float out[3] = {0}, total = 0.0f;
+                    for (int k = 0; k < GLTF_MAX_JOINT_INFLUENCES; k++) {
+                        const float w = prim->weights[i * 4 + k];
+                        const unsigned short j = prim->joints[i * 4 + k];
+                        if (w == 0.0f || j >= skin->joints_count) continue;
+                        const float *m = &joint[j * 16];
+                        out[0] += w * (m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3]);
+                        out[1] += w * (m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7]);
+                        out[2] += w * (m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]);
+                        total += w;
+                    }
+                    if (total > 0.0f) {
+                        const float inv_total = 1.0f / total;
+                        d->scratch[i].position = (vec3) {out[0] * inv_total, out[1] * inv_total, out[2] * inv_total};
+                    }
+                }
             }
         }
-        free(joint);
+        if (joint != joint_stack) free(joint);
     }
 
     glBindBuffer(GL_ARRAY_BUFFER, d->vbo);
@@ -1338,9 +1366,15 @@ GltfInstance *gltf_instance_create(GltfModel *model, const float time_scale) {
             if (!mesh) {
                 glDeleteVertexArrays(1, &geometry->vao);
                 glDeleteBuffers(1, &d->vbo);
+                if (d->normal_vbo) glDeleteBuffers(1, &d->normal_vbo);
+                geometry_free_wire(geometry);
                 free(geometry);
                 free(d->scratch);
+                free(d->normal_scratch);
+                d->vbo = 0;
+                d->normal_vbo = 0;
                 d->scratch = NULL;
+                d->normal_scratch = NULL;
                 continue;
             }
             // skinned vertices are in model-root space (the mesh node's own transform is
@@ -1349,7 +1383,7 @@ GltfInstance *gltf_instance_create(GltfModel *model, const float time_scale) {
             d->primitive = prim;
             d->mesh = mesh;
             instance->dynamic_count++;
-            dynamic_upload(instance, d);
+            dynamic_upload(instance, d, 1);
         }
         instance->mesh_names[instance->mesh_count] = prim->node >= 0 && data->nodes[prim->node].name ? data->nodes[prim->node].name : "";
         instance->mesh_materials[instance->mesh_count] = prim->material;
@@ -1548,13 +1582,24 @@ void gltf_instance_set_sit(GltfInstance *instance, float sit) {
     instance->sit_val = sit;
 }
 
+static void instance_upload_skinned(GltfInstance *instance) {
+    int nodes_updated = 0;
+    for (size_t i = 0; i < instance->dynamic_count; i++) {
+        if (instance->dynamic[i].primitive->skin < 0) continue;
+        if (!nodes_updated) {
+            instance_update_skin_nodes(instance);
+            nodes_updated = 1;
+        }
+        dynamic_upload(instance, &instance->dynamic[i], 0);
+    }
+}
+
 void gltf_instance_update(GltfInstance *instance, const double now) {
     if (!instance || !instance->model || !instance->model->data) return;
     const cgltf_data *data = instance->model->data;
     if (!data->animations_count) {
         // no clips: only script bone writes can move a skin
-        for (size_t i = 0; i < instance->dynamic_count; i++)
-            if (instance->dynamic[i].primitive->skin >= 0) dynamic_upload(instance, &instance->dynamic[i]);
+        instance_upload_skinned(instance);
         return;
     }
 
@@ -1564,8 +1609,7 @@ void gltf_instance_update(GltfInstance *instance, const double now) {
 
     if (instance->clip_mode == GLTF_CLIPS_STOPPED) {
         // stopAllClips(): no clip drives the nodes; the pose (and script bone writes) stays
-        for (size_t i = 0; i < instance->dynamic_count; i++)
-            if (instance->dynamic[i].primitive->skin >= 0) dynamic_upload(instance, &instance->dynamic[i]);
+        instance_upload_skinned(instance);
         return;
     }
 
@@ -1635,7 +1679,14 @@ void gltf_instance_update(GltfInstance *instance, const double now) {
     gltf_apply_sit_overlay(instance);
 
     for (size_t n = 0; n < data->nodes_count; n++) node_apply(&instance->nodes[n]);
-    for (size_t i = 0; i < instance->dynamic_count; i++) dynamic_upload(instance, &instance->dynamic[i]);
+    int nodes_updated = 0;
+    for (size_t i = 0; i < instance->dynamic_count; i++) {
+        if (instance->dynamic[i].primitive->skin >= 0 && !nodes_updated) {
+            instance_update_skin_nodes(instance);
+            nodes_updated = 1;
+        }
+        dynamic_upload(instance, &instance->dynamic[i], 0);
+    }
 }
 
 // ---------------------------------------------------------------- script API (KrunkScript GAME.SCENE)
@@ -1747,8 +1798,15 @@ void gltf_instance_set_morph(GltfInstance *instance, const char *target_name, fl
         }
     }
     if (!changed) return;
-    for (size_t i = 0; i < instance->dynamic_count; i++)
-        if (instance->dynamic[i].primitive->morph_count) dynamic_upload(instance, &instance->dynamic[i]);
+    int nodes_updated = 0;
+    for (size_t i = 0; i < instance->dynamic_count; i++) {
+        if (!instance->dynamic[i].primitive->morph_count) continue;
+        if (instance->dynamic[i].primitive->skin >= 0 && !nodes_updated) {
+            instance_update_skin_nodes(instance);
+            nodes_updated = 1;
+        }
+        dynamic_upload(instance, &instance->dynamic[i], 0);
+    }
 }
 
 void gltf_instance_set_time_scale(GltfInstance *instance, const float time_scale) {

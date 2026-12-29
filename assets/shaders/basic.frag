@@ -281,9 +281,26 @@ const float RECIPROCAL_PI = 0.3183098861837907;
 // three.js r150 getShadow() for BasicShadowMap: one nearest-texel compare, lit outside the
 // shadow camera frustum.
 // three r186 normalBias: shadowWorldPosition = worldPosition + shadowWorldNormal * normalBias.
+// Single-fetch per-fragment caches for rt_result and rt_gi to avoid duplicate texture reads.
+bool rt_res_fetched = false;
+vec2 rt_res_cache;
+vec2 krunker_rt_result() {
+    if (!rt_res_fetched) {
+        rt_res_fetched = true;
+        rt_res_cache = texture(rt_result, gl_FragCoord.xy * rt_inv_viewport).rg;
+    }
+    return rt_res_cache;
+}
+
+bool rt_gi_fetched = false;
+vec3 rt_gi_cache;
 vec3 krunker_rt_gi() {
     if ((rt_effects & 32) == 0) return vec3(0.0); // RT_EFFECT_GI
-    return texture(rt_gi, gl_FragCoord.xy * rt_inv_viewport).rgb;
+    if (!rt_gi_fetched) {
+        rt_gi_fetched = true;
+        rt_gi_cache = texture(rt_gi, gl_FragCoord.xy * rt_inv_viewport).rgb;
+    }
+    return rt_gi_cache;
 }
 
 // The indirect irradiance under RT_EFFECT_GI (rt.h): Krunker's maps are lit for their ambient, so one bounce never
@@ -520,7 +537,7 @@ float krunker_rt_cavity(vec2 uv) {
 
 float krunker_rt_ao() {
     if ((rt_effects & 2) == 0) return 1.0; // RT_EFFECT_AO
-    return texture(rt_result, gl_FragCoord.xy * rt_inv_viewport).g;
+    return krunker_rt_result().g;
 }
 
 // One traced light's visibility out of a packed rt_local texel (rt.h: channel = hi * 4096 + lo, 12 bits each)
@@ -563,7 +580,7 @@ float krunker_rt_local(int slot) {
 
 float krunker_shadow_mask(vec3 normal) {
     if (!shadow_enabled) return 1.0;
-    if ((rt_effects & 1) != 0) return texture(rt_result, gl_FragCoord.xy * rt_inv_viewport).r; // RT_EFFECT_SHADOWS
+    if ((rt_effects & 1) != 0) return krunker_rt_result().r; // RT_EFFECT_SHADOWS
     vec4 sc = shadow_normal_bias > 0.0 ? shadow_matrix * vec4(world_pos + normal * shadow_normal_bias, 1.0) : shadow_coord;
     vec3 coord = sc.xyz / sc.w;
     coord.z += shadow_bias;
@@ -571,15 +588,24 @@ float krunker_shadow_mask(vec3 normal) {
     if (!in_frustum) return 1.0;
     if (!shadow_soft) return step(coord.z, texture(shadow_map, coord.xy).r);
     ivec2 size = textureSize(shadow_map, 0);
-    vec2 texel = 1.0 / vec2(size);
+    vec2 fsize = vec2(size);
+    vec2 base_st = coord.xy * fsize - 0.5;
     float phi = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.28318530718;
+    float cphi = cos(phi), sphi = sin(phi);
+    mat2 rot = mat2(cphi, sphi, -sphi, cphi);
+    const vec2 VOGEL[5] = vec2[5](
+        vec2(0.31622777, 0.00000000),
+        vec2(-0.40387357, 0.36998127),
+        vec2(0.06181932, -0.70439930),
+        vec2(0.50905647, 0.66397403),
+        vec2(-0.93418124, -0.16524351)
+    );
+    ivec2 hi = size - 1;
     float lit = 0.0;
     for (int i = 0; i < 5; i++) {
-        float r = sqrt((float(i) + 0.5) / 5.0), theta = float(i) * 2.399963229728653 + phi;
-        vec2 st = (coord.xy + vec2(cos(theta), sin(theta)) * r * texel) * vec2(size) - 0.5;
+        vec2 st = base_st + rot * VOGEL[i];
         ivec2 base = ivec2(floor(st));
         vec2 f = fract(st);
-        ivec2 hi = size - 1;
         float a = step(coord.z, texelFetch(shadow_map, clamp(base, ivec2(0), hi), 0).r);
         float b = step(coord.z, texelFetch(shadow_map, clamp(base + ivec2(1, 0), ivec2(0), hi), 0).r);
         float c = step(coord.z, texelFetch(shadow_map, clamp(base + ivec2(0, 1), ivec2(0), hi), 0).r);
@@ -605,10 +631,9 @@ vec3 brdf_blinn_phong(vec3 light_dir, vec3 normal, vec3 view_dir) {
 }
 
 // three.js r150 BRDF_GGX with its alpha (roughness^2) and specular F0 (MeshStandardMaterial's specularColor)
-vec3 brdf_ggx_alpha(vec3 light_dir, vec3 normal, vec3 view_dir, float alpha, vec3 f0) {
+vec3 brdf_ggx_alpha(vec3 light_dir, vec3 normal, vec3 view_dir, float dot_nl, float alpha, vec3 f0) {
     float a2 = alpha * alpha;
     vec3 half_dir = normalize(light_dir + view_dir);
-    float dot_nl = clamp(dot(normal, light_dir), 0.0, 1.0);
     float dot_nv = clamp(dot(normal, view_dir), 0.0, 1.0);
     float dot_nh = clamp(dot(normal, half_dir), 0.0, 1.0);
     float dot_vh = clamp(dot(view_dir, half_dir), 0.0, 1.0);
@@ -621,9 +646,13 @@ vec3 brdf_ggx_alpha(vec3 light_dir, vec3 normal, vec3 view_dir, float alpha, vec
     return f * (v * d);
 }
 
-// three.js r150 BRDF_GGX (MeshStandardMaterial: specularColor 0.04, specularF90 1, roughness 1)
-vec3 brdf_ggx(vec3 light_dir, vec3 normal, vec3 view_dir) {
-    return brdf_ggx_alpha(light_dir, normal, view_dir, 1.0, vec3(0.04));
+// three.js r150 BRDF_GGX (MeshStandardMaterial: specularColor 0.04, specularF90 1, roughness 1 -> a2 = 1)
+vec3 brdf_ggx(vec3 light_dir, vec3 normal, vec3 view_dir, float dot_nl) {
+    vec3 half_dir = normalize(light_dir + view_dir);
+    float dot_nv = clamp(dot(normal, view_dir), 0.0, 1.0);
+    float dot_vh = clamp(dot(view_dir, half_dir), 0.0, 1.0);
+    vec3 f = f_schlick(vec3(0.04), 1.0, dot_vh);
+    return f * (0.5 * RECIPROCAL_PI / max(dot_nl + dot_nv, 1e-6));
 }
 
 // three.js r150 perturbNormal2Arb (a MeshStandardMaterial normalMap without tangents): the tangent frame from the
@@ -697,13 +726,14 @@ float ltc_diffuse(vec3 n, vec3 v, vec3 p, vec3 rect[4]) {
 
 // One punctual light (irradiance = colour * dotNL) for the material type.
 vec3 krunker_direct(vec3 c, vec3 l, vec3 diffuse, vec3 normal, vec3 view_dir) {
-    float dot_nl = clamp(dot(normal, l), 0.0, 1.0);
+    float dot_nl = dot(normal, l);
+    if (dot_nl <= 0.0) return vec3(0.0);
     vec3 irradiance = c * dot_nl;
     vec3 outgoing = irradiance * diffuse * RECIPROCAL_PI;
-    if (pbr_active) outgoing += irradiance * brdf_ggx_alpha(l, normal, view_dir, pbr_alpha, pbr_f0);
+    if (pbr_active) outgoing += irradiance * brdf_ggx_alpha(l, normal, view_dir, dot_nl, pbr_alpha, pbr_f0);
     else if (lighting_mode == 2 || (lighting_mode == 1 && material_phong == 2))
         outgoing += irradiance * brdf_blinn_phong(l, normal, view_dir) * specular_strength;
-    else if (lighting_mode == 3) outgoing += irradiance * brdf_ggx(l, normal, view_dir);
+    else if (lighting_mode == 3) outgoing += irradiance * brdf_ggx(l, normal, view_dir, dot_nl);
     return outgoing;
 }
 
@@ -764,11 +794,11 @@ uniform vec3 rt_sky_probe_neg; // along -x, -y, -z
 vec3 krunker_rt_spec_occlusion(vec3 sky_radiance, vec3 n, vec3 v, float r) {
     float so = 1.0;
     if ((rt_effects & 2) != 0) {
-        float ao = texture(rt_result, gl_FragCoord.xy * rt_inv_viewport).g;
+        float ao = krunker_rt_result().g;
         float ndv = clamp(dot(n, v), 0.0, 1.0);
         so = clamp(pow(ndv + ao, exp2(-16.0 * r - 1.0)) - 1.0 + ao, 0.0, 1.0);
     } else if ((rt_effects & 8192) != 0) {
-        so = texture(rt_result, gl_FragCoord.xy * rt_inv_viewport).g;
+        so = krunker_rt_result().g;
     } else if ((rt_effects & 16384) != 0) {
         vec3 d = reflect(-v, n);
         vec3 w = d * d; // sums to 1
@@ -781,25 +811,23 @@ vec3 krunker_rt_spec_occlusion(vec3 sky_radiance, vec3 n, vec3 v, float r) {
     return mix(occluded, sky_radiance, so);
 }
 
-vec3 krunker_rt_mat_specular(vec3 albedo, float metalness, float roughness, vec3 n) {
+vec3 krunker_rt_mat_specular(vec3 albedo, float metalness, float roughness, vec3 n, vec3 v) {
     float r = clamp(max(roughness, 0.0525), 0.0, 1.0);
-    vec3 v = normalize(camera_position - world_pos);
     vec2 dfg = texture(scene_env_dfg, vec2(r, clamp(dot(n, v), 0.0, 1.0))).rg;
-    vec3 single_d, multi_d, single_m, multi_m;
-    krunker_multiscatter(vec3(0.04), dfg, single_d, multi_d);
-    krunker_multiscatter(albedo, dfg, single_m, multi_m);
-    vec3 weight = mix(single_d, single_m, metalness);
-    // The sky estimate is always computed: it is the whole answer without a traced reflection, and the fill
-    // where the traced one has no data (see below).
+    vec3 weight = mix(vec3(0.04), albedo, metalness) * dfg.x + dfg.y;
     vec3 radiance;
-    {
+    bool has_traced = rt_mat_reflect > 0.0 && (rt_effects & 4) != 0;
+    vec4 traced = has_traced ? texture(rt_refl, gl_FragCoord.xy * rt_inv_viewport) : vec4(0.0);
+    if (has_traced && traced.a >= 1.0) {
+        radiance = traced.rgb;
+    } else {
         float light_scale = correct_lights ? 1.0 : PI;
-        vec3 dir = normalize(mix(reflect(-v, n), n, r * r * r * r));
         vec3 sky;
         if ((rt_effects & 64) == 0 || sky_ambient_mode == 0) {
             sky = ambient_color.rgb * ambient_intensity; // no sky ambient: the flat AmbientLight from every direction
             radiance = sky * light_scale * RECIPROCAL_PI;
         } else {
+            vec3 dir = normalize(mix(reflect(-v, n), n, r * r * r * r));
             if (sky_ambient_mode == 1) {
                 sky = krunker_scene_env_sample(dir, r);
             } else {
@@ -808,16 +836,10 @@ vec3 krunker_rt_mat_specular(vec3 albedo, float metalness, float roughness, vec3
             }
             radiance = sky * sky_ambient_scale * light_scale * RECIPROCAL_PI;
         }
-    }
-    if (rt_mat_reflect > 0.0 && (rt_effects & 4) != 0) {
-        // The traced reflection. Its alpha is >= 1 where the reflect pass traced the pixel (the denoiser keeps the
-        // history length there) and 0 where it skipped it (no reflective material in its prepass, outside the
-        // viewmodel's scissor, a disocclusion before the history fills): there the sky estimate stands in instead
-        // of black. Bilinear filtering blends the two at the edges of the traced region.
-        vec4 traced = texture(rt_refl, gl_FragCoord.xy * rt_inv_viewport);
-        radiance = mix(krunker_rt_spec_occlusion(radiance, n, v, r), traced.rgb, clamp(traced.a, 0.0, 1.0));
-    } else {
         radiance = krunker_rt_spec_occlusion(radiance, n, v, r);
+        if (has_traced && traced.a > 0.0) {
+            radiance = mix(radiance, traced.rgb, traced.a);
+        }
     }
     // The class's `reflect` gates whether a traced ray is spent on the pixel; it does not dim the incoming light
     // (the DFG weight already says how much the surface reflects). Above 1 it is an exposure boost of the shiny
@@ -868,9 +890,8 @@ vec3 krunker_rt_water_sky(vec3 dir, float r) {
 
 // `base`: the lit surface (rgb) and its authored opacity (a). Leaves the reflection + water body colour in base.rgb and
 // the coverage w in base.a; main's tail fogs / tone maps it and blends it over the refracted copy.
-void krunker_rt_water(inout vec4 base, vec3 n, float roughness) {
+void krunker_rt_water(inout vec4 base, vec3 n, float roughness, vec3 v) {
     bool water = rt_water_kind == 1;
-    vec3 v = normalize(camera_position - world_pos);
     float ndv = clamp(dot(n, v), 0.0, 1.0);
     vec2 depth_uv = gl_FragCoord.xy * rt_inv_viewport;
     // refraction: the wave normal's tilt from a flat surface, in view space (glass panes are flat: no offset)
@@ -913,9 +934,8 @@ uniform vec3 rt_cine_sun;
 uniform float rt_cine_exposure;
 bool krunker_cine() { return KN_RT_CINE != 0 && (rt_effects & 65536) != 0; }
 
-vec3 krunker_lambert(vec3 diffuse, vec3 normal, float mat_ao) {
+vec3 krunker_lambert(vec3 diffuse, vec3 normal, float mat_ao, vec3 view_dir) {
     float light_scale = correct_lights ? 1.0 : PI;
-    vec3 view_dir = normalize(camera_position - world_pos);
     // AmbientLight (or the Box Office sky ambient) + the map's sun (skyLight, the only shadow caster)
     vec3 irradiance = krunker_ambient_irradiance(normal);
     if (krunker_cine()) {
@@ -934,39 +954,52 @@ vec3 krunker_lambert(vec3 diffuse, vec3 normal, float mat_ao) {
     float ao = krunker_rt_ao();
     irradiance *= (krunker_cine() ? pow(ao, 0.6) : ao) * mat_ao;
     vec3 outgoing = irradiance * diffuse * RECIPROCAL_PI + emissive_radiance;
-    vec3 sun = light_color.rgb * light_intensity * light_scale * krunker_shadow_mask(normal); // getShadow scales the light
-    if (krunker_cine()) sun *= rt_cine_sun;
-    outgoing += krunker_direct(sun, normalize(light_direction), diffuse, normal, view_dir);
+    vec3 sun_dir = normalize(light_direction);
+    if (light_intensity > 0.0 && dot(normal, sun_dir) > 0.0) {
+        float sun_vis = krunker_shadow_mask(normal);
+        if (sun_vis > 0.0) {
+            vec3 sun = light_color.rgb * (light_intensity * light_scale * sun_vis); // getShadow scales the light
+            if (krunker_cine()) sun *= rt_cine_sun;
+            outgoing += krunker_direct(sun, sun_dir, diffuse, normal, view_dir);
+        }
+    }
 
-    for (int i = 0; i < point_light_count && i < MAX_LIGHTS; i++) {
-        int type = lt_type[i];
-        vec4 params = lt_params[i];
-        if (type == 3) {
-            vec3 hw = lt_half_width[i], hh = lt_half_height[i], lp = lt_position[i];
-            vec3 rect[4];
-            rect[0] = lp + hw - hh;
-            rect[1] = lp - hw - hh;
-            rect[2] = lp - hw + hh;
-            rect[3] = lp + hw + hh;
-            outgoing += lt_color[i] * diffuse * ltc_diffuse(normal, view_dir, world_pos, rect);
-            continue;
-        }
-        vec3 l;
-        vec3 c = lt_color[i];
-        if (type == 2) {
-            l = lt_direction[i];
-        } else {
-            vec3 to_light = lt_position[i] - world_pos;
-            float d = length(to_light);
-            l = to_light / max(d, 1e-4);
-            if (type == 1) {
-                float angle_cos = dot(l, lt_direction[i]);
-                c *= smoothstep(params.z, params.w, angle_cos); // getSpotAttenuation
+    if (point_light_count > 0) {
+        for (int i = 0; i < point_light_count && i < MAX_LIGHTS; i++) {
+            int type = lt_type[i];
+            vec4 params = lt_params[i];
+            if (type == 3) {
+                vec3 hw = lt_half_width[i], hh = lt_half_height[i], lp = lt_position[i];
+                vec3 rect[4];
+                rect[0] = lp + hw - hh;
+                rect[1] = lp - hw - hh;
+                rect[2] = lp - hw + hh;
+                rect[3] = lp + hw + hh;
+                outgoing += lt_color[i] * diffuse * ltc_diffuse(normal, view_dir, world_pos, rect);
+                continue;
             }
-            c *= distance_attenuation(d, params.x, params.y);
-            c *= krunker_rt_local(i); // Box Office RT local light shadow (1.0 unless RT_EFFECT_LOCAL_LIGHTS)
+            vec3 l;
+            vec3 c = lt_color[i];
+            if (type == 2) {
+                l = lt_direction[i];
+                if (dot(normal, l) <= 0.0) continue;
+            } else {
+                vec3 to_light = lt_position[i] - world_pos;
+                float d2 = dot(to_light, to_light);
+                if (params.x > 0.0 && d2 >= params.x * params.x) continue;
+                float d = sqrt(d2);
+                l = to_light / max(d, 1e-4);
+                if (dot(normal, l) <= 0.0) continue;
+                if (type == 1) {
+                    float angle_cos = dot(l, lt_direction[i]);
+                    if (angle_cos <= params.z) continue;
+                    c *= smoothstep(params.z, params.w, angle_cos); // getSpotAttenuation
+                }
+                c *= distance_attenuation(d, params.x, params.y);
+                c *= krunker_rt_local(i); // Box Office RT local light shadow (1.0 unless RT_EFFECT_LOCAL_LIGHTS)
+            }
+            outgoing += krunker_direct(c, l, diffuse, normal, view_dir);
         }
-        outgoing += krunker_direct(c, l, diffuse, normal, view_dir);
     }
 
     return outgoing;
@@ -1013,9 +1046,8 @@ void krunker_multiscatter(vec3 f0, vec2 dfg, out vec3 single_scatter, out vec3 m
 // with the dielectric layer's F0 0.04 and the metallic layer's F0 the albedo (setupSpecular, deob:71366-71371), the
 // roughness max(r, 0.0525) (getRoughness, deob:69209; the geometry roughness of KN's flat normals is 0) and the DFG
 // term from the DFG_LUT (deob:69407-69420).
-vec3 krunker_scene_env(vec3 albedo, float metalness, float roughness, vec3 n) {
+vec3 krunker_scene_env(vec3 albedo, float metalness, float roughness, vec3 n, vec3 v) {
     float r = clamp(max(roughness, 0.0525), 0.0, 1.0);
-    vec3 v = normalize(camera_position - world_pos);
     vec3 dir = normalize(mix(reflect(-v, n), n, r * r * r * r));
     // Box Office RT reflections: the traced radiance along the reflection replaces the PMREM sample (the DFG /
     // F0 weighting below stays, so the energy matches three's indirectSpecular)
@@ -1150,6 +1182,7 @@ vec3 krunker_agx_tone_map(vec3 color) {
 
 // three.js r150 tonemapping_pars_fragment (renderer.toneMapping, toneMappingExposure)
 vec3 krunker_tone_map(vec3 color) {
+    if (!krunker_cine() && !rt_filmic && tone_mapping == 0) return color;
     if (krunker_cine()) color *= rt_cine_exposure; // the Cinematic preset's per-map exposure (rt_pass.c cine_exposure)
     if (krunker_cine() && tone_mapping <= 1) return krunker_cine_curve(tone_mapping == 1 ? tone_mapping_exposure * color : color);
     if (rt_filmic && tone_mapping <= 1) return krunker_filmic_shoulder(tone_mapping == 1 ? tone_mapping_exposure * color : color);
@@ -1182,8 +1215,8 @@ vec3 srgb_to_linear(vec3 v) {
 }
 
 // THREE.Fog(color, 1, fogD): fogFactor = smoothstep(near, far, -mvPosition.z).
-vec3 krunker_fog(vec3 color) {
-    float fog_amount = smoothstep(fog_near, fog_far, view_depth);
+vec3 krunker_fog_amount(vec3 color, float fog_amount) {
+    if (fog_amount <= 0.0) return color;
     vec3 fog_rgb = fog_color.rgb;
     // Box Office rtSky aerial perspective (rt_sky.glsl): the fog brightens / warms towards the sun
 #if KN_RT
@@ -1497,11 +1530,22 @@ void main() {
             normal = normalize(cross(dx, dy));
         }
 
+        vec4 norm_tex = vec4(0.5, 0.5, 1.0, 1.0);
+        if (use_normal_map) {
+            norm_tex = texture(normal_map, maps_flip_v ? vec2(t_tex_coord.x, 1.0 - t_tex_coord.y) : t_tex_coord.xy);
+        }
         float rt_detail_rough = krunker_rt_detail(albedo, normal); // Cinematic surface detail (0 / no-op without rt_cine)
-        if (rt_cine) albedo *= krunker_rt_crease() * krunker_rt_cavity(t_tex_coord.xy);
+        if (rt_cine) {
+            float cav = (rt_cine_cavity && use_normal_map) ? (1.0 - 0.45 * clamp((0.5 - norm_tex.a) * 2.0, 0.0, 1.0)) : 1.0;
+            albedo *= krunker_rt_crease() * cav;
+        }
         vec3 diffuse = albedo;
         if (use_specular_map) specular_strength = texture(specular_map, maps_flip_v ? vec2(t_tex_coord.x, 1.0 - t_tex_coord.y) : t_tex_coord.xy).r;
-        if (use_normal_map) normal = krunker_perturb_normal(normal, t_tex_coord.xy, krunker_normal_map_sample(t_tex_coord.xy));
+        if (use_normal_map) {
+            vec3 map_n = norm_tex.xyz * 2.0 - 1.0;
+            map_n.xy *= normal_scale;
+            normal = krunker_perturb_normal(normal, t_tex_coord.xy, map_n);
+        }
         normal = krunker_rt_bevel(normal); // Box Office RT bevelled cube edges (no-op unless RT_EFFECT_BEVEL on a map cube)
         float metalness = 0.0, roughness = 1.0, mat_ao = 1.0;
         bool rt_mat_active = (rt_effects & 128) != 0 && rt_mat_enabled; // RT_EFFECT_MATERIALS: a Box Office class
@@ -1542,12 +1586,14 @@ void main() {
         if (use_ao_map && (!ao_in_mr_map || !use_metal_rough_map)) {
             mat_ao = mix(1.0, texture(light_map, t_tex_coord.xy).r, ao_strength);
         }
-        base_color.rgb = krunker_lambert(diffuse, normal, mat_ao);
-        if (use_scene_env) base_color.rgb += krunker_scene_env(albedo, metalness, roughness, normal) * mat_ao;
-        else if (rt_mat_active && !rt_water_on) base_color.rgb += krunker_rt_mat_specular(max(albedo, vec3(rt_mat_f0)), metalness, roughness, normal);
+        bool need_view = pbr_active || lighting_mode >= 2 || (lighting_mode == 1 && material_phong == 2) ||
+                         point_light_count > 0 || use_scene_env || rt_mat_active || rt_water_on;
+        vec3 view_dir = need_view ? normalize(camera_position - world_pos) : vec3(0.0, 0.0, 1.0);
+        base_color.rgb = krunker_lambert(diffuse, normal, mat_ao, view_dir);
+        if (use_scene_env) base_color.rgb += krunker_scene_env(albedo, metalness, roughness, normal, view_dir) * mat_ao;
+        else if (rt_mat_active && !rt_water_on) base_color.rgb += krunker_rt_mat_specular(max(albedo, vec3(rt_mat_f0)), metalness, roughness, normal, view_dir);
         // Subtle Schlick Fresnel rim reflection for low-roughness translucent PBR (glass, bottles).
         if (!rt_water_on && base_color.a < 0.99 && use_scene_env && roughness < 0.25) {
-            vec3 view_dir = normalize(camera_position - world_pos);
             float ndv = clamp(dot(normal, view_dir), 0.0, 1.0);
             float om = 1.0 - ndv;
             float om2 = om * om;
@@ -1556,7 +1602,7 @@ void main() {
             vec3 rim_env = krunker_scene_env_sample(reflect(-view_dir, normal), roughness) * scene_env_intensity;
             base_color.rgb += rim_env * fresnel * gloss * 0.5;
         }
-        if (rt_water_on) krunker_rt_water(base_color, normal, roughness); // Box Office RT water / glass (rt.h)
+        if (rt_water_on) krunker_rt_water(base_color, normal, roughness, view_dir); // Box Office RT water / glass (rt.h)
     }
 
     if (use_env_map) {
@@ -1578,14 +1624,14 @@ void main() {
     // v10.0.3 fragment tail (three r18x): the material's setupOutput fogs (deob-10.0.3.js:68245-68253), then the
     // renderer's output (getOutput, deob:67960-67961) tone maps it; no output encoding (ColorManagement off, see
     // the renderer state uniforms above).
-    if (fog_enabled && material_fog_enabled) { // unlit (MeshBasicMaterial light cones) is fogged too
-        base_color.rgb = krunker_fog(base_color.rgb);
+    float fog_amount = (fog_enabled && material_fog_enabled) ? smoothstep(fog_near, fog_far, view_depth) : 0.0;
+    if (fog_amount > 0.0) { // unlit (MeshBasicMaterial light cones) is fogged too
+        base_color.rgb = krunker_fog_amount(base_color.rgb, fog_amount);
     }
 
     if (ramp_shade_width > 0.0) {
         // the black strips are lit to black, then fogged like any lambert surface
-        vec3 strip = vec3(0.0);
-        if (fog_enabled && material_fog_enabled) strip = krunker_fog(strip);
+        vec3 strip = fog_amount > 0.0 ? krunker_fog_amount(vec3(0.0), fog_amount) : vec3(0.0);
 
         float across = local_pos.x * ramp_shade_width;
         base_color.rgb = mix(base_color.rgb, strip, krunker_ramp_strip(across));
@@ -1595,7 +1641,6 @@ void main() {
     float bloom_weight = 0.0;
     if (rt_bloom_out) {
         vec3 pre = tone_mapping == 1 ? tone_mapping_exposure * base_color.rgb : base_color.rgb;
-        float fog_amount = fog_enabled && material_fog_enabled ? smoothstep(fog_near, fog_far, view_depth) : 0.0;
         bloom_weight = krunker_bloom_weight(pre, emissive_radiance, fog_amount);
     }
     base_color.rgb = krunker_tone_map(base_color.rgb);

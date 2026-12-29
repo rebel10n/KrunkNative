@@ -176,17 +176,24 @@ static void conn_update_events(kn_http_conn *c) {
 
 /* Write as much of c->out as possible. Returns -1 on a fatal error. */
 static int conn_flush(kn_http_conn *c) {
-    while (c->out.len) {
-        ssize_t n = send(c->fd, c->out.data, c->out.len, MSG_NOSIGNAL);
+    size_t sent = 0;
+    int err = 0;
+    while (sent < c->out.len) {
+        ssize_t n = send(c->fd, c->out.data + sent, c->out.len - sent, MSG_NOSIGNAL);
         if (n > 0) {
-            kn_buf_consume(&c->out, (size_t)n);
-            c->last_activity = kn_now_ms();
+            sent += (size_t)n;
             continue;
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        return -1;
+        err = -1;
+        break;
     }
+    if (sent) {
+        kn_buf_consume(&c->out, sent);
+        c->last_activity = kn_now_ms();
+    }
+    if (err) return -1;
     conn_update_events(c);
     return 0;
 }
@@ -327,12 +334,17 @@ static void append_cors(kn_buf *b, const kn_http_server *s, const kn_http_req *r
 }
 
 static void append_date(kn_buf *b) {
-    char date[64];
+    static _Thread_local time_t cached_sec = (time_t)-1;
+    static _Thread_local char cached_hdr[64];
+    static _Thread_local size_t cached_len = 0;
     time_t now = time(NULL);
-    struct tm tm;
-    gmtime_r(&now, &tm);
-    strftime(date, sizeof date, "%a, %d %b %Y %H:%M:%S GMT", &tm);
-    kn_buf_appendf(b, "Date: %s\r\n", date);
+    if (now != cached_sec) {
+        struct tm tm;
+        gmtime_r(&now, &tm);
+        cached_len = strftime(cached_hdr, sizeof cached_hdr, "Date: %a, %d %b %Y %H:%M:%S GMT\r\n", &tm);
+        cached_sec = now;
+    }
+    if (cached_len) kn_buf_append(b, cached_hdr, cached_len);
 }
 
 /* Status line + common headers into c->out. */
@@ -556,13 +568,15 @@ static void dispatch(kn_http_conn *c, req_impl *r) {
     int path_known = 0;
     for (size_t i = 0; i < s->nroutes; i++) {
         route *rt = &s->routes[i];
+        if (method_ok(rt, m, is_head)) {
+            if (route_match(rt->pattern, raw, r)) {
+                rt->handler(&r->pub, rt->ud);
+                return;
+            }
+            continue;
+        }
         if (!route_match(rt->pattern, raw, NULL)) continue;
         path_known = 1;
-        if (method_ok(rt, m, is_head)) {
-            route_match(rt->pattern, raw, r);
-            rt->handler(&r->pub, rt->ud);
-            return;
-        }
         if (rt->method && !strstr(allow, rt->method) && strlen(allow) + strlen(rt->method) + 3 < sizeof allow) {
             if (*allow) strcat(allow, ", ");
             strcat(allow, rt->method);

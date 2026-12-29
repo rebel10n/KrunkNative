@@ -41,17 +41,17 @@ void main() {
         frag_color = vec4(current, out_alpha);
         return;
     }
-    vec4 v = texture(velocity, uv);
-    vec2 prev_uv;
-    bool viewmodel = depth_valid && texelFetch(scene_depth, pix, 0).r < 1.0;
-    if (viewmodel) {
+    if (depth_valid && texelFetch(scene_depth, pix, 0).r < 1.0) {
         // The viewmodel has no motion vectors, and it moves on screen every frame while walking (bob, sway), aiming,
         // recoiling and swapping: any history read for it lags behind and smeared the watch dial and doubled the
         // sights. main.c draws the fps scene without the TAA jitter, so its pixels are stable as they are: take the
-        // current frame (MSAA still smooths its edges).
+        // current frame.
         frag_color = vec4(current, out_alpha);
         return;
-    } else if (v.w > 0.5) {
+    }
+    vec4 v = texture(velocity, uv);
+    vec2 prev_uv;
+    if (v.w > 0.5) {
         prev_uv = uv - v.xy;
     } else {
         // no velocity (sky, viewmodel, nothing drawn): a far-plane point under the camera's own motion
@@ -69,14 +69,16 @@ void main() {
     vec3 lo = min(current, min(min(n0.rgb, n1.rgb), min(n2.rgb, n3.rgb)));
     vec3 hi = max(current, max(max(n0.rgb, n1.rgb), max(n2.rgb, n3.rgb)));
     vec3 mean = (current + n0.rgb + n1.rgb + n2.rgb + n3.rgb) * 0.2;
-    float alo = min(current4.a, min(min(n0.a, n1.a), min(n2.a, n3.a)));
-    float ahi = max(current4.a, max(max(n0.a, n1.a), max(n2.a, n3.a)));
     vec3 out_color = current;
     if (inside) {
         vec4 prev4 = texture(history, prev_uv);
         vec3 prev = clamp(prev4.rgb, lo, hi);
         out_color = mix(prev, current, blend);
-        if (keep_alpha) out_alpha = mix(clamp(prev4.a, alo, ahi), current4.a, blend);
+        if (keep_alpha) {
+            float alo = min(current4.a, min(min(n0.a, n1.a), min(n2.a, n3.a)));
+            float ahi = max(current4.a, max(max(n0.a, n1.a), max(n2.a, n3.a)));
+            out_alpha = mix(clamp(prev4.a, alo, ahi), current4.a, blend);
+        }
     }
     if (sharpen > 0.0) {
         out_color = out_color + (out_color - mean) * sharpen;

@@ -77,21 +77,19 @@ vec3 world_at(vec2 at, float depth) {
 // inside it (a dark seam along every thin plank and trim). Rebuild the normal from the depth
 // buffer picking, per axis, the neighbour whose position is nearer (the one on our surface);
 // a sky neighbour never wins. Where both agree with the prepass normal, keep that one (exact).
-vec3 surface_normal(vec3 pos, vec3 prepass_n) {
+vec3 surface_normal(vec3 pos, float depth, vec3 prepass_n) {
     vec2 dx = vec2(rt_texel.x, 0.0), dy = vec2(0.0, rt_texel.y);
     float dl = texture(rt_depth, uv - dx).r, dr = texture(rt_depth, uv + dx).r;
     float dd = texture(rt_depth, uv - dy).r, du = texture(rt_depth, uv + dy).r;
-    vec3 pl = dl < 1.0 ? world_at(uv - dx, dl) : pos, pr = dr < 1.0 ? world_at(uv + dx, dr) : pos;
-    vec3 pd = dd < 1.0 ? world_at(uv - dy, dd) : pos, pu = du < 1.0 ? world_at(uv + dy, du) : pos;
-    float ll = dl < 1.0 ? length(pl - pos) : 1e30, lr = dr < 1.0 ? length(pr - pos) : 1e30;
-    float ld = dd < 1.0 ? length(pd - pos) : 1e30, lu = du < 1.0 ? length(pu - pos) : 1e30;
-    vec3 ex = lr <= ll ? pr - pos : pos - pl;
-    vec3 ey = lu <= ld ? pu - pos : pos - pd;
-    if (ll >= 1e29 && lr >= 1e29 || ld >= 1e29 && lu >= 1e29) return prepass_n;
+    if ((dl >= 1.0 && dr >= 1.0) || (dd >= 1.0 && du >= 1.0)) return prepass_n;
+    bool use_r = dr < 1.0 && (dl >= 1.0 || abs(dr - depth) <= abs(dl - depth));
+    bool use_u = du < 1.0 && (dd >= 1.0 || abs(du - depth) <= abs(dd - depth));
+    vec3 ex = use_r ? world_at(uv + dx, dr) - pos : pos - world_at(uv - dx, dl);
+    vec3 ey = use_u ? world_at(uv + dy, du) - pos : pos - world_at(uv - dy, dd);
     vec3 n = cross(ex, ey);
-    float len = length(n);
-    if (len < 1e-12) return prepass_n;
-    n /= len;
+    float len2 = dot(n, n);
+    if (len2 < 1e-24) return prepass_n;
+    n *= inversesqrt(len2);
     if (dot(n, prepass_n) < 0.0) n = -n;
     // same surface as the prepass saw: its exact normal; otherwise the rebuilt one
     return dot(n, prepass_n) > 0.98 ? prepass_n : n;
@@ -106,7 +104,7 @@ void main() {
     }
     vec4 normal_dyn = texture(rt_normal, uv);
     vec3 pos = world_at(uv, depth);
-    vec3 n = surface_normal(pos, normal_dyn.xyz);
+    vec3 n = surface_normal(pos, depth, normal_dyn.xyz);
 
     float dist = length(pos - camera_position);
     // off the surface by a distance-aware epsilon: the depth buffer's quantisation at `dist`

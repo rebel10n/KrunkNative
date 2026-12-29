@@ -99,9 +99,7 @@ static int tcp_poll(ClientConnection *client) {
 static void tcp_send_frames(const int fd, const uint8_t *frames, const size_t length) {
     size_t sent = 0;
 #ifndef WIN32
-    struct timespec start_ts;
-    clock_gettime(CLOCK_MONOTONIC, &start_ts);
-    const int64_t deadline_ms = (int64_t) start_ts.tv_sec * 1000 + start_ts.tv_nsec / 1000000 + 15;
+    int64_t deadline_ms = 0;
 #endif
     while (sent < length) {
 #ifdef WIN32
@@ -119,6 +117,7 @@ static void tcp_send_frames(const int fd, const uint8_t *frames, const size_t le
             struct timespec now_ts;
             clock_gettime(CLOCK_MONOTONIC, &now_ts);
             const int64_t now_ms = (int64_t) now_ts.tv_sec * 1000 + now_ts.tv_nsec / 1000000;
+            if (!deadline_ms) deadline_ms = now_ms + 15;
             const int64_t rem_ms = deadline_ms - now_ms;
             if (rem_ms <= 0) break;
             struct pollfd pfd = {.fd = fd, .events = POLLOUT};
@@ -274,7 +273,12 @@ void net_main() {
 
             const int client = (int) accept(server_socket, (struct sockaddr *) &client_addr, &client_addr_size);
             if (client < 0) {
-                if (WOULD_BLOCK(NET_ERRNO)) break;
+                const int err = NET_ERRNO;
+                if (WOULD_BLOCK(err)) break;
+#ifndef WIN32
+                if (err == EINTR || err == ECONNABORTED || err == EPROTO) continue;
+                if (err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM) break;
+#endif
                 CLOSE_SOCKET(server_socket);
                 return;
             }

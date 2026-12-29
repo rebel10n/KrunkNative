@@ -2912,11 +2912,11 @@ static void net_send_pings() {
 // in-flight inputs on top of the new position like the server will, instead of dropping them
 // and rubber-banding back once the next 1 Hz "l" arrives.
 static void net_send_reconciliation(void) {
+    if (ks_game_flag(&g_server->game, KS_FLAG_NO_SERVER_SYNC)) return; // KrunkScript DEFAULT.disableServerSync
     const double now = net_time();
     for (size_t i = 0; i < g_server->client_count; i++) {
         ClientConnection *client = &g_server->clients[i];
         Player *player = client->player;
-        if (ks_game_flag(&g_server->game, KS_FLAG_NO_SERVER_SYNC)) break; // KrunkScript DEFAULT.disableServerSync
         if (!net_recon_due(player, now, &client->next_recon_at)) continue;
 
         NetReconPacket packet;
@@ -3078,25 +3078,12 @@ static void net_broadcast_states_delta(ClientConnection *client, NetSendBatch *b
     }
 }
 
-static int net_broadcast_states_knwp2(ClientConnection *client, NetSendBatch *batch, const NetStatePacket *states,
-                                      const Player *const *state_players, const size_t state_count,
-                                      const Player *viewer) {
-    Knwp2ServerSlot *slot = knwp2_server_slot_find(client->id);
-    if (!slot || !(slot->cap_bits & KNWP2_CAP_S2C)) return 0;
-    if (state_count > KNWP2_MAX_PLAYERS) return 0; // fall back to legacy delta for >64 players
-
-    knwp2_s2c_frame_t *frame = &slot->frame_scratch;
-    const uint32_t next_tick = slot->tick + 1u;
-    frame->tick = next_tick;
-    frame->t_ms = (uint64_t) (net_time() * 1000.0);
-    frame->self_sid = (viewer && viewer->uid >= 0 && viewer->uid <= 65535) ? (uint16_t) viewer->uid : 0u;
-    uint16_t pcount = 0;
-
+static void net_pack_knwp2_players(knwp2_player_state_t *dst_arr, const NetStatePacket *states,
+                                   const Player *const *state_players, const size_t state_count) {
     for (size_t j = 0; j < state_count; j++) {
-        if (!game_network_relevant(&g_server->game, viewer, state_players[j])) continue;
         const NetStatePacket *s = &states[j];
         const Player *p = state_players[j];
-        knwp2_player_state_t *dst = &frame->players[pcount++];
+        knwp2_player_state_t *dst = &dst_arr[j];
         memset(dst, 0, sizeof(*dst));
         dst->sid = (uint16_t) (s->uid & 0xFFFF);
         dst->weapon = (uint16_t) (s->loadout_index & 0xFFFF);
@@ -3133,6 +3120,32 @@ static int net_broadcast_states_knwp2(ClientConnection *client, NetSendBatch *ba
             dst->grapple[1] = knwp2_f32_to_i32_scaled(s->grapple[1], 1000.0f);
             dst->grapple[2] = knwp2_f32_to_i32_scaled(s->grapple[2], 1000.0f);
         }
+    }
+}
+
+static int net_broadcast_states_knwp2(ClientConnection *client, NetSendBatch *batch, const NetStatePacket *states,
+                                      const Player *const *state_players, const size_t state_count,
+                                      const Player *viewer, const double state_now,
+                                      knwp2_player_state_t *knwp2_states, int *knwp2_packed) {
+    Knwp2ServerSlot *slot = knwp2_server_slot_find(client->id);
+    if (!slot || !(slot->cap_bits & KNWP2_CAP_S2C)) return 0;
+    if (state_count > KNWP2_MAX_PLAYERS) return 0; // fall back to legacy delta for >64 players
+
+    if (!*knwp2_packed) {
+        net_pack_knwp2_players(knwp2_states, states, state_players, state_count);
+        *knwp2_packed = 1;
+    }
+
+    knwp2_s2c_frame_t *frame = &slot->frame_scratch;
+    const uint32_t next_tick = slot->tick + 1u;
+    frame->tick = next_tick;
+    frame->t_ms = (uint64_t) (state_now * 1000.0);
+    frame->self_sid = (viewer && viewer->uid >= 0 && viewer->uid <= 65535) ? (uint16_t) viewer->uid : 0u;
+    uint16_t pcount = 0;
+
+    for (size_t j = 0; j < state_count; j++) {
+        if (!game_network_relevant(&g_server->game, viewer, state_players[j])) continue;
+        frame->players[pcount++] = knwp2_states[j];
     }
     frame->player_count = pcount;
 
@@ -3191,6 +3204,8 @@ static void net_broadcast_states_tick(void) {
     const uint16_t marker_len = net_ext_pack(marker, sizeof(marker), NET_EXT_PLAYER_SYNC, NULL, 0);
 
     static KN_SERVER_TLS NetSendBatch batch; // main thread only
+    knwp2_player_state_t knwp2_states[KNWP2_MAX_PLAYERS];
+    int knwp2_packed = 0;
     for (size_t i = 0; i < g_server->client_count; i++) {
         ClientConnection *client = &g_server->clients[i];
         const int spectating = net_is_spectating(client);
@@ -3201,7 +3216,7 @@ static void net_broadcast_states_tick(void) {
         // (io_killPlayer camLookAt, killer.interpolate = false) and the killer holds still there.
         if (!net_client_in_live_world(client) || (!spectating && client->player->mode.locked)) continue;
         const Player *viewer = spectating ? NULL : client->player; // spectators see everyone
-        if (net_broadcast_states_knwp2(client, &batch, states, state_players, state_count, viewer)) {
+        if (net_broadcast_states_knwp2(client, &batch, states, state_players, state_count, viewer, state_now, knwp2_states, &knwp2_packed)) {
             continue;
         }
         if (net_peer_has_state_delta(client->peer_minor, client->peer_patch)) {

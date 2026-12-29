@@ -62,6 +62,7 @@ struct kn_loop {
     int fd_cap;
     int fd_count;
     struct pollfd *pfds;     /* poll backend scratch */
+    uint32_t *pfd_gens;      /* poll backend generation snapshot */
     int pfd_cap;
 
     timer *timers;           /* heap */
@@ -290,6 +291,7 @@ void kn_loop_free(kn_loop *loop) {
     pthread_mutex_destroy(&loop->remote_lock);
     free(loop->fds);
     free(loop->pfds);
+    free(loop->pfd_gens);
     free(loop->timers);
     free(loop);
 }
@@ -480,9 +482,10 @@ int kn_loop_post_threadsafe(kn_loop *loop, kn_task_cb cb, void *ud) {
     task *t = task_new(cb, ud);
     if (!t) return -1;
     pthread_mutex_lock(&loop->remote_lock);
+    int was_empty = (loop->remote.head == NULL);
     queue_push(&loop->remote, t);
     pthread_mutex_unlock(&loop->remote_lock);
-    wake(loop);
+    if (was_empty) wake(loop);
     return 0;
 }
 
@@ -554,6 +557,9 @@ static int wait_poll(kn_loop *loop, int timeout) {
         struct pollfd *n = realloc(loop->pfds, (size_t)loop->fd_count * sizeof *n);
         if (!n) return -1;
         loop->pfds = n;
+        uint32_t *g = realloc(loop->pfd_gens, (size_t)loop->fd_count * sizeof *g);
+        if (!g) return -1;
+        loop->pfd_gens = g;
         loop->pfd_cap = loop->fd_count;
     }
     int n = 0;
@@ -563,6 +569,7 @@ static int wait_poll(kn_loop *loop, int timeout) {
         loop->pfds[n].events = (short)((loop->fds[fd].events & KN_EV_READ ? POLLIN : 0) |
                                        (loop->fds[fd].events & KN_EV_WRITE ? POLLOUT : 0));
         loop->pfds[n].revents = 0;
+        loop->pfd_gens[n] = loop->fds[fd].gen;
         n++;
     }
     /* generations snapshot: a watcher replaced during dispatch is skipped */
@@ -574,7 +581,7 @@ static int wait_poll(kn_loop *loop, int timeout) {
         r--;
         unsigned ev = (re & POLLIN ? KN_EV_READ : 0u) | (re & POLLOUT ? KN_EV_WRITE : 0u) |
                       (re & (POLLERR | POLLNVAL) ? KN_EV_ERROR : 0u) | (re & POLLHUP ? KN_EV_HUP : 0u);
-        dispatch(loop, loop->pfds[i].fd, 0, ev, 0);
+        dispatch(loop, loop->pfds[i].fd, loop->pfd_gens[i], ev, 1);
     }
     return 0;
 }

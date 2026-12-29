@@ -19,63 +19,58 @@ Mesh *mesh_init(Geometry *geometry, Material *material) {
 // One node of a transform chain on `in` (the child's matrix so far): out = T * R * S * in, R in the
 // node's rotation order.
 static void transform_apply(const MeshTransform *transform, const float *in, float *out) {
-    float tmp[16];
-    float tmp1[16];
+    const float cx = cosf(transform->rotation.x), sx = sinf(transform->rotation.x);
+    const float cy = cosf(transform->rotation.y), sy = sinf(transform->rotation.y);
+    const float cz = cosf(transform->rotation.z), sz = sinf(transform->rotation.z);
 
-    const float scale_matrix[] = {
-        transform->scale.x, 0.0f, 0.0f, 0.0f,
-        0.0f, transform->scale.y, 0.0f, 0.0f,
-        0.0f, 0.0f, transform->scale.z, 0.0f,
-        0.0f, 0.0f, 0.0f, 1.0f,
-    };
-
-    const float rotate_x_matrix[] = {
-        1.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, cosf(transform->rotation.x), -sinf(transform->rotation.x), 0.0f,
-        0.0f, sinf(transform->rotation.x), cosf(transform->rotation.x), 0.0f,
-        0.0f, 0.0f, 0.0f, 1.0f,
-    };
-
-    const float rotate_y_matrix[] = {
-        cosf(transform->rotation.y), 0.0f, sinf(transform->rotation.y), 0.0f,
-        0.0f, 1.0f, 0.0f, 0.0f,
-        -sinf(transform->rotation.y), 0.0f, cosf(transform->rotation.y), 0.0f,
-        0.0f, 0.0f, 0.0f, 1.0f,
-    };
-
-    const float rotate_z_matrix[] = {
-        cosf(transform->rotation.z), -sinf(transform->rotation.z), 0.0f, 0.0f,
-        sinf(transform->rotation.z), cosf(transform->rotation.z), 0.0f, 0.0f,
-        0.0f, 0.0f, 1.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 1.0f,
-    };
-
-    const float translate_matrix[] = {
-        1.0f, 0.0f, 0.0f, transform->position.x,
-        0.0f, 1.0f, 0.0f, transform->position.y,
-        0.0f, 0.0f, 1.0f, transform->position.z,
-        0.0f, 0.0f, 0.0f, 1.0f,
-    };
-
-    mat4x4(scale_matrix, in, tmp);
-
-    // Intrinsic rotation by default (THREE.js style)
+    float r00, r01, r02, r10, r11, r12, r20, r21, r22;
     if (transform->rotation_order == ROTATION_ORDER_INTRINSIC) {
-        mat4x4(rotate_z_matrix, tmp, tmp1);
-        mat4x4(rotate_y_matrix, tmp1, tmp);
-        mat4x4(rotate_x_matrix, tmp, tmp1);
+        // R = Rx * Ry * Rz
+        r00 = cy * cz;
+        r01 = -cy * sz;
+        r02 = sy;
+        r10 = cx * sz + sx * sy * cz;
+        r11 = cx * cz - sx * sy * sz;
+        r12 = -sx * cy;
+        r20 = sx * sz - cx * sy * cz;
+        r21 = sx * cz + cx * sy * sz;
+        r22 = cx * cy;
     } else if (transform->rotation_order == ROTATION_ORDER_YXZ) {
-        // THREE.js Euler order "YXZ": R = Ry * Rx * Rz
-        mat4x4(rotate_z_matrix, tmp, tmp1);
-        mat4x4(rotate_x_matrix, tmp1, tmp);
-        mat4x4(rotate_y_matrix, tmp, tmp1);
+        // R = Ry * Rx * Rz
+        r00 = cy * cz + sy * sx * sz;
+        r01 = -cy * sz + sy * sx * cz;
+        r02 = sy * cx;
+        r10 = cx * sz;
+        r11 = cx * cz;
+        r12 = -sx;
+        r20 = -sy * cz + cy * sx * sz;
+        r21 = sy * sz + cy * sx * cz;
+        r22 = cy * cx;
     } else {
-        mat4x4(rotate_x_matrix, tmp, tmp1);
-        mat4x4(rotate_y_matrix, tmp1, tmp);
-        mat4x4(rotate_z_matrix, tmp, tmp1);
+        // R = Rz * Ry * Rx
+        r00 = cz * cy;
+        r01 = cz * sy * sx - sz * cx;
+        r02 = cz * sy * cx + sz * sx;
+        r10 = sz * cy;
+        r11 = sz * sy * sx + cz * cx;
+        r12 = sz * sy * cx - cz * sx;
+        r20 = -sy;
+        r21 = cy * sx;
+        r22 = cy * cx;
     }
 
-    mat4x4(translate_matrix, tmp1, out);
+    const float scx = transform->scale.x, scy = transform->scale.y, scz = transform->scale.z;
+    const float m00 = r00 * scx, m01 = r01 * scy, m02 = r02 * scz, m03 = transform->position.x;
+    const float m10 = r10 * scx, m11 = r11 * scy, m12 = r12 * scz, m13 = transform->position.y;
+    const float m20 = r20 * scx, m21 = r21 * scy, m22 = r22 * scz, m23 = transform->position.z;
+
+    for (int j = 0; j < 4; j++) {
+        const float i0 = in[j], i1 = in[4 + j], i2 = in[8 + j], i3 = in[12 + j];
+        out[j]      = m00 * i0 + m01 * i1 + m02 * i2 + m03 * i3;
+        out[4 + j]  = m10 * i0 + m11 * i1 + m12 * i2 + m13 * i3;
+        out[8 + j]  = m20 * i0 + m21 * i1 + m22 * i2 + m23 * i3;
+        out[12 + j] = i3;
+    }
 }
 
 static void snapshot_take(MeshTransformSnapshot *s, const MeshTransform *t) {
@@ -99,10 +94,14 @@ static int transform_cache_valid(const Mesh *mesh) {
     if (mesh->_xf_cache_center_y != mesh_recenter_y_value(mesh)) return 0;
     const MeshTransform *t = &mesh->transform;
     for (int i = 0; i < depth; i++, t = t->parent) {
-        MeshTransformSnapshot now;
         if (!t) return 0;
-        snapshot_take(&now, t);
-        if (memcmp(&now, &mesh->_xf_cache[i], sizeof(now))) return 0;
+        const MeshTransformSnapshot *c = &mesh->_xf_cache[i];
+        if (t != c->node || t->parent != c->parent || t->rotation_order != c->rotation_order ||
+            t->position.x != c->position.x || t->position.y != c->position.y || t->position.z != c->position.z ||
+            t->rotation.x != c->rotation.x || t->rotation.y != c->rotation.y || t->rotation.z != c->rotation.z ||
+            t->scale.x != c->scale.x || t->scale.y != c->scale.y || t->scale.z != c->scale.z) {
+            return 0;
+        }
     }
     return t == NULL; // the chain ended where it did
 }

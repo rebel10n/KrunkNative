@@ -21,9 +21,9 @@ uniform float knee;       // Cinematic: display luminance from which highlights 
 
 vec3 extract(vec4 c) {
     vec3 rgb = max(c.rgb, vec3(0.0));
-    vec3 e = min(rgb, vec3(1.0)) * max(c.a - 1.0, 0.0) + max(rgb - vec3(1.0), vec3(0.0));
+    vec3 d = min(rgb, vec3(1.0));
+    vec3 e = d * max(c.a - 1.0, 0.0) + (rgb - d);
     if (knee > 0.0) { // the sun disk, sunlit sand and white walls glow softly under Cinematic
-        vec3 d = min(rgb, vec3(1.0));
         float l = dot(d, vec3(0.2126, 0.7152, 0.0722));
         e += d * smoothstep(knee, 1.0, l) * 0.35;
     }
@@ -66,13 +66,11 @@ vec3 downsample() {
 }
 
 vec3 upsample() {
-    vec2 o = texel * radius;
-    vec3 s = texture(source, uv).rgb * 4.0;
-    s += (texture(source, uv + vec2(-o.x, 0.0)).rgb + texture(source, uv + vec2(o.x, 0.0)).rgb +
-          texture(source, uv + vec2(0.0, -o.y)).rgb + texture(source, uv + vec2(0.0, o.y)).rgb) * 2.0;
-    s += texture(source, uv + vec2(-o.x, -o.y)).rgb + texture(source, uv + vec2(o.x, -o.y)).rgb +
-         texture(source, uv + vec2(-o.x, o.y)).rgb + texture(source, uv + vec2(o.x, o.y)).rgb;
-    return s / 16.0;
+    // 4-tap bilinear tent filter (equivalent to the 3x3 tent via hardware bilinear sampling)
+    vec2 o = texel * (radius * 0.5);
+    vec3 s = texture(source, uv + vec2(-o.x, -o.y)).rgb + texture(source, uv + vec2(o.x, -o.y)).rgb +
+             texture(source, uv + vec2(-o.x, o.y)).rgb + texture(source, uv + vec2(o.x, o.y)).rgb;
+    return s * 0.25;
 }
 
 void main() {

@@ -591,6 +591,9 @@ static int16_t to_s16(const float v) {
     return (int16_t) lrintf(c * 32767.0f);
 }
 
+// Persistent Opus encoder reused across 500 ms voice clips (reset per clip for identical framing).
+static OpusEncoder *g_rec_encoder;
+
 // One recorder session's samples (48 kHz mono) -> data URL. Like Chrome, only whole 60 ms
 // frames are encoded: the tail of a session never reaches the file.
 static char *clip_encode(const float *pcm, const size_t samples, size_t *out_len, int *frames_out) {
@@ -599,9 +602,14 @@ static char *clip_encode(const float *pcm, const size_t samples, size_t *out_len
     VoiceBuf file = {0};
 
     if (opus_available()) {
-        int error = 0;
-        OpusEncoder *encoder = g_opus.encoder_create(VOICE_SAMPLE_RATE, 1, OPUS_APPLICATION_AUDIO, &error);
-        if (!encoder) return NULL;
+        if (!g_rec_encoder) {
+            int error = 0;
+            g_rec_encoder = g_opus.encoder_create(VOICE_SAMPLE_RATE, 1, OPUS_APPLICATION_AUDIO, &error);
+            if (!g_rec_encoder) return NULL;
+        } else {
+            g_opus.encoder_ctl(g_rec_encoder, OPUS_RESET_STATE);
+        }
+        OpusEncoder *encoder = g_rec_encoder;
         // MediaRecorder({bitsPerSecond: micQuality}): Chrome gives the Opus encoder VOICE_OPUS_BITRATE of
         // v3.1.1's 6000; other qualities scale alike
         const int32_t bitrate = (int32_t) ((long long) VOICE_OPUS_BITRATE * g_vset.mic_quality / VOICE_BITS_PER_SECOND);
@@ -621,7 +629,6 @@ static char *clip_encode(const float *pcm, const size_t samples, size_t *out_len
             }
             webm_write(&file, packets, sizes, count);
         }
-        g_opus.encoder_destroy(encoder);
         free(storage);
         free(packets);
         free(sizes);
@@ -689,6 +696,7 @@ static struct {
     VoiceQueue queues[VOICE_MAX_SPEAKERS];
     int queue_count;
     VoiceInstance instances[VOICE_MAX_INSTANCES];
+    int active_instances;
     VoiceClip *loading[VOICE_MAX_SPEAKERS * 4]; // web decodes in flight
     int loading_count;
     int dump_index;
@@ -721,6 +729,7 @@ static void instance_release(VoiceInstance *instance) {
     ma_audio_buffer_ref_uninit(&instance->buffer);
     clip_unref(instance->clip);
     instance->in_use = 0;
+    g_play.active_instances--;
 }
 
 static void rem_speaker(const char *name, int force, int last);
@@ -762,6 +771,7 @@ static void clip_play(VoiceClip *clip, const char *name) {
         ma_sound_set_doppler_factor(&instance->sound, 0.0f);
     }
     instance->in_use = 1;
+    g_play.active_instances++;
     instance->clip = clip;
     clip->refs++;
     snprintf(instance->name, sizeof(instance->name), "%s", name);
@@ -1035,6 +1045,7 @@ static void voice_chat_v7(Client *client, const char *audio, const char *name, c
 }
 
 static void instances_update(void) {
+    if (g_play.active_instances <= 0) return;
     for (int i = 0; i < VOICE_MAX_INSTANCES; i++) {
         VoiceInstance *instance = &g_play.instances[i];
         if (!instance->in_use || !ma_sound_at_end(&instance->sound)) continue;
@@ -1144,6 +1155,7 @@ static struct {
     uint64_t session_samples;
     int warned_silent;      // once per session
     int warned_mic_volume;  // once per run: micVolume 0 (the Pro preset) makes every clip silent
+    char last_icon_opacity[16];
     char last_error[160];
 } g_status;
 
@@ -1176,11 +1188,13 @@ float voice_input_level(void) {
 // #voiceIcon while recording: the mic glyph's brightness follows the input level, so a dead
 // microphone is visible at once (the icon stays dim).
 static void voice_show_level(void) {
-    const HtmlElem icon = html_dom_by_id("voiceIcon");
-    if (!icon) return;
     char opacity[16];
     const float lit = g_status.level > 0.0f ? 0.45f + 0.55f * fminf(1.0f, sqrtf(g_status.level * 8.0f)) : 0.45f;
     snprintf(opacity, sizeof(opacity), "%.2f", (double) lit);
+    if (!strcmp(opacity, g_status.last_icon_opacity)) return;
+    const HtmlElem icon = html_dom_by_id("voiceIcon");
+    if (!icon) return;
+    snprintf(g_status.last_icon_opacity, sizeof(g_status.last_icon_opacity), "%s", opacity);
     html_dom_set_style(icon, "opacity", opacity);
 }
 
@@ -1683,6 +1697,7 @@ static void session_end(void) {
     g_rec.session = 0;
     g_rec.samples = 0;
     g_status.level = 0.0f;
+    g_status.last_icon_opacity[0] = 0;
     const HtmlElem icon = html_dom_by_id("voiceIcon");
     if (icon) html_dom_set_style(icon, "opacity", "");
 #ifdef __EMSCRIPTEN__
@@ -1847,6 +1862,10 @@ void voice_fini(void) {
     voice_reset_queues();
     social_assembly_free(&g_receive);
     social_assembly_free(&g_receive_v7);
+    if (g_rec_encoder) {
+        g_opus.encoder_destroy(g_rec_encoder);
+        g_rec_encoder = NULL;
+    }
     free(g_rec.pcm);
     g_rec.pcm = NULL;
     g_rec.samples = g_rec.cap = 0;

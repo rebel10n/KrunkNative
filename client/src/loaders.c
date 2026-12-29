@@ -556,10 +556,19 @@ Geometry *load_obj_model(char *path, const int transform_y) {
         index_count += 3 * (1 + extra);
     }
 
-    vertex vertices[vertex_count];
-    unsigned int indices[index_count];
+    vertex *vertices = vertex_count ? malloc(vertex_count * sizeof(vertex)) : NULL;
+    unsigned int *indices = index_count ? malloc(index_count * sizeof(unsigned int)) : NULL;
     // each corner's vn index (0 = none, fast_obj's reserved slot): the vertex normals of attribute 3
     unsigned int *corner_normal = vertex_count ? calloc(vertex_count, sizeof(unsigned int)) : NULL;
+    if ((vertex_count && !vertices) || (index_count && !indices)) {
+        free(vertices);
+        free(indices);
+        free(corner_normal);
+        fast_obj_destroy(mesh);
+        free(geometry);
+        return NULL;
+    }
+    int missing_normal = 0;
 
     for (size_t f = 0; f < mesh->face_count; f++) {
         const unsigned int fv = mesh->face_vertices[f];
@@ -612,6 +621,7 @@ Geometry *load_obj_model(char *path, const int transform_y) {
         if (corner_normal) {
             corner_normal[anchor_idx] = anchor.n;
             corner_normal[prev_idx] = prev.n;
+            if (!anchor.n || anchor.n >= mesh->normal_count || !prev.n || prev.n >= mesh->normal_count) missing_normal = 1;
         }
 
         for (size_t v = 2; v < fv; v++) {
@@ -634,7 +644,10 @@ Geometry *load_obj_model(char *path, const int transform_y) {
             if (v2.position.z > bounds_max.z) bounds_max.z = v2.position.z;
 
             vertices[current_idx] = v2;
-            if (corner_normal) corner_normal[current_idx] = current.n;
+            if (corner_normal) {
+                corner_normal[current_idx] = current.n;
+                if (!current.n || current.n >= mesh->normal_count) missing_normal = 1;
+            }
 
             indices[alloc_index_count++] = anchor_idx;
             indices[alloc_index_count++] = prev_idx;
@@ -676,7 +689,7 @@ Geometry *load_obj_model(char *path, const int transform_y) {
     // computeVertexNormals on its non-indexed corners is the face normal)
     float *normals = alloc_vertex_count ? malloc(alloc_vertex_count * 3 * sizeof(float)) : NULL;
     if (normals && corner_normal) {
-        geometry_compute_normals(vertices, alloc_vertex_count, indices, alloc_index_count, normals);
+        if (missing_normal) geometry_compute_normals(vertices, alloc_vertex_count, indices, alloc_index_count, normals);
         for (size_t i = 0; i < alloc_vertex_count; i++) {
             const unsigned int n = corner_normal[i];
             if (!n || n >= mesh->normal_count) continue;
@@ -690,6 +703,8 @@ Geometry *load_obj_model(char *path, const int transform_y) {
     geometry->index_count = (int) alloc_index_count;
     // the wireframe edges (geometry_wire_ebo) and the ray tracer's BLAS (rt.h) come from this list
     geometry_set_triangles(geometry, (const float *) vertices, (int) alloc_vertex_count, 5, indices, (int) alloc_index_count);
+    free(vertices);
+    free(indices);
     fast_obj_destroy(mesh);
 
     const size_t path_length = strlen(path);
@@ -794,6 +809,7 @@ Geometry *load_obj_model_memory(const char *cache_key, const uint8_t *data, cons
     size_t idx = 0;
     size_t alloc_vertex_count = 0;
     size_t alloc_index_count = 0;
+    int missing_normal = 0;
     for (size_t f = 0; f < mesh->face_count; f++) {
         const unsigned int fv = mesh->face_vertices[f];
         if (fv < 3) {
@@ -815,6 +831,7 @@ Geometry *load_obj_model_memory(const char *cache_key, const uint8_t *data, cons
         };
         corner_normal[anchor_idx] = anchor.n;
         corner_normal[prev_idx] = prev.n;
+        if (!anchor.n || anchor.n >= mesh->normal_count || !prev.n || prev.n >= mesh->normal_count) missing_normal = 1;
 
         for (size_t v = 2; v < fv; v++) {
             const fastObjIndex current = mesh->indices[idx++];
@@ -824,6 +841,7 @@ Geometry *load_obj_model_memory(const char *cache_key, const uint8_t *data, cons
                 {mesh->texcoords[current.t * 2], mesh->texcoords[current.t * 2 + 1]},
             };
             corner_normal[current_idx] = current.n;
+            if (!current.n || current.n >= mesh->normal_count) missing_normal = 1;
             indices[alloc_index_count++] = (unsigned int) anchor_idx;
             indices[alloc_index_count++] = (unsigned int) prev_idx;
             indices[alloc_index_count++] = (unsigned int) current_idx;
@@ -848,7 +866,7 @@ Geometry *load_obj_model_memory(const char *cache_key, const uint8_t *data, cons
 
     float *normals = malloc(alloc_vertex_count * 3 * sizeof(float));
     if (normals) {
-        geometry_compute_normals(vertices, alloc_vertex_count, indices, alloc_index_count, normals);
+        if (missing_normal) geometry_compute_normals(vertices, alloc_vertex_count, indices, alloc_index_count, normals);
         for (size_t i = 0; i < alloc_vertex_count; i++) {
             const unsigned int n = corner_normal[i];
             if (!n || n >= mesh->normal_count) continue;

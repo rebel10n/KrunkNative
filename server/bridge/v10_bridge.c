@@ -656,34 +656,27 @@ static void queue_push(V10Session *s, uint8_t type, const uint8_t *p, size_t n) 
 static void tcp_on_io(kn_loop *loop, int fd, unsigned events, void *ud);
 
 static void tcp_read(V10Session *s) {
-    uint8_t *buf = malloc(V10_READ_CHUNK);
-    if (!buf) {
-        close_session(s, 1011, "out of memory", 0);
-        return;
-    }
     for (;;) {
-        const ssize_t r = recv(s->fd, buf, V10_READ_CHUNK, 0);
+        if (kn_buf_reserve(&s->in, V10_READ_CHUNK) != 0) {
+            close_session(s, 1011, "out of memory", 0);
+            return;
+        }
+        const ssize_t r = recv(s->fd, s->in.data + s->in.len, V10_READ_CHUNK, 0);
         if (r > 0) {
-            if (kn_buf_append(&s->in, buf, (size_t)r)) {
-                free(buf);
-                close_session(s, 1011, "out of memory", 0);
-                return;
-            }
+            s->in.len += (size_t)r;
+            s->in.data[s->in.len] = 0;
             continue;
         }
         if (r == 0) {
-            free(buf);
             TRACE(s, "%.5s native socket closed\n", s->socket_id);
             close_session(s, 1011, "native server closed", 0);
             return;
         }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-        free(buf);
         close_session(s, 1011, "native server unavailable", 0);
         return;
     }
-    free(buf);
 }
 
 static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t n);
@@ -692,15 +685,17 @@ static void handle_native(V10Session *s, uint8_t type, const uint8_t *p, size_t 
 static void flush_player_states(V10Session *s);
 
 static void handle_native_data(V10Session *s) {
-    while (!s->closed && s->in.len >= V10_NET_HEADER) {
+    size_t pos = 0;
+    while (!s->closed && s->in.len - pos >= V10_NET_HEADER) {
         /* the native frame length is big endian (the TS readUInt16BE; shared.h NET_PACKET_HEADER) */
-        const uint8_t *hdr = (const uint8_t *)s->in.data;
+        const uint8_t *hdr = (const uint8_t *)s->in.data + pos;
         const size_t size = (size_t)hdr[1] << 8 | hdr[2];
-        if (s->in.len < V10_NET_HEADER + size) break;
-        const uint8_t type = (uint8_t)s->in.data[0];
-        handle_native(s, type, (const uint8_t *)s->in.data + V10_NET_HEADER, size);
-        kn_buf_consume(&s->in, V10_NET_HEADER + size);
+        if (s->in.len - pos < V10_NET_HEADER + size) break;
+        const uint8_t type = hdr[0];
+        pos += V10_NET_HEADER + size;
+        handle_native(s, type, hdr + V10_NET_HEADER, size);
     }
+    if (pos) kn_buf_consume(&s->in, pos);
     if (!s->closed) flush_player_states(s);
 }
 
@@ -3536,28 +3531,37 @@ static void route_ws(kn_http_req *req, void *ud) {
     memset(&opts, 0, sizeof opts);
     opts.max_message_bytes = V10_MAX_MESSAGE;
     opts.max_send_buffer = V10_MAX_SEND_BUFFER;
+    hold(s);
     kn_ws *ws = kn_ws_accept(req, &WS_CALLBACKS, &opts, s);
     if (!ws) {
-        /* a bad handshake: knsvc answered it and calls no callback */
-        session_unlink(s);
-        free(s);
+        /* a bad handshake or immediate close during open: release frees s cleanly once */
+        s->dead = 1;
+        release(s);
         return;
     }
     s->ws = ws;
+    release(s);
 }
 
 static void on_ping_timer(kn_loop *loop, void *ud) {
     (void)loop;
     V10Bridge *b = ud;
     const uint64_t now = kn_now_ms();
-    for (V10Session *s = b->head; s; s = s->next) {
-        if (s->closed || s->dead || !s->ws) continue;
+    for (V10Session *s = b->head; s;) {
+        if (s->closed || s->dead || !s->ws) {
+            s = s->next;
+            continue;
+        }
+        hold(s);
         if (s->ws_next_ping_ms && now >= s->ws_next_ping_ms) {
             s->ws_ping_sent_ms = now;
             s->ws_ping_inflight = 1;
             s->ws_next_ping_ms = now + V10_WS_PING_INTERVAL_MS;
             send_ws(s, V10_IN_SOCKET_PING, NULL, 0);
         }
+        V10Session *next = s->next;
+        release(s);
+        s = next;
     }
 }
 

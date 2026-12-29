@@ -18,18 +18,18 @@ uniform mat3 hue_matrix;
 
 #include "rt_grade.glsl"
 
-vec3 fetch(ivec2 p) {
-    ivec2 limit = textureSize(source, 0) - 1;
+vec3 fetch(ivec2 p, ivec2 limit) {
     return min(texelFetch(source, clamp(p, ivec2(0), limit), 0).rgb, vec3(1.0));
 }
 
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
-    vec3 b = fetch(p + ivec2(0, 1));
-    vec3 d = fetch(p + ivec2(-1, 0));
-    vec3 e = fetch(p);
-    vec3 f = fetch(p + ivec2(1, 0));
-    vec3 h = fetch(p + ivec2(0, -1));
+    ivec2 limit = textureSize(source, 0) - 1;
+    vec3 b = fetch(p + ivec2(0, 1), limit);
+    vec3 d = fetch(p + ivec2(-1, 0), limit);
+    vec3 e = fetch(p, limit);
+    vec3 f = fetch(p + ivec2(1, 0), limit);
+    vec3 h = fetch(p + ivec2(0, -1), limit);
 
     vec3 mn = min(min(min(b, d), min(f, h)), e);
     vec3 mx = max(max(max(b, d), max(f, h)), e);
@@ -41,8 +41,9 @@ void main() {
     vec3 color = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
     color = clamp(color, 0.0, 1.0);
 
-    if (bloom_strength > 0.0) color += texture(bloom, gl_FragCoord.xy / output_size).rgb * bloom_strength;
-    color = rt_grade(color, gl_FragCoord.xy / output_size); // Cinematic: LUT + vignette
+    vec2 out_uv = gl_FragCoord.xy / output_size;
+    if (bloom_strength > 0.0) color += texture(bloom, out_uv).rgb * bloom_strength;
+    color = rt_grade(color, out_uv); // Cinematic: LUT + vignette
     if (filtered) {
         color = clamp(saturate_matrix * color, 0.0, 1.0);
         color = clamp(hue_matrix * color, 0.0, 1.0);

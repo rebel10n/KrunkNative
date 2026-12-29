@@ -110,6 +110,20 @@
 #define PREVIEW_V10_DRAG_TURN 0.008f
 static int g_v10_mode;            // 0 v7 page, 1 v10 menu, 2 v10 window column (preview_mode)
 static float g_v10_xdire = PREVIEW_V10_SLOT_YAW; // _70439: kept between windows
+// Last rendered frame signature: lets static previews (Krunker Strike, or zero-delta ticks)
+// reuse the existing offscreen FBO without re-running scene_render or GL state queries.
+static const Player *g_rendered_player;
+static int g_rendered_w, g_rendered_h, g_rendered_mode, g_rendered_strike, g_rendered_shadow;
+static float g_rendered_xdire;
+static HtmlElem g_rendered_canvas;
+static GLuint g_rendered_tex;
+
+static void preview_render_cache_reset(void) {
+    g_rendered_player = NULL;
+    g_rendered_w = g_rendered_h = 0;
+    g_rendered_canvas = 0;
+    g_rendered_tex = 0;
+}
 #define PREVIEW_DUMP_FRAME 60
 #define PREVIEW_MAX_SIZE 4096 // render target edge limit (device px)
 #define PREVIEW_WORLD_DISTANCE 30.0f
@@ -131,6 +145,7 @@ static void preview_player_free(Scene *scene, Player *player) {
     free(player->ammo);
     free(player->reloads);
     free(player->input_queue);
+    free(player->ramp_fix);
     free(player);
 }
 
@@ -141,10 +156,12 @@ static void preview_player_destroy(Client *client) {
     preview->player = NULL;
     preview->class_index = -1;
     preview->map = NULL;
+    preview_render_cache_reset();
 }
 
 void client_class_preview_invalidate(Client *client) {
     if (client) client->class_preview.class_index = -1;
+    preview_render_cache_reset();
 }
 
 // dJ() / updateClassPreview: the preview wears the player's own Change Loadout look, the very one
@@ -581,10 +598,12 @@ static void preview_hide(ClassPreview *preview) {
     const HtmlElem canvas = html_dom_by_id("classPreviewCanvas");
     if (canvas) html_dom_canvas_gl(canvas, 0, 0, 0, 0);
     preview->shown = 0;
+    preview_render_cache_reset();
 }
 
 static void preview_target_free(ClassPreview *preview) {
     preview_hide(preview);
+    preview_render_cache_reset();
     if (preview->fbo) glDeleteFramebuffers(1, &preview->fbo);
     if (preview->color_tex) glDeleteTextures(1, &preview->color_tex);
     if (preview->depth_rb) glDeleteRenderbuffers(1, &preview->depth_rb);
@@ -630,9 +649,11 @@ void client_class_preview_render(Client *client) {
     // framebuffer px, dpr 1; on the web dpr = devicePixelRatio), so the page draws the bitmap
     // 1:1 over the canvas box.
     const HtmlElem page_canvas = html_dom_by_id("classPreviewCanvas");
+    if (!page_canvas) return;
     // Krunker Strike's viewer is no v10 menu preview: its canvas is the screen (FRVR's renderer.setSize at
     // the canvas's own size, aspect = clientWidth / clientHeight), not v10's 5:4 bitmap
-    g_v10_mode = strike_ui_active() ? 0 : preview_mode(page_canvas);
+    const int strike = strike_ui_active();
+    g_v10_mode = strike ? 0 : preview_mode(page_canvas);
     const int height = (int) lroundf(preview->height * preview->dpr);
     // v10: a 5:4 bitmap whatever the box (renderer.setSize(750, 600)); the page covers the box with it
     const int width = g_v10_mode ? (int) lroundf((float) height * PREVIEW_V10_ASPECT) : (int) lroundf(preview->width * preview->dpr);
@@ -663,10 +684,23 @@ void client_class_preview_render(Client *client) {
         return;
     }
 
-    const HtmlElem canvas = html_dom_by_id("classPreviewCanvas");
-    if (!canvas || !preview_target(preview, width, height)) return;
+    if (!preview_target(preview, width, height)) return;
 
-    const int strike = strike_ui_active();
+    const int show_shadow = strike && strike_screen_top() == STRIKE_SCREEN_MAIN_MENU;
+#ifndef __EMSCRIPTEN__
+    // Skip re-rendering the offscreen FBO when the preview is static (Krunker Strike's viewer
+    // has animate=false, or delta==0) and nothing that affects the rendered image changed.
+    if (preview->shown && !dump_path && !bones_log && (strike || delta <= 0.0f) &&
+        preview->player == g_rendered_player && preview->player->mesh &&
+        width == g_rendered_w && height == g_rendered_h &&
+        g_v10_mode == g_rendered_mode && strike == g_rendered_strike &&
+        show_shadow == g_rendered_shadow && page_canvas == g_rendered_canvas &&
+        preview->color_tex == g_rendered_tex &&
+        (g_v10_mode != 2 || g_v10_xdire == g_rendered_xdire)) {
+        return;
+    }
+#endif
+
     if (!strike) preview_animate(preview->player, &preview->step_dir, delta); // FRVR's viewer: animate false
     strike_shadow_update(preview->scene, strike);
     preview_frame(client);
@@ -738,12 +772,21 @@ void client_class_preview_render(Client *client) {
 
     // The page paints the canvas box with this frame (natively it samples the texture at
     // html_ui_render; the web copies it into the real canvas).
-    html_dom_canvas_gl(canvas, preview->color_tex, preview->fbo, width, height);
+    html_dom_canvas_gl(page_canvas, preview->color_tex, preview->fbo, width, height);
     if (rect_log && !preview->shown) {
         KN_LOG_VERBOSE2("[preview] first frame %dx%d\n", width, height);
         fflush(stdout);
     }
     preview->shown = 1;
+    g_rendered_player = preview->player;
+    g_rendered_w = width;
+    g_rendered_h = height;
+    g_rendered_mode = g_v10_mode;
+    g_rendered_strike = strike;
+    g_rendered_shadow = show_shadow;
+    g_rendered_xdire = g_v10_xdire;
+    g_rendered_canvas = page_canvas;
+    g_rendered_tex = preview->color_tex;
 }
 
 void client_class_preview_fini(Client *client) {

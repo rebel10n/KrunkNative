@@ -76,10 +76,11 @@ void main() {
                 if (rt_refl_gradient != 0) {
                     // what the surface reflects moved (a player passing a window, the camera's parallax on a mirror):
                     // clip the history into this frame's 3x3 band of reflecting pixels and keep it young
-                    vec3 s = vec3(0.0), sq = vec3(0.0);
-                    float n_ok = 0.0;
+                    vec3 s = current.rgb, sq = current.rgb * current.rgb;
+                    float n_ok = 1.0;
                     for (int y = -1; y <= 1; y++) {
                         for (int x = -1; x <= 1; x++) {
+                            if (x == 0 && y == 0) continue;
                             vec2 at = uv + vec2(float(x), float(y)) * rt_texel;
                             if (texture(rt_depth, at).r >= 1.0 || texture(rt_material, at).r <= 0.0) continue;
                             vec3 c = texture(rt_input, at).rgb;
@@ -107,10 +108,11 @@ void main() {
             return;
         }
         float depth_scale = 1.0 / max(length(pos - camera_position) * 0.02, 1e-3);
-        vec3 sum = vec3(0.0);
-        float weight_sum = 0.0;
-        for (int y = -2; y <= 2; y++) {
-            for (int x = -2; x <= 2; x++) {
+        vec3 sum = current.rgb * 0.25;
+        float weight_sum = 0.25;
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
+                if (x == 0 && y == 0) continue;
                 vec2 at = uv + vec2(float(x), float(y)) * float(step_size) * rt_texel;
                 float d = texture(rt_depth, at).r;
                 if (d >= 1.0) continue;
@@ -120,8 +122,11 @@ void main() {
                 vec3 p = world_at(at, d);
                 float plane_distance = length(p - pos);
                 float dot_n = max(dot(n, sample_nd.xyz), 0.0);
-                float kernel = (abs(x) == 2 ? 0.0625 : abs(x) == 1 ? 0.25 : 0.375) * (abs(y) == 2 ? 0.0625 : abs(y) == 1 ? 0.25 : 0.375);
-                float w = kernel * exp(-plane_distance * depth_scale * 0.5) * pow(dot_n, 8.0);
+                float d2 = dot_n * dot_n;
+                float d4 = d2 * d2;
+                float d8 = d4 * d4;
+                float kernel = (x == 0 ? 0.5 : 0.25) * (y == 0 ? 0.5 : 0.25);
+                float w = kernel * exp(-plane_distance * depth_scale * 0.5) * d8;
                 sum += texture(rt_input, at).rgb * w;
                 weight_sum += w;
             }
