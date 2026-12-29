@@ -884,17 +884,31 @@ static int ai_can_see_from_pad(const Game *game, const vec3 feet, const float he
             if (sb->max_x < rmin_x || sb->min_x > rmax_x ||
                 sb->max_y < rmin_y || sb->min_y > rmax_y ||
                 sb->max_z < rmin_z || sb->min_z > rmax_z) continue;
+            // Test slab directly from the contiguous MapShootableBox before chasing game->map->objects[].
+            const double shx = fmax(0.0, (double) sb->half_x - pad);
+            const double shz = fmax(0.0, (double) sb->half_z - pad);
+            const double scy = ((double) sb->min_y + (double) sb->max_y) * 0.5;
+            const double shy = fmax(0.0, ((double) sb->max_y - (double) sb->min_y) * 0.5 - pad);
+            const double sa = ((double) sb->center_x - shx - ox) * ix, sbx = ((double) sb->center_x + shx - ox) * ix;
+            const double sc = (scy - shy - oy) * iy, sd = (scy + shy - oy) * iy;
+            const double se = ((double) sb->center_z - shz - oz) * iz, sf = ((double) sb->center_z + shz - oz) * iz;
+            const double snear = js_max(js_max(js_min(sa, sbx), js_min(sc, sd)), js_min(se, sf));
+            const double sfar = js_min(js_min(js_max(sa, sbx), js_max(sc, sd)), js_max(se, sf));
+            if (sfar < 0.0 || snear > sfar || !(snear == snear) || snear == 0.0 || !(snear < 1.0)) continue;
             const Object *object = game->map->objects[sb->object_index];
             if (!object->active) continue;
-            const vec3 size = object_box_size(object);
-            const double hx = fmax(0.0, size.x * 0.5 - pad), hz = fmax(0.0, size.z * 0.5 - pad);
-            const double cy = object->position.y + size.y * 0.5, hy = fmax(0.0, size.y * 0.5 - pad);
-            const double a = (object->position.x - hx - ox) * ix, b = (object->position.x + hx - ox) * ix;
-            const double c = (cy - hy - oy) * iy, d = (cy + hy - oy) * iy;
-            const double e = (object->position.z - hz - oz) * iz, f = (object->position.z + hz - oz) * iz;
-            const double near = js_max(js_max(js_min(a, b), js_min(c, d)), js_min(e, f));
-            const double far = js_min(js_min(js_max(a, b), js_max(c, d)), js_max(e, f));
-            if (!(far < 0.0) && !(near > far) && near == near && near != 0.0 && near < 1.0) return 0;
+            if (object->scale.x < 0.0f || object->scale.y < 0.0f || object->scale.z < 0.0f) {
+                const vec3 size = object_box_size(object);
+                const double hx = fmax(0.0, size.x * 0.5 - pad), hz = fmax(0.0, size.z * 0.5 - pad);
+                const double cy = object->position.y + size.y * 0.5, hy = fmax(0.0, size.y * 0.5 - pad);
+                const double a = (object->position.x - hx - ox) * ix, b = (object->position.x + hx - ox) * ix;
+                const double c = (cy - hy - oy) * iy, d = (cy + hy - oy) * iy;
+                const double e = (object->position.z - hz - oz) * iz, f = (object->position.z + hz - oz) * iz;
+                const double near = js_max(js_max(js_min(a, b), js_min(c, d)), js_min(e, f));
+                const double far = js_min(js_min(js_max(a, b), js_max(c, d)), js_max(e, f));
+                if (far < 0.0 || near > far || !(near == near) || near == 0.0 || !(near < 1.0)) continue;
+            }
+            return 0;
         }
     } else {
         for (size_t i = 0; i < game->map->object_count; i++) {

@@ -27,6 +27,7 @@ in float vertex_shade;
 in vec3 vertex_color;
 in vec4 clip_pos;
 flat in int face_idx;
+flat in vec3 obj_scale;
 
 // BasicMaterial uv_mode (client.h BasicUvMode): 0 vertex UVs, 1 Krunker cube, 2 Krunker plane
 uniform int uv_mode;
@@ -343,12 +344,11 @@ uniform int rt_cine_detail;
 uniform bool rt_cine_untextured;
 uniform bool rt_cine_cavity;
 
-vec3 krunker_rt_bevel(vec3 n) {
+vec3 krunker_rt_bevel(vec3 n, vec3 g) {
     if ((rt_effects & 1024) == 0 || rt_bevel_faces == 0) return n; // RT_EFFECT_BEVEL
-    vec3 g = normalize(cross(dFdx(world_pos), dFdy(world_pos)));
-    mat3 m = mat3(transform);
-    vec3 scale = vec3(length(m[0]), length(m[1]), length(m[2]));
+    vec3 scale = obj_scale;
     if (min(scale.x, min(scale.y, scale.z)) < 1e-4) return n;
+    mat3 m = mat3(transform);
     vec3 gloc = transpose(m) * g; // the local direction of the geometric normal (M^T n_w is parallel to n_l for TRS)
     vec3 ag = abs(gloc);
     int f = ag.x >= ag.y && ag.x >= ag.z ? 0 : (ag.y >= ag.z ? 1 : 2);
@@ -372,8 +372,9 @@ vec3 krunker_rt_bevel(vec3 n) {
         bent[a] += side * t;
     }
     if (bent == nl) return n;
-    vec3 b = normalize(m * (bent / (scale * scale))) * facing;
-    vec3 g_out = normalize(m * (nl / (scale * scale))) * facing; // the flat face normal on the same footing as b
+    vec3 inv_scale2 = 1.0 / (scale * scale);
+    vec3 b = normalize(m * (bent * inv_scale2)) * facing;
+    vec3 g_out = normalize(m * (nl * inv_scale2)) * facing; // the flat face normal on the same footing as b
     return normalize(n + (b - g_out));
 }
 
@@ -460,10 +461,9 @@ vec3 rt_detail_height3(vec2 p0, vec2 p1, vec2 p2, vec3 fade, int kind) {
 
 // Albedo variation, a bumped normal and a roughness offset for a map cube's face (rt_cine; rt_bevel_faces != 0 marks
 // a map cube). Returns the roughness offset (metal streaks vary the gloss).
-float krunker_rt_detail(inout vec3 albedo, inout vec3 normal) {
+float krunker_rt_detail(inout vec3 albedo, inout vec3 normal, vec3 g) {
     if (!rt_cine || rt_bevel_faces == 0) return 0.0;
-    mat3 m = mat3(transform);
-    vec3 scale = vec3(length(m[0]), length(m[1]), length(m[2]));
+    vec3 scale = obj_scale;
     if (min(scale.x, min(scale.y, scale.z)) < 1e-4) return 0.0;
     float strength = rt_cine_untextured ? 1.0 : 0.35;
 
@@ -473,14 +473,14 @@ float krunker_rt_detail(inout vec3 albedo, inout vec3 normal) {
     albedo *= 1.0 + (obj - 0.5) * 0.08 * strength;
 
     if (rt_cine_detail == 0) return 0.0;
-    vec3 g = normalize(cross(dFdx(world_pos), dFdy(world_pos)));
+    mat3 m = mat3(transform);
     vec3 gloc = transpose(m) * g;
     vec3 ag = abs(gloc);
     int f = ag.x >= ag.y && ag.x >= ag.z ? 0 : (ag.y >= ag.z ? 1 : 2);
     int ua = f == 0 ? 1 : 0;
     int va = f == 2 ? 1 : 2;
     if (scale[va] > scale[ua]) { int t = ua; ua = va; va = t; } // .x runs along the face's longer side
-    vec3 tu = normalize(m[ua]), tv = normalize(m[va]);
+    vec3 tu = m[ua] / scale[ua], tv = m[va] / scale[va];
     vec2 p = vec2(dot(world_pos, tu), dot(world_pos, tv));
     float footprint = max(length(fwidth(p)), 1e-4);
     int kind = rt_cine_detail;
@@ -505,12 +505,11 @@ float krunker_rt_detail(inout vec3 albedo, inout vec3 normal) {
 
 // Contact creases: a cube face darkens within ~0.6 units of an edge where the map masked the neighbour face (the
 // box meets another object there: a concave corner the bevel leaves sharp).
-float krunker_rt_crease() {
+float krunker_rt_crease(vec3 g) {
     if (!rt_cine || rt_bevel_faces == 0) return 1.0;
-    mat3 m = mat3(transform);
-    vec3 scale = vec3(length(m[0]), length(m[1]), length(m[2]));
+    vec3 scale = obj_scale;
     if (min(scale.x, min(scale.y, scale.z)) < 1e-4) return 1.0;
-    vec3 gloc = transpose(m) * normalize(cross(dFdx(world_pos), dFdy(world_pos)));
+    vec3 gloc = transpose(mat3(transform)) * g;
     vec3 ag = abs(gloc);
     int f = ag.x >= ag.y && ag.x >= ag.z ? 0 : (ag.y >= ag.z ? 1 : 2);
     vec3 d = local_pos - vec3(0.0, 0.5, 0.0);
@@ -543,8 +542,8 @@ float krunker_rt_ao() {
 // One traced light's visibility out of a packed rt_local texel (rt.h: channel = hi * 4096 + lo, 12 bits each)
 float krunker_rt_local_unpack(vec4 texel, int traced) {
     float channel = traced < 2 ? texel.x : traced < 4 ? texel.y : traced < 6 ? texel.z : texel.w;
-    float hi = floor(channel / 4096.0);
-    return ((traced & 1) == 0 ? hi : channel - hi * 4096.0) / 4095.0;
+    float hi = floor(channel * (1.0 / 4096.0));
+    return ((traced & 1) == 0 ? hi : channel - hi * 4096.0) * (1.0 / 4095.0);
 }
 
 // The traced shadow of light slot `slot` at this fragment (1 without RT_EFFECT_LOCAL_LIGHTS or for a
@@ -724,10 +723,8 @@ float ltc_diffuse(vec3 n, vec3 v, vec3 p, vec3 rect[4]) {
     return max((l * l + f.z) / (l + 1.0), 0.0);
 }
 
-// One punctual light (irradiance = colour * dotNL) for the material type.
-vec3 krunker_direct(vec3 c, vec3 l, vec3 diffuse, vec3 normal, vec3 view_dir) {
-    float dot_nl = dot(normal, l);
-    if (dot_nl <= 0.0) return vec3(0.0);
+// One punctual light (irradiance = colour * dotNL) for the material type. Caller guarantees dot_nl > 0.
+vec3 krunker_direct(vec3 c, vec3 l, vec3 diffuse, vec3 normal, vec3 view_dir, float dot_nl) {
     vec3 irradiance = c * dot_nl;
     vec3 outgoing = irradiance * diffuse * RECIPROCAL_PI;
     if (pbr_active) outgoing += irradiance * brdf_ggx_alpha(l, normal, view_dir, dot_nl, pbr_alpha, pbr_f0);
@@ -954,13 +951,16 @@ vec3 krunker_lambert(vec3 diffuse, vec3 normal, float mat_ao, vec3 view_dir) {
     float ao = krunker_rt_ao();
     irradiance *= (krunker_cine() ? pow(ao, 0.6) : ao) * mat_ao;
     vec3 outgoing = irradiance * diffuse * RECIPROCAL_PI + emissive_radiance;
-    vec3 sun_dir = normalize(light_direction);
-    if (light_intensity > 0.0 && dot(normal, sun_dir) > 0.0) {
-        float sun_vis = krunker_shadow_mask(normal);
-        if (sun_vis > 0.0) {
-            vec3 sun = light_color.rgb * (light_intensity * light_scale * sun_vis); // getShadow scales the light
-            if (krunker_cine()) sun *= rt_cine_sun;
-            outgoing += krunker_direct(sun, sun_dir, diffuse, normal, view_dir);
+    if (light_intensity > 0.0) {
+        vec3 sun_dir = normalize(light_direction);
+        float sun_nl = dot(normal, sun_dir);
+        if (sun_nl > 0.0) {
+            float sun_vis = krunker_shadow_mask(normal);
+            if (sun_vis > 0.0) {
+                vec3 sun = light_color.rgb * (light_intensity * light_scale * sun_vis); // getShadow scales the light
+                if (krunker_cine()) sun *= rt_cine_sun;
+                outgoing += krunker_direct(sun, sun_dir, diffuse, normal, view_dir, sun_nl);
+            }
         }
     }
 
@@ -979,17 +979,22 @@ vec3 krunker_lambert(vec3 diffuse, vec3 normal, float mat_ao, vec3 view_dir) {
                 continue;
             }
             vec3 l;
+            float dot_nl;
             vec3 c = lt_color[i];
             if (type == 2) {
                 l = lt_direction[i];
-                if (dot(normal, l) <= 0.0) continue;
+                dot_nl = dot(normal, l);
+                if (dot_nl <= 0.0) continue;
             } else {
                 vec3 to_light = lt_position[i] - world_pos;
                 float d2 = dot(to_light, to_light);
                 if (params.x > 0.0 && d2 >= params.x * params.x) continue;
-                float d = sqrt(d2);
-                l = to_light / max(d, 1e-4);
-                if (dot(normal, l) <= 0.0) continue;
+                float dot_to = dot(normal, to_light);
+                if (dot_to <= 0.0) continue;
+                float inv_d = inversesqrt(max(d2, 1e-8));
+                l = to_light * inv_d;
+                float d = d2 * inv_d;
+                dot_nl = dot_to * inv_d;
                 if (type == 1) {
                     float angle_cos = dot(l, lt_direction[i]);
                     if (angle_cos <= params.z) continue;
@@ -998,7 +1003,7 @@ vec3 krunker_lambert(vec3 diffuse, vec3 normal, float mat_ao, vec3 view_dir) {
                 c *= distance_attenuation(d, params.x, params.y);
                 c *= krunker_rt_local(i); // Box Office RT local light shadow (1.0 unless RT_EFFECT_LOCAL_LIGHTS)
             }
-            outgoing += krunker_direct(c, l, diffuse, normal, view_dir);
+            outgoing += krunker_direct(c, l, diffuse, normal, view_dir, dot_nl);
         }
     }
 
@@ -1515,6 +1520,9 @@ void main() {
     pbr_active = false;
     if (lighting_enabled && !basic_material) {
         vec3 normal;
+        bool need_geom = (!use_flat_normal && !use_vertex_normal) ||
+                         (rt_bevel_faces != 0 && ((rt_effects & 1024) != 0 || rt_cine));
+        vec3 geom_normal = need_geom ? normalize(cross(dFdx(world_pos), dFdy(world_pos))) : vec3(0.0, 1.0, 0.0);
 
         if (use_flat_normal) {
             normal = normalize(flat_normal);
@@ -1522,22 +1530,20 @@ void main() {
             normal = normalize(world_normal);
             if (!gl_FrontFacing) normal = -normal;
         } else {
-            vec3 dx = dFdx(world_pos);
-            vec3 dy = dFdy(world_pos);
             // cross(dFdx, dFdy) always faces the viewer: the outward normal of a front face,
             // and -normal of a back face, which is what three.js DoubleSide lights
             // (vLightBack uses the negated normal). Single-sided meshes are culled.
-            normal = normalize(cross(dx, dy));
+            normal = geom_normal;
         }
 
         vec4 norm_tex = vec4(0.5, 0.5, 1.0, 1.0);
         if (use_normal_map) {
             norm_tex = texture(normal_map, maps_flip_v ? vec2(t_tex_coord.x, 1.0 - t_tex_coord.y) : t_tex_coord.xy);
         }
-        float rt_detail_rough = krunker_rt_detail(albedo, normal); // Cinematic surface detail (0 / no-op without rt_cine)
+        float rt_detail_rough = krunker_rt_detail(albedo, normal, geom_normal); // Cinematic surface detail (0 / no-op without rt_cine)
         if (rt_cine) {
             float cav = (rt_cine_cavity && use_normal_map) ? (1.0 - 0.45 * clamp((0.5 - norm_tex.a) * 2.0, 0.0, 1.0)) : 1.0;
-            albedo *= krunker_rt_crease() * cav;
+            albedo *= krunker_rt_crease(geom_normal) * cav;
         }
         vec3 diffuse = albedo;
         if (use_specular_map) specular_strength = texture(specular_map, maps_flip_v ? vec2(t_tex_coord.x, 1.0 - t_tex_coord.y) : t_tex_coord.xy).r;
@@ -1546,7 +1552,7 @@ void main() {
             map_n.xy *= normal_scale;
             normal = krunker_perturb_normal(normal, t_tex_coord.xy, map_n);
         }
-        normal = krunker_rt_bevel(normal); // Box Office RT bevelled cube edges (no-op unless RT_EFFECT_BEVEL on a map cube)
+        normal = krunker_rt_bevel(normal, geom_normal); // Box Office RT bevelled cube edges (no-op unless RT_EFFECT_BEVEL on a map cube)
         float metalness = 0.0, roughness = 1.0, mat_ao = 1.0;
         bool rt_mat_active = (rt_effects & 128) != 0 && rt_mat_enabled; // RT_EFFECT_MATERIALS: a Box Office class
         bool rt_water_on = (rt_effects & 32768) != 0 && rt_water_kind > 0 && rt_mat_active; // RT_EFFECT_WATER (rt.h)

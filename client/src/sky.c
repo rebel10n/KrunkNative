@@ -51,6 +51,7 @@ typedef struct {
     unsigned int vbo;
     unsigned int ebo;
     int index_count;
+    int uniforms_dirty;
 } SkyDome;
 
 static SkyDome sky;
@@ -90,6 +91,7 @@ static int sky_asset_id(const cJSON *json) {
 // THREE.SphereGeometry(50, 32, 16): rows from the top pole, u = ix / 32 (+-0.5 / 32 at the
 // poles), v = 1 - iy / 16.
 static void sky_build_geometry(void) {
+    if (sky.vao && sky.index_count > 0) return; // static unit-topology sphere: reuse across map/zone loads
     const int row = SKY_WIDTH_SEGMENTS + 1;
     const int vertex_count = row * (SKY_HEIGHT_SEGMENTS + 1);
     float *vertices = malloc(sizeof(float) * SKY_VERTEX_FLOATS * vertex_count);
@@ -253,6 +255,7 @@ void sky_load(const cJSON *map_raw) {
     }
 
     sky_build_geometry();
+    sky.uniforms_dirty = 1;
     sky.enabled = sky.index_count > 0;
 }
 
@@ -293,6 +296,8 @@ void sky_render(Camera *camera) {
     static unsigned int u_prog;
     static int u_transform, u_cam_inv, u_cam_proj, u_tex_off, u_use_tex, u_tex, u_emissive_mode, u_emissive_col,
                u_use_emissive_map, u_emissive_map, u_first_col, u_mid_col, u_end_col, u_tone_map, u_tone_exp, u_cine_exp;
+    static int dyn_valid, last_tone_map;
+    static float last_off_x, last_off_y, last_tone_exp, last_cine_exp;
     if (u_prog != sky.program) {
         u_prog = sky.program;
         u_transform = glGetUniformLocation(sky.program, "transform");
@@ -311,24 +316,50 @@ void sky_render(Camera *camera) {
         u_tone_map = glGetUniformLocation(sky.program, "tone_mapping");
         u_tone_exp = glGetUniformLocation(sky.program, "tone_mapping_exposure");
         u_cine_exp = glGetUniformLocation(sky.program, "cine_exposure");
+        sky.uniforms_dirty = 1;
+        dyn_valid = 0;
     }
 
     glUniformMatrix4fv(u_transform, 1, GL_TRUE, transform);
     glUniformMatrix4fv(u_cam_inv, 1, GL_TRUE, camera->world_inverse_matrix);
     glUniformMatrix4fv(u_cam_proj, 1, GL_TRUE, camera->projection_matrix);
-    glUniform2f(u_tex_off, sky.mov_dir == 0 ? sky.tex_offset : 0.0f, sky.mov_dir == 0 ? 0.0f : sky.tex_offset);
-    glUniform1i(u_use_tex, sky.textured);
-    glUniform1i(u_tex, 0);
-    glUniform1i(u_emissive_mode, sky.emissive);
-    glUniform3f(u_emissive_col, sky.emissive_color.x, sky.emissive_color.y, sky.emissive_color.z);
-    glUniform1i(u_use_emissive_map, sky.emissive_texture != 0);
-    glUniform1i(u_emissive_map, SKY_EMISSIVE_TEXTURE_UNIT);
-    glUniform3f(u_first_col, sky.stops[0].x, sky.stops[0].y, sky.stops[0].z);
-    glUniform3f(u_mid_col, sky.stops[1].x, sky.stops[1].y, sky.stops[1].z);
-    glUniform3f(u_end_col, sky.stops[2].x, sky.stops[2].y, sky.stops[2].z);
-    glUniform1i(u_tone_map, g_render_lighting.tone_mapping);
-    glUniform1f(u_tone_exp, g_render_lighting.tone_mapping_exposure);
-    glUniform1f(u_cine_exp, rt_grade_exposure()); // Cinematic curve (rt_grade.c), 0 off
+
+    if (sky.uniforms_dirty) {
+        glUniform1i(u_use_tex, sky.textured);
+        glUniform1i(u_tex, 0);
+        glUniform1i(u_emissive_mode, sky.emissive);
+        glUniform3f(u_emissive_col, sky.emissive_color.x, sky.emissive_color.y, sky.emissive_color.z);
+        glUniform1i(u_use_emissive_map, sky.emissive_texture != 0);
+        glUniform1i(u_emissive_map, SKY_EMISSIVE_TEXTURE_UNIT);
+        glUniform3f(u_first_col, sky.stops[0].x, sky.stops[0].y, sky.stops[0].z);
+        glUniform3f(u_mid_col, sky.stops[1].x, sky.stops[1].y, sky.stops[1].z);
+        glUniform3f(u_end_col, sky.stops[2].x, sky.stops[2].y, sky.stops[2].z);
+        sky.uniforms_dirty = 0;
+    }
+
+    const float off_x = sky.mov_dir == 0 ? sky.tex_offset : 0.0f;
+    const float off_y = sky.mov_dir == 0 ? 0.0f : sky.tex_offset;
+    const int tone_map = g_render_lighting.tone_mapping;
+    const float tone_exp = g_render_lighting.tone_mapping_exposure;
+    const float cine_exp = rt_grade_exposure(); // Cinematic curve (rt_grade.c), 0 off
+    if (!dyn_valid || off_x != last_off_x || off_y != last_off_y) {
+        glUniform2f(u_tex_off, off_x, off_y);
+        last_off_x = off_x;
+        last_off_y = off_y;
+    }
+    if (!dyn_valid || tone_map != last_tone_map) {
+        glUniform1i(u_tone_map, tone_map);
+        last_tone_map = tone_map;
+    }
+    if (!dyn_valid || tone_exp != last_tone_exp) {
+        glUniform1f(u_tone_exp, tone_exp);
+        last_tone_exp = tone_exp;
+    }
+    if (!dyn_valid || cine_exp != last_cine_exp) {
+        glUniform1f(u_cine_exp, cine_exp);
+        last_cine_exp = cine_exp;
+    }
+    dyn_valid = 1;
 
     if (sky.textured) {
         glActiveTexture(GL_TEXTURE0);
@@ -341,22 +372,27 @@ void sky_render(Camera *camera) {
         glActiveTexture(GL_TEXTURE0);
     }
 
-    // BackSide + depthWrite:false + transparent (normal blending) over a cleared depth buffer.
-    glEnable(GL_DEPTH_TEST);
+    // Drawn first over a freshly cleared depth buffer: depth test is redundant (matches sky_physical_render).
+    // Untextured gradient skies output alpha == 1.0 unconditionally, so skip destination blend reads.
+    glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
     glDisable(GL_CULL_FACE);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); // the renderer-wide default (main.c)
+    if (sky.textured) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); // the renderer-wide default (main.c)
+    } else {
+        glDisable(GL_BLEND);
+    }
 #ifndef KN_GLES
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 #endif
 
     glBindVertexArray(sky.vao);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sky.ebo);
     glDrawElements(GL_TRIANGLES, sky.index_count, GL_UNSIGNED_INT, NULL);
 
+    glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
-    glDisable(GL_BLEND);
+    if (sky.textured) glDisable(GL_BLEND);
 }
 
 void sky_fini(void) {

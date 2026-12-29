@@ -183,18 +183,22 @@ void main() {
     // of reach keeps 1 (its direct term is 0 there anyway, and 1 keeps the history smooth)
     if (rt_local_count > 0) {
         float lv[RT_LOCAL_MAX];
+        for (int i = 0; i < RT_LOCAL_MAX; i++) lv[i] = 1.0;
         for (int i = 0; i < RT_LOCAL_MAX; i++) {
-            lv[i] = 1.0;
-            if (i >= rt_local_count || ((rt_local_mask >> i) & 1) == 0) continue; // not this frame's turn: the history holds
+            if (i >= rt_local_count) break;
+            if (((rt_local_mask >> i) & 1) == 0) continue; // not this frame's turn: the history holds
             vec4 lp = rt_local_pos[i];
             vec4 ld = rt_local_dir[i];
             vec4 params = rt_local_params[i];
             vec3 to_light = lp.xyz - pos;
-            float d = length(to_light);
-            if (d <= 1e-3 || d > lp.w) continue;
-            vec3 l = to_light / d;
-            float ndotl = dot(n, l);
-            if (ndotl <= 0.0) continue;
+            float d2 = dot(to_light, to_light);
+            if (d2 <= 1e-6 || d2 > lp.w * lp.w) continue;
+            float dot_to = dot(n, to_light);
+            if (dot_to <= 0.0) continue;
+            float inv_d = inversesqrt(d2);
+            vec3 l = to_light * inv_d;
+            float d = d2 * inv_d;
+            float ndotl = dot_to * inv_d;
             float cone = 1.0;
             if (ld.w > -1.5) { // spot: outside the cone, and getSpotAttenuation inside it
                 float angle_cos = dot(l, ld.xyz);
@@ -212,9 +216,11 @@ void main() {
             float phi = r2 * 6.28318530718;
             vec3 target = lp.xyz + (t * cos(phi) + b * sin(phi)) * radius;
             vec3 dir = target - origin;
-            float t_max = length(dir);
-            if (t_max <= 0.05) continue; // the surface is at the light: nothing fits in between
-            dir /= t_max;
+            float t2 = dot(dir, dir);
+            if (t2 <= 0.0025) continue; // the surface is at the light: nothing fits in between
+            float inv_t = inversesqrt(t2);
+            dir *= inv_t;
+            float t_max = t2 * inv_t;
             if (rt_occluded(origin, dir, t_max, steps)) lv[i] = 0.0;
         }
         frag_local = vec4(rt_local_pack(lv[0], lv[1]), rt_local_pack(lv[2], lv[3]), rt_local_pack(lv[4], lv[5]), rt_local_pack(lv[6], lv[7]));

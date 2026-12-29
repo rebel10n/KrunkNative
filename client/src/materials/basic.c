@@ -443,10 +443,24 @@ static unsigned int g_scene_env_texture, g_scene_env_dfg;
 #define BASIC_TEX_CACHE_UNITS 16
 static unsigned int g_bound_textures[BASIC_TEX_CACHE_UNITS];
 static int g_active_tex_unit = 0;
+static unsigned int g_scene_serial = 1;
+static int g_in_scene = 0;
 
 void basic_material_reset_texture_cache(void) {
     memset(g_bound_textures, 0, sizeof(g_bound_textures));
     g_active_tex_unit = 0;
+}
+
+void basic_material_begin_scene(void) {
+    basic_material_reset_texture_cache();
+    g_scene_serial++;
+    if (!g_scene_serial) g_scene_serial = 1;
+    g_in_scene = 1;
+}
+
+void basic_material_end_scene(void) {
+    basic_material_reset_texture_cache();
+    g_in_scene = 0;
 }
 
 static void basic_bind_texture_unit(const int unit, const unsigned int tex) {
@@ -556,51 +570,56 @@ static void basic_upload_lights(const unsigned int program, const int lighting) 
 }
 
 // The scene-wide uniforms only this file writes (sun, ambient, lighting mode, the light arrays,
-// the clip plane) are the same for every draw of a program until one of their inputs changes.
-// One key per program records what was last uploaded; an unchanged key skips the ~25 cached
-// uniform calls and the light-array rebuild a draw (doc/perf-audit.md). The fog and tone-mapping
-// uniforms are not in it: other files write those names too, so they keep their per-draw calls.
+// fog, tone mapping, clip plane, RT sky ambient / physical sky) are the same for every draw of
+// a program within a scene_render() call until one of their inputs changes. One key per program
+// records what was last uploaded; an unchanged key skips ~40 cached uniform calls, the light-array
+// rebuild, and sky_physical_uniforms() per draw.
 typedef struct {
-    unsigned int program, epoch, lights_gen;
+    unsigned int program, epoch, lights_gen, scene_serial;
     int lighting, enabled, correct_lights;
     float light_units;
-    vec4 ambient_color, light_color;
+    vec4 ambient_color, light_color, fog_color;
     vec3 light_direction;
     float ambient_intensity, light_intensity;
+    float fog_near, fog_far;
+    int fog_enabled, tone_mapping;
+    float tone_mapping_exposure;
+    int equirect, hemi_enabled;
+    int rt_effects, rt_cine, vm_drawing, rt_program;
+    vec3 sky_color;
+    unsigned int scene_env_texture;
 } BasicGlobalsKey;
 
-#define BASIC_GLOBALS_MEMO 16
-static BasicGlobalsKey g_globals_memo[BASIC_GLOBALS_MEMO];
-
-// 1 when `program` already holds the globals for these inputs; else records them (the caller
-// uploads them now).
-static int basic_globals_unchanged(const unsigned int program, const int lighting, const float light_units) {
+typedef struct {
     BasicGlobalsKey key;
-    memset(&key, 0, sizeof(key)); // padding included: keys are compared with memcmp
-    key.program = program;
-    key.epoch = gl_uniform_epoch();
-    key.lights_gen = g_lights_gen;
-    key.lighting = lighting;
-    key.enabled = g_render_lighting.enabled;
-    key.correct_lights = g_render_lighting.correct_lights;
-    key.light_units = light_units;
-    key.ambient_color = g_render_lighting.ambient_color;
-    key.light_color = g_render_lighting.light_color;
-    key.light_direction = g_render_lighting.light_direction;
-    key.ambient_intensity = g_render_lighting.ambient_intensity;
-    key.light_intensity = g_render_lighting.light_intensity;
+    int sky_ambient_mode_lit;
+} BasicGlobalsEntry;
+
+#define BASIC_GLOBALS_MEMO 16
+static BasicGlobalsEntry g_globals_memo[BASIC_GLOBALS_MEMO];
+
+// Returns the memo slot for `program` if its globals are already uploaded for these inputs
+// (*unchanged_out = 1); else records `key` in the slot and sets *unchanged_out = 0 so the
+// caller uploads them now. Outside scene_render() (g_in_scene == 0), never hits so ad-hoc draws
+// always refresh sky/time uniforms.
+static BasicGlobalsEntry *basic_globals_lookup(const BasicGlobalsKey *key, int *unchanged_out) {
     int slot = -1;
     for (int i = 0; i < BASIC_GLOBALS_MEMO; i++) {
-        if (g_globals_memo[i].program == program) {
-            if (!memcmp(&g_globals_memo[i], &key, sizeof(key))) return 1;
+        if (g_globals_memo[i].key.program == key->program) {
+            if (g_in_scene && !memcmp(&g_globals_memo[i].key, key, sizeof(*key))) {
+                *unchanged_out = 1;
+                return &g_globals_memo[i];
+            }
             slot = i;
             break;
         }
-        if (slot < 0 && !g_globals_memo[i].program) slot = i;
+        if (slot < 0 && !g_globals_memo[i].key.program) slot = i;
     }
-    if (slot < 0) slot = (int) (program % BASIC_GLOBALS_MEMO); // full: evict one
-    g_globals_memo[slot] = key;
-    return 0;
+    if (slot < 0) slot = (int) (key->program % BASIC_GLOBALS_MEMO);
+    g_globals_memo[slot].key = *key;
+    g_globals_memo[slot].sky_ambient_mode_lit = 0;
+    *unchanged_out = 0;
+    return &g_globals_memo[slot];
 }
 
 void basic_material_update_uniforms(Material *base) {
@@ -659,13 +678,53 @@ void basic_material_update_uniforms(Material *base) {
 
     gl_uniform_4f(&u_color, program, material->color.x, material->color.y, material->color.z, material->color.w);
     gl_uniform_4f(&u_emissive, program, material->emissive.x, material->emissive.y, material->emissive.z, material->emissive.w);
-    gl_uniform_4f(&u_fog_color, program, g_render_lighting.fog_color.x, g_render_lighting.fog_color.y, g_render_lighting.fog_color.z, g_render_lighting.fog_color.w);
-    gl_uniform_1f(&u_fog_near, program, g_render_lighting.fog_near);
-    gl_uniform_1f(&u_fog_far, program, g_render_lighting.fog_far);
-    gl_uniform_1i(&u_fog_enabled, program, g_render_lighting.fog_enabled);
     // v10 sceneInit: ambientI / lightI * lightIntensityScaling (L201738, L201743)
     const float light_units = ruleset_current()->light_unit_factor;
-    if (!basic_globals_unchanged(program, render_settings->lighting, light_units)) {
+    const int rt_effects_now = rt_world_effects();
+    const int rt_program = program != 0 && (program == g_basic_variants[1] || program == g_basic_variants[2] ||
+                                            program == g_basic_variants[4] || program == g_basic_variants[5]);
+    const int rt_cine_now = rt_cinematic();
+    const int vm_drawing_now = rt_viewmodel_drawing();
+    static int no_filmic = -1;
+    if (no_filmic < 0) { const char *v = getenv("KRUNKNATIVE_RT_NO_FILMIC"); no_filmic = v && *v && *v != '0'; }
+
+    BasicGlobalsKey gkey;
+    memset(&gkey, 0, sizeof(gkey));
+    gkey.program = program;
+    gkey.epoch = gl_uniform_epoch();
+    gkey.lights_gen = g_lights_gen;
+    gkey.scene_serial = g_in_scene ? g_scene_serial : 0u;
+    gkey.lighting = render_settings->lighting;
+    gkey.enabled = g_render_lighting.enabled;
+    gkey.correct_lights = g_render_lighting.correct_lights;
+    gkey.light_units = light_units;
+    gkey.ambient_color = g_render_lighting.ambient_color;
+    gkey.light_color = g_render_lighting.light_color;
+    gkey.fog_color = g_render_lighting.fog_color;
+    gkey.light_direction = g_render_lighting.light_direction;
+    gkey.ambient_intensity = g_render_lighting.ambient_intensity;
+    gkey.light_intensity = g_render_lighting.light_intensity;
+    gkey.fog_near = g_render_lighting.fog_near;
+    gkey.fog_far = g_render_lighting.fog_far;
+    gkey.fog_enabled = g_render_lighting.fog_enabled;
+    gkey.tone_mapping = g_render_lighting.tone_mapping;
+    gkey.tone_mapping_exposure = g_render_lighting.tone_mapping_exposure * g_sdk_pbr.exposure;
+    gkey.equirect = env_map_is_equirect();
+    gkey.hemi_enabled = env_map_has_dome();
+    gkey.rt_effects = rt_effects_now;
+    gkey.rt_cine = rt_cine_now;
+    gkey.vm_drawing = vm_drawing_now;
+    gkey.rt_program = rt_program;
+    gkey.sky_color = (vec3) {g_render_lighting.sky_color.x, g_render_lighting.sky_color.y, g_render_lighting.sky_color.z};
+    gkey.scene_env_texture = g_scene_env_texture;
+
+    int globals_unchanged = 0;
+    BasicGlobalsEntry *gentry = basic_globals_lookup(&gkey, &globals_unchanged);
+    if (!globals_unchanged) {
+        gl_uniform_4f(&u_fog_color, program, g_render_lighting.fog_color.x, g_render_lighting.fog_color.y, g_render_lighting.fog_color.z, g_render_lighting.fog_color.w);
+        gl_uniform_1f(&u_fog_near, program, g_render_lighting.fog_near);
+        gl_uniform_1f(&u_fog_far, program, g_render_lighting.fog_far);
+        gl_uniform_1i(&u_fog_enabled, program, g_render_lighting.fog_enabled);
         gl_uniform_4f(&u_ambient_color, program, g_render_lighting.ambient_color.x, g_render_lighting.ambient_color.y, g_render_lighting.ambient_color.z, g_render_lighting.ambient_color.w);
         gl_uniform_4f(&u_light_color, program, g_render_lighting.light_color.x, g_render_lighting.light_color.y, g_render_lighting.light_color.z, g_render_lighting.light_color.w);
         gl_uniform_3f(&u_light_direction, program, g_render_lighting.light_direction.x, g_render_lighting.light_direction.y, g_render_lighting.light_direction.z);
@@ -679,10 +738,30 @@ void basic_material_update_uniforms(Material *base) {
         gl_uniform_1i(&u_correct_lights, program, g_render_lighting.correct_lights);
         gl_uniform_1i(&u_clip_enabled, program, g_clip_enabled);
         if (g_clip_enabled) gl_uniform_4f(&u_clip_plane, program, g_clip_plane[0], g_clip_plane[1], g_clip_plane[2], g_clip_plane[3]);
+        gl_uniform_1i(&u_tex, program, 0);
+        gl_uniform_1i(&u_tone_mapping, program, g_render_lighting.tone_mapping);
+        gl_uniform_1f(&u_tone_mapping_exposure, program, gkey.tone_mapping_exposure);
+        gl_uniform_1i(&u_scene_env_equirect, program, gkey.equirect);
+        gl_uniform_1i(&u_hemi_enabled, program, gkey.hemi_enabled);
+        gl_uniform_1f(&u_rt_bloom_scale, program, vm_drawing_now ? RT_VM_BLOOM_SCALE : 1.0f);
+        if (rt_program) {
+            gl_uniform_1i(&u_rt_filmic, program, rt_effects_now != 0 && !no_filmic);
+            sky_physical_uniforms(program, rt_effects_now != 0); // rtSky's aerial fog tint (psky_on 0 outside the traced passes)
+            if (rt_effects_now & RT_EFFECT_SKY_AMBIENT) {
+                float up[3];
+                if ((gkey.hemi_enabled || sky_physical_active()) && g_scene_env_texture && env_map_sky_up(up)) {
+                    gentry->sky_ambient_mode_lit = 1;
+                } else {
+                    up[0] = g_render_lighting.sky_color.x; up[1] = g_render_lighting.sky_color.y; up[2] = g_render_lighting.sky_color.z;
+                    gentry->sky_ambient_mode_lit = 2;
+                }
+                gl_uniform_1f(&u_sky_ambient_scale, program, basic_sky_ambient_scale(up, light_units));
+                gl_uniform_3f(&u_sky_color, program, g_render_lighting.sky_color.x, g_render_lighting.sky_color.y, g_render_lighting.sky_color.z);
+            }
+        }
     }
 
     gl_uniform_mat3(&u_tex_transform, program, GL_TRUE, transform);
-    gl_uniform_1i(&u_tex, program, 0);
     // v10.0.3 GLB environment reflections: only "if (!material.envMap)" (deob:233666), so a skin env map wins.
     // In SDK embed mode, standard GLBs without Krunker's proprietary extras.env inherit g_sdk_pbr.env_map_intensity
     // so PMREM IBL stays active on raster PBR (rtMode=0).
@@ -700,8 +779,6 @@ void basic_material_update_uniforms(Material *base) {
     gl_uniform_1i(&u_tex_srgb, program, material->texture_srgb || gltf_srgb);
     gl_uniform_1i(&u_emissive_srgb, program, material->emissive_srgb || gltf_srgb);
     gl_uniform_1i(&u_sprite, program, material->sprite);
-    gl_uniform_1i(&u_tone_mapping, program, g_render_lighting.tone_mapping);
-    gl_uniform_1f(&u_tone_mapping_exposure, program, g_render_lighting.tone_mapping_exposure * g_sdk_pbr.exposure);
 
     // liquids: 55.js render() adds delta * 0.003 to liquidVal every frame and re-displaces the
     // vertices every liquidFreq (50) ms; objectAnim off never displaces them (flat)
@@ -771,35 +848,15 @@ void basic_material_update_uniforms(Material *base) {
     }
 
     gl_uniform_1i(&u_use_scene_env, program, scene_env);
-    gl_uniform_1i(&u_scene_env_equirect, program, env_map_is_equirect());
-    gl_uniform_1i(&u_hemi_enabled, program, env_map_has_dome());
-    // Box Office sky-dome ambient (rt.h RT_EFFECT_SKY_AMBIENT): lit, non-unlit materials read the sky's
-    // irradiance instead of the constant AmbientLight. Mode 1 samples the PMREM table (also used by scene_env, same
-    // unit); mode 2 (no sky dome: the table was painted from the fog alone) blends the map's sky_color and fog in
-    // the shader. Light maps and `ambient_enabled` keep their own paths (basic.frag).
-    // The Krunker variants of basic.frag (KN_RT 0, basic_material_select_program) have none of the Box Office
-    // ray-tracing uniforms: their uploads (cache lookups that would find no location) are skipped for them.
-    const int rt_program = program != 0 && (program == g_basic_variants[1] || program == g_basic_variants[2] ||
-                                            program == g_basic_variants[4] || program == g_basic_variants[5]);
-    int sky_ambient_mode = 0;
-    if (rt_program && (rt_world_effects() & RT_EFFECT_SKY_AMBIENT) && !material->unlit) {
-        float up[3];
-        if ((env_map_has_dome() || sky_physical_active()) && g_scene_env_texture && env_map_sky_up(up)) { // rtSky paints the table too
-            sky_ambient_mode = 1;
-        } else {
-            up[0] = g_render_lighting.sky_color.x; up[1] = g_render_lighting.sky_color.y; up[2] = g_render_lighting.sky_color.z;
-            sky_ambient_mode = 2;
-        }
-        gl_uniform_1f(&u_sky_ambient_scale, program, basic_sky_ambient_scale(up, light_units));
-        gl_uniform_3f(&u_sky_color, program, g_render_lighting.sky_color.x, g_render_lighting.sky_color.y, g_render_lighting.sky_color.z);
+    // Box Office sky-dome ambient (rt.h RT_EFFECT_SKY_AMBIENT): scale, sky_color, and
+    // sky_physical_uniforms were uploaded once per scene_render() in the globals block above.
+    const int sky_ambient_mode = (rt_program && !material->unlit) ? gentry->sky_ambient_mode_lit : 0;
+    if (rt_program) {
         if (sky_ambient_mode == 1 && !scene_env) {
             gl_uniform_1i(&u_scene_env_map, program, BASIC_SCENE_ENV_TEXTURE_UNIT);
             basic_bind_texture_unit(BASIC_SCENE_ENV_TEXTURE_UNIT, g_scene_env_texture);
         }
-    }
-    if (rt_program) {
         gl_uniform_1i(&u_sky_ambient_mode, program, sky_ambient_mode);
-        sky_physical_uniforms(program, rt_world_effects() != 0); // rtSky's aerial fog tint (psky_on 0 outside the traced passes)
     }
     if (scene_env) {
         gl_uniform_1i(&u_scene_env_map, program, BASIC_SCENE_ENV_TEXTURE_UNIT);
@@ -833,25 +890,14 @@ void basic_material_update_uniforms(Material *base) {
             basic_bind_texture_unit(BASIC_LIGHT_MAP_TEXTURE_UNIT, material->ao_texture);
         }
     }
-    // Box Office tone mapping and bloom (doc/raytracing.md "Tone mapping and bloom"): the filmic shoulder replaces
-    // the None / Linear curve for every draw of the traced world and the viewmodel (transparent ones too, so glass
-    // keeps the same highlights); opaque draws also write the bloom weight into the half-float scene target's
-    // alpha while render_target.c runs bloom (both raster and ray-traced modes). KRUNKNATIVE_RT_NO_FILMIC=1 (dev)
-    // keeps Krunker's curve for A/B.
-    static int no_filmic = -1;
-    if (no_filmic < 0) { const char *v = getenv("KRUNKNATIVE_RT_NO_FILMIC"); no_filmic = v && *v && *v != '0'; }
-    const int rt_traced_draw = rt_world_effects() != 0;
-    if (rt_program) {
-        gl_uniform_1i(&u_rt_filmic, program, rt_traced_draw && !no_filmic);
-    }
+    // Box Office tone mapping and bloom: rt_filmic and rt_bloom_scale are uploaded in the globals block above.
     gl_uniform_1i(&u_rt_bloom_out, program, !material->base.transparent && render_target_bloom_active());
-    gl_uniform_1f(&u_rt_bloom_scale, program, rt_viewmodel_drawing() ? RT_VM_BLOOM_SCALE : 1.0f);
 
     // Box Office material classes (rt.h "material classes", rt_materials.c): resolved on demand for the world draw
     // while RT_EFFECT_MATERIALS is set; basic.frag then runs its PBR branch with the class factors. The DFG LUT
     // is bound for a reflective class (the traced reflection's weighting) when scene_env did not bind it already.
     int rt_mat = 0;
-    if (rt_program && (rt_world_effects() & RT_EFFECT_MATERIALS)) {
+    if (rt_program && (rt_effects_now & RT_EFFECT_MATERIALS)) {
         rt_materials_resolve((BasicMaterial *) material); // a resolution cache on the material, not a draw-state change
         rt_mat = material->rt_class != NULL;
     }
@@ -883,7 +929,7 @@ void basic_material_update_uniforms(Material *base) {
     // `detail`, per-object colour variation, wider bevels with contact creases and glossier metal / plastic.
     static int no_cine_detail = -1; // KRUNKNATIVE_RT_NO_DETAIL=1 (dev): the preset without its surface detail, for A/B
     if (no_cine_detail < 0) { const char *v = getenv("KRUNKNATIVE_RT_NO_DETAIL"); no_cine_detail = v && *v && *v != '0'; }
-    const int rt_cine = rt_mat && !no_cine_detail && rt_cinematic();
+    const int rt_cine = rt_mat && !no_cine_detail && rt_cine_now;
     if (rt_cine && rt_bump_generated) normal_scale = fminf(normal_scale * 2.0f, 1.6f);
     if (rt_program) gl_uniform_1i(&u_rt_cine, program, rt_cine);
     if (rt_cine) {

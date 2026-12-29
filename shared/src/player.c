@@ -1057,11 +1057,15 @@ void player_do_map_collisions(Player *player, const Input *input, const float mo
         if (i >= game->map->object_count) continue;
         const Object *object = game->map->objects[i];
         if (object->complex_coll) continue; // WP-B: cpx objects collide through their tris only (applyToQuad skips them)
+        if (!object->active || object->collision_type == COLLISION_TYPE_NONE) {
+            if (player->in_object == (int) i + 1) player->in_object = 0;
+            continue;
+        }
         MovementBox box;
         movement_box(object, &box);
         const float top = box.top, bottom = box.bottom;
 
-        if (!object->active || object->collision_type == COLLISION_TYPE_NONE || !movement_in_cell(cell, &box, object) ||
+        if (!movement_in_cell(cell, &box, object) ||
             !movement_collides_padded(player, object, &box, game_constants.collision_padding)) {
             if (player->in_object == (int) i + 1) player->in_object = 0; // left the onEnter trigger
             continue;
@@ -3337,10 +3341,28 @@ static float line_in_object_box(const vec3 origin, const vec3 dir, const Object 
 // lineInRect against every shootable object and (authority only) every other living player's
 // hitbox: x/z +-(scale + hitboxPadW), y from the feet to adjustedHeight + hitboxPadH (v7.1.4:
 // game hitBoxPad 0.6, 0.1 in Ranked, + class hbS / hbH; v3.1.1 padded by mode.hitBoxPad || 1).
+// Precomputed inverse-direction slab test for unrotated MapShootableBox (eliminates 6 float divisions/box).
+static inline float combat_ray_box_fast(const vec3 origin, const vec3 dir, const vec3 inv_dir, const MapShootableBox *b) {
+    if (b->rotated) return map_spatial_ray_box(origin, dir, b);
+    if ((dir.x > 0.0f && b->max_x < origin.x) || (dir.x < 0.0f && b->min_x > origin.x) ||
+        (dir.y > 0.0f && b->max_y < origin.y) || (dir.y < 0.0f && b->min_y > origin.y) ||
+        (dir.z > 0.0f && b->max_z < origin.z) || (dir.z < 0.0f && b->min_z > origin.z)) return -1.0f;
+    const float tx1 = (b->min_x - origin.x) * inv_dir.x;
+    const float tx2 = (b->max_x - origin.x) * inv_dir.x;
+    const float ty1 = (b->min_y - origin.y) * inv_dir.y;
+    const float ty2 = (b->max_y - origin.y) * inv_dir.y;
+    const float tz1 = (b->min_z - origin.z) * inv_dir.z;
+    const float tz2 = (b->max_z - origin.z) * inv_dir.z;
+    const float tmin = MAX(MAX(MIN(tx1, tx2), MIN(ty1, ty2)), MIN(tz1, tz2));
+    const float tmax = MIN(MIN(MAX(tx1, tx2), MAX(ty1, ty2)), MAX(tz1, tz2));
+    return tmin <= tmax && tmin > 0.0f ? tmin : -1.0f;
+}
+
 static void combat_trace(Player *shooter, const vec3 origin, const vec3 dir, const int include_players, HitList *hits) {
     Game *game = shooter->game;
     const MapSpatial *spatial = map_spatial_get(game->map);
     if (spatial) {
+        const vec3 inv_dir = {1.0f / dir.x, 1.0f / dir.y, 1.0f / dir.z};
         const float eps_x = fmaxf(1e-3f, fabsf(dir.x) * 1e-5f);
         const float eps_y = fmaxf(1e-3f, fabsf(dir.y) * 1e-5f);
         const float eps_z = fmaxf(1e-3f, fabsf(dir.z) * 1e-5f);
@@ -3359,7 +3381,7 @@ static void combat_trace(Player *shooter, const vec3 origin, const vec3 dir, con
             if (game->ks && (b->flags & MAP_SHOOT_KS_ENTITY)) {
                 const Object *object = game->map->objects[b->object_index];
                 if (!object->active) continue;
-                if (!ks_entities_object_ray(game, object, shooter, origin, dir, &t)) t = map_spatial_ray_box(origin, dir, b);
+                if (!ks_entities_object_ray(game, object, shooter, origin, dir, &t)) t = combat_ray_box_fast(origin, dir, inv_dir, b);
                 if (t <= 0.0f || t > 1.0f) continue;
                 hit_list_push(hits, (Hit) {object, NULL, t});
                 continue;
@@ -3367,7 +3389,7 @@ static void combat_trace(Player *shooter, const vec3 origin, const vec3 dir, con
             if (b->max_x < rmin_x || b->min_x > rmax_x ||
                 b->max_y < rmin_y || b->min_y > rmax_y ||
                 b->max_z < rmin_z || b->min_z > rmax_z) continue;
-            t = map_spatial_ray_box(origin, dir, b);
+            t = combat_ray_box_fast(origin, dir, inv_dir, b);
             if (t <= 0.0f || t > 1.0f) continue;
             const Object *object = game->map->objects[b->object_index];
             if (!object->active) continue;
@@ -3466,15 +3488,16 @@ int game_raycast(Game *game, const vec3 origin, vec3 dir, const float range, con
 
     const MapSpatial *spatial = map_spatial_get(game->map);
     if (spatial) {
+        const vec3 inv_seg = {1.0f / seg.x, 1.0f / seg.y, 1.0f / seg.z};
         const float eps_x = fmaxf(1e-3f, fabsf(seg.x) * 1e-5f);
         const float eps_y = fmaxf(1e-3f, fabsf(seg.y) * 1e-5f);
         const float eps_z = fmaxf(1e-3f, fabsf(seg.z) * 1e-5f);
-        const float rmin_x = fminf(origin.x, origin.x + seg.x) - eps_x;
-        const float rmax_x = fmaxf(origin.x, origin.x + seg.x) + eps_x;
-        const float rmin_y = fminf(origin.y, origin.y + seg.y) - eps_y;
-        const float rmax_y = fmaxf(origin.y, origin.y + seg.y) + eps_y;
-        const float rmin_z = fminf(origin.z, origin.z + seg.z) - eps_z;
-        const float rmax_z = fmaxf(origin.z, origin.z + seg.z) + eps_z;
+        float rmin_x = fminf(origin.x, origin.x + seg.x) - eps_x;
+        float rmax_x = fmaxf(origin.x, origin.x + seg.x) + eps_x;
+        float rmin_y = fminf(origin.y, origin.y + seg.y) - eps_y;
+        float rmax_y = fmaxf(origin.y, origin.y + seg.y) + eps_y;
+        float rmin_z = fminf(origin.z, origin.z + seg.z) - eps_z;
+        float rmax_z = fmaxf(origin.z, origin.z + seg.z) + eps_z;
         const int allow_dyn = (flags & GAME_RAY_DYNAMIC) != 0;
         const MapShootableBox *boxes = spatial->shootables;
         const size_t box_count = spatial->shootable_count;
@@ -3485,7 +3508,7 @@ int game_raycast(Game *game, const vec3 origin, vec3 dir, const float range, con
             if (b->max_x < rmin_x || b->min_x > rmax_x ||
                 b->max_y < rmin_y || b->min_y > rmax_y ||
                 b->max_z < rmin_z || b->min_z > rmax_z) continue;
-            const float t = map_spatial_ray_box(origin, seg, b);
+            const float t = combat_ray_box_fast(origin, seg, inv_seg, b);
             if (t <= 0.0f || t > 1.0f || t >= best) continue;
             const Object *object = game->map->objects[b->object_index];
             if (!object->active) continue;
@@ -3494,6 +3517,13 @@ int game_raycast(Game *game, const vec3 origin, vec3 dir, const float range, con
             object_index = b->object_index;
             object_hit = object;
             player_hit = NULL;
+            // Tighten ray AABB to [origin, origin + seg * best] to reject farther boxes early.
+            rmin_x = fminf(origin.x, origin.x + seg.x * best) - eps_x;
+            rmax_x = fmaxf(origin.x, origin.x + seg.x * best) + eps_x;
+            rmin_y = fminf(origin.y, origin.y + seg.y * best) - eps_y;
+            rmax_y = fmaxf(origin.y, origin.y + seg.y * best) + eps_y;
+            rmin_z = fminf(origin.z, origin.z + seg.z * best) - eps_z;
+            rmax_z = fmaxf(origin.z, origin.z + seg.z * best) + eps_z;
         }
     } else {
         for (size_t i = 0; i < game->map->object_count; i++) {
@@ -4393,15 +4423,16 @@ static void combat_try_grapple(Player *player, const int fire) {
     float best = 2.0f;
     const MapSpatial *spatial = game->map ? map_spatial_get(game->map) : NULL;
     if (spatial) {
+        const vec3 inv_dir = {1.0f / dir.x, 1.0f / dir.y, 1.0f / dir.z};
         const float eps_x = fmaxf(1e-3f, fabsf(dir.x) * 1e-5f);
         const float eps_y = fmaxf(1e-3f, fabsf(dir.y) * 1e-5f);
         const float eps_z = fmaxf(1e-3f, fabsf(dir.z) * 1e-5f);
-        const float rmin_x = fminf(origin.x, origin.x + dir.x) - eps_x;
-        const float rmax_x = fmaxf(origin.x, origin.x + dir.x) + eps_x;
-        const float rmin_y = fminf(origin.y, origin.y + dir.y) - eps_y;
-        const float rmax_y = fmaxf(origin.y, origin.y + dir.y) + eps_y;
-        const float rmin_z = fminf(origin.z, origin.z + dir.z) - eps_z;
-        const float rmax_z = fmaxf(origin.z, origin.z + dir.z) + eps_z;
+        float rmin_x = fminf(origin.x, origin.x + dir.x) - eps_x;
+        float rmax_x = fmaxf(origin.x, origin.x + dir.x) + eps_x;
+        float rmin_y = fminf(origin.y, origin.y + dir.y) - eps_y;
+        float rmax_y = fmaxf(origin.y, origin.y + dir.y) + eps_y;
+        float rmin_z = fminf(origin.z, origin.z + dir.z) - eps_z;
+        float rmax_z = fmaxf(origin.z, origin.z + dir.z) + eps_z;
         const MapShootableBox *boxes = spatial->shootables;
         const size_t box_count = spatial->shootable_count;
         for (size_t i = 0; i < box_count; i++) {
@@ -4410,8 +4441,16 @@ static void combat_try_grapple(Player *player, const int fire) {
             if (b->max_x < rmin_x || b->min_x > rmax_x ||
                 b->max_y < rmin_y || b->min_y > rmax_y ||
                 b->max_z < rmin_z || b->min_z > rmax_z) continue;
-            const float t = map_spatial_ray_box(origin, dir, b);
-            if (t > 0.0f && t <= 1.0f && t < best && game->map->objects[b->object_index]->active) best = t;
+            const float t = combat_ray_box_fast(origin, dir, inv_dir, b);
+            if (t > 0.0f && t <= 1.0f && t < best && game->map->objects[b->object_index]->active) {
+                best = t;
+                rmin_x = fminf(origin.x, origin.x + dir.x * best) - eps_x;
+                rmax_x = fmaxf(origin.x, origin.x + dir.x * best) + eps_x;
+                rmin_y = fminf(origin.y, origin.y + dir.y * best) - eps_y;
+                rmax_y = fmaxf(origin.y, origin.y + dir.y * best) + eps_y;
+                rmin_z = fminf(origin.z, origin.z + dir.z * best) - eps_z;
+                rmax_z = fmaxf(origin.z, origin.z + dir.z * best) + eps_z;
+            }
         }
     } else {
         for (size_t i = 0; game->map && i < game->map->object_count; i++) {
@@ -4876,10 +4915,21 @@ void player_drain_inputs(Player *player) {
 
     // Detached first: an input can kill the player (kill objects, authority), and
     // player_kill() drops the queue; the rest of a dead player's inputs are discarded.
-    Input *queue = player->input_queue;
+    // Common case (<= 8 inputs/tick): copy to stack and keep the heap buffer for reuse.
+    Input stack_buf[8];
     const size_t count = player->input_queue_size;
-    player->input_queue = NULL;
-    player->input_queue_size = 0;
+    Input *queue;
+    int heap_detached = 0;
+    if (count <= 8) {
+        memcpy(stack_buf, player->input_queue, count * sizeof(Input));
+        player->input_queue_size = 0;
+        queue = stack_buf;
+    } else {
+        queue = player->input_queue;
+        player->input_queue = NULL;
+        player->input_queue_size = 0;
+        heap_detached = 1;
+    }
 
     for (size_t i = 0; i < count && player->active; i++) {
         player->input_arrival = queue[i].arrival; // anchored lag compensation: this input's shots
@@ -4891,7 +4941,7 @@ void player_drain_inputs(Player *player) {
     player->input_arrival = 0.0;
     player->input_running.received = 0.0;
 
-    free(queue);
+    if (heap_detached) free(queue);
 }
 
 void player_update(Player *player, const float delta) {

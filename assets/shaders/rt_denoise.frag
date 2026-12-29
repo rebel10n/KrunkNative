@@ -41,8 +41,8 @@ vec3 world_at(vec2 at, float depth) {
 
 // rt.h local light packing: two 12-bit visibilities per channel
 vec2 local_unpack(float word) {
-    float hi = floor(word / 4096.0);
-    return vec2(hi, word - hi * 4096.0) / 4095.0;
+    float hi = floor(word * (1.0 / 4096.0));
+    return vec2(hi, word - hi * 4096.0) * (1.0 / 4095.0);
 }
 
 float local_pack(vec2 v) {
@@ -162,7 +162,7 @@ void main() {
                 // few-sample noise) is clipped to that band and kept young, so a real change shows within a few
                 // frames while the static image (history ~ the true mean, inside the band) keeps its full length.
                 float ao_sum = 0.0, ao_sq = 0.0, ao_n = 0.0;
-                if (current.g >= 0.0) { ao_sum = current.g; ao_sq = current.g * current.g; ao_n = 1.0; }
+                if (rt_ao_gradient != 0 && current.g >= 0.0) { ao_sum = current.g; ao_sq = current.g * current.g; ao_n = 1.0; }
                 for (int y = -1; y <= 1; y++) {
                     for (int x = -1; x <= 1; x++) {
                         if (x == 0 && y == 0) continue;
@@ -171,7 +171,7 @@ void main() {
                         vec2 v = texture(rt_input, at).rg;
                         vis_min = min(vis_min, v.r);
                         vis_max = max(vis_max, v.r);
-                        if (v.g >= 0.0) { ao_sum += v.g; ao_sq += v.g * v.g; ao_n += 1.0; }
+                        if (rt_ao_gradient != 0 && v.g >= 0.0) { ao_sum += v.g; ao_sq += v.g * v.g; ao_n += 1.0; }
                     }
                 }
                 float hist_vis = clamp(hist.r, vis_min, vis_max);
@@ -212,33 +212,85 @@ void main() {
     } else {
         float center_depth = current.b;
         float depth_scale = 1.0 / max(center_depth * 0.02, 1e-3);
-        vec2 sum = current.rg * 0.25;
-        vec2 weight_sum = vec2(0.25);
-        for (int y = -1; y <= 1; y++) {
-            for (int x = -1; x <= 1; x++) {
-                if (x == 0 && y == 0) continue;
-                vec2 at = uv + vec2(float(x), float(y)) * float(step_size) * rt_texel;
-                vec4 s = texture(rt_input, at);
-                if (s.b <= 0.0) continue;
-                float depth_diff = abs(s.b - center_depth);
-                vec3 sn = texture(rt_normal, at).xyz;
-                float dot_n = max(dot(n, sn), 0.0);
-                float d2 = dot_n * dot_n;
-                float d4 = d2 * d2;
-                float d8 = d4 * d4;
-                float d16 = d8 * d8;
-                float kernel = (x == 0 ? 0.5 : 0.25) * (y == 0 ? 0.5 : 0.25);
-                // R (shadow): tight stops keep the penumbra edges; G (AO): twice the depth reach and a
-                // softer normal stop (corners of a box still separate at dot 0, which both stops keep)
-                float e_ao = exp(-depth_diff * depth_scale * 0.5);
-                float e_vis = e_ao * e_ao;
-                vec2 w = kernel * vec2(e_vis * d16, e_ao * d4);
-                sum += s.rg * w;
-                weight_sum += w;
+        vec2 step_texel = float(step_size) * rt_texel;
+        if (filter_mask.y <= 0.0) {
+            // Shadow-only pass (rtMode 1 without AO/sky-vis): skip AO weights and channel G sum.
+            float sum = current.r * 0.25;
+            float weight_sum = 0.25;
+            for (int y = -1; y <= 1; y++) {
+                float ky = y == 0 ? 0.5 : 0.25;
+                for (int x = -1; x <= 1; x++) {
+                    if (x == 0 && y == 0) continue;
+                    vec2 at = uv + vec2(float(x), float(y)) * step_texel;
+                    vec4 s = texture(rt_input, at);
+                    if (s.b <= 0.0) continue;
+                    float depth_diff = abs(s.b - center_depth);
+                    vec3 sn = texture(rt_normal, at).xyz;
+                    float dot_n = max(dot(n, sn), 0.0);
+                    float d2 = dot_n * dot_n;
+                    float d4 = d2 * d2;
+                    float d8 = d4 * d4;
+                    float d16 = d8 * d8;
+                    float w = (x == 0 ? 0.5 : 0.25) * ky * exp(-depth_diff * depth_scale) * d16;
+                    sum += s.r * w;
+                    weight_sum += w;
+                }
             }
+            float filtered = weight_sum > 0.0 ? sum / weight_sum : current.r;
+            frag_out = vec4(mix(current.r, filtered, filter_mask.x), current.g, current.ba);
+        } else if (filter_mask.x <= 0.0) {
+            // AO-only pass (third wider step at step_size 4): skip shadow weights and channel R sum.
+            float sum = current.g * 0.25;
+            float weight_sum = 0.25;
+            for (int y = -1; y <= 1; y++) {
+                float ky = y == 0 ? 0.5 : 0.25;
+                for (int x = -1; x <= 1; x++) {
+                    if (x == 0 && y == 0) continue;
+                    vec2 at = uv + vec2(float(x), float(y)) * step_texel;
+                    vec4 s = texture(rt_input, at);
+                    if (s.b <= 0.0) continue;
+                    float depth_diff = abs(s.b - center_depth);
+                    vec3 sn = texture(rt_normal, at).xyz;
+                    float dot_n = max(dot(n, sn), 0.0);
+                    float d2 = dot_n * dot_n;
+                    float d4 = d2 * d2;
+                    float w = (x == 0 ? 0.5 : 0.25) * ky * exp(-depth_diff * depth_scale * 0.5) * d4;
+                    sum += s.g * w;
+                    weight_sum += w;
+                }
+            }
+            float filtered = weight_sum > 0.0 ? sum / weight_sum : current.g;
+            frag_out = vec4(current.r, mix(current.g, filtered, filter_mask.y), current.ba);
+        } else {
+            vec2 sum = current.rg * 0.25;
+            vec2 weight_sum = vec2(0.25);
+            for (int y = -1; y <= 1; y++) {
+                float ky = y == 0 ? 0.5 : 0.25;
+                for (int x = -1; x <= 1; x++) {
+                    if (x == 0 && y == 0) continue;
+                    vec2 at = uv + vec2(float(x), float(y)) * step_texel;
+                    vec4 s = texture(rt_input, at);
+                    if (s.b <= 0.0) continue;
+                    float depth_diff = abs(s.b - center_depth);
+                    vec3 sn = texture(rt_normal, at).xyz;
+                    float dot_n = max(dot(n, sn), 0.0);
+                    float d2 = dot_n * dot_n;
+                    float d4 = d2 * d2;
+                    float d8 = d4 * d4;
+                    float d16 = d8 * d8;
+                    float kernel = (x == 0 ? 0.5 : 0.25) * ky;
+                    // R (shadow): tight stops keep the penumbra edges; G (AO): twice the depth reach and a
+                    // softer normal stop (corners of a box still separate at dot 0, which both stops keep)
+                    float e_ao = exp(-depth_diff * depth_scale * 0.5);
+                    float e_vis = e_ao * e_ao;
+                    vec2 w = kernel * vec2(e_vis * d16, e_ao * d4);
+                    sum += s.rg * w;
+                    weight_sum += w;
+                }
+            }
+            vec2 filtered = vec2(weight_sum.x > 0.0 ? sum.x / weight_sum.x : current.r, weight_sum.y > 0.0 ? sum.y / weight_sum.y : current.g);
+            vec2 value = mix(current.rg, filtered, filter_mask);
+            frag_out = vec4(value, current.ba);
         }
-        vec2 filtered = vec2(weight_sum.x > 0.0 ? sum.x / weight_sum.x : current.r, weight_sum.y > 0.0 ? sum.y / weight_sum.y : current.g);
-        vec2 value = mix(current.rg, filtered, filter_mask);
-        frag_out = vec4(value, current.ba);
     }
 }

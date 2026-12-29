@@ -44,16 +44,21 @@ static float g_shadow_normal_bias;    // v10 skyLight.shadow.normalBias (map sha
 #define SHADOW_EXTENT_DIVISOR 2.5f    // map.js shadLength/shadWidth = extent / 2.5
 
 typedef struct {
+    Mesh *mesh;
+    unsigned char double_sided;
+} ShadowCaster;
+
+typedef struct {
     int enabled;      // a DirectionalLight exists (map.light or mode lightCol) and lighting is on
     int dirty;
     int resolution;
     float light_view_projection[16];
     float shadow_matrix[16]; // bias * projection * view: world -> [0,1] shadow coords
+    float frustum_planes[6][4];
 
     size_t caster_count;
     size_t caster_capacity;
-    Mesh **casters;
-    unsigned char *caster_double_sided;
+    ShadowCaster *casters;
 
     int world_active;
 
@@ -265,18 +270,60 @@ static void shadow_prefab_flags(const Object *object, const Mesh *mesh, int *cas
 static void shadow_add_caster(Mesh *mesh, const int double_sided) {
     if (shadow.caster_count == shadow.caster_capacity) {
         const size_t capacity = shadow.caster_capacity ? shadow.caster_capacity * 2 : 256;
-        Mesh **casters = realloc(shadow.casters, capacity * sizeof(Mesh *));
+        ShadowCaster *casters = realloc(shadow.casters, capacity * sizeof(ShadowCaster));
         if (!casters) return;
         shadow.casters = casters;
-        unsigned char *sides = realloc(shadow.caster_double_sided, capacity);
-        if (!sides) return;
-        shadow.caster_double_sided = sides;
         shadow.caster_capacity = capacity;
     }
 
-    shadow.casters[shadow.caster_count] = mesh;
-    shadow.caster_double_sided[shadow.caster_count] = (unsigned char) double_sided;
-    shadow.caster_count++;
+    shadow.casters[shadow.caster_count++] = (ShadowCaster) {mesh, (unsigned char) double_sided};
+}
+
+static int shadow_caster_cmp(const void *a, const void *b) {
+    const ShadowCaster *ca = (const ShadowCaster *) a;
+    const ShadowCaster *cb = (const ShadowCaster *) b;
+    if (ca->double_sided != cb->double_sided) return (int) ca->double_sided - (int) cb->double_sided;
+    const unsigned int va = ca->mesh && ca->mesh->geometry ? ca->mesh->geometry->vao : 0;
+    const unsigned int vb = cb->mesh && cb->mesh->geometry ? cb->mesh->geometry->vao : 0;
+    return (va > vb) - (va < vb);
+}
+
+static void shadow_extract_frustum(const float m[16], float planes[6][4]) {
+    // Row-major clip planes: row3 +/- row0, row3 +/- row1, row3 +/- row2.
+    const float raw[6][4] = {
+        {m[12] + m[0], m[13] + m[1], m[14] + m[2], m[15] + m[3]},
+        {m[12] - m[0], m[13] - m[1], m[14] - m[2], m[15] - m[3]},
+        {m[12] + m[4], m[13] + m[5], m[14] + m[6], m[15] + m[7]},
+        {m[12] - m[4], m[13] - m[5], m[14] - m[6], m[15] - m[7]},
+        {m[12] + m[8], m[13] + m[9], m[14] + m[10], m[15] + m[11]},
+        {m[12] - m[8], m[13] - m[9], m[14] - m[10], m[15] - m[11]},
+    };
+    for (int i = 0; i < 6; i++) {
+        const float len = sqrtf(raw[i][0] * raw[i][0] + raw[i][1] * raw[i][1] + raw[i][2] * raw[i][2]);
+        const float inv = len > 0.0f ? 1.0f / len : 0.0f;
+        planes[i][0] = raw[i][0] * inv;
+        planes[i][1] = raw[i][1] * inv;
+        planes[i][2] = raw[i][2] * inv;
+        planes[i][3] = raw[i][3] * inv;
+    }
+}
+
+static int shadow_in_frustum(const Mesh *mesh) {
+    const Geometry *g = mesh->geometry;
+    if (!(g->bound_radius > 0.0f)) return 1;
+    const float *m = mesh->transform_matrix;
+    const float cx = m[0] * g->bound_center[0] + m[1] * g->bound_center[1] + m[2] * g->bound_center[2] + m[3];
+    const float cy = m[4] * g->bound_center[0] + m[5] * g->bound_center[1] + m[6] * g->bound_center[2] + m[7];
+    const float cz = m[8] * g->bound_center[0] + m[9] * g->bound_center[1] + m[10] * g->bound_center[2] + m[11];
+    const float sx = m[0] * m[0] + m[4] * m[4] + m[8] * m[8];
+    const float sy = m[1] * m[1] + m[5] * m[5] + m[9] * m[9];
+    const float sz = m[2] * m[2] + m[6] * m[6] + m[10] * m[10];
+    const float r = g->bound_radius * sqrtf(fmaxf(sx, fmaxf(sy, sz)));
+    for (int i = 0; i < 6; i++) {
+        const float *p = shadow.frustum_planes[i];
+        if (p[0] * cx + p[1] * cy + p[2] * cz + p[3] < -r) return 0;
+    }
+    return 1;
 }
 
 // shadow_mesh_casts: every map-object mesh with its cast flag, sorted by pointer (shadow_load_map)
@@ -342,6 +389,7 @@ static void shadow_setup_light(const int shadow_r, const int shadow_d, const flo
     shadow_look_at_inverse(eye, view);
     shadow_orthographic(-shad_width, shad_width, shad_length, -shad_length, SHADOW_NEAR, far, projection);
     mat4x4(projection, view, shadow.light_view_projection);
+    shadow_extract_frustum(shadow.light_view_projection, shadow.frustum_planes);
 
     static const float bias[16] = {
         0.5f, 0.0f, 0.0f, 0.5f,
@@ -375,6 +423,7 @@ void shadow_load_map(const Map *map) {
         if (cast && mesh->visible) shadow_add_caster(mesh, double_sided);
         map_mesh_cast_add(mesh, cast);
     }
+    if (shadow.caster_count > 1) qsort(shadow.casters, shadow.caster_count, sizeof(ShadowCaster), shadow_caster_cmp);
     if (g_map_mesh_cast_count) qsort(g_map_mesh_casts, g_map_mesh_cast_count, sizeof(MapMeshCast), map_mesh_cast_cmp);
 
     g_shadow_raw = raw;
@@ -461,6 +510,7 @@ typedef struct {
 static void shadow_draw_caster(Mesh *mesh, const int double_sided, const int transform, ShadowPassState *st) {
     if (!mesh->visible || !mesh->geometry || !mesh->geometry->index_count) return;
     mesh_update_transform_matrix(mesh);
+    if (!shadow_in_frustum(mesh)) return;
     if (double_sided) {
         if (st->cull != 0) { glDisable(GL_CULL_FACE); st->cull = 0; }
     } else {
@@ -622,7 +672,7 @@ void shadow_update(void) {
     glCullFace(GL_FRONT);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     ShadowPassState st = {.vao = 0, .cull = -1, .front_cw = -1};
-    for (size_t i = 0; i < shadow.caster_count; i++) shadow_draw_caster(shadow.casters[i], shadow.caster_double_sided[i], u_transform, &st);
+    for (size_t i = 0; i < shadow.caster_count; i++) shadow_draw_caster(shadow.casters[i].mesh, shadow.casters[i].double_sided, u_transform, &st);
     for (size_t i = 0; i < g_dynamic_count; i++) shadow_draw_caster(g_dynamic_casters[i], 0, u_transform, &st);
     g_dynamic_count = 0;
 
@@ -634,8 +684,23 @@ void shadow_update(void) {
     glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
 }
 
+static unsigned int g_shadow_world_gen;
+
+typedef struct {
+    unsigned int program;
+    unsigned int epoch;
+    unsigned int world_gen;
+    int has_uniform;
+    int uploaded_pass;
+    int last_receive;
+} ShadowUniformMemo;
+
+static ShadowUniformMemo g_shadow_memo[4];
+static unsigned int g_shadow_memo_next;
+
 void shadow_begin_world(void) {
     // settings "shadows" off: toggleShadowMap(false) clears the map, so everything is lit.
+    g_shadow_world_gen++;
     shadow.world_active = shadow.enabled && shadow.texture_resolution > 0 && client_render_settings()->shadows;
     if (!shadow.world_active) return;
 
@@ -657,29 +722,57 @@ static GlUniform u_shadow_soft = GL_UNIFORM_INIT("shadow_soft");
 
 void shadow_apply_mesh_uniforms(const Mesh *mesh) {
     const unsigned int program = mesh->material->program;
-    if (gl_uniform_location(&u_shadow_enabled, program) < 0) return;
+    const unsigned int epoch = gl_uniform_epoch();
+    ShadowUniformMemo *memo = NULL;
+    for (int i = 0; i < 4; i++) {
+        if (g_shadow_memo[i].program == program && g_shadow_memo[i].epoch == epoch) {
+            memo = &g_shadow_memo[i];
+            break;
+        }
+    }
+    if (!memo) {
+        memo = &g_shadow_memo[g_shadow_memo_next++ & 3u];
+        memo->program = program;
+        memo->epoch = epoch;
+        memo->world_gen = 0;
+        memo->has_uniform = gl_uniform_location(&u_shadow_enabled, program) >= 0;
+        memo->uploaded_pass = 0;
+        memo->last_receive = -1;
+    }
+    if (!memo->has_uniform) return;
 
     const int receive = shadow.world_active && !mesh->no_shadow_receive;
-    gl_uniform_1i(&u_shadow_enabled, program, receive);
+    if (memo->last_receive != receive) {
+        gl_uniform_1i(&u_shadow_enabled, program, receive);
+        memo->last_receive = receive;
+    }
     if (!receive) return;
 
-    gl_uniform_mat4(&u_shadow_matrix, program, GL_TRUE, shadow.shadow_matrix);
-    gl_uniform_1f(&u_shadow_bias, program, SHADOW_BIAS);
-    gl_uniform_1f(&u_shadow_normal_bias, program, g_shadow_normal_bias);
-    gl_uniform_1i(&u_shadow_soft, program, client_render_settings()->soft_shadows); // softShad: PCFShadowMap
-    gl_uniform_1i(&u_shadow_map, program, SHADOW_TEXTURE_UNIT);
+    if (memo->world_gen != g_shadow_world_gen || !memo->uploaded_pass) {
+        gl_uniform_mat4(&u_shadow_matrix, program, GL_TRUE, shadow.shadow_matrix);
+        gl_uniform_1f(&u_shadow_bias, program, SHADOW_BIAS);
+        gl_uniform_1f(&u_shadow_normal_bias, program, g_shadow_normal_bias);
+        gl_uniform_1i(&u_shadow_soft, program, client_render_settings()->soft_shadows); // softShad: PCFShadowMap
+        gl_uniform_1i(&u_shadow_map, program, SHADOW_TEXTURE_UNIT);
+        memo->world_gen = g_shadow_world_gen;
+        memo->uploaded_pass = 1;
+    }
 }
 
 void shadow_fini(void) {
     free(g_map_mesh_casts);
     g_map_mesh_casts = NULL;
     g_map_mesh_cast_count = g_map_mesh_cast_cap = 0;
+    free(g_dynamic_casters);
+    g_dynamic_casters = NULL;
+    g_dynamic_count = g_dynamic_capacity = 0;
+    memset(g_shadow_memo, 0, sizeof(g_shadow_memo));
+    g_shadow_memo_next = 0;
     if (shadow.fbo) glDeleteFramebuffers(1, &shadow.fbo);
     if (shadow.depth_texture) glDeleteTextures(1, &shadow.depth_texture);
     if (shadow.program) glDeleteProgram(shadow.program);
     if (g_active_shader == shadow.program) g_active_shader = 0;
     free(shadow.casters);
-    free(shadow.caster_double_sided);
     memset(&shadow, 0, sizeof(shadow));
 }
 

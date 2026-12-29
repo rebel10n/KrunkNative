@@ -5,6 +5,7 @@
 #include <player_class_model.h>
 #include <shadow.h>
 #include <rt.h> // rt_apply_mesh_uniforms: the ray-traced result of the world pass
+#include <render_settings.h>
 #include <skin_counter.h> // the arms' counter skin meshes
 #include <math.h>
 #include <stdint.h>
@@ -12,6 +13,8 @@
 #include <string.h>
 
 extern void basic_material_reset_texture_cache(void);
+extern void basic_material_begin_scene(void);
+extern void basic_material_end_scene(void);
 
 Scene *scene_init() {
     Scene *scene = calloc(1, sizeof(Scene));
@@ -469,7 +472,7 @@ void scene_render(const Scene *scene, Camera *camera) {
     glDepthFunc(GL_LEQUAL); // three.js LessEqualDepth: coplanar layers (stacked liquids, decals) all draw
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glActiveTexture(GL_TEXTURE0); // materials bind their base map to unit 0
-    basic_material_reset_texture_cache();
+    basic_material_begin_scene();
     glCullFace(GL_BACK);          // FrontSide materials (scene_draw_state cull_back)
     glFrontFace(GL_CCW);
     g_draw_current = (SceneDrawState) {-1, -1, -1, -1, 0, 0}; // cull_front 0: glCullFace(GL_BACK) above; depth test on
@@ -490,11 +493,20 @@ void scene_render(const Scene *scene, Camera *camera) {
     SceneTransparentItem transparent[scene->mesh_count ? scene->mesh_count : 1];
     size_t opaque_count = 0, transparent_count = 0;
     int last_transparent = -1; // GL_BLEND as the last visible mesh leaves it, culled or not
+    const int hide_ao_planes_now = !client_render_settings()->ambient_shading || (rt_world_effects() & RT_EFFECT_AO);
 
     for (size_t i = 0; i < scene->mesh_count; i++) {
         Mesh *mesh = scene->meshes[i];
         mesh_update_transform_matrix(mesh); // hidden ones too: other code reads their matrix (cached: cheap)
         if (!mesh->visible && !mesh->prewarm) continue; // a hidden mesh still to prewarm draws once out of view (below)
+
+        // Skip AO-strip meshes when ambient_shading is off or RT AO replaces them: basic.c would
+        // set alpha_test = 2.0 and discard every fragment anyway.
+        if (!mesh->prewarm && hide_ao_planes_now && mesh->material->vtable == &basic_material_vtable &&
+            ((const BasicMaterial *) mesh->material)->ambient_group) {
+            if (mesh->visible) last_transparent = mesh->material->transparent ? 1 : 0;
+            continue;
+        }
 
         // Cull non-prewarm meshes before sorting so off-screen geometry never enters qsort().
         if (!mesh->prewarm && g_frustum_culling && scene_mesh_culled(mesh, frustum)) {
@@ -644,7 +656,7 @@ void scene_render(const Scene *scene, Camera *camera) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_TRUE);
     glDepthFunc(GL_LESS);
-    basic_material_reset_texture_cache();
+    basic_material_end_scene();
 }
 
 void scene_fini(Scene *scene) {

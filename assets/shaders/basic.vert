@@ -16,6 +16,7 @@ out float vertex_shade;
 out vec3 vertex_color;
 out vec4 clip_pos; // WP-F skin projection (render.js vTexCoords): the clip-space position
 flat out int face_idx;
+flat out vec3 obj_scale;
 
 uniform mat4 transform;
 uniform mat4 camera_world_inverse;
@@ -44,8 +45,9 @@ void main() {
 
     vec4 transformed_pos = transform * vec4(position, 1.0);
     vec4 view_pos = camera_world_inverse * transformed_pos;
+    obj_scale = vec3(length(transform[0].xyz), length(transform[1].xyz), length(transform[2].xyz));
     if (sprite) {
-        vec2 scale = vec2(length(transform[0].xyz), length(transform[1].xyz));
+        vec2 scale = obj_scale.xy;
         view_pos = camera_world_inverse * transform * vec4(0.0, 0.0, 0.0, 1.0);
         view_pos.xy += position.xy * scale;
         transformed_pos = inverse(camera_world_inverse) * view_pos;

@@ -129,6 +129,7 @@ typedef struct {
     int world_active;          // between rt_frame (with a result) and rt_end_world
     int effects;               // RT_EFFECT_* bits of this frame
     int scene_width, scene_height; // the world pass's viewport (the scene target or the window)
+    unsigned int apply_serial; // bumped on each world/viewmodel pass start to invalidate per-pass uniform memo
 
     // the first-person viewmodel (rt_viewmodel_frame, main.c's fps scene draw): the weapon / arms get the
     // reflect and GI passes with the fps camera, into targets of their own (g_vm; swapped into the fields above
@@ -954,20 +955,81 @@ static int prepass_box_outside(const float planes[6][4], const float lo[3], cons
     return 0;
 }
 
+typedef struct {
+    uint64_t key;
+    int index;
+} PrepassSortItem;
+
+static PrepassSortItem *g_prepass_sort;
+static int g_prepass_sort_cap;
+
+static int prepass_sort_cmp(const void *pa, const void *pb) {
+    const PrepassSortItem *a = (const PrepassSortItem *) pa;
+    const PrepassSortItem *b = (const PrepassSortItem *) pb;
+    if (a->key != b->key) return a->key < b->key ? -1 : 1;
+    return a->index - b->index;
+}
+
+static uint64_t prepass_depth_bucket(const float clip_w) {
+    if (clip_w <= 0.0f) return 0u;
+    if (clip_w < 32.0f) return (uint64_t) (clip_w * 0.25f);
+    if (clip_w < 128.0f) return 8u + (uint64_t) ((clip_w - 32.0f) * 0.0625f);
+    if (clip_w < 512.0f) return 14u + (uint64_t) ((clip_w - 128.0f) * 0.015625f);
+    const uint64_t b = 20u + (uint64_t) ((clip_w - 512.0f) * 0.00390625f);
+    return b < 63u ? b : 63u;
+}
+
 static void prepass(const float view_projection[16], const float velocity_view_projection[16]) {
     prepass_begin(view_projection, velocity_view_projection);
     float planes[6][4];
     prepass_frustum_planes(view_projection, planes);
+
+    const int n_inst = g_rt.scene.instance_count;
+    if (n_inst > g_prepass_sort_cap) {
+        int next = g_prepass_sort_cap ? g_prepass_sort_cap : 256;
+        while (next < n_inst) next *= 2;
+        PrepassSortItem *grown = realloc(g_prepass_sort, (size_t) next * sizeof(*grown));
+        if (grown) { g_prepass_sort = grown; g_prepass_sort_cap = next; }
+    }
+
+    int visible_count = 0;
+    if (g_prepass_sort && g_prepass_sort_cap >= n_inst) {
+        for (int i = 0; i < n_inst; i++) {
+            const RtInstance *inst = &g_rt.scene.instances[i];
+            const Mesh *mesh = inst->mesh;
+            if (!mesh || !mesh->geometry || (inst->flags & (RT_INST_TRANSPARENT | RT_INST_SHADOW_ONLY))) continue;
+            if (prepass_box_outside(planes, inst->aabb_min, inst->aabb_max)) continue;
+            const float cx = 0.5f * (inst->aabb_min[0] + inst->aabb_max[0]);
+            const float cy = 0.5f * (inst->aabb_min[1] + inst->aabb_max[1]);
+            const float cz = 0.5f * (inst->aabb_min[2] + inst->aabb_max[2]);
+            const float clip_w = view_projection[12] * cx + view_projection[13] * cy + view_projection[14] * cz + view_projection[15];
+            const uint64_t bucket = prepass_depth_bucket(clip_w);
+            const uint64_t vao = (uint64_t) (mesh->geometry->vao & 0xFFFFu);
+            g_prepass_sort[visible_count++] = (PrepassSortItem) {
+                .key = (bucket << 16) | vao,
+                .index = i,
+            };
+        }
+        if (visible_count > 1) qsort(g_prepass_sort, (size_t) visible_count, sizeof(PrepassSortItem), prepass_sort_cmp);
+    }
+
     // per-draw state is only sent when it differs from the previous draw's: culling, winding, the dynamic flag,
-    // the material triple and the VAO (consecutive instances of one geometry, the unit cube above all, share it)
+    // the material triple and the VAO (coarse front-to-back order gives hardware early-Z on the 3-MRT prepass)
     int culling = -1, winding = -1;
     float dynamic_sent = -1.0f, material_sent[3] = {-1.0f, -1.0f, -1.0f};
     unsigned int vao_sent = 0;
-    for (int i = 0; i < g_rt.scene.instance_count; i++) {
+    float prev_transform[16] = {0};
+    prev_transform[15] = 1.0f;
+    const int use_sorted = g_prepass_sort && g_prepass_sort_cap >= n_inst;
+    const int loop_count = use_sorted ? visible_count : n_inst;
+    for (int k = 0; k < loop_count; k++) {
+        const int i = use_sorted ? g_prepass_sort[k].index : k;
         const RtInstance *inst = &g_rt.scene.instances[i];
         const Mesh *mesh = inst->mesh;
-        if (!mesh || !mesh->geometry || (inst->flags & (RT_INST_TRANSPARENT | RT_INST_SHADOW_ONLY))) continue; // the shadow proxy is a caster only (rt_self.c)
-        if (prepass_box_outside(planes, inst->aabb_min, inst->aabb_max)) continue; // off screen: no pixel to write
+        if (!use_sorted) {
+            if (!mesh || !mesh->geometry || (inst->flags & (RT_INST_TRANSPARENT | RT_INST_SHADOW_ONLY))) continue;
+            if (prepass_box_outside(planes, inst->aabb_min, inst->aabb_max)) continue;
+        }
         const int cull = !(inst->flags & RT_INST_DOUBLE_SIDED);
         if (cull != culling) {
             if (cull) glEnable(GL_CULL_FACE);
@@ -990,10 +1052,7 @@ static void prepass(const float view_projection[16], const float velocity_view_p
             }
         }
         // the previous build's pose (RtInstance.prev_local_to_world, rows 0..2) as a full 4x4
-        float prev_transform[16];
         memcpy(prev_transform, inst->prev_local_to_world, 12 * sizeof(float));
-        prev_transform[12] = prev_transform[13] = prev_transform[14] = 0.0f;
-        prev_transform[15] = 1.0f;
         glUniformMatrix4fv(g_rt.prepass_loc_prev_transform, 1, GL_TRUE, prev_transform);
         if (mesh->geometry->vao != vao_sent) {
             glBindVertexArray(mesh->geometry->vao);
@@ -1088,7 +1147,8 @@ static void denoise(const float view_projection[16], const float inverse_view_pr
     bind_unit(5, g_rt.velocity_texture);
     gl_uniform_1i(&u_rt_velocity, program, 5);
     gl_uniform_1i(&u_rt_velocity_valid, program, g_rt.velocity_texture ? 1 : 0); // 0 under KRUNKNATIVE_RT_NO_MOTION (no target)
-    gl_uniform_1i(&u_ao_gradient, program, !rt_no_gradient());
+    const int has_g_channel = (effects & (RT_EFFECT_AO | RT_EFFECT_SKY_VIS)) != 0;
+    gl_uniform_1i(&u_ao_gradient, program, has_g_channel && !rt_no_gradient());
 
     // temporal: trace + history[read] -> history[write]
     const int read = g_rt.history_index, write = 1 - read;
@@ -1120,10 +1180,10 @@ static void denoise(const float view_projection[16], const float inverse_view_pr
     g_rt.history_index = write;
     g_rt.history_valid = 1;
 
-    // spatial: two a-trous steps on R and G, then a third, wider one on the AO alone (it is low
-    // frequency; the shadow edges would smear)
+    // spatial: two a-trous steps on R (and G when AO/sky-vis is active), then a third, wider one on
+    // the AO alone (it is low frequency; the shadow edges would smear)
     gl_uniform_1i(&u_pass, program, 1);
-    gl_uniform_2f(&u_filter_mask, program, 1.0f, 1.0f);
+    gl_uniform_2f(&u_filter_mask, program, 1.0f, has_g_channel ? 1.0f : 0.0f);
     glBindFramebuffer(GL_FRAMEBUFFER, g_rt.filter_fbo[0]);
     bind_unit(0, g_rt.history_texture[write]);
     gl_uniform_1i(&u_step_size, program, 1);
@@ -2560,6 +2620,7 @@ void rt_begin_viewmodel(void) {
     g_rt.vm_drawing = 1;
     if (!g_rt.vm_ready) return;
     g_rt.vm_active = 1;
+    g_rt.apply_serial++;
     if ((g_rt.vm_effects & RT_EFFECT_REFLECTIONS) && g_rt.vm_refl_result_texture) bind_unit(RT_REFL_TEXTURE_UNIT, g_rt.vm_refl_result_texture);
     if ((g_rt.vm_effects & RT_EFFECT_GI) && g_rt.vm_gi_result_texture) bind_unit(RT_GI_TEXTURE_UNIT, g_rt.vm_gi_result_texture);
     glActiveTexture(GL_TEXTURE0);
@@ -2894,6 +2955,7 @@ int rt_world_effects(void) {
 
 void rt_begin_world(void) {
     if (!g_rt.world_active || !g_rt.result_texture) return;
+    g_rt.apply_serial++;
     bind_unit(RT_TEXTURE_UNIT, g_rt.result_texture);
     if ((g_rt.effects & RT_EFFECT_LOCAL_LIGHTS) && g_rt.local_result_texture) bind_unit(RT_LOCAL_TEXTURE_UNIT, g_rt.local_result_texture);
     if ((g_rt.effects & RT_EFFECT_REFLECTIONS) && g_rt.refl_result_texture) bind_unit(RT_REFL_TEXTURE_UNIT, g_rt.refl_result_texture);
@@ -2961,6 +3023,33 @@ static void cine_uniforms(const unsigned int program) {
     gl_uniform_1f(&u_exposure, program, cine_exposure());
 }
 
+// Per-program memo of pass-invariant RT uniforms inside rt_apply_mesh_uniforms(), skipping
+// ~25 uniform lookups (including the 16-slot local_index loop and cine_sun_tint/cine_exposure)
+// on every draw after the first draw of each program in a pass.
+typedef struct {
+    unsigned int program, epoch, serial;
+    int effects;
+} RtApplyMemo;
+#define RT_APPLY_MEMO_SLOTS 8
+static RtApplyMemo g_rt_apply_memo[RT_APPLY_MEMO_SLOTS];
+
+static int rt_apply_pass_unchanged(const unsigned int program, const int effects) {
+    const unsigned int epoch = gl_uniform_epoch();
+    const unsigned int serial = g_rt.apply_serial;
+    int slot = -1;
+    for (int i = 0; i < RT_APPLY_MEMO_SLOTS; i++) {
+        if (g_rt_apply_memo[i].program == program) {
+            if (g_rt_apply_memo[i].epoch == epoch && g_rt_apply_memo[i].serial == serial && g_rt_apply_memo[i].effects == effects) return 1;
+            slot = i;
+            break;
+        }
+        if (slot < 0 && !g_rt_apply_memo[i].program) slot = i;
+    }
+    if (slot < 0) slot = (int) (program % RT_APPLY_MEMO_SLOTS);
+    g_rt_apply_memo[slot] = (RtApplyMemo) {program, epoch, serial, effects};
+    return 0;
+}
+
 void rt_apply_mesh_uniforms(const Mesh *mesh) {
     const unsigned int program = mesh->material->program;
     if (gl_uniform_location(&u_rt_effects, program) < 0) return;
@@ -2972,36 +3061,42 @@ void rt_apply_mesh_uniforms(const Mesh *mesh) {
     if ((g_rt.world_active || g_rt.vm_active) && (active_effects() & RT_EFFECT_CINEMATIC)) effects |= RT_EFFECT_CINEMATIC;
     gl_uniform_1i(&u_rt_effects, program, effects);
     if (!effects) return;
-    gl_uniform_2f(&u_rt_inv_viewport, program, 1.0f / (float) g_rt.scene_width, 1.0f / (float) g_rt.scene_height);
-    gl_uniform_1i(&u_rt_result, program, RT_TEXTURE_UNIT);
-    if (effects & RT_EFFECT_REFLECTIONS) gl_uniform_1i(&u_rt_refl, program, RT_REFL_TEXTURE_UNIT);
-    if (effects & RT_EFFECT_SKY_PROBE) { // the ambient cube: (+x, +y, +z) and (-x, -y, -z)
-        static GlUniform u_rt_sky_probe_pos = GL_UNIFORM_INIT("rt_sky_probe_pos");
-        static GlUniform u_rt_sky_probe_neg = GL_UNIFORM_INIT("rt_sky_probe_neg");
-        gl_uniform_3f(&u_rt_sky_probe_pos, program, g_rt.sky_probe[0], g_rt.sky_probe[2], g_rt.sky_probe[4]);
-        gl_uniform_3f(&u_rt_sky_probe_neg, program, g_rt.sky_probe[1], g_rt.sky_probe[3], g_rt.sky_probe[5]);
-    }
-    if (effects & RT_EFFECT_GI) {
-        gl_uniform_1i(&u_rt_gi, program, RT_GI_TEXTURE_UNIT);
-        gl_uniform_1f(&u_rt_gi_tint, program, RT_GI_TINT);
-    }
-    if (effects & RT_EFFECT_LOCAL_LIGHTS) {
-        static char names[BASIC_MAX_LIGHTS][24];
-        if (!u_rt_local_index[0].name) {
-            for (int i = 0; i < BASIC_MAX_LIGHTS; i++) {
-                snprintf(names[i], sizeof(names[i]), "rt_local_index[%d]", i);
-                u_rt_local_index[i] = (GlUniform) GL_UNIFORM_INIT(names[i]);
-            }
+    if (!rt_apply_pass_unchanged(program, effects)) {
+        gl_uniform_2f(&u_rt_inv_viewport, program, 1.0f / (float) g_rt.scene_width, 1.0f / (float) g_rt.scene_height);
+        gl_uniform_1i(&u_rt_result, program, RT_TEXTURE_UNIT);
+        if (effects & RT_EFFECT_REFLECTIONS) gl_uniform_1i(&u_rt_refl, program, RT_REFL_TEXTURE_UNIT);
+        if (effects & RT_EFFECT_SKY_PROBE) { // the ambient cube: (+x, +y, +z) and (-x, -y, -z)
+            static GlUniform u_rt_sky_probe_pos = GL_UNIFORM_INIT("rt_sky_probe_pos");
+            static GlUniform u_rt_sky_probe_neg = GL_UNIFORM_INIT("rt_sky_probe_neg");
+            gl_uniform_3f(&u_rt_sky_probe_pos, program, g_rt.sky_probe[0], g_rt.sky_probe[2], g_rt.sky_probe[4]);
+            gl_uniform_3f(&u_rt_sky_probe_neg, program, g_rt.sky_probe[1], g_rt.sky_probe[3], g_rt.sky_probe[5]);
         }
-        gl_uniform_1i(&u_rt_local, program, RT_LOCAL_TEXTURE_UNIT);
-        gl_uniform_2f(&u_rt_local_size, program, (float) g_rt.width, (float) g_rt.height);
-        for (int i = 0; i < BASIC_MAX_LIGHTS; i++) gl_uniform_1i(&u_rt_local_index[i], program, g_rt.local_index[i]);
+        if (effects & RT_EFFECT_GI) {
+            gl_uniform_1i(&u_rt_gi, program, RT_GI_TEXTURE_UNIT);
+            gl_uniform_1f(&u_rt_gi_tint, program, RT_GI_TINT);
+        }
+        if (effects & RT_EFFECT_LOCAL_LIGHTS) {
+            static char names[BASIC_MAX_LIGHTS][24];
+            if (!u_rt_local_index[0].name) {
+                for (int i = 0; i < BASIC_MAX_LIGHTS; i++) {
+                    snprintf(names[i], sizeof(names[i]), "rt_local_index[%d]", i);
+                    u_rt_local_index[i] = (GlUniform) GL_UNIFORM_INIT(names[i]);
+                }
+            }
+            gl_uniform_1i(&u_rt_local, program, RT_LOCAL_TEXTURE_UNIT);
+            gl_uniform_2f(&u_rt_local_size, program, (float) g_rt.width, (float) g_rt.height);
+            for (int i = 0; i < BASIC_MAX_LIGHTS; i++) gl_uniform_1i(&u_rt_local_index[i], program, g_rt.local_index[i]);
+        }
+        if (effects & RT_EFFECT_CINEMATIC) cine_uniforms(program); // look-first lighting (rt.h "Cinematic lighting")
+        if (effects & RT_EFFECT_BEVEL) {
+            static GlUniform u_bevel_width = GL_UNIFORM_INIT("rt_bevel_width");
+            static GlUniform u_bevel_fraction = GL_UNIFORM_INIT("rt_bevel_face_fraction");
+            gl_uniform_1f(&u_bevel_width, program, RT_BEVEL_WIDTH);
+            gl_uniform_1f(&u_bevel_fraction, program, RT_BEVEL_FACE_FRACTION);
+        }
     }
-    if (effects & RT_EFFECT_CINEMATIC) cine_uniforms(program); // look-first lighting (rt.h "Cinematic lighting")
     if (effects & RT_EFFECT_BEVEL) { // bevelled map cube edges (rt.h): the cube's face mask, 0 = this draw is not bevelled
         static GlUniform u_bevel_faces = GL_UNIFORM_INIT("rt_bevel_faces");
-        static GlUniform u_bevel_width = GL_UNIFORM_INIT("rt_bevel_width");
-        static GlUniform u_bevel_fraction = GL_UNIFORM_INIT("rt_bevel_face_fraction");
         int faces = 0;
         if (mesh->material->vtable == &basic_material_vtable) {
             const BasicMaterial *m = (const BasicMaterial *) mesh->material;
@@ -3009,10 +3104,6 @@ void rt_apply_mesh_uniforms(const Mesh *mesh) {
             faces = skip ? 0 : m->rt_bevel_faces;
         }
         gl_uniform_1i(&u_bevel_faces, program, faces);
-        if (faces) {
-            gl_uniform_1f(&u_bevel_width, program, RT_BEVEL_WIDTH);
-            gl_uniform_1f(&u_bevel_fraction, program, RT_BEVEL_FACE_FRACTION);
-        }
     }
 }
 
@@ -3083,6 +3174,9 @@ void rt_unload_map(void) {
 }
 
 void rt_fini(void) {
+    free(g_prepass_sort);
+    g_prepass_sort = NULL;
+    g_prepass_sort_cap = 0;
     rt_gpu_free_emissive(&g_emissive); // the emissive light list
     g_emissive_logged = 0;
     rt_self_fini();

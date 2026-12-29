@@ -1528,6 +1528,11 @@ static int bot_segment_hits(const Game *game, const vec3 a, const vec3 d, const 
     const float min_x = MIN(a.x, a.x + d.x), max_x = MAX(a.x, a.x + d.x);
     const float min_y = MIN(a.y, a.y + d.y), max_y = MAX(a.y, a.y + d.y);
     const float min_z = MIN(a.z, a.z + d.z), max_z = MAX(a.z, a.z + d.z);
+    const float org[3] = {a.x, a.y, a.z};
+    const int small[3] = {fabsf(d.x) < 1e-6f, fabsf(d.y) < 1e-6f, fabsf(d.z) < 1e-6f};
+    const float inv_dir[3] = {small[0] ? 0.0f : 1.0f / d.x, small[1] ? 0.0f : 1.0f / d.y, small[2] ? 0.0f : 1.0f / d.z};
+    const float qa = d.x * d.x + d.z * d.z;
+    const float inv_2qa = qa >= 1e-8f ? 1.0f / (2.0f * qa) : 0.0f;
     for (size_t i = 0; i < map->object_count; i++) {
         const Object *o = map->objects[i];
         if (!bot_object_solid(o) || (!ramps && o->ramp)) continue;
@@ -1545,30 +1550,29 @@ static int bot_segment_hits(const Game *game, const vec3 a, const vec3 d, const 
             if (qx * qx + qz * qz >= rad * rad) continue;
         }
         float t0 = 0.0f, t1 = 1.0f;
-        const float org[3] = {a.x, a.y, a.z}, dir[3] = {d.x, d.y, d.z};
         const float lo[3] = {bx0, by0, bz0}, hi[3] = {bx1, by1, bz1};
         int hit = 1;
         for (int k = 0; k < 3 && hit; k++) {
-            if (fabsf(dir[k]) < 1e-6f) {
+            if (small[k]) {
                 if (org[k] < lo[k] || org[k] > hi[k]) hit = 0;
                 continue;
             }
-            float n = (lo[k] - org[k]) / dir[k], f = (hi[k] - org[k]) / dir[k];
+            float n = (lo[k] - org[k]) * inv_dir[k], f = (hi[k] - org[k]) * inv_dir[k];
             if (n > f) { const float t = n; n = f; f = t; }
             if (n > t0) t0 = n;
             if (f < t1) t1 = f;
             if (t0 > t1) hit = 0;
         }
         if (hit && is_cyl) {
-            const float ox = a.x - o->position.x, oz = a.z - o->position.z, qa = d.x * d.x + d.z * d.z;
+            const float ox = a.x - o->position.x, oz = a.z - o->position.z;
             const float qb = 2.0f * (ox * d.x + oz * d.z), qc = ox * ox + oz * oz - rad * rad;
             const float disc = qb * qb - 4.0f * qa * qc;
             if (qa < 1e-8f) hit = qc < 0.0f;
             else if (disc <= 0.0f) hit = 0;
             else {
                 const float sq = sqrtf(disc);
-                t0 = MAX(t0, (-qb - sq) / (2.0f * qa));
-                t1 = MIN(t1, (-qb + sq) / (2.0f * qa));
+                t0 = MAX(t0, (-qb - sq) * inv_2qa);
+                t1 = MIN(t1, (-qb + sq) * inv_2qa);
                 hit = t0 <= t1;
             }
         }
