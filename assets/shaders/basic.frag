@@ -10,6 +10,11 @@
 #ifndef KN_RT_CINE
 #define KN_RT_CINE 1
 #endif
+#ifdef KN_NO_DISCARD
+#if !defined(GL_ES) && __VERSION__ >= 420
+layout(early_fragment_tests) in;
+#endif
+#endif
 out vec4 frag_color;
 
 in vec2 tex_coord;
@@ -1433,7 +1438,9 @@ vec3 decal_apply(vec3 base) {
 }
 
 void main() {
+#ifndef KN_NO_DISCARD
     if (clip_enabled && dot(clip_plane.xyz, world_pos) + clip_plane.w < 0.0) discard;
+#endif
     vec2 scaled_tex_coord;
     vec4 object_color = color;
 
@@ -1454,7 +1461,9 @@ void main() {
     vec4 texel = texture(tex, t_tex_coord.xy);
     if (tex_srgb) texel.rgb = srgb_to_linear(texel.rgb);
     vec4 base_color = texel * object_color;
+#ifndef KN_NO_DISCARD
     if (base_color.a < alpha_test) discard;
+#endif
     paint_glow = vec3(0.0);
     // the shaders and the mask read the geometry uv (TSL uv(), deob:108727 / the paintMaskMap texture node)
     if (wear_enabled) base_color.rgb = wear_apply(base_color.rgb, scaled_tex_coord);

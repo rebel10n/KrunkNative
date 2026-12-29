@@ -33,29 +33,41 @@ static int g_basic_failed; // the Krunker variant did not build: tried once, mat
 
 int basic_material_failed(void) { return g_basic_failed; }
 
-// basic.frag's compile-time variants (the header of basic.frag): [0] Krunker's path, every Box Office ray-tracing
-// block compiled out; [1] ray tracing without the Cinematic-only blocks; [2] everything. A draw inside the traced
-// world / viewmodel pass (rt_world_effects() != 0) takes [1] or [2] (rt_cinematic()), every other draw [0]: the gate
-// uniforms basic.c and rt_pass.c set are all 0 outside those passes, so [0] renders the same while carrying none of
-// the ray-tracing code (register pressure, uniforms). [1] / [2] are compiled the first time a traced pass needs them;
-// one that fails to compile falls back to the full program, then to [0].
-static unsigned int g_basic_variants[3];
-static unsigned char g_basic_variant_tried[3];
-static const char *const BASIC_VARIANT_DEFINES[3] = {
+// basic.frag's compile-time variants (the header of basic.frag): [0..2] keep clip/alpha-test discard,
+// [3..5] define KN_NO_DISCARD (early_fragment_tests on GLSL 420+) for opaque draws without clip or alpha test.
+// [0]/[3] Krunker's path, every Box Office ray-tracing block compiled out; [1]/[4] ray tracing without
+// Cinematic-only blocks; [2]/[5] everything. [1..5] compile on first use (or via prewarm); failures fall back
+// to the discard twin, then [2], then [0].
+#define BASIC_VARIANT_COUNT 6
+static unsigned int g_basic_variants[BASIC_VARIANT_COUNT];
+static unsigned char g_basic_variant_tried[BASIC_VARIANT_COUNT];
+static const char *const BASIC_VARIANT_DEFINES[BASIC_VARIANT_COUNT] = {
     "#define KN_RT 0\n#define KN_RT_CINE 0\n",
     "#define KN_RT 1\n#define KN_RT_CINE 0\n",
     "#define KN_RT 1\n#define KN_RT_CINE 1\n",
+    "#define KN_RT 0\n#define KN_RT_CINE 0\n#define KN_NO_DISCARD 1\n",
+    "#define KN_RT 1\n#define KN_RT_CINE 0\n#define KN_NO_DISCARD 1\n",
+    "#define KN_RT 1\n#define KN_RT_CINE 1\n#define KN_NO_DISCARD 1\n",
 };
 
-static unsigned int g_basic_variant_started[3]; // basic_material_prewarm_rt's shader_compile_async id
+static unsigned int g_basic_variant_started[BASIC_VARIANT_COUNT]; // basic_material_prewarm_rt's shader_compile_async id
 
-void basic_material_prewarm_rt(const int variant) {
-    if (variant < 1 || variant > 2 || g_basic_variant_tried[variant] || g_basic_variant_started[variant]) return;
+static float g_clip_plane[4];
+static int g_clip_enabled;
+
+static void basic_prewarm_one(const int variant) {
+    if (variant < 0 || variant >= BASIC_VARIANT_COUNT || g_basic_variant_tried[variant] || g_basic_variant_started[variant]) return;
     char *vert_shader = concat(assets_path(), "shaders/basic.vert");
     char *frag_shader = concat(assets_path(), "shaders/basic.frag");
     if (vert_shader && frag_shader) g_basic_variant_started[variant] = shader_compile_async(vert_shader, frag_shader, BASIC_VARIANT_DEFINES[variant]);
     free(vert_shader);
     free(frag_shader);
+}
+
+void basic_material_prewarm_rt(const int variant) {
+    if (variant < 1 || variant > 2) return;
+    basic_prewarm_one(variant);
+    basic_prewarm_one(variant + 3);
 }
 
 static unsigned int basic_variant_program(const int variant) {
@@ -183,15 +195,25 @@ static void basic_paint_graph_uniforms(const BasicPaintGraph *g) {
 
 void basic_material_select_program(Material *base) {
     if (!base || base->vtable != &basic_material_vtable || !shader_program) return;
+    const BasicMaterial *material = (const BasicMaterial *) base;
+    const ClientRenderSettings *render_settings = client_render_settings();
+    const int hide_ao_planes = material->ambient_group && (!render_settings->ambient_shading || (rt_world_effects() & RT_EFFECT_AO));
+    const int no_discard = material->alpha_test <= 0.0f && !hide_ao_planes && !base->transparent && !g_clip_enabled;
     unsigned int program = shader_program;
     if (rt_world_effects()) {
-        program = basic_variant_program(rt_cinematic() ? 2 : 1);
+        const int rt_idx = rt_cinematic() ? 2 : 1;
+        program = no_discard ? basic_variant_program(rt_idx + 3) : 0;
+        if (!program) program = basic_variant_program(rt_idx);
         if (!program) program = basic_variant_program(2);
         if (!program) program = shader_program;
     } else {
-        const BasicMaterial *material = (const BasicMaterial *) base;
         const BasicPaintGraph *g = material->paint_enabled && material->paint_shader == 100 ? basic_paint_graph_find(material->paint_graph) : NULL;
-        if (g) program = g->program;
+        if (g) {
+            program = g->program;
+        } else if (no_discard) {
+            program = basic_variant_program(3);
+            if (!program) program = shader_program;
+        }
     }
     base->program = program;
 }
@@ -255,9 +277,6 @@ int basic_lights_list(BasicLight *out, const int max, const int lighting) {
     }
     return count;
 }
-
-static float g_clip_plane[4];
-static int g_clip_enabled;
 
 void basic_material_set_clip_plane(const float plane[4]) {
     g_clip_enabled = plane != NULL;
@@ -742,9 +761,10 @@ void basic_material_update_uniforms(Material *base) {
     // irradiance instead of the constant AmbientLight. Mode 1 samples the PMREM table (also used by scene_env, same
     // unit); mode 2 (no sky dome: the table was painted from the fog alone) blends the map's sky_color and fog in
     // the shader. Light maps and `ambient_enabled` keep their own paths (basic.frag).
-    // The Krunker variant of basic.frag (KN_RT 0, basic_material_select_program) has none of the Box Office
-    // ray-tracing uniforms: their uploads (cache lookups that would find no location) are skipped for it.
-    const int rt_program = program != shader_program;
+    // The Krunker variants of basic.frag (KN_RT 0, basic_material_select_program) have none of the Box Office
+    // ray-tracing uniforms: their uploads (cache lookups that would find no location) are skipped for them.
+    const int rt_program = program != 0 && (program == g_basic_variants[1] || program == g_basic_variants[2] ||
+                                            program == g_basic_variants[4] || program == g_basic_variants[5]);
     int sky_ambient_mode = 0;
     if (rt_program && (rt_world_effects() & RT_EFFECT_SKY_AMBIENT) && !material->unlit) {
         float up[3];

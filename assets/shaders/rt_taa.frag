@@ -61,22 +61,16 @@ void main() {
     }
     bool inside = prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0;
 
-    // 3x3 neighbourhood bounds of the current frame; the history is clamped into them
-    vec3 lo = current, hi = current, sum = current;
-    float alo = current4.a, ahi = current4.a;
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            if (x == 0 && y == 0) continue;
-            vec4 c4 = texelFetch(scene, clamp(pix + ivec2(x, y), ivec2(0), limit), 0); // CLAMP_TO_EDGE
-            vec3 c = c4.rgb;
-            lo = min(lo, c);
-            hi = max(hi, c);
-            sum += c;
-            alo = min(alo, c4.a);
-            ahi = max(ahi, c4.a);
-        }
-    }
-    vec3 mean = sum / 9.0;
+    // 5-tap cross neighbourhood bounds of the current frame; the history is clamped into them
+    vec4 n0 = texelFetch(scene, clamp(pix + ivec2(-1, 0), ivec2(0), limit), 0);
+    vec4 n1 = texelFetch(scene, clamp(pix + ivec2(1, 0), ivec2(0), limit), 0);
+    vec4 n2 = texelFetch(scene, clamp(pix + ivec2(0, -1), ivec2(0), limit), 0);
+    vec4 n3 = texelFetch(scene, clamp(pix + ivec2(0, 1), ivec2(0), limit), 0);
+    vec3 lo = min(current, min(min(n0.rgb, n1.rgb), min(n2.rgb, n3.rgb)));
+    vec3 hi = max(current, max(max(n0.rgb, n1.rgb), max(n2.rgb, n3.rgb)));
+    vec3 mean = (current + n0.rgb + n1.rgb + n2.rgb + n3.rgb) * 0.2;
+    float alo = min(current4.a, min(min(n0.a, n1.a), min(n2.a, n3.a)));
+    float ahi = max(current4.a, max(max(n0.a, n1.a), max(n2.a, n3.a)));
     vec3 out_color = current;
     if (inside) {
         vec4 prev4 = texture(history, prev_uv);

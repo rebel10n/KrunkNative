@@ -80,6 +80,7 @@ static struct {
     unsigned int msaa_fbo, msaa_color_rb, msaa_depth_rb; // antiAlias target
     int width, height, samples;                          // allocated size
     int active;                                          // between begin() and end()
+    int viewmodel_drawn;                                 // fps viewmodel rendered this frame (needs TAA depth blit)
     int prev_draw_fbo;
     int fb_width, fb_height;                             // default framebuffer size at begin()
     int last_width, last_height;                         // render_target_size()
@@ -434,7 +435,8 @@ static unsigned int taa_resolve(void) {
         rt.taa_valid = 0;
     }
     const int write = rt.taa_index, read = rt.taa_index ^ 1;
-    if (rt.taa_depth_fbo) { // this frame's depth (the MSAA one resolved): only the viewmodel's pixels are < 1
+    const int has_vm_depth = rt.viewmodel_drawn && rt.taa_depth_fbo && rt.taa_depth_tex;
+    if (has_vm_depth) { // this frame's depth (the MSAA one resolved): only the viewmodel's pixels are < 1
         gl_release_texture(rt.taa_depth_tex);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, rt.samples ? rt.msaa_fbo : rt.fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, rt.taa_depth_fbo);
@@ -461,7 +463,7 @@ static unsigned int taa_resolve(void) {
     glUniform1i(rt.taa_loc_history, TAA_HISTORY_UNIT);
     glUniform1i(rt.taa_loc_velocity, TAA_VELOCITY_UNIT);
     glUniform1i(rt.taa_loc_depth, TAA_DEPTH_UNIT);
-    glUniform1i(rt.taa_loc_depth_valid, rt.taa_depth_tex != 0);
+    glUniform1i(rt.taa_loc_depth_valid, has_vm_depth);
     glUniform2f(rt.taa_loc_texel, 1.0f / (float) rt.width, 1.0f / (float) rt.height);
     glUniformMatrix4fv(rt.taa_loc_sky, 1, GL_TRUE, sky);
     glUniform1i(rt.taa_loc_valid, rt.taa_valid);
@@ -727,6 +729,7 @@ static int rt_filtered(const ClientRenderSettings *s) {
 int render_target_begin(Client *client) {
     const ClientRenderSettings *s = client_render_settings();
     rt.active = 0;
+    rt.viewmodel_drawn = 0;
     rt.last_width = rt.last_height = 0;
     if (!client || !client->window) return 0;
 
@@ -799,6 +802,10 @@ int render_target_begin(Client *client) {
     rt.last_height = height;
     rt.active = 1;
     return 1;
+}
+
+void render_target_note_viewmodel(void) {
+    if (rt.active) rt.viewmodel_drawn = 1;
 }
 
 // CSS Filter Effects 1: saturate(s) and hue-rotate(a) colour matrices (row-major).

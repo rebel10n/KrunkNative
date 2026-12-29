@@ -3453,6 +3453,7 @@ static void client_tick_game(Client *client, const float now, const float frame_
             // Box Office ray tracing (rt.h): the weapon / arms reflect the world and take its bounce
             if (!scenario) rt_viewmodel_frame(client->fps_scene, &fps_camera);
             if (!scenario) rt_begin_viewmodel();
+            if (!scenario && scene_target) render_target_note_viewmodel();
             scene_render(client->fps_scene, &fps_camera);
             if (!scenario) rt_end_viewmodel();
             if (!scenario) shadow_end_world();

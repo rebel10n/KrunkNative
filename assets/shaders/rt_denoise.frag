@@ -104,11 +104,11 @@ void main() {
         frag_out = pass == 0 ? vec4(current.rg, 0.0, 0.0) : current;
         return;
     }
-    vec3 pos = world_at(uv, depth);
     vec4 nd = texture(rt_normal, uv);
     vec3 n = nd.xyz;
 
     if (pass == 2) {
+        vec3 pos = world_at(uv, depth);
         vec2 prev_uv;
         float view_depth;
         bool moved;
@@ -135,6 +135,7 @@ void main() {
     }
 
     if (pass == 0) {
+        vec3 pos = world_at(uv, depth);
         vec2 prev_uv;
         float view_depth;
         bool moved;
@@ -209,24 +210,29 @@ void main() {
         float view_depth_now = (view_projection * vec4(pos, 1.0)).w;
         frag_out = vec4(value, view_depth_now, min(history_length + 1.0, 32.0));
     } else {
-        float depth_scale = 1.0 / max(length(pos - camera_position) * 0.02, 1e-3);
+        float center_depth = current.b;
+        float depth_scale = 1.0 / max(center_depth * 0.02, 1e-3);
         vec2 sum = vec2(0.0);
         vec2 weight_sum = vec2(0.0);
-        for (int y = -2; y <= 2; y++) {
-            for (int x = -2; x <= 2; x++) {
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
                 vec2 at = uv + vec2(float(x), float(y)) * float(step_size) * rt_texel;
-                float d = texture(rt_depth, at).r;
-                if (d >= 1.0) continue;
-                vec4 sample_nd = texture(rt_normal, at);
-                vec3 p = world_at(at, d);
-                float plane_distance = length(p - pos);
-                float dot_n = max(dot(n, sample_nd.xyz), 0.0);
-                float kernel = (abs(x) == 2 ? 0.0625 : abs(x) == 1 ? 0.25 : 0.375) * (abs(y) == 2 ? 0.0625 : abs(y) == 1 ? 0.25 : 0.375);
+                vec4 s = texture(rt_input, at);
+                if (s.b <= 0.0) continue;
+                float depth_diff = abs(s.b - center_depth);
+                vec3 sn = texture(rt_normal, at).xyz;
+                float dot_n = max(dot(n, sn), 0.0);
+                float d2 = dot_n * dot_n;
+                float d4 = d2 * d2;
+                float d8 = d4 * d4;
+                float d16 = d8 * d8;
+                float kernel = (x == 0 ? 0.5 : 0.25) * (y == 0 ? 0.5 : 0.25);
                 // R (shadow): tight stops keep the penumbra edges; G (AO): twice the depth reach and a
                 // softer normal stop (corners of a box still separate at dot 0, which both stops keep)
-                vec2 w = kernel * vec2(exp(-plane_distance * depth_scale) * pow(dot_n, 16.0),
-                                       exp(-plane_distance * depth_scale * 0.5) * pow(dot_n, 4.0));
-                sum += texture(rt_input, at).rg * w;
+                float e_ao = exp(-depth_diff * depth_scale * 0.5);
+                float e_vis = e_ao * e_ao;
+                vec2 w = kernel * vec2(e_vis * d16, e_ao * d4);
+                sum += s.rg * w;
                 weight_sum += w;
             }
         }
