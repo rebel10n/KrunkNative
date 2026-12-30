@@ -585,7 +585,6 @@ void scene_render(const Scene *scene, Camera *camera) {
 
         if (mesh->geometry->vao != vao_bound || !vao_bound) {
             glBindVertexArray(mesh->geometry->vao);
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->geometry->ebo);
             vao_bound = mesh->geometry->vao;
         }
 
