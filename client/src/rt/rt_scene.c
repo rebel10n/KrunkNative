@@ -241,25 +241,32 @@ static int node_alloc(NodeList *list) {
 }
 
 // Partitions prims[first, first + count) into two halves and returns the split position (first + left
-// count); 0 = make a leaf. SAH over RT_SAH_BINS centroid bins on the widest centroid axis; a range the
+// count); 0 = make a leaf. SAH over RT_SAH_BINS centroid bins across all three axes; a range the
 // SAH will not split (equal centroids, or a leaf is cheaper) above leaf_max falls back to a median split
-// so the depth stays bounded.
+// along the widest centroid axis so the depth stays bounded.
 static int build_split(BuildPrim *prims, const int first, const int count, const int leaf_max, const float node_min[3], const float node_max[3]) {
     float cmin[3], cmax[3];
     aabb_reset(cmin, cmax);
     for (int i = first; i < first + count; i++) aabb_add_point(cmin, cmax, prims[i].centroid);
-    int axis = 0;
-    for (int a = 1; a < 3; a++) if (cmax[a] - cmin[a] > cmax[axis] - cmin[axis]) axis = a;
-    const float extent = cmax[axis] - cmin[axis];
+    int widest_axis = 0;
+    for (int a = 1; a < 3; a++) if (cmax[a] - cmin[a] > cmax[widest_axis] - cmin[widest_axis]) widest_axis = a;
 
+    const float node_area = aabb_area(node_min, node_max);
+    const float inv_node_area = node_area > 0.0f ? 1.0f / node_area : 1.0f;
+    float best_cost = (float) count; // the leaf's cost (one unit per primitive)
+    int best_axis = -1;
     int best_bin = -1;
-    if (extent > 0.0f) {
+    float best_scale = 0.0f;
+
+    for (int a = 0; a < 3; a++) {
+        const float extent = cmax[a] - cmin[a];
+        if (extent <= 0.0f) continue;
         float bin_min[RT_SAH_BINS][3], bin_max[RT_SAH_BINS][3];
         int bin_count[RT_SAH_BINS] = {0};
         for (int b = 0; b < RT_SAH_BINS; b++) aabb_reset(bin_min[b], bin_max[b]);
         const float scale = (float) RT_SAH_BINS / extent;
         for (int i = first; i < first + count; i++) {
-            int b = (int) ((prims[i].centroid[axis] - cmin[axis]) * scale);
+            int b = (int) ((prims[i].centroid[a] - cmin[a]) * scale);
             if (b >= RT_SAH_BINS) b = RT_SAH_BINS - 1;
             if (b < 0) b = 0;
             bin_count[b]++;
@@ -280,29 +287,33 @@ static int build_split(BuildPrim *prims, const int first, const int count, const
         float lmin[3], lmax[3];
         aabb_reset(lmin, lmax);
         int lc = 0;
-        const float node_area = aabb_area(node_min, node_max);
-        float best_cost = (float) count; // the leaf's cost (one unit per primitive)
         for (int b = 0; b < RT_SAH_BINS - 1; b++) {
             if (bin_count[b]) aabb_add_box(lmin, lmax, bin_min[b], bin_max[b]);
             lc += bin_count[b];
             if (!lc || !right_count[b + 1]) continue;
-            const float cost = 1.0f + (aabb_area(lmin, lmax) * (float) lc + right_area[b + 1] * (float) right_count[b + 1]) / (node_area > 0.0f ? node_area : 1.0f);
-            if (cost < best_cost) { best_cost = cost; best_bin = b; }
-        }
-        if (best_bin >= 0) {
-            const float split = cmin[axis] + (float) (best_bin + 1) / scale;
-            int lo = first, hi = first + count - 1;
-            while (lo <= hi) {
-                if (prims[lo].centroid[axis] < split) { lo++; continue; }
-                const BuildPrim tmp = prims[lo]; prims[lo] = prims[hi]; prims[hi] = tmp;
-                hi--;
+            const float cost = 1.0f + (aabb_area(lmin, lmax) * (float) lc + right_area[b + 1] * (float) right_count[b + 1]) * inv_node_area;
+            if (cost < best_cost) {
+                best_cost = cost;
+                best_axis = a;
+                best_bin = b;
+                best_scale = scale;
             }
-            if (lo > first && lo < first + count) return lo;
-            best_bin = -1; // the bins' rounding put everything on one side
         }
+    }
+
+    if (best_axis >= 0) {
+        const float split = cmin[best_axis] + (float) (best_bin + 1) / best_scale;
+        int lo = first, hi = first + count - 1;
+        while (lo <= hi) {
+            if (prims[lo].centroid[best_axis] < split) { lo++; continue; }
+            const BuildPrim tmp = prims[lo]; prims[lo] = prims[hi]; prims[hi] = tmp;
+            hi--;
+        }
+        if (lo > first && lo < first + count) return lo;
     }
     if (count <= leaf_max) return 0;
     // median split along the widest axis (nth_element would do; a full sort is fine at these sizes)
+    const int axis = widest_axis;
     const int mid = first + count / 2;
     for (int i = first + 1; i < first + count; i++) { // insertion sort by centroid[axis]: ranges here are small
         const BuildPrim key = prims[i];
