@@ -117,12 +117,14 @@ static int g_rendered_w, g_rendered_h, g_rendered_mode, g_rendered_strike, g_ren
 static float g_rendered_xdire;
 static HtmlElem g_rendered_canvas;
 static GLuint g_rendered_tex;
+static float g_rendered_accum_dt;
 
 static void preview_render_cache_reset(void) {
     g_rendered_player = NULL;
     g_rendered_w = g_rendered_h = 0;
     g_rendered_canvas = 0;
     g_rendered_tex = 0;
+    g_rendered_accum_dt = 0.0f;
 }
 #define PREVIEW_DUMP_FRAME 60
 #define PREVIEW_MAX_SIZE 4096 // render target edge limit (device px)
@@ -689,19 +691,26 @@ void client_class_preview_render(Client *client) {
     const int show_shadow = strike && strike_screen_top() == STRIKE_SCREEN_MAIN_MENU;
 #ifndef __EMSCRIPTEN__
     // Skip re-rendering the offscreen FBO when the preview is static (Krunker Strike's viewer
-    // has animate=false, or delta==0) and nothing that affects the rendered image changed.
-    if (preview->shown && !dump_path && !bones_log && (strike || delta <= 0.0f) &&
+    // has animate=false, or delta==0), or throttle idle menu animations to 30 Hz while
+    // accumulating delta so playback speed is preserved.
+    if (preview->shown && !dump_path && !bones_log &&
         preview->player == g_rendered_player && preview->player->mesh &&
         width == g_rendered_w && height == g_rendered_h &&
         g_v10_mode == g_rendered_mode && strike == g_rendered_strike &&
         show_shadow == g_rendered_shadow && page_canvas == g_rendered_canvas &&
         preview->color_tex == g_rendered_tex &&
         (g_v10_mode != 2 || g_v10_xdire == g_rendered_xdire)) {
-        return;
+        if (strike || delta <= 0.0f) return;
+        if (g_rendered_accum_dt + delta < (1.0f / 30.0f)) {
+            g_rendered_accum_dt += delta;
+            return;
+        }
     }
 #endif
 
-    if (!strike) preview_animate(preview->player, &preview->step_dir, delta); // FRVR's viewer: animate false
+    const float anim_dt = fminf(delta + g_rendered_accum_dt, 0.1f);
+    g_rendered_accum_dt = 0.0f;
+    if (!strike) preview_animate(preview->player, &preview->step_dir, anim_dt); // FRVR's viewer: animate false
     strike_shadow_update(preview->scene, strike);
     preview_frame(client);
     preview->player->crouch_val = strike ? 1.0f : 0.0f; // FRVR: crouchVal = options.crouch (true)
