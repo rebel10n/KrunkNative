@@ -626,6 +626,14 @@ void image_cache_set_clock(ImageCache *cache, const double now_ms) {
     }
 }
 
+int image_cache_has_anim(const ImageCache *cache) {
+    if (!cache) return 0;
+    for (int i = 0; i < cache->count; i++) {
+        if (cache->slots[i]->anim && cache->slots[i]->entry.tex) return 1;
+    }
+    return 0;
+}
+
 /* Reason of the latest image_fail(), for the KRUNKNATIVE_HTML_IMAGE_LOG line. */
 static const char *image_last_reason = "";
 

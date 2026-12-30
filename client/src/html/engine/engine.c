@@ -181,6 +181,15 @@ struct Engine {
     CssComputed pseudo_ring[HTML_ENGINE_PSEUDO_RING];
     int pseudo_next;
 
+    /* offscreen RGBA8 page cache (skips glb_submit when the page display list is unchanged) */
+    unsigned page_fbo;
+    unsigned page_fbo_tex;
+    int page_fbo_w, page_fbo_h;
+    int page_fbo_dirty;
+    int page_fbo_has_external;               /* 1 when dl contains an external <canvas> */
+    int page_fbo_top_separate;               /* 1 when HTML_LAYER_TOP is rendered separately */
+    unsigned prof_fbo_hit, prof_fbo_miss, prof_fbo_bypass;
+
     /* diagnostics */
     int verbose;
     int profile;
@@ -325,7 +334,9 @@ static void prof_report(Engine *g, double now)
     const GlbStats gs = glb_stats(g->glb);
     uint32_t hcap = 0, hlive = 0, htombs = 0;
     events_handler_stats(&g->events, &hcap, &hlive, &htombs);
-    fprintf(stderr, ")  last frame %d draws %d culled  handlers %u/%u (%u tombs)\n", gs.draw_calls, gs.culled, hlive, hcap, htombs);
+    fprintf(stderr, ")  last frame %d draws %d culled  fbo %u/%u/%u  handlers %u/%u (%u tombs)\n",
+            gs.draw_calls, gs.culled, g->prof_fbo_hit, g->prof_fbo_miss, g->prof_fbo_bypass, hlive, hcap, htombs);
+    g->prof_fbo_hit = g->prof_fbo_miss = g->prof_fbo_bypass = 0;
     memset(&g->st_decode, 0, sizeof(ProfStat));
     memset(&g->st_restyle, 0, sizeof(ProfStat));
     memset(&g->st_cascade, 0, sizeof(ProfStat));
@@ -1041,6 +1052,7 @@ int engine_canvas_put(Engine *g, const HtmlElem e, const unsigned char *rgba, co
     const int changed = created || c->w != w || c->h != h;
     c->w = w;
     c->h = h;
+    g->page_fbo_dirty = 1;
     if (changed) engine_mark_paint(g, e); /* the display list gains / resizes the image */
     return 1;
 }
@@ -2386,6 +2398,14 @@ static void engine_destroy(Engine *g)
     while (g->n_canvases) canvas_drop(g, g->n_canvases - 1);
     free(g->canvases);
     video_players_destroy(g->videos);
+    if (g->page_fbo_tex) {
+        GLuint t = (GLuint) g->page_fbo_tex;
+        glDeleteTextures(1, &t);
+    }
+    if (g->page_fbo) {
+        GLuint f = (GLuint) g->page_fbo;
+        glDeleteFramebuffers(1, &f);
+    }
     if (g->glb) glb_destroy(g->glb);
     if (g->images) image_cache_destroy(g->images);
     css_values_set_font_ratio_fn(NULL, NULL);
@@ -2735,6 +2755,7 @@ static int engine_set_size_ex(Engine *g, const int width, const int height, cons
     g->need_layout = 1;
     paint_invalidate_all(&g->paint);
     g->need_paint = 1;
+    g->page_fbo_dirty = 1;
     vlog("resize %dx%d (dpr %g: %gx%g CSS px)", width, height, dpr, g->vw, g->vh);
     return 1;
 }
@@ -2883,6 +2904,18 @@ void html_ui_backend_render(UI *ui, const int layers)
             if (!g->text || text_atlas_generation(g->text) == atlas_gen) break;
         }
         g->need_paint = 0;
+        g->page_fbo_dirty = 1;
+        g->page_fbo_has_external = 0;
+        for (int ci = 0; ci < g->n_canvases && !g->page_fbo_has_external; ci++) {
+            if (!g->canvases[ci].external || !g->canvases[ci].tex) continue;
+            const uint32_t ext_tex = g->canvases[ci].tex;
+            for (int di = 0; di < g->dl.n; di++) {
+                if (g->dl.items[di].op == DL_IMAGE && g->dl.items[di].u.image.tex == ext_tex) {
+                    g->page_fbo_has_external = 1;
+                    break;
+                }
+            }
+        }
         if (g->dump_dl) dump_display_list(&g->dl);
         const double ms = wall_ms() - t0;
         g->stats.paint_ms += ms;
@@ -2890,19 +2923,93 @@ void html_ui_backend_render(UI *ui, const int layers)
         if (g->profile) { prof_add(&g->st_paint, ms); g->fr_paint += ms; }
     }
 
-    /* submit every frame: the scene under the page changes */
+    /* offscreen FBO cache for static HTML UI frames: render g->dl (and optional
+     * top/overlay) into a premultiplied RGBA8 FBO when dirty or resized, then
+     * blit the cached texture as a single fullscreen quad every frame. */
     const double t1 = wall_ms();
     const GLboolean depth_was_on = glIsEnabled(GL_DEPTH_TEST);
     g->decode_ms = 0.0;
     g->decodes = g->decodes_deferred = 0;
     image_cache_set_clock(g->images, engine_now_ms()); /* animated GIFs: the frame due now */
-    glb_begin(g->glb, g->fb_w, g->fb_h, g->paint.device_scale);
-    if (g->dl.n) glb_submit(g->glb, &g->dl);
-    if (layers & HTML_LAYER_TOP) { /* else html_ui_render_top() draws them after the client's GL */
-        if (g->top_dl.n) glb_submit(g->glb, &g->top_dl);
-        if (g->overlay.n) glb_submit(g->glb, &g->overlay);
+
+    const int top_inline = (layers & HTML_LAYER_TOP) ? 1 : 0;
+    const int has_dynamic_content =
+        g->page_fbo_has_external ||
+        (g->videos && video_players_count(g->videos) > 0) ||
+        image_cache_has_anim(g->images);
+
+    const int can_use_fbo = !has_dynamic_content && g->fb_w > 0 && g->fb_h > 0;
+    if (can_use_fbo) {
+        if (!g->page_fbo || g->page_fbo_w != g->fb_w || g->page_fbo_h != g->fb_h) {
+            if (!g->page_fbo) {
+                GLuint fbo = 0;
+                glGenFramebuffers(1, &fbo);
+                g->page_fbo = fbo;
+            }
+            if (g->page_fbo_tex) {
+                GLuint old_tex = (GLuint) g->page_fbo_tex;
+                glDeleteTextures(1, &old_tex);
+                g->page_fbo_tex = 0;
+            }
+            GLuint tex = 0;
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g->fb_w, g->fb_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            g->page_fbo_tex = tex;
+            g->page_fbo_w = g->fb_w;
+            g->page_fbo_h = g->fb_h;
+            g->page_fbo_dirty = 1;
+            GLint prev_fbo = 0;
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, g->page_fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            glBindFramebuffer(GL_FRAMEBUFFER, (GLuint) prev_fbo);
+        }
+        if (g->page_fbo_top_separate != (!top_inline)) {
+            g->page_fbo_top_separate = !top_inline;
+            g->page_fbo_dirty = 1;
+        }
+        if (g->page_fbo_dirty) {
+            GLint prev_fbo = 0;
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, g->page_fbo);
+            glViewport(0, 0, g->fb_w, g->fb_h);
+            glDisable(GL_SCISSOR_TEST);
+            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glb_begin(g->glb, g->fb_w, g->fb_h, g->paint.device_scale);
+            if (g->dl.n) glb_submit(g->glb, &g->dl);
+            if (top_inline) {
+                if (g->top_dl.n) glb_submit(g->glb, &g->top_dl);
+                if (g->overlay.n) glb_submit(g->glb, &g->overlay);
+            }
+            glb_end(g->glb);
+            glBindFramebuffer(GL_FRAMEBUFFER, (GLuint) prev_fbo);
+            /* If any lazy image decode was deferred, keep the FBO dirty so it fills in next frame. */
+            g->page_fbo_dirty = g->decodes_deferred > 0 ? 1 : 0;
+            g->prof_fbo_miss++;
+        } else {
+            g->prof_fbo_hit++;
+        }
+        if (g->dl.n || (top_inline && (g->top_dl.n || g->overlay.n))) {
+            glb_blit_fullscreen(g->glb, g->page_fbo_tex, g->fb_w, g->fb_h);
+        }
+    } else {
+        g->page_fbo_dirty = 1;
+        g->prof_fbo_bypass++;
+        glb_begin(g->glb, g->fb_w, g->fb_h, g->paint.device_scale);
+        if (g->dl.n) glb_submit(g->glb, &g->dl);
+        if (top_inline) { /* else html_ui_render_top() draws them after the client's GL */
+            if (g->top_dl.n) glb_submit(g->glb, &g->top_dl);
+            if (g->overlay.n) glb_submit(g->glb, &g->overlay);
+        }
+        glb_end(g->glb);
     }
-    glb_end(g->glb);
     image_cache_frame(g->images);
     if (g->profile && g->decodes) { prof_add(&g->st_decode, g->decode_ms); g->fr_decode += g->decode_ms; }
     /* glb_end(): blend on with GL_SRC_ALPHA/GL_ONE_MINUS_SRC_ALPHA, depth off,

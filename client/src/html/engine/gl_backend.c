@@ -2682,6 +2682,100 @@ void glb_end(GlBackend *b) {
     g_active_texture = 0;
 }
 
+void glb_blit_fullscreen(GlBackend *b, unsigned tex, int fb_w, int fb_h) {
+    if (!b || !tex || fb_w <= 0 || fb_h <= 0 || b->in_frame) return;
+
+    const GLint cull_was_on = glIsEnabled(GL_CULL_FACE);
+    GLint blend_eq_rgb = GL_FUNC_ADD, blend_eq_a = GL_FUNC_ADD;
+    glGetIntegerv(GL_BLEND_EQUATION_RGB, &blend_eq_rgb);
+    glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &blend_eq_a);
+
+    glUseProgram(b->program);
+    g_active_shader = b->program;
+    glBindVertexArray(b->vao);
+    glBindBuffer(GL_ARRAY_BUFFER, b->vbo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b->ibo);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, (GLuint) tex);
+
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glColorMask(1, 1, 1, 1);
+    glViewport(0, 0, fb_w, fb_h);
+    glUniform2f(b->loc_viewport, (float) fb_w, (float) fb_h);
+    glUniform1i(b->loc_stencil_pass, 0);
+    if (b->up_poly_n != 0) {
+        glUniform1i(b->loc_poly_n, 0);
+        b->up_poly_n = 0;
+    }
+
+    const float w = (float) fb_w, h = (float) fb_h;
+    GlbVertex v[4];
+    memset(v, 0, sizeof(v));
+    const float xs[4] = {0.0f, w, w, 0.0f};
+    const float ys[4] = {0.0f, 0.0f, h, h};
+    const float us[4] = {0.0f, 1.0f, 1.0f, 0.0f};
+    const float vs[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 4; i++) {
+        v[i].x = xs[i];
+        v[i].y = ys[i];
+        v[i].u = us[i];
+        v[i].v = vs[i];
+        v[i].rgba[0] = v[i].rgba[1] = v[i].rgba[2] = v[i].rgba[3] = 255;
+        v[i].mode = (float) MODE_IMAGE;
+    }
+    const uint32_t idx[6] = {0, 1, 2, 0, 2, 3};
+    const size_t vbytes = sizeof(v);
+    const size_t ibytes = sizeof(idx);
+
+    if (vbytes > b->vbo_cap) {
+        b->vbo_cap = GLB_VBO_RING_BYTES;
+        b->vbo_off = 0;
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) b->vbo_cap, NULL, GL_STREAM_DRAW);
+    } else if (b->vbo_off + vbytes > b->vbo_cap) {
+        b->vbo_off = 0;
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) b->vbo_cap, NULL, GL_STREAM_DRAW);
+    }
+    const uint32_t base_vertex = (uint32_t) (b->vbo_off / sizeof(GlbVertex));
+    glBufferSubData(GL_ARRAY_BUFFER, (GLintptr) b->vbo_off, (GLsizeiptr) vbytes, v);
+    b->vbo_off += vbytes;
+
+    uint32_t adj[6];
+    for (int i = 0; i < 6; i++) adj[i] = idx[i] + base_vertex;
+    if (ibytes > b->ibo_cap) {
+        b->ibo_cap = GLB_IBO_RING_BYTES;
+        b->ibo_off = 0;
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr) b->ibo_cap, NULL, GL_STREAM_DRAW);
+    } else if (b->ibo_off + ibytes > b->ibo_cap) {
+        b->ibo_off = 0;
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr) b->ibo_cap, NULL, GL_STREAM_DRAW);
+    }
+    const size_t draw_ibo_off = b->ibo_off;
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, (GLintptr) draw_ibo_off, (GLsizeiptr) ibytes, adj);
+    b->ibo_off += ibytes;
+
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, (const void *) (uintptr_t) draw_ibo_off);
+
+    b->stats.draw_calls = 1;
+    b->stats.vertices = 4;
+    b->stats.fbo_passes = 0;
+    b->stats.culled = 0;
+
+    if (cull_was_on) glEnable(GL_CULL_FACE);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBlendEquationSeparate((GLenum) blend_eq_rgb, (GLenum) blend_eq_a);
+    glBindVertexArray(0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    g_active_texture = 0;
+}
+
 GlbStats glb_stats(const GlBackend *b) {
     GlbStats s = {0, 0, 0, 0};
     return b ? b->stats : s;

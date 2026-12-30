@@ -61,4 +61,10 @@ void glb_begin(GlBackend *b, int fb_w, int fb_h, float device_scale);
 void glb_submit(GlBackend *b, const DisplayList *list);
 void glb_end(GlBackend *b);
 
+// Composites a premultiplied RGBA8 texture (y-up, matching an FBO attachment)
+// over the entire currently bound framebuffer (fb_w x fb_h) as a single
+// textured quad with GL_ONE / GL_ONE_MINUS_SRC_ALPHA blending. Preserves
+// depth test disabled / client blend / shader cache contract of glb_end().
+void glb_blit_fullscreen(GlBackend *b, unsigned tex, int fb_w, int fb_h);
+
 GlbStats glb_stats(const GlBackend *b);

@@ -166,6 +166,9 @@ void image_cache_frame(ImageCache *cache);                           /* once per
 /* Once per frame before the draws: the clock (engine_now_ms(), the scenario's pinned clock included)
  * animated GIFs follow; each starts at its first decode and shows the frame due then (image.c ImageAnim). */
 void image_cache_set_clock(ImageCache *cache, double now_ms);
+/* 1 if any animated GIF texture in the cache changed frame during the last image_cache_set_clock()
+ * or image_entry_load(), or is a live animated GIF currently playing. */
+int  image_cache_has_anim(const ImageCache *cache);
 /* Game content arrived (asset_arrival_generation(), the native on-demand fetch): images that
  * failed with "file not found" and whose asset file exists now are probed again, and pending remote
  * images the fetcher gave up on become errors (image_entry_error). Returns how many changed (the
