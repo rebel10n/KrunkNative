@@ -5,6 +5,11 @@ layout (location = 1) in vec2 v_tex_coord;
 layout (location = 2) in vec3 v_color;
 // glTF vertex normals (gltf.c): only read when the material sets use_vertex_normal
 layout (location = 3) in vec3 v_normal;
+// Per-instance column-major model matrix (scene.c instanced static cubes): only read when use_instancing is true
+layout (location = 4) in vec4 v_inst_col0;
+layout (location = 5) in vec4 v_inst_col1;
+layout (location = 6) in vec4 v_inst_col2;
+layout (location = 7) in vec4 v_inst_col3;
 
 out vec2 tex_coord;
 out vec3 world_pos;
@@ -31,6 +36,7 @@ uniform float liquid_value;  // liquidVal at the last 50 ms liquid update
 // the transformed origin, scaled by the transform's x / y axis lengths (sizeAttenuation true)
 uniform bool sprite;
 uniform bool use_vertex_normal;
+uniform bool use_instancing;
 
 void main() {
     tex_coord = v_tex_coord;
@@ -43,12 +49,13 @@ void main() {
     vec3 position = v_pos;
     if (wave_height != 0.0) position.z += wave_height * sin(float(gl_VertexID) / 5.0 + liquid_value * wave_speed / 4.0);
 
-    vec4 transformed_pos = transform * vec4(position, 1.0);
+    mat4 model = use_instancing ? mat4(v_inst_col0, v_inst_col1, v_inst_col2, v_inst_col3) : transform;
+    vec4 transformed_pos = model * vec4(position, 1.0);
     vec4 view_pos = camera_world_inverse * transformed_pos;
-    obj_scale = vec3(length(transform[0].xyz), length(transform[1].xyz), length(transform[2].xyz));
+    obj_scale = vec3(length(model[0].xyz), length(model[1].xyz), length(model[2].xyz));
     if (sprite) {
         vec2 scale = obj_scale.xy;
-        view_pos = camera_world_inverse * transform * vec4(0.0, 0.0, 0.0, 1.0);
+        view_pos = camera_world_inverse * model * vec4(0.0, 0.0, 0.0, 1.0);
         view_pos.xy += position.xy * scale;
         transformed_pos = inverse(camera_world_inverse) * view_pos;
     }
@@ -57,7 +64,7 @@ void main() {
     // flip sign when determinant is negative so mirrored meshes keep outward normals.
     world_normal = vec3(0.0);
     if (use_vertex_normal) {
-        mat3 m = mat3(transform);
+        mat3 m = mat3(model);
         vec3 c0 = cross(m[1], m[2]);
         vec3 c1 = cross(m[2], m[0]);
         vec3 c2 = cross(m[0], m[1]);

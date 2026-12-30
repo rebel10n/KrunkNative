@@ -1586,3 +1586,119 @@ BasicMaterial *basic_material_init() {
     material->base.program = shader_program;
     return material;
 }
+
+static uint64_t basic_hash_bytes(uint64_t h, const void *data, const size_t len) {
+    const unsigned char *p = (const unsigned char *) data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t) p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// Returns 1 if `mesh` can share a glDrawElementsInstanced draw with another cube matching
+// all fragment-stage and GL-state uniforms (basic.frag is unchanged, so per-cube uniforms
+// such as uv_size, color, and rt_bevel_faces must match within each batch).
+int basic_material_instancing_key(const Mesh *mesh, uint64_t *hash_out) {
+    if (!mesh || !mesh->geometry || !mesh->material || mesh->material->vtable != &basic_material_vtable) return 0;
+    if (mesh->material->transparent || mesh->material->wireframe || mesh->prewarm) return 0;
+    if (mesh->geometry->draw_mode && mesh->geometry->draw_mode != GL_TRIANGLES) return 0;
+
+    const BasicMaterial *m = (const BasicMaterial *) mesh->material;
+    if (mesh->geometry != g_cube_geometry && m->uv_mode != BASIC_UV_CUBE) return 0;
+    if (m->ambient_group || m->sprite || m->wave_height != 0.0f) return 0;
+    if (m->use_vertex_color || m->use_flat_normal || m->use_vertex_normal) return 0;
+    if (m->emissive_texture || m->light_map || m->env_map || m->projection_uv) return 0;
+    if (m->paint_enabled || m->wear_texture || m->metal_rough_texture || m->ao_texture) return 0;
+    if (m->decal_texture || m->specular_texture || m->phong || m->maps_flip_v) return 0;
+    if (m->texture_rotation != 0.0f) return 0;
+
+    uint64_t h = 14695981039346656037ULL;
+    const int no_shadow_receive = mesh->no_shadow_receive ? 1 : 0;
+    h = basic_hash_bytes(h, &mesh->material->program, sizeof(mesh->material->program));
+    h = basic_hash_bytes(h, &mesh->geometry->vao, sizeof(mesh->geometry->vao));
+    h = basic_hash_bytes(h, &no_shadow_receive, sizeof(no_shadow_receive));
+    h = basic_hash_bytes(h, &m->texture, sizeof(m->texture));
+    h = basic_hash_bytes(h, &m->normal_texture, sizeof(m->normal_texture));
+    h = basic_hash_bytes(h, &m->rt_bump_texture, sizeof(m->rt_bump_texture));
+    h = basic_hash_bytes(h, &m->normal_scale, sizeof(m->normal_scale));
+    h = basic_hash_bytes(h, &m->rt_class, sizeof(m->rt_class));
+    h = basic_hash_bytes(h, &m->rt_metalness, sizeof(m->rt_metalness));
+    h = basic_hash_bytes(h, &m->rt_roughness, sizeof(m->rt_roughness));
+    h = basic_hash_bytes(h, &m->rt_reflect, sizeof(m->rt_reflect));
+    h = basic_hash_bytes(h, &m->rt_f0, sizeof(m->rt_f0));
+    h = basic_hash_bytes(h, &m->rt_bump, sizeof(m->rt_bump));
+    h = basic_hash_bytes(h, &m->rt_bevel_faces, sizeof(m->rt_bevel_faces));
+    h = basic_hash_bytes(h, &m->uv_mode, sizeof(m->uv_mode));
+    h = basic_hash_bytes(h, &m->uv_flip_sides, sizeof(m->uv_flip_sides));
+    h = basic_hash_bytes(h, &m->uv_flip_top, sizeof(m->uv_flip_top));
+    h = basic_hash_bytes(h, &m->uv_size, sizeof(m->uv_size));
+    h = basic_hash_bytes(h, &m->use_color_gradient, sizeof(m->use_color_gradient));
+    h = basic_hash_bytes(h, &m->color_bottom, sizeof(m->color_bottom));
+    h = basic_hash_bytes(h, &m->alpha_test, sizeof(m->alpha_test));
+    h = basic_hash_bytes(h, &m->ramp_shade_width, sizeof(m->ramp_shade_width));
+    h = basic_hash_bytes(h, &m->unlit, sizeof(m->unlit));
+    h = basic_hash_bytes(h, &m->ambient_enabled, sizeof(m->ambient_enabled));
+    h = basic_hash_bytes(h, &m->fog_enabled, sizeof(m->fog_enabled));
+    h = basic_hash_bytes(h, &m->double_sided, sizeof(m->double_sided));
+    h = basic_hash_bytes(h, &m->cull_front, sizeof(m->cull_front));
+    h = basic_hash_bytes(h, &m->additive_blend, sizeof(m->additive_blend));
+    h = basic_hash_bytes(h, &m->no_depth_write, sizeof(m->no_depth_write));
+    h = basic_hash_bytes(h, &m->texture_srgb, sizeof(m->texture_srgb));
+    h = basic_hash_bytes(h, &m->emissive_srgb, sizeof(m->emissive_srgb));
+    h = basic_hash_bytes(h, &m->gltf_srgb_maps, sizeof(m->gltf_srgb_maps));
+    h = basic_hash_bytes(h, &m->scene_env_intensity, sizeof(m->scene_env_intensity));
+    h = basic_hash_bytes(h, &m->scene_env_override, sizeof(m->scene_env_override));
+    h = basic_hash_bytes(h, &m->color, sizeof(m->color));
+    h = basic_hash_bytes(h, &m->emissive, sizeof(m->emissive));
+    h = basic_hash_bytes(h, &m->texture_repeat, sizeof(m->texture_repeat));
+    h = basic_hash_bytes(h, &m->texture_offset, sizeof(m->texture_offset));
+    h = basic_hash_bytes(h, &m->texture_base_offset, sizeof(m->texture_base_offset));
+    *hash_out = h;
+    return 1;
+}
+
+int basic_material_instancing_equal(const Mesh *a, const Mesh *b) {
+    if (a->material->program != b->material->program) return 0;
+    if (a->no_shadow_receive != b->no_shadow_receive) return 0;
+    if (a->geometry != b->geometry) return 0;
+    const BasicMaterial *ma = (const BasicMaterial *) a->material;
+    const BasicMaterial *mb = (const BasicMaterial *) b->material;
+    return ma->texture == mb->texture &&
+           ma->normal_texture == mb->normal_texture &&
+           ma->rt_bump_texture == mb->rt_bump_texture &&
+           ma->normal_scale == mb->normal_scale &&
+           ma->rt_class == mb->rt_class &&
+           ma->rt_metalness == mb->rt_metalness &&
+           ma->rt_roughness == mb->rt_roughness &&
+           ma->rt_reflect == mb->rt_reflect &&
+           ma->rt_f0 == mb->rt_f0 &&
+           ma->rt_bump == mb->rt_bump &&
+           ma->rt_bevel_faces == mb->rt_bevel_faces &&
+           ma->uv_mode == mb->uv_mode &&
+           ma->uv_flip_sides == mb->uv_flip_sides &&
+           ma->uv_flip_top == mb->uv_flip_top &&
+           ma->uv_size.x == mb->uv_size.x && ma->uv_size.y == mb->uv_size.y && ma->uv_size.z == mb->uv_size.z &&
+           ma->use_color_gradient == mb->use_color_gradient &&
+           ma->color_bottom.x == mb->color_bottom.x && ma->color_bottom.y == mb->color_bottom.y &&
+           ma->color_bottom.z == mb->color_bottom.z && ma->color_bottom.w == mb->color_bottom.w &&
+           ma->alpha_test == mb->alpha_test &&
+           ma->ramp_shade_width == mb->ramp_shade_width &&
+           ma->unlit == mb->unlit &&
+           ma->ambient_enabled == mb->ambient_enabled &&
+           ma->fog_enabled == mb->fog_enabled &&
+           ma->double_sided == mb->double_sided &&
+           ma->cull_front == mb->cull_front &&
+           ma->additive_blend == mb->additive_blend &&
+           ma->no_depth_write == mb->no_depth_write &&
+           ma->texture_srgb == mb->texture_srgb &&
+           ma->emissive_srgb == mb->emissive_srgb &&
+           ma->gltf_srgb_maps == mb->gltf_srgb_maps &&
+           ma->scene_env_intensity == mb->scene_env_intensity &&
+           ma->scene_env_override == mb->scene_env_override &&
+           ma->color.x == mb->color.x && ma->color.y == mb->color.y && ma->color.z == mb->color.z && ma->color.w == mb->color.w &&
+           ma->emissive.x == mb->emissive.x && ma->emissive.y == mb->emissive.y && ma->emissive.z == mb->emissive.z && ma->emissive.w == mb->emissive.w &&
+           ma->texture_repeat.x == mb->texture_repeat.x && ma->texture_repeat.y == mb->texture_repeat.y &&
+           ma->texture_offset.x == mb->texture_offset.x && ma->texture_offset.y == mb->texture_offset.y &&
+           ma->texture_base_offset.x == mb->texture_base_offset.x && ma->texture_base_offset.y == mb->texture_base_offset.y;
+}

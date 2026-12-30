@@ -15,6 +15,8 @@
 extern void basic_material_reset_texture_cache(void);
 extern void basic_material_begin_scene(void);
 extern void basic_material_end_scene(void);
+extern int basic_material_instancing_key(const Mesh *mesh, uint64_t *hash_out);
+extern int basic_material_instancing_equal(const Mesh *a, const Mesh *b);
 
 Scene *scene_init() {
     Scene *scene = calloc(1, sizeof(Scene));
@@ -289,7 +291,9 @@ void scene_remove_map_meshes(Scene *scene, const Map *map) {
 
 typedef struct {
     uint64_t key;
+    uint64_t inst_hash;
     size_t index;
+    int inst_ok;
 } SceneOpaqueItem;
 
 typedef struct {
@@ -463,6 +467,112 @@ static GlUniform u_transform = GL_UNIFORM_INIT("transform");
 static GlUniform u_camera_world_inverse = GL_UNIFORM_INIT("camera_world_inverse");
 static GlUniform u_camera_projection = GL_UNIFORM_INIT("camera_projection");
 static GlUniform u_camera_position = GL_UNIFORM_INIT("camera_position");
+static GlUniform u_use_instancing = GL_UNIFORM_INIT("use_instancing");
+
+// Dedicated per-geometry VAOs for instanced static cube draws (g_cube_geometry and the 64
+// prefab_cube_geo face-mask variants) so source VAOs used by shadow.c, rt_pass.c, and
+// non-instanced draws are never mutated with divisor-1 attributes.
+#define SCENE_INST_VAO_CACHE 64
+typedef struct {
+    unsigned int vao;
+    unsigned int src_vao;
+    unsigned int src_ebo;
+    int valid;
+} SceneInstVaoEntry;
+
+static struct {
+    SceneInstVaoEntry entries[SCENE_INST_VAO_CACHE];
+    int entry_next;
+    unsigned int vbo;
+    int vbo_cap;
+    float *cpu_buf;
+    int cpu_cap;
+    int stats_enabled;
+    unsigned int stats_frames;
+} g_inst = {.stats_enabled = -1};
+
+static unsigned int scene_inst_prepare_vao(const Geometry *geo) {
+    for (int i = 0; i < SCENE_INST_VAO_CACHE; i++) {
+        if (g_inst.entries[i].src_vao == geo->vao && g_inst.entries[i].src_ebo == geo->ebo) {
+            return g_inst.entries[i].valid ? g_inst.entries[i].vao : 0;
+        }
+    }
+
+    SceneInstVaoEntry *slot = NULL;
+    for (int i = 0; i < SCENE_INST_VAO_CACHE; i++) {
+        if (!g_inst.entries[i].src_vao) { slot = &g_inst.entries[i]; break; }
+    }
+    if (!slot) slot = &g_inst.entries[g_inst.entry_next++ % SCENE_INST_VAO_CACHE];
+
+    glBindVertexArray(geo->vao);
+    GLint geo_vbo0 = 0, geo_vbo1 = 0, en0 = 0, en1 = 0, en2 = 0, en3 = 0;
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &geo_vbo0);
+    glGetVertexAttribiv(1, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &geo_vbo1);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en0);
+    glGetVertexAttribiv(1, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en1);
+    glGetVertexAttribiv(2, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en2);
+    glGetVertexAttribiv(3, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en3);
+
+    slot->src_vao = geo->vao;
+    slot->src_ebo = geo->ebo;
+    if (!en0 || !en1 || en2 || en3 || !geo_vbo0 || !geo_vbo1) {
+        slot->valid = 0;
+        return 0;
+    }
+
+    GLint sz0 = 0, ty0 = 0, nm0 = 0, st0 = 0; void *ptr0 = NULL;
+    GLint sz1 = 0, ty1 = 0, nm1 = 0, st1 = 0; void *ptr1 = NULL;
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_SIZE, &sz0);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_TYPE, &ty0);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &nm0);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &st0);
+    glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr0);
+    glGetVertexAttribiv(1, GL_VERTEX_ATTRIB_ARRAY_SIZE, &sz1);
+    glGetVertexAttribiv(1, GL_VERTEX_ATTRIB_ARRAY_TYPE, &ty1);
+    glGetVertexAttribiv(1, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &nm1);
+    glGetVertexAttribiv(1, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &st1);
+    glGetVertexAttribPointerv(1, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr1);
+
+    if (!slot->vao) glGenVertexArrays(1, &slot->vao);
+    if (!g_inst.vbo) glGenBuffers(1, &g_inst.vbo);
+
+    glBindVertexArray(slot->vao);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, geo->ebo);
+    glBindBuffer(GL_ARRAY_BUFFER, (unsigned int) geo_vbo0);
+    glVertexAttribPointer(0, sz0, (GLenum) ty0, (GLboolean) nm0, st0, ptr0);
+    glEnableVertexAttribArray(0);
+    if (geo_vbo1 != geo_vbo0) glBindBuffer(GL_ARRAY_BUFFER, (unsigned int) geo_vbo1);
+    glVertexAttribPointer(1, sz1, (GLenum) ty1, (GLboolean) nm1, st1, ptr1);
+    glEnableVertexAttribArray(1);
+
+    glBindBuffer(GL_ARRAY_BUFFER, g_inst.vbo);
+    for (int col = 0; col < 4; col++) {
+        const unsigned int loc = (unsigned int) (4 + col);
+        glVertexAttribPointer(loc, 4, GL_FLOAT, GL_FALSE, 16 * sizeof(float), (void *) ((size_t) col * 4 * sizeof(float)));
+        glEnableVertexAttribArray(loc);
+        glVertexAttribDivisor(loc, 1);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    slot->valid = 1;
+    return slot->vao;
+}
+
+static void scene_inst_ensure_cap(const int count) {
+    if (count > g_inst.cpu_cap) {
+        int next = g_inst.cpu_cap ? g_inst.cpu_cap : 64;
+        while (next < count) next *= 2;
+        float *p = realloc(g_inst.cpu_buf, (size_t) next * 16 * sizeof(float));
+        if (!p) return;
+        g_inst.cpu_buf = p;
+        g_inst.cpu_cap = next;
+    }
+    if (count > g_inst.vbo_cap) {
+        int next = g_inst.vbo_cap ? g_inst.vbo_cap : 64;
+        while (next < count) next *= 2;
+        g_inst.vbo_cap = next;
+    }
+}
 
 void scene_render(const Scene *scene, Camera *camera) {
     int viewport[4];
@@ -528,18 +638,30 @@ void scene_render(const Scene *scene, Camera *camera) {
                 .index = i,
             };
         } else {
-            const uint64_t bucket = scene_opaque_depth_bucket(cam_z);
+            uint64_t inst_hash = 0;
+            const int inst_ok = basic_material_instancing_key(mesh, &inst_hash);
             const uint64_t prog = (uint64_t) (mesh->material->program & 0x3FFu);
             const uint64_t vao = (uint64_t) ((mesh->geometry ? mesh->geometry->vao : 0u) & 0xFFFFu);
-            unsigned int tex = 0u, ntex = 0u;
-            if (mesh->material->vtable == &basic_material_vtable) {
-                const BasicMaterial *bm = (const BasicMaterial *) mesh->material;
-                tex = bm->texture;
-                ntex = bm->normal_texture ? bm->normal_texture : bm->rt_bump_texture;
+            uint64_t key;
+            if (inst_ok) {
+                // Group identical static cubes across depth buckets so glDrawElementsInstanced
+                // merges repeated map cubes (pillars, trims, walls) regardless of distance.
+                key = (1ULL << 63) | (prog << 48) | (vao << 32) | (inst_hash & 0xFFFFFFFFULL);
+            } else {
+                const uint64_t bucket = scene_opaque_depth_bucket(cam_z);
+                unsigned int tex = 0u, ntex = 0u;
+                if (mesh->material->vtable == &basic_material_vtable) {
+                    const BasicMaterial *bm = (const BasicMaterial *) mesh->material;
+                    tex = bm->texture;
+                    ntex = bm->normal_texture ? bm->normal_texture : bm->rt_bump_texture;
+                }
+                key = (bucket << 57) | (prog << 47) | (vao << 31) | ((uint64_t) (tex & 0xFFFFu) << 15) | (uint64_t) (ntex & 0x7FFFu);
             }
             opaque[opaque_count++] = (SceneOpaqueItem) {
-                .key = (bucket << 58) | (prog << 48) | (vao << 32) | ((uint64_t) (tex & 0xFFFFu) << 16) | (uint64_t) (ntex & 0xFFFFu),
+                .key = key,
+                .inst_hash = inst_hash,
                 .index = i,
+                .inst_ok = inst_ok,
             };
         }
     }
@@ -560,13 +682,15 @@ void scene_render(const Scene *scene, Camera *camera) {
     // cubes share g_cube_geometry's. Hooks that bind another VAO restore the one they found (rt_masks.c, rt_normals.c);
     // the water copy below may not, so the tracking restarts after it.
     unsigned int vao_bound = 0;
+    size_t stat_draws = 0, stat_inst_calls = 0, stat_inst_objs = 0, stat_single = 0;
     for (size_t i = 0; i < draw_count; i++) {
         if (i == opaque_count) {
             rt_water_copy_scene(scene);
             vao_bound = 0;
             basic_material_reset_texture_cache();
         } // the first transparent draw: refraction source (no-op unless traced water / glass is in view)
-        const size_t mesh_idx = i < opaque_count ? opaque[i].index : transparent[i - opaque_count].index;
+        const int is_opaque = i < opaque_count;
+        const size_t mesh_idx = is_opaque ? opaque[i].index : transparent[i - opaque_count].index;
         Mesh *mesh = scene->meshes[mesh_idx];
         if (mesh->visible) last_transparent = mesh->material->transparent ? 1 : 0;
         if (mesh->prewarm) {
@@ -583,16 +707,33 @@ void scene_render(const Scene *scene, Camera *camera) {
             mesh->prewarm = 0;
         }
 
-        if (mesh->geometry->vao != vao_bound || !vao_bound) {
-            glBindVertexArray(mesh->geometry->vao);
-            vao_bound = mesh->geometry->vao;
-        }
-
         const unsigned int program = mesh->material->program;
         if (!program) continue; // a shader that did not build (basic_material_failed): nothing to draw with
         if (g_active_shader != program) {
             glUseProgram(program);
             g_active_shader = program;
+        }
+
+        // Batch consecutive opaque static cubes with identical fragment-stage and GL state.
+        size_t batch_count = 1;
+        if (is_opaque && opaque[i].inst_ok) {
+            const uint64_t hash = opaque[i].inst_hash;
+            const uint64_t key = opaque[i].key;
+            while (i + batch_count < opaque_count) {
+                const SceneOpaqueItem *next_item = &opaque[i + batch_count];
+                if (!next_item->inst_ok || next_item->key != key || next_item->inst_hash != hash) break;
+                Mesh *next_mesh = scene->meshes[next_item->index];
+                if (!basic_material_instancing_equal(mesh, next_mesh)) break;
+                batch_count++;
+            }
+        }
+
+        const unsigned int inst_vao = batch_count > 1 ? scene_inst_prepare_vao(mesh->geometry) : 0;
+        const int use_inst = batch_count > 1 && inst_vao != 0;
+        const unsigned int want_vao = use_inst ? inst_vao : mesh->geometry->vao;
+        if (want_vao != vao_bound || !vao_bound) {
+            glBindVertexArray(want_vao);
+            vao_bound = want_vao;
         }
 
         // per-draw defaults; BasicMaterial overrides them (FrontSide culling, additive
@@ -604,7 +745,6 @@ void scene_render(const Scene *scene, Camera *camera) {
         shadow_apply_mesh_uniforms(mesh); // sun shadow receiver uniforms (shadow.c)
         rt_apply_mesh_uniforms(mesh);     // Box Office ray tracing: rt_effects for this draw (rt.h)
 
-        gl_uniform_mat4(&u_transform, program, GL_TRUE, mesh->transform_matrix);
         if (program != last_camera_program) {
             int camera_set = 0;
             for (int p = 0; p < camera_program_count && !camera_set; p++) camera_set = camera_programs[p] == program;
@@ -616,6 +756,36 @@ void scene_render(const Scene *scene, Camera *camera) {
             }
             last_camera_program = program;
         }
+
+        if (use_inst) {
+            scene_inst_ensure_cap((int) batch_count);
+            if (g_inst.cpu_buf && (int) batch_count <= g_inst.cpu_cap) {
+                for (size_t k = 0; k < batch_count; k++) {
+                    const float *m = scene->meshes[opaque[i + k].index]->transform_matrix;
+                    float *dst = g_inst.cpu_buf + k * 16;
+                    dst[0] = m[0];  dst[1] = m[4];  dst[2] = m[8];   dst[3] = m[12];
+                    dst[4] = m[1];  dst[5] = m[5];  dst[6] = m[9];   dst[7] = m[13];
+                    dst[8] = m[2];  dst[9] = m[6];  dst[10] = m[10]; dst[11] = m[14];
+                    dst[12] = m[3]; dst[13] = m[7]; dst[14] = m[11]; dst[15] = m[15];
+                }
+                glBindBuffer(GL_ARRAY_BUFFER, g_inst.vbo);
+                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) (batch_count * 16 * sizeof(float)), g_inst.cpu_buf, GL_STREAM_DRAW);
+                gl_uniform_1i(&u_use_instancing, program, 1);
+                glDrawElementsInstanced(GL_TRIANGLES, mesh->geometry->index_count, GL_UNSIGNED_INT, NULL, (GLsizei) batch_count);
+                stat_draws++;
+                stat_inst_calls++;
+                stat_inst_objs += batch_count;
+                i += batch_count - 1;
+                continue;
+            }
+        }
+
+        if (mesh->geometry->vao != vao_bound) {
+            glBindVertexArray(mesh->geometry->vao);
+            vao_bound = mesh->geometry->vao;
+        }
+        gl_uniform_1i(&u_use_instancing, program, 0);
+        gl_uniform_mat4(&u_transform, program, GL_TRUE, mesh->transform_matrix);
 
         // Wireframe materials (skin wireframe flag, editor wireframe). OBJ models draw their
         // triangle edges as GL_LINES on every platform (geometry_wire_ebo). Procedural geometry
@@ -637,10 +807,21 @@ void scene_render(const Scene *scene, Camera *camera) {
         }
 #endif
         glDrawElements(draw_mode, index_count, GL_UNSIGNED_INT, NULL);
+        stat_draws++;
+        stat_single++;
 #ifndef KN_GLES
         if (polygon_line) glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 #endif
         if (wire_ebo) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->geometry->ebo);
+    }
+
+    if (g_inst.stats_enabled < 0) {
+        const char *v = getenv("KRUNKNATIVE_SCENE_STATS");
+        g_inst.stats_enabled = (v && *v && *v != '0') ? 1 : 0;
+    }
+    if (g_inst.stats_enabled && stat_draws + stat_inst_objs > 50 && (++g_inst.stats_frames % 60u) == 0u) {
+        fprintf(stderr, "[scene] draws=%zu inst_calls=%zu inst_objs=%zu single_draws=%zu\n",
+                stat_draws, stat_inst_calls, stat_inst_objs, stat_single);
     }
 
     if (last_transparent < 0) last_transparent = entry_blend; // only prewarm draws: GL_BLEND as the call found it
