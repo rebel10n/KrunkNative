@@ -211,6 +211,7 @@ struct Engine {
     DisplayList page_tmp_dl;
     unsigned prof_fbo_hit, prof_fbo_miss, prof_fbo_bypass;
     unsigned prof_fbo_layers_hit, prof_fbo_layers_miss;
+    unsigned prof_paint_skipped;
     int prof_last_draws;
 
     /* diagnostics */
@@ -357,13 +358,15 @@ static void prof_report(Engine *g, double now)
     const GlbStats gs = glb_stats(g->glb);
     uint32_t hcap = 0, hlive = 0, htombs = 0;
     events_handler_stats(&g->events, &hcap, &hlive, &htombs);
-    fprintf(stderr, ")  last frame %d draws %d culled  fbo %u/%u/%u (layers %u/%u)  handlers %u/%u (%u tombs)\n",
+    fprintf(stderr, ")  last frame %d draws %d culled  fbo %u/%u/%u (layers %u/%u, skip %u)  handlers %u/%u (%u tombs)\n",
             g->prof_last_draws ? g->prof_last_draws : gs.draw_calls, gs.culled,
             g->prof_fbo_hit, g->prof_fbo_miss, g->prof_fbo_bypass,
             g->prof_fbo_layers_hit, g->prof_fbo_layers_miss,
+            g->prof_paint_skipped,
             hlive, hcap, htombs);
     g->prof_fbo_hit = g->prof_fbo_miss = g->prof_fbo_bypass = 0;
     g->prof_fbo_layers_hit = g->prof_fbo_layers_miss = 0;
+    g->prof_paint_skipped = 0;
     memset(&g->st_decode, 0, sizeof(ProfStat));
     memset(&g->st_restyle, 0, sizeof(ProfStat));
     memset(&g->st_cascade, 0, sizeof(ProfStat));
@@ -1344,9 +1347,167 @@ static void account_layout_change(Engine *g, int r)
 }
 
 static void save_scroll_offsets(Engine *g);
+static uint64_t dl_item_hash(const DlItem *it);
+
+static uint8_t scale_alpha_u8(uint8_t base, float k)
+{
+    float a = base * k;
+    if (a < 0.0f) a = 0.0f;
+    if (a > 255.0f) a = 255.0f;
+    return (uint8_t) (a + 0.5f);
+}
+
+static int dl_idx_in_live_run(const Engine *g, int idx)
+{
+    if (!g->page_plan_valid || idx < 0 || idx >= g->dl.n) return 0;
+    for (int r = 0; r < g->page_n_runs; r++) {
+        if (idx >= g->page_runs[r].start && idx < g->page_runs[r].end)
+            return g->page_runs[r].layer_idx < 0;
+    }
+    return 0;
+}
+
+static int anim_only_fast_props(const CssComputed *old, const CssComputed *s, int allow_tshadow)
+{
+    if (!old || !s) return 0;
+    CssComputed norm = *s;
+    norm.opacity = old->opacity;
+    norm.transform = old->transform;
+    norm.transform_origin_x = old->transform_origin_x;
+    norm.transform_origin_y = old->transform_origin_y;
+    norm.hash_non_inherited = old->hash_non_inherited;
+    if (allow_tshadow) {
+        norm.text_shadow = old->text_shadow;
+        norm.hash_inherited = old->hash_inherited;
+    }
+    return memcmp(&norm, old, sizeof(CssComputed)) == 0;
+}
+
+static int try_anim_fast_patch(Engine *g, HtmlElem e, const ElemData *d, const CssComputed *old, const CssComputed *s, int r)
+{
+    if (g->need_rebuild || g->need_layout || g->need_paint) return 0;
+    if (!g->page_plan_valid || g->dl.n <= 0 || g->page_fbo_bypass_reason) return 0;
+    if (r != LAYOUT_RESTYLE_TRANSFORM && r != LAYOUT_RESTYLE_PAINT) return 0;
+    if (!old || !s || !d->box) return 0;
+    if (old->opacity <= 0.0f || s->opacity <= 0.0f) return 0;
+    if (old->transform.has_3d || s->transform.has_3d) return 0;
+    if (old->filter_count || s->filter_count || old->backdrop_filter_count || s->backdrop_filter_count ||
+        old->mask_layer_count || s->mask_layer_count) return 0;
+
+    const int tshadow_changed =
+        old->text_shadow.count != s->text_shadow.count ||
+        memcmp(&old->text_shadow, &s->text_shadow, sizeof(old->text_shadow)) != 0;
+    if (tshadow_changed) {
+        if (dom_first_child(g->dom, e)) return 0;
+        if (old->text_shadow.count != 1 || s->text_shadow.count != 1) return 0;
+        if (old->text_shadow.items[0].blur <= 0.0f || s->text_shadow.items[0].blur <= 0.0f) return 0;
+    }
+    if (!anim_only_fast_props(old, s, tshadow_changed)) return 0;
+
+    const int need_xform = (r == LAYOUT_RESTYLE_TRANSFORM);
+    const int need_opacity = (old->opacity != s->opacity);
+    if (!need_xform && !need_opacity && !tshadow_changed) {
+        g->prof_paint_skipped++;
+        return 1;
+    }
+
+    PaintPatchSlot slot;
+    memset(&slot, 0, sizeof slot);
+    slot.dl_xform_idx = slot.dl_opacity_idx = -1;
+    if (need_xform || need_opacity) {
+        if (!paint_get_patch_slot(&g->paint, d->box, &slot)) return 0;
+    }
+
+    Mat2D new_m = {1, 0, 0, 1, 0, 0};
+    if (need_xform) {
+        if (old->transform.count <= 0 || s->transform.count <= 0) return 0;
+        if (slot.dl_xform_idx < 0 || slot.dl_xform_idx >= g->dl.n) return 0;
+        if (g->dl.items[slot.dl_xform_idx].op != DL_PUSH_TRANSFORM) return 0;
+        if (!dl_idx_in_live_run(g, slot.dl_xform_idx)) return 0;
+        new_m = paint_box_transform(d->box);
+        if (fabsf(new_m.a - 1.0f) <= 1e-6f && fabsf(new_m.b) <= 1e-6f &&
+            fabsf(new_m.c) <= 1e-6f && fabsf(new_m.d - 1.0f) <= 1e-6f &&
+            fabsf(new_m.e) <= 1e-6f && fabsf(new_m.f) <= 1e-6f) return 0;
+    }
+
+    if (need_opacity) {
+        if (slot.dl_opacity_idx < 0 || slot.dl_opacity_idx >= g->dl.n) return 0;
+        if (!dl_idx_in_live_run(g, slot.dl_opacity_idx)) return 0;
+        const DlOp op = g->dl.items[slot.dl_opacity_idx].op;
+        if (!slot.opacity_folded) {
+            if (op != DL_PUSH_GROUP) return 0;
+        } else {
+            switch (op) {
+                case DL_RECT: case DL_RRECT: case DL_BORDER: case DL_IMAGE:
+                case DL_GLYPHS: case DL_BOX_SHADOW: case DL_TEXT_SHADOW:
+                    break;
+                default:
+                    return 0;
+            }
+        }
+    }
+
+    int ts_idx[8];
+    int n_ts = 0;
+    CssColor ts_col = {0};
+    if (tshadow_changed) {
+        n_ts = paint_get_tshadow_indices(&g->paint, d->box, d->node, ts_idx, 8);
+        if (n_ts <= 0) return 0;
+        ts_col = paint_resolve_color(s->text_shadow.items[0].color, s);
+        if (ts_col.a == 0) return 0;
+        for (int i = 0; i < n_ts; i++) {
+            if (ts_idx[i] < 0 || ts_idx[i] >= g->dl.n) return 0;
+            if (g->dl.items[ts_idx[i]].op != DL_TEXT_SHADOW) return 0;
+            if (!dl_idx_in_live_run(g, ts_idx[i])) return 0;
+        }
+    }
+
+    if (need_xform) {
+        g->dl.items[slot.dl_xform_idx].u.transform.m = new_m;
+        if (g->page_dl_hash_valid && g->page_dl_hash_n == g->dl.n && g->page_dl_hashes)
+            g->page_dl_hashes[slot.dl_xform_idx] = dl_item_hash(&g->dl.items[slot.dl_xform_idx]);
+        g->observe_pending = 1;
+    }
+    if (need_opacity) {
+        DlItem *it = &g->dl.items[slot.dl_opacity_idx];
+        const float k = s->opacity;
+        if (!slot.opacity_folded) {
+            it->u.group.opacity = k;
+        } else {
+            switch (it->op) {
+                case DL_RECT: it->u.rect.color.a = scale_alpha_u8(slot.base_alpha[0], k); break;
+                case DL_RRECT: it->u.rrect.color.a = scale_alpha_u8(slot.base_alpha[0], k); break;
+                case DL_BORDER:
+                    for (int ei = 0; ei < 4; ei++) it->u.border.color[ei].a = scale_alpha_u8(slot.base_alpha[ei], k);
+                    break;
+                case DL_IMAGE: it->u.image.opacity = slot.base_opacity * k; break;
+                case DL_GLYPHS: it->u.glyphs.color.a = scale_alpha_u8(slot.base_alpha[0], k); break;
+                case DL_BOX_SHADOW: it->u.box_shadow.color.a = scale_alpha_u8(slot.base_alpha[0], k); break;
+                case DL_TEXT_SHADOW: it->u.text_shadow.color.a = scale_alpha_u8(slot.base_alpha[0], k); break;
+                default: break;
+            }
+        }
+        if (g->page_dl_hash_valid && g->page_dl_hash_n == g->dl.n && g->page_dl_hashes)
+            g->page_dl_hashes[slot.dl_opacity_idx] = dl_item_hash(it);
+    }
+    if (tshadow_changed) {
+        const CssShadow *sh = &s->text_shadow.items[0];
+        for (int i = 0; i < n_ts; i++) {
+            DlItem *it = &g->dl.items[ts_idx[i]];
+            it->u.text_shadow.dx = sh->x;
+            it->u.text_shadow.dy = sh->y;
+            it->u.text_shadow.blur = sh->blur;
+            it->u.text_shadow.color = ts_col;
+            if (g->page_dl_hash_valid && g->page_dl_hash_n == g->dl.n && g->page_dl_hashes)
+                g->page_dl_hashes[ts_idx[i]] = dl_item_hash(it);
+        }
+    }
+    g->prof_paint_skipped++;
+    return 1;
+}
 
 /* Hands the element's current computed record to layout (old = shadow). */
-static void restyle_to_layout(Engine *g, HtmlElem e, ElemData *d)
+static void restyle_to_layout_ex(Engine *g, HtmlElem e, ElemData *d, int from_anim)
 {
     if (!g->tree) {
         g->need_rebuild = 1;
@@ -1361,8 +1522,15 @@ static void restyle_to_layout(Engine *g, HtmlElem e, ElemData *d)
         g->anim_scroll_saved = 1;
         if (g->saved_scroll_len) g->restore_scroll_pending = 1;
     }
-    account_layout_change(g, layout_restyled(g->tree, d->node, old));
+    const int r = layout_restyled(g->tree, d->node, old);
+    if (!(from_anim && try_anim_fast_patch(g, e, d, old, d->computed, r)))
+        account_layout_change(g, r);
     shadow_set(g, e, d->computed);
+}
+
+static void restyle_to_layout(Engine *g, HtmlElem e, ElemData *d)
+{
+    restyle_to_layout_ex(g, e, d, 0);
 }
 
 /* A ::before/::after box: the pseudo-element's own box among the element box's
@@ -1424,7 +1592,7 @@ static void anim_dirty_cb(void *user, HtmlElem key, unsigned flags)
     CssComputed **slot = anim_base_slot(g, key, 0);
     if (!slot || !*slot || !anim_record(d, ps)) return;
     anim_write(g, key, d, *slot, engine_now_ms());
-    if (ps == ANIM_PSEUDO_NONE) restyle_to_layout(g, e, d); /* layout_restyled() classifies it */
+    if (ps == ANIM_PSEUDO_NONE) restyle_to_layout_ex(g, e, d, 1); /* layout_restyled() classifies it */
     else pseudo_to_layout(g, e, d, ps, flags);
 }
 

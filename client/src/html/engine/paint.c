@@ -472,6 +472,15 @@ struct PaintCache {
     float snap_ox, snap_oy;     /* frame origin in its transform space when recorded */
     uint64_t hash;      /* style/order hash the list was recorded for */
     uint32_t gen;       /* last frame this cache was used */
+    int local_xform_idx;        /* index of own DL_PUSH_TRANSFORM in list, or -1 */
+    int local_opacity_idx;      /* index of own DL_PUSH_GROUP or folded primitive in list, or -1 */
+    int dl_xform_idx;           /* index in flattened page DisplayList, or -1 */
+    int dl_opacity_idx;         /* index in flattened page DisplayList, or -1 */
+    uint8_t opacity_folded;     /* 1 when pop_group folded pure opacity into a single primitive */
+    uint8_t base_alpha[4];      /* unscaled alpha bytes before opacity scaling */
+    float base_opacity;         /* unscaled opacity before opacity scaling (DL_IMAGE) */
+    struct { const void *node; int local_idx; int dl_idx; } ts_patches[8];
+    int n_ts_patches;
     uint8_t valid;
     uint8_t dirty;
 };
@@ -1437,6 +1446,13 @@ static void paint_text_run(Painter *p, const Box *tb, const TextRun *run, float 
             it.u.text_shadow.dy = sh->y;
             it.u.text_shadow.bounds = bounds;
         }
+        if (sh->blur > 0 && s->text_shadow.count == 1 && tb && tb->parent && tb->parent->node &&
+            p->cache && p->cache->n_ts_patches < 8) {
+            p->cache->ts_patches[p->cache->n_ts_patches].node = tb->parent->node;
+            p->cache->ts_patches[p->cache->n_ts_patches].local_idx = p->dl->n;
+            p->cache->ts_patches[p->cache->n_ts_patches].dl_idx = -1;
+            p->cache->n_ts_patches++;
+        }
         emit(p, &it);
     }
     if (selected && sel_has_fg) {
@@ -2195,8 +2211,9 @@ static void item_scale_alpha(DlItem *it, float k)
 
 /* Closes the group opened at list index `start` (the DL_PUSH_GROUP item).
  * Fast path: a pure-opacity group whose content is exactly one primitive
- * (and no nested context) becomes that primitive with scaled alpha. */
-static void pop_group(Painter *p, int start, int children_before)
+ * (and no nested context) becomes that primitive with scaled alpha.
+ * Returns the index of the surviving group/primitive, or -1 if unpatchable. */
+static int pop_group_ex(Painter *p, int start, int children_before, int is_root_group)
 {
     DisplayList *dl = p->dl;
     DlItem *g = &dl->items[start];
@@ -2212,13 +2229,46 @@ static void pop_group(Painter *p, int start, int children_before)
             }
         }
         if (prims == 1 && other == 0) {
+            if (is_root_group && p->cache) {
+                const DlItem *pi = &dl->items[prim_index];
+                int patchable = 1;
+                memset(p->cache->base_alpha, 255, sizeof p->cache->base_alpha);
+                p->cache->base_opacity = 1.0f;
+                switch (pi->op) {
+                case DL_RECT: p->cache->base_alpha[0] = pi->u.rect.color.a; break;
+                case DL_RRECT: p->cache->base_alpha[0] = pi->u.rrect.color.a; break;
+                case DL_BORDER:
+                    for (int ei = 0; ei < 4; ei++) p->cache->base_alpha[ei] = pi->u.border.color[ei].a;
+                    break;
+                case DL_IMAGE: p->cache->base_opacity = pi->u.image.opacity; break;
+                case DL_GLYPHS: p->cache->base_alpha[0] = pi->u.glyphs.color.a; break;
+                case DL_BOX_SHADOW: p->cache->base_alpha[0] = pi->u.box_shadow.color.a; break;
+                case DL_TEXT_SHADOW: p->cache->base_alpha[0] = pi->u.text_shadow.color.a; break;
+                default: patchable = 0; break;
+                }
+                if (patchable) {
+                    p->cache->opacity_folded = 1;
+                    p->cache->local_opacity_idx = prim_index - 1;
+                }
+            }
             item_scale_alpha(&dl->items[prim_index], g->u.group.opacity);
             memmove(&dl->items[start], &dl->items[start + 1], (size_t) (dl->n - start - 1) * sizeof(DlItem));
             dl->n--;
-            return;
+            return prim_index - 1;
         }
     }
+    if (is_root_group && p->cache && g->u.group.n_filters == 0 && !g->u.group.masked && !g->u.group.projective &&
+        g->u.group.blend == CSS_BLEND_NORMAL) {
+        p->cache->opacity_folded = 0;
+        p->cache->local_opacity_idx = start;
+    }
     emit_simple(p, DL_POP_GROUP);
+    return start;
+}
+
+static void pop_group(Painter *p, int start, int children_before)
+{
+    (void) pop_group_ex(p, start, children_before, 0);
 }
 
 /* backdrop-filter: filters what was painted before the element (in the
@@ -2683,7 +2733,10 @@ static void record_context(Painter *p, Box *b)
     const int children_before = p->cache->n_children;
     const Mat2D m = paint_box_transform(b);
     const int tr = !mat_is_identity(m);
-    if (tr) emit_transform(p, m);
+    if (tr) {
+        if (p->cache) p->cache->local_xform_idx = p->dl->n;
+        emit_transform(p, m);
+    }
     paint_backdrop(p, b);
     const int group_start = p->dl->n;
     const int grp = push_group(p, b);
@@ -2713,7 +2766,7 @@ static void record_context(Painter *p, Box *b)
 
     if (poly) emit_simple(p, DL_POP_CLIP);
     if (grp && b->style->mask_layer_count > 0 && !box_anon(b)) paint_mask_layers(p, b);
-    if (grp) pop_group(p, group_start, children_before);
+    if (grp) (void) pop_group_ex(p, group_start, children_before, 1);
     if (tr) emit_simple(p, DL_POP_TRANSFORM);
     collector_free(&col);
 }
@@ -2870,6 +2923,14 @@ static int record_if_needed(PaintCtx *ctx, Box *b, Mat2D dev_in, float snap_ox, 
     dl_clear(&c->list);
     kn_arena_reset(&c->arena);
     c->n_children = 0;
+    c->local_xform_idx = -1;
+    c->local_opacity_idx = -1;
+    c->dl_xform_idx = -1;
+    c->dl_opacity_idx = -1;
+    c->opacity_folded = 0;
+    memset(c->base_alpha, 255, sizeof c->base_alpha);
+    c->base_opacity = 1.0f;
+    c->n_ts_patches = 0;
     c->dev_in = dev_in;
     c->snap_ox = snap_ox;
     c->snap_oy = snap_oy;
@@ -2941,6 +3002,11 @@ static int flatten_context(PaintCtx *ctx, Box *b, Mat2D dev_in, float snap_ox, f
     if (record_if_needed(ctx, b, dev_in, snap_ox, snap_oy) != 0) return -1;
     PaintCache *c = table_find(ctx->caches, b);
     DisplayList *const page = out;
+    if (out == page) {
+        c->dl_xform_idx = -1;
+        c->dl_opacity_idx = -1;
+        for (int ti = 0; ti < c->n_ts_patches; ti++) c->ts_patches[ti].dl_idx = -1;
+    }
     int k = 0;
     for (int i = 0; i <= c->list.n; i++) {
         while (k < c->n_children && c->children[k].index == i) {
@@ -2977,7 +3043,16 @@ static int flatten_context(PaintCtx *ctx, Box *b, Mat2D dev_in, float snap_ox, f
             if (tr && push_pop_transform(out) != 0) return -1;
             out = page;
         }
-        if (i < c->list.n && dl_push(out, &c->list.items[i]) != 0) return -1;
+        if (i < c->list.n) {
+            if (dl_push(out, &c->list.items[i]) != 0) return -1;
+            if (out == page) {
+                if (i == c->local_xform_idx) c->dl_xform_idx = out->n - 1;
+                if (i == c->local_opacity_idx) c->dl_opacity_idx = out->n - 1;
+                for (int ti = 0; ti < c->n_ts_patches; ti++) {
+                    if (i == c->ts_patches[ti].local_idx) c->ts_patches[ti].dl_idx = out->n - 1;
+                }
+            }
+        }
     }
     return 0;
 }
@@ -3047,6 +3122,33 @@ static int paint_build_once(PaintCtx *ctx, Box *root, DisplayList *out)
  * popup's letters), and since the list is only rebuilt when something is dirty
  * it stays on screen until the next paint.  Re-record everything once against the
  * new atlas (the visible glyphs fit: the atlas held them all before). */
+int paint_get_patch_slot(const PaintCtx *ctx, const Box *box, PaintPatchSlot *out)
+{
+    if (!ctx || !ctx->caches || !box || !out) return 0;
+    const PaintCache *c = table_find(ctx->caches, box);
+    if (!c || !c->valid) return 0;
+    out->box = box;
+    out->dl_xform_idx = c->dl_xform_idx;
+    out->dl_opacity_idx = c->dl_opacity_idx;
+    out->opacity_folded = c->opacity_folded;
+    memcpy(out->base_alpha, c->base_alpha, sizeof out->base_alpha);
+    out->base_opacity = c->base_opacity;
+    return 1;
+}
+
+int paint_get_tshadow_indices(const PaintCtx *ctx, const Box *ctx_box, const void *node, int *out_indices, int max_out)
+{
+    if (!ctx || !ctx->caches || !ctx_box || !node || !out_indices || max_out <= 0) return 0;
+    const PaintCache *c = table_find(ctx->caches, context_root_of(ctx_box));
+    if (!c || !c->valid) return 0;
+    int found = 0;
+    for (int ti = 0; ti < c->n_ts_patches && found < max_out; ti++) {
+        if (c->ts_patches[ti].node == node && c->ts_patches[ti].dl_idx >= 0)
+            out_indices[found++] = c->ts_patches[ti].dl_idx;
+    }
+    return found;
+}
+
 int paint_build(PaintCtx *ctx, Box *root, DisplayList *out)
 {
     int rc = paint_build_once(ctx, root, out);

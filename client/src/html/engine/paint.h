@@ -152,6 +152,26 @@ void paint_mark_dirty(PaintCtx *ctx, const Box *box);
  * (cleared first).  Returns 0 on success, -1 on allocation failure. */
 int paint_build(PaintCtx *ctx, Box *root, DisplayList *out);
 
+/* Fast-path patch metadata for a stacking context's own transform and
+ * opacity inside the flattened page display list produced by paint_build(). */
+typedef struct PaintPatchSlot {
+    const Box *box;
+    int dl_xform_idx;          /* index of DL_PUSH_TRANSFORM in page out, or -1 */
+    int dl_opacity_idx;        /* index of DL_PUSH_GROUP or folded primitive in page out, or -1 */
+    uint8_t opacity_folded;    /* 1 if pop_group folded pure opacity into a single primitive */
+    uint8_t base_alpha[4];     /* unscaled alpha for single-color primitives ([0]) or DL_BORDER ([0..3]) */
+    float base_opacity;        /* unscaled image opacity (DL_IMAGE) */
+} PaintPatchSlot;
+
+/* Looks up the flattened display-list patch indices for stacking context `box`
+ * from the most recent paint_build(). Returns 1 and fills *out if valid. */
+int paint_get_patch_slot(const PaintCtx *ctx, const Box *box, PaintPatchSlot *out);
+
+/* Finds flattened DL_TEXT_SHADOW item indices for an element `node` with a
+ * single blurred text-shadow inside stacking context `ctx_box`. Returns count
+ * written to out_indices (up to max_out), or 0 if not found. */
+int paint_get_tshadow_indices(const PaintCtx *ctx, const Box *ctx_box, const void *node, int *out_indices, int max_out);
+
 /* Memory valid for the lifetime of the stacking context currently being
  * recorded (for widgets / hosts that hand pointers to DlItems).  NULL
  * outside a widget_paint callback. */
