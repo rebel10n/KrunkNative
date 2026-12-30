@@ -67,6 +67,13 @@ jobs:
             test -f "dist/cf-pages/$f" || { echo "missing dist/cf-pages/$f" >&2; exit 1; }
           done
 
+      - name: Upload static bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cf-pages
+          path: dist/cf-pages
+          retention-days: 7
+
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
 
@@ -79,6 +86,9 @@ jobs:
           if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
             echo "CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID missing" >&2
             exit 1
+          fi
+          if ! bunx --bun "wrangler@${WRANGLER_VERSION}" pages project list | grep -qw "${CF_PAGES_PROJECT}"; then
+            bunx --bun "wrangler@${WRANGLER_VERSION}" pages project create "${CF_PAGES_PROJECT}" --production-branch main || true
           fi
           bunx --bun "wrangler@${WRANGLER_VERSION}" pages deploy dist/cf-pages \
             --project-name "${CF_PAGES_PROJECT}" \
