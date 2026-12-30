@@ -294,6 +294,8 @@ typedef struct {
     uint64_t inst_hash;
     size_t index;
     int inst_ok;
+    int inst_batch_count;
+    int inst_base;
 } SceneOpaqueItem;
 
 typedef struct {
@@ -562,6 +564,21 @@ static unsigned int scene_inst_prepare_vao(const Geometry *geo) {
     return slot->vao;
 }
 
+static void scene_inst_pack_item(float *dst, const Mesh *km) {
+    const float *m = km->transform_matrix;
+    const BasicMaterial *bm = (const BasicMaterial *) km->material;
+    const int bevel_skip = bm->alpha_test > 0.0f || bm->unlit || bm->sprite || bm->use_flat_normal || km->material->wireframe;
+    const int bevel_faces = bevel_skip ? 0 : (bm->rt_bevel_faces & 0x3f);
+    const int flags = bevel_faces | (bm->use_color_gradient ? 64 : 0);
+    dst[0] = m[0];  dst[1] = m[4];  dst[2] = m[8];   dst[3] = m[12];
+    dst[4] = m[1];  dst[5] = m[5];  dst[6] = m[9];   dst[7] = m[13];
+    dst[8] = m[2];  dst[9] = m[6];  dst[10] = m[10]; dst[11] = m[14];
+    dst[12] = m[3]; dst[13] = m[7]; dst[14] = m[11]; dst[15] = m[15];
+    dst[16] = bm->uv_size.x; dst[17] = bm->uv_size.y; dst[18] = bm->uv_size.z; dst[19] = (float) flags;
+    dst[20] = bm->color.x; dst[21] = bm->color.y; dst[22] = bm->color.z; dst[23] = bm->color.w;
+    dst[24] = bm->color_bottom.x; dst[25] = bm->color_bottom.y; dst[26] = bm->color_bottom.z; dst[27] = bm->color_bottom.w;
+}
+
 static void scene_inst_ensure_cap(const int count) {
     if (count > g_inst.cpu_cap) {
         int next = g_inst.cpu_cap ? g_inst.cpu_cap : 64;
@@ -674,6 +691,57 @@ void scene_render(const Scene *scene, Camera *camera) {
     if (transparent_count > 1) qsort(transparent, transparent_count, sizeof(SceneTransparentItem), scene_transparent_item_cmp);
     const size_t draw_count = opaque_count + transparent_count;
 
+    // Desktop GL single-upload instancing: pack every instanced opaque batch into one
+    // contiguous STREAM_DRAW buffer before the draw loop so each batch issues
+    // glDrawElementsInstancedBaseInstance without per-batch glBindBuffer/glBufferData calls.
+    int use_base_instance = 0;
+#if !defined(KN_GLES) && !defined(__EMSCRIPTEN__)
+    if (glDrawElementsInstancedBaseInstance && opaque_count > 1) {
+        int total_instances = 0;
+        for (size_t i = 0; i < opaque_count; i++) {
+            if (!opaque[i].inst_ok) continue;
+            Mesh *lead = scene->meshes[opaque[i].index];
+            if (lead->prewarm || !lead->material->program) continue;
+            const uint64_t hash = opaque[i].inst_hash;
+            const uint64_t key = opaque[i].key;
+            size_t batch_count = 1;
+            while (i + batch_count < opaque_count) {
+                const SceneOpaqueItem *next_item = &opaque[i + batch_count];
+                if (!next_item->inst_ok || next_item->key != key || next_item->inst_hash != hash) break;
+                Mesh *next_mesh = scene->meshes[next_item->index];
+                if (next_mesh->prewarm || !basic_material_instancing_equal(lead, next_mesh)) break;
+                batch_count++;
+            }
+            if (batch_count > 1 && scene_inst_prepare_vao(lead->geometry) != 0) {
+                opaque[i].inst_batch_count = (int) batch_count;
+                opaque[i].inst_base = total_instances;
+                total_instances += (int) batch_count;
+                i += batch_count - 1;
+            }
+        }
+        if (total_instances > 0) {
+            scene_inst_ensure_cap(total_instances);
+            if (g_inst.cpu_buf && total_instances <= g_inst.cpu_cap) {
+                for (size_t i = 0; i < opaque_count; i++) {
+                    const int batch_count = opaque[i].inst_batch_count;
+                    if (batch_count <= 1) continue;
+                    const int base = opaque[i].inst_base;
+                    for (int k = 0; k < batch_count; k++) {
+                        scene_inst_pack_item(g_inst.cpu_buf + (size_t) (base + k) * SCENE_INST_FLOATS,
+                                             scene->meshes[opaque[i + (size_t) k].index]);
+                    }
+                    i += (size_t) batch_count - 1;
+                }
+                if (!g_inst.vbo) glGenBuffers(1, &g_inst.vbo);
+                glBindBuffer(GL_ARRAY_BUFFER, g_inst.vbo);
+                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) ((size_t) total_instances * SCENE_INST_FLOATS * sizeof(float)),
+                             g_inst.cpu_buf, GL_STREAM_DRAW);
+                use_base_instance = 1;
+            }
+        }
+    }
+#endif
+
     int entry_blend = -1;      // GL_BLEND before a hidden mesh's prewarm draw, when no visible mesh sets it afterwards
     // The camera uniforms are the same for every draw of this call: each program gets them once
     // (the uniform cache would skip the repeats, but only after resolving and comparing 3 matrices
@@ -720,15 +788,23 @@ void scene_render(const Scene *scene, Camera *camera) {
 
         // Batch consecutive opaque static cubes with identical fragment-stage and GL state.
         size_t batch_count = 1;
+        int batch_base = 0;
         if (is_opaque && opaque[i].inst_ok) {
-            const uint64_t hash = opaque[i].inst_hash;
-            const uint64_t key = opaque[i].key;
-            while (i + batch_count < opaque_count) {
-                const SceneOpaqueItem *next_item = &opaque[i + batch_count];
-                if (!next_item->inst_ok || next_item->key != key || next_item->inst_hash != hash) break;
-                Mesh *next_mesh = scene->meshes[next_item->index];
-                if (!basic_material_instancing_equal(mesh, next_mesh)) break;
-                batch_count++;
+            if (use_base_instance) {
+                if (opaque[i].inst_batch_count > 1) {
+                    batch_count = (size_t) opaque[i].inst_batch_count;
+                    batch_base = opaque[i].inst_base;
+                }
+            } else {
+                const uint64_t hash = opaque[i].inst_hash;
+                const uint64_t key = opaque[i].key;
+                while (i + batch_count < opaque_count) {
+                    const SceneOpaqueItem *next_item = &opaque[i + batch_count];
+                    if (!next_item->inst_ok || next_item->key != key || next_item->inst_hash != hash) break;
+                    Mesh *next_mesh = scene->meshes[next_item->index];
+                    if (!basic_material_instancing_equal(mesh, next_mesh)) break;
+                    batch_count++;
+                }
             }
         }
 
@@ -762,23 +838,25 @@ void scene_render(const Scene *scene, Camera *camera) {
         }
 
         if (use_inst) {
+#if !defined(KN_GLES) && !defined(__EMSCRIPTEN__)
+            if (use_base_instance) {
+                gl_uniform_1i(&u_use_instancing, program, 1);
+                glDrawElementsInstancedBaseInstance(GL_TRIANGLES, mesh->geometry->index_count,
+                                                    GL_UNSIGNED_INT, NULL, (GLsizei) batch_count,
+                                                    (GLuint) batch_base);
+                stat_draws++;
+                stat_inst_calls++;
+                stat_inst_objs += batch_count;
+                i += batch_count - 1;
+                continue;
+            }
+#endif
+            (void) batch_base;
             scene_inst_ensure_cap((int) batch_count);
             if (g_inst.cpu_buf && (int) batch_count <= g_inst.cpu_cap) {
                 for (size_t k = 0; k < batch_count; k++) {
-                    const Mesh *km = scene->meshes[opaque[i + k].index];
-                    const float *m = km->transform_matrix;
-                    const BasicMaterial *bm = (const BasicMaterial *) km->material;
-                    const int bevel_skip = bm->alpha_test > 0.0f || bm->unlit || bm->sprite || bm->use_flat_normal || km->material->wireframe;
-                    const int bevel_faces = bevel_skip ? 0 : (bm->rt_bevel_faces & 0x3f);
-                    const int flags = bevel_faces | (bm->use_color_gradient ? 64 : 0);
-                    float *dst = g_inst.cpu_buf + k * SCENE_INST_FLOATS;
-                    dst[0] = m[0];  dst[1] = m[4];  dst[2] = m[8];   dst[3] = m[12];
-                    dst[4] = m[1];  dst[5] = m[5];  dst[6] = m[9];   dst[7] = m[13];
-                    dst[8] = m[2];  dst[9] = m[6];  dst[10] = m[10]; dst[11] = m[14];
-                    dst[12] = m[3]; dst[13] = m[7]; dst[14] = m[11]; dst[15] = m[15];
-                    dst[16] = bm->uv_size.x; dst[17] = bm->uv_size.y; dst[18] = bm->uv_size.z; dst[19] = (float) flags;
-                    dst[20] = bm->color.x; dst[21] = bm->color.y; dst[22] = bm->color.z; dst[23] = bm->color.w;
-                    dst[24] = bm->color_bottom.x; dst[25] = bm->color_bottom.y; dst[26] = bm->color_bottom.z; dst[27] = bm->color_bottom.w;
+                    scene_inst_pack_item(g_inst.cpu_buf + k * SCENE_INST_FLOATS,
+                                         scene->meshes[opaque[i + k].index]);
                 }
                 glBindBuffer(GL_ARRAY_BUFFER, g_inst.vbo);
                 glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) (batch_count * SCENE_INST_FLOATS * sizeof(float)), g_inst.cpu_buf, GL_STREAM_DRAW);
