@@ -41,6 +41,7 @@
 #include <client.h>
 #include <math.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,6 +56,10 @@
 #define GLB_GRADIENT_ROWS 64
 #define GLB_GRADIENT_W 256
 #define GLB_MAX_FBOS 24
+// Initial streaming ring buffer sizes for gl_backend vertex/index uploads.
+// Orphaning only on wrap avoids per-batch glBufferData() driver allocations.
+#define GLB_VBO_RING_BYTES ((size_t) (2u * 1024u * 1024u))
+#define GLB_IBO_RING_BYTES ((size_t) (512u * 1024u))
 // Largest sigma (target px) the 7-tap pass blurs directly: taps stay <= 2 px
 // apart. Above it blur_entry_hq() halves the image first.
 #define GLB_BLUR_MAX_SIGMA 3.0f
@@ -208,6 +213,8 @@ struct GlBackend {
     int nv, cap_v;
     uint32_t *idx;
     int ni, cap_i;
+    size_t vbo_cap, vbo_off;
+    size_t ibo_cap, ibo_off;
     GLuint batch_tex;
     int batch_nearest;
     GLuint bound_tex;
@@ -326,15 +333,43 @@ static void flush(GlBackend *b) {
     const size_t vbytes = (size_t) b->nv * sizeof(GlbVertex);
     const size_t ibytes = (size_t) b->ni * sizeof(uint32_t);
 
-    // Each batch re-specifies both buffers with its own data (glBufferData: the driver hands
-    // out fresh storage and copies on the CPU) instead of glBufferSubData at a running offset
-    // into one orphaned buffer: on NVIDIA every mid-buffer update of a buffer the GPU may still
-    // read was a copy on the GPU timeline, ~3 us each, and the in-game HUD's ~30 batches made
-    // them most of the page pass (0.19 of 0.21 ms at 1080p). Indices stay 0-based.
+    // Streaming ring VBO/IBO: append each batch with glBufferSubData() at a
+    // running offset and orphan with glBufferData(NULL) only when wrapping or
+    // growing. Avoids per-batch buffer allocations on Intel Mesa while keeping
+    // earlier in-flight batches untouched.
     glBindBuffer(GL_ARRAY_BUFFER, b->vbo);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) vbytes, b->verts, GL_STREAM_DRAW);
+    if (vbytes > b->vbo_cap) {
+        size_t new_cap = b->vbo_cap ? b->vbo_cap : GLB_VBO_RING_BYTES;
+        while (new_cap < vbytes) new_cap *= 2;
+        b->vbo_cap = new_cap;
+        b->vbo_off = 0;
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) b->vbo_cap, NULL, GL_STREAM_DRAW);
+    } else if (b->vbo_off + vbytes > b->vbo_cap) {
+        b->vbo_off = 0;
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) b->vbo_cap, NULL, GL_STREAM_DRAW);
+    }
+    const uint32_t base_vertex = (uint32_t) (b->vbo_off / sizeof(GlbVertex));
+    glBufferSubData(GL_ARRAY_BUFFER, (GLintptr) b->vbo_off, (GLsizeiptr) vbytes, b->verts);
+    b->vbo_off += vbytes;
+
+    if (base_vertex != 0) {
+        for (int k = 0; k < b->ni; k++) b->idx[k] += base_vertex;
+    }
+
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b->ibo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr) ibytes, b->idx, GL_STREAM_DRAW);
+    if (ibytes > b->ibo_cap) {
+        size_t new_cap = b->ibo_cap ? b->ibo_cap : GLB_IBO_RING_BYTES;
+        while (new_cap < ibytes) new_cap *= 2;
+        b->ibo_cap = new_cap;
+        b->ibo_off = 0;
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr) b->ibo_cap, NULL, GL_STREAM_DRAW);
+    } else if (b->ibo_off + ibytes > b->ibo_cap) {
+        b->ibo_off = 0;
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr) b->ibo_cap, NULL, GL_STREAM_DRAW);
+    }
+    const size_t draw_ibo_off = b->ibo_off;
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, (GLintptr) draw_ibo_off, (GLsizeiptr) ibytes, b->idx);
+    b->ibo_off += ibytes;
 
     if (b->batch_tex && b->bound_tex != b->batch_tex) {
         glBindTexture(GL_TEXTURE_2D, b->batch_tex);
@@ -359,7 +394,7 @@ static void flush(GlBackend *b) {
         b->up_poly_evenodd = b->clip.poly_evenodd;
         memcpy(b->up_poly, b->clip.poly, (size_t) b->clip.poly_n * 4 * sizeof(float));
     }
-    glDrawElements(GL_TRIANGLES, b->ni, GL_UNSIGNED_INT, NULL);
+    glDrawElements(GL_TRIANGLES, b->ni, GL_UNSIGNED_INT, (const void *) (uintptr_t) draw_ibo_off);
     stats_draw(b, b->nv);
 
     b->nv = b->ni = 0;
@@ -2314,9 +2349,12 @@ GlBackend *glb_create(void) {
     glBindBuffer(GL_ARRAY_BUFFER, b->vbo);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b->ibo);
 
-    // storage is (re)specified per batch by flush()
-    glBufferData(GL_ARRAY_BUFFER, 256 * 1024, NULL, GL_STREAM_DRAW);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, 64 * 1024, NULL, GL_STREAM_DRAW);
+    b->vbo_cap = GLB_VBO_RING_BYTES;
+    b->vbo_off = 0;
+    b->ibo_cap = GLB_IBO_RING_BYTES;
+    b->ibo_off = 0;
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) b->vbo_cap, NULL, GL_STREAM_DRAW);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr) b->ibo_cap, NULL, GL_STREAM_DRAW);
 
     const GLsizei stride = sizeof(GlbVertex);
     glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, stride, (void *) offsetof(GlbVertex, x));

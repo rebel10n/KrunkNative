@@ -2069,7 +2069,10 @@ input:checked + .sliderCent:before {
 @keyframes grow {
 	from {
 		opacity: 0.3;
-		font-size: 44px;
+		transform: translate(-50%, -50%) scale(1.222);
+	}
+	to {
+		transform: translate(-50%, -50%) scale(1);
 	}
 }
 #instructions {
