@@ -28,6 +28,14 @@ in vec3 vertex_color;
 in vec4 clip_pos;
 flat in int face_idx;
 flat in vec3 obj_scale;
+flat in vec4 inst_uv_bevel;
+flat in vec4 inst_color;
+flat in vec4 inst_color_bottom;
+flat in vec4 inst_r0;
+flat in vec4 inst_r1;
+flat in vec4 inst_r2;
+
+uniform bool use_instancing;
 
 // BasicMaterial uv_mode (client.h BasicUvMode): 0 vertex UVs, 1 Krunker cube, 2 Krunker plane
 uniform int uv_mode;
@@ -344,11 +352,27 @@ uniform int rt_cine_detail;
 uniform bool rt_cine_untextured;
 uniform bool rt_cine_cavity;
 
+int krunker_rt_bevel_faces() {
+    return use_instancing ? (int(inst_uv_bevel.w + 0.5) & 63) : rt_bevel_faces;
+}
+
+mat3 krunker_model_mat3() {
+    if (!use_instancing) return mat3(transform);
+    return mat3(vec3(inst_r0.x, inst_r1.x, inst_r2.x),
+                vec3(inst_r0.y, inst_r1.y, inst_r2.y),
+                vec3(inst_r0.z, inst_r1.z, inst_r2.z));
+}
+
+vec3 krunker_model_pos() {
+    return use_instancing ? vec3(inst_r0.w, inst_r1.w, inst_r2.w) : transform[3].xyz;
+}
+
 vec3 krunker_rt_bevel(vec3 n, vec3 g) {
-    if ((rt_effects & 1024) == 0 || rt_bevel_faces == 0) return n; // RT_EFFECT_BEVEL
+    int bevel_faces = krunker_rt_bevel_faces();
+    if ((rt_effects & 1024) == 0 || bevel_faces == 0) return n; // RT_EFFECT_BEVEL
     vec3 scale = obj_scale;
     if (min(scale.x, min(scale.y, scale.z)) < 1e-4) return n;
-    mat3 m = mat3(transform);
+    mat3 m = krunker_model_mat3();
     vec3 gloc = transpose(m) * g; // the local direction of the geometric normal (M^T n_w is parallel to n_l for TRS)
     vec3 ag = abs(gloc);
     int f = ag.x >= ag.y && ag.x >= ag.z ? 0 : (ag.y >= ag.z ? 1 : 2);
@@ -366,7 +390,7 @@ vec3 krunker_rt_bevel(vec3 n, vec3 g) {
         int a = k == 0 ? ua : va;
         float side = d[a] >= 0.0 ? 1.0 : -1.0;
         int bit = a * 2 + (side > 0.0 ? 0 : 1); // map_face_mask: +x 0, -x 1, +y 2, -y 3, +z 4, -z 5
-        if ((rt_bevel_faces & (1 << bit)) == 0) continue;
+        if ((bevel_faces & (1 << bit)) == 0) continue;
         float dist = (0.5 - abs(d[a])) * scale[a]; // world units to that edge
         float t = clamp(1.0 - dist / width, 0.0, 1.0);
         bent[a] += side * t;
@@ -462,18 +486,19 @@ vec3 rt_detail_height3(vec2 p0, vec2 p1, vec2 p2, vec3 fade, int kind) {
 // Albedo variation, a bumped normal and a roughness offset for a map cube's face (rt_cine; rt_bevel_faces != 0 marks
 // a map cube). Returns the roughness offset (metal streaks vary the gloss).
 float krunker_rt_detail(inout vec3 albedo, inout vec3 normal, vec3 g) {
-    if (!rt_cine || rt_bevel_faces == 0) return 0.0;
+    if (!rt_cine || krunker_rt_bevel_faces() == 0) return 0.0;
     vec3 scale = obj_scale;
     if (min(scale.x, min(scale.y, scale.z)) < 1e-4) return 0.0;
     float strength = rt_cine_untextured ? 1.0 : 0.35;
 
     // per-object colour variation: +/-4 % brightness hashed by the object's position (a flat field of equal
     // blocks stops reading as one fill)
-    float obj = rt_hash12(transform[3].xz * 0.37 + transform[3].y * 1.31);
+    vec3 obj_pos = krunker_model_pos();
+    float obj = rt_hash12(obj_pos.xz * 0.37 + obj_pos.y * 1.31);
     albedo *= 1.0 + (obj - 0.5) * 0.08 * strength;
 
     if (rt_cine_detail == 0) return 0.0;
-    mat3 m = mat3(transform);
+    mat3 m = krunker_model_mat3();
     vec3 gloc = transpose(m) * g;
     vec3 ag = abs(gloc);
     int f = ag.x >= ag.y && ag.x >= ag.z ? 0 : (ag.y >= ag.z ? 1 : 2);
@@ -506,10 +531,11 @@ float krunker_rt_detail(inout vec3 albedo, inout vec3 normal, vec3 g) {
 // Contact creases: a cube face darkens within ~0.6 units of an edge where the map masked the neighbour face (the
 // box meets another object there: a concave corner the bevel leaves sharp).
 float krunker_rt_crease(vec3 g) {
-    if (!rt_cine || rt_bevel_faces == 0) return 1.0;
+    int bevel_faces = krunker_rt_bevel_faces();
+    if (!rt_cine || bevel_faces == 0) return 1.0;
     vec3 scale = obj_scale;
     if (min(scale.x, min(scale.y, scale.z)) < 1e-4) return 1.0;
-    vec3 gloc = transpose(mat3(transform)) * g;
+    vec3 gloc = transpose(krunker_model_mat3()) * g;
     vec3 ag = abs(gloc);
     int f = ag.x >= ag.y && ag.x >= ag.z ? 0 : (ag.y >= ag.z ? 1 : 2);
     vec3 d = local_pos - vec3(0.0, 0.5, 0.0);
@@ -520,7 +546,7 @@ float krunker_rt_crease(vec3 g) {
         int a = k == 0 ? ua : va;
         float side = d[a] >= 0.0 ? 1.0 : -1.0;
         int bit = a * 2 + (side > 0.0 ? 0 : 1);
-        if ((rt_bevel_faces & (1 << bit)) != 0) continue; // an open edge: the bevel's, not a crease
+        if ((bevel_faces & (1 << bit)) != 0) continue; // an open edge: the bevel's, not a crease
         float dist = (0.5 - abs(d[a])) * scale[a];
         occ *= 1.0 - 0.22 * (1.0 - smoothstep(0.0, 0.6, dist));
     }
@@ -1241,7 +1267,7 @@ vec2 krunker_face_uv(vec3 p, vec3 center, vec3 axis_u, vec3 axis_v, vec2 size) {
 }
 
 vec2 krunker_cube_uv(int face, vec3 p) {
-    vec3 s = uv_size;
+    vec3 s = use_instancing ? inst_uv_bevel.xyz : uv_size;
 
     if (face == 0) { // +Z (Krunker face 4)
         if (uv_flip_sides) return krunker_face_uv(p, vec3(0.0, 0.5, 0.5), vec3(0.0, 1.0, 0.0), vec3(-1.0, 0.0, 0.0), s.yx);
@@ -1272,14 +1298,17 @@ vec2 krunker_cube_uv(int face, vec3 p) {
 // vertices and color_bottom on the local-bottom ones, the top face is color, the bottom
 // face color_bottom.
 vec4 krunker_cube_color(int face, vec3 p) {
-    if (!use_color_gradient) return color;
-    if (face == 4) return color;
-    if (face == 5) return color_bottom;
+    vec4 c = use_instancing ? inst_color : color;
+    vec4 cb = use_instancing ? inst_color_bottom : color_bottom;
+    bool use_grad = use_instancing ? ((int(inst_uv_bevel.w + 0.5) & 64) != 0) : use_color_gradient;
+    if (!use_grad) return c;
+    if (face == 4) return c;
+    if (face == 5) return cb;
 
     vec3 axis_v = uv_flip_sides ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
     if (uv_flip_sides && face <= 1) axis_v = vec3(-1.0, 0.0, 0.0);
     float t = clamp(dot(p - vec3(0.0, 0.5, 0.0), axis_v) + 0.5, 0.0, 1.0);
-    return mix(color_bottom, color, t);
+    return mix(cb, c, t);
 }
 
 // 94.js addRamp (unless "ab"): two copies of the ramp, ambScale * 2 = 16 wide, along its
@@ -1480,15 +1509,17 @@ void main() {
     if (clip_enabled && dot(clip_plane.xyz, world_pos) + clip_plane.w < 0.0) discard;
 #endif
     vec2 scaled_tex_coord;
-    vec4 object_color = color;
+    vec4 object_color = use_instancing ? inst_color : color;
 
     if (uv_mode == 1) {
         scaled_tex_coord = krunker_cube_uv(face_idx, local_pos);
         object_color = krunker_cube_color(face_idx, local_pos);
     } else if (uv_mode == 2) {
-        scaled_tex_coord = vec2(0.5 + local_pos.x * uv_size.x, (local_pos.y + 0.5) * uv_size.y);
+        vec3 s = use_instancing ? inst_uv_bevel.xyz : uv_size;
+        scaled_tex_coord = vec2(0.5 + local_pos.x * s.x, (local_pos.y + 0.5) * s.y);
         // noise planes: getColor(colr) on flat vertices, getColor(colr, 0.6) on the bumps
-        if (use_color_gradient) object_color = mix(color, color_bottom, vertex_shade);
+        bool use_grad = use_instancing ? ((int(inst_uv_bevel.w + 0.5) & 64) != 0) : use_color_gradient;
+        if (use_grad) object_color = mix(object_color, use_instancing ? inst_color_bottom : color_bottom, vertex_shade);
     } else {
         scaled_tex_coord = tex_coord;
     }
@@ -1521,7 +1552,7 @@ void main() {
     if (lighting_enabled && !basic_material) {
         vec3 normal;
         bool need_geom = (!use_flat_normal && !use_vertex_normal) ||
-                         (rt_bevel_faces != 0 && ((rt_effects & 1024) != 0 || rt_cine));
+                         (krunker_rt_bevel_faces() != 0 && ((rt_effects & 1024) != 0 || rt_cine));
         vec3 geom_normal = need_geom ? normalize(cross(dFdx(world_pos), dFdy(world_pos))) : vec3(0.0, 1.0, 0.0);
 
         if (use_flat_normal) {

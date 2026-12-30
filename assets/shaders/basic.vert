@@ -5,11 +5,16 @@ layout (location = 1) in vec2 v_tex_coord;
 layout (location = 2) in vec3 v_color;
 // glTF vertex normals (gltf.c): only read when the material sets use_vertex_normal
 layout (location = 3) in vec3 v_normal;
-// Per-instance column-major model matrix (scene.c instanced static cubes): only read when use_instancing is true
+// Per-instance column-major model matrix and material attributes (scene.c instanced static cubes):
+// only read when use_instancing is true.
 layout (location = 4) in vec4 v_inst_col0;
 layout (location = 5) in vec4 v_inst_col1;
 layout (location = 6) in vec4 v_inst_col2;
 layout (location = 7) in vec4 v_inst_col3;
+// xyz = uv_size, w = float((rt_bevel_faces & 63) | (use_color_gradient ? 64 : 0))
+layout (location = 8) in vec4 v_inst_uv_bevel;
+layout (location = 9) in vec4 v_inst_color;
+layout (location = 10) in vec4 v_inst_color_bottom;
 
 out vec2 tex_coord;
 out vec3 world_pos;
@@ -22,6 +27,13 @@ out vec3 vertex_color;
 out vec4 clip_pos; // WP-F skin projection (render.js vTexCoords): the clip-space position
 flat out int face_idx;
 flat out vec3 obj_scale;
+flat out vec4 inst_uv_bevel;
+flat out vec4 inst_color;
+flat out vec4 inst_color_bottom;
+// First 3 rows of the affine model matrix for instanced RT bevel/detail/crease in basic.frag
+flat out vec4 inst_r0;
+flat out vec4 inst_r1;
+flat out vec4 inst_r2;
 
 uniform mat4 transform;
 uniform mat4 camera_world_inverse;
@@ -50,6 +62,12 @@ void main() {
     if (wave_height != 0.0) position.z += wave_height * sin(float(gl_VertexID) / 5.0 + liquid_value * wave_speed / 4.0);
 
     mat4 model = use_instancing ? mat4(v_inst_col0, v_inst_col1, v_inst_col2, v_inst_col3) : transform;
+    inst_uv_bevel = v_inst_uv_bevel;
+    inst_color = v_inst_color;
+    inst_color_bottom = v_inst_color_bottom;
+    inst_r0 = vec4(model[0].x, model[1].x, model[2].x, model[3].x);
+    inst_r1 = vec4(model[0].y, model[1].y, model[2].y, model[3].y);
+    inst_r2 = vec4(model[0].z, model[1].z, model[2].z, model[3].z);
     vec4 transformed_pos = model * vec4(position, 1.0);
     vec4 view_pos = camera_world_inverse * transformed_pos;
     obj_scale = vec3(length(model[0].xyz), length(model[1].xyz), length(model[2].xyz));

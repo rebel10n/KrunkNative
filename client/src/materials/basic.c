@@ -1597,8 +1597,8 @@ static uint64_t basic_hash_bytes(uint64_t h, const void *data, const size_t len)
 }
 
 // Returns 1 if `mesh` can share a glDrawElementsInstanced draw with another cube matching
-// all fragment-stage and GL-state uniforms (basic.frag is unchanged, so per-cube uniforms
-// such as uv_size, color, and rt_bevel_faces must match within each batch).
+// shared fragment-stage and GL-state uniforms. Per-cube uv_size, color, color_bottom,
+// use_color_gradient, and rt_bevel_faces are passed as divisor-1 instance attributes.
 int basic_material_instancing_key(const Mesh *mesh, uint64_t *hash_out) {
     if (!mesh || !mesh->geometry || !mesh->material || mesh->material->vtable != &basic_material_vtable) return 0;
     if (mesh->material->transparent || mesh->material->wireframe || mesh->prewarm) return 0;
@@ -1628,13 +1628,9 @@ int basic_material_instancing_key(const Mesh *mesh, uint64_t *hash_out) {
     h = basic_hash_bytes(h, &m->rt_reflect, sizeof(m->rt_reflect));
     h = basic_hash_bytes(h, &m->rt_f0, sizeof(m->rt_f0));
     h = basic_hash_bytes(h, &m->rt_bump, sizeof(m->rt_bump));
-    h = basic_hash_bytes(h, &m->rt_bevel_faces, sizeof(m->rt_bevel_faces));
     h = basic_hash_bytes(h, &m->uv_mode, sizeof(m->uv_mode));
     h = basic_hash_bytes(h, &m->uv_flip_sides, sizeof(m->uv_flip_sides));
     h = basic_hash_bytes(h, &m->uv_flip_top, sizeof(m->uv_flip_top));
-    h = basic_hash_bytes(h, &m->uv_size, sizeof(m->uv_size));
-    h = basic_hash_bytes(h, &m->use_color_gradient, sizeof(m->use_color_gradient));
-    h = basic_hash_bytes(h, &m->color_bottom, sizeof(m->color_bottom));
     h = basic_hash_bytes(h, &m->alpha_test, sizeof(m->alpha_test));
     h = basic_hash_bytes(h, &m->ramp_shade_width, sizeof(m->ramp_shade_width));
     h = basic_hash_bytes(h, &m->unlit, sizeof(m->unlit));
@@ -1649,7 +1645,6 @@ int basic_material_instancing_key(const Mesh *mesh, uint64_t *hash_out) {
     h = basic_hash_bytes(h, &m->gltf_srgb_maps, sizeof(m->gltf_srgb_maps));
     h = basic_hash_bytes(h, &m->scene_env_intensity, sizeof(m->scene_env_intensity));
     h = basic_hash_bytes(h, &m->scene_env_override, sizeof(m->scene_env_override));
-    h = basic_hash_bytes(h, &m->color, sizeof(m->color));
     h = basic_hash_bytes(h, &m->emissive, sizeof(m->emissive));
     h = basic_hash_bytes(h, &m->texture_repeat, sizeof(m->texture_repeat));
     h = basic_hash_bytes(h, &m->texture_offset, sizeof(m->texture_offset));
@@ -1674,14 +1669,9 @@ int basic_material_instancing_equal(const Mesh *a, const Mesh *b) {
            ma->rt_reflect == mb->rt_reflect &&
            ma->rt_f0 == mb->rt_f0 &&
            ma->rt_bump == mb->rt_bump &&
-           ma->rt_bevel_faces == mb->rt_bevel_faces &&
            ma->uv_mode == mb->uv_mode &&
            ma->uv_flip_sides == mb->uv_flip_sides &&
            ma->uv_flip_top == mb->uv_flip_top &&
-           ma->uv_size.x == mb->uv_size.x && ma->uv_size.y == mb->uv_size.y && ma->uv_size.z == mb->uv_size.z &&
-           ma->use_color_gradient == mb->use_color_gradient &&
-           ma->color_bottom.x == mb->color_bottom.x && ma->color_bottom.y == mb->color_bottom.y &&
-           ma->color_bottom.z == mb->color_bottom.z && ma->color_bottom.w == mb->color_bottom.w &&
            ma->alpha_test == mb->alpha_test &&
            ma->ramp_shade_width == mb->ramp_shade_width &&
            ma->unlit == mb->unlit &&
@@ -1696,7 +1686,6 @@ int basic_material_instancing_equal(const Mesh *a, const Mesh *b) {
            ma->gltf_srgb_maps == mb->gltf_srgb_maps &&
            ma->scene_env_intensity == mb->scene_env_intensity &&
            ma->scene_env_override == mb->scene_env_override &&
-           ma->color.x == mb->color.x && ma->color.y == mb->color.y && ma->color.z == mb->color.z && ma->color.w == mb->color.w &&
            ma->emissive.x == mb->emissive.x && ma->emissive.y == mb->emissive.y && ma->emissive.z == mb->emissive.z && ma->emissive.w == mb->emissive.w &&
            ma->texture_repeat.x == mb->texture_repeat.x && ma->texture_repeat.y == mb->texture_repeat.y &&
            ma->texture_offset.x == mb->texture_offset.x && ma->texture_offset.y == mb->texture_offset.y &&

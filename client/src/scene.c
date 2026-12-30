@@ -472,6 +472,9 @@ static GlUniform u_use_instancing = GL_UNIFORM_INIT("use_instancing");
 // Dedicated per-geometry VAOs for instanced static cube draws (g_cube_geometry and the 64
 // prefab_cube_geo face-mask variants) so source VAOs used by shadow.c, rt_pass.c, and
 // non-instanced draws are never mutated with divisor-1 attributes.
+// Per-instance layout (28 floats): 4x4 column-major model (0..15), uv_size+flags (16..19),
+// color (20..23), color_bottom (24..27).
+#define SCENE_INST_FLOATS 28
 #define SCENE_INST_VAO_CACHE 64
 typedef struct {
     unsigned int vao;
@@ -546,9 +549,10 @@ static unsigned int scene_inst_prepare_vao(const Geometry *geo) {
     glEnableVertexAttribArray(1);
 
     glBindBuffer(GL_ARRAY_BUFFER, g_inst.vbo);
-    for (int col = 0; col < 4; col++) {
+    const GLsizei stride = (GLsizei) (SCENE_INST_FLOATS * sizeof(float));
+    for (int col = 0; col < 7; col++) {
         const unsigned int loc = (unsigned int) (4 + col);
-        glVertexAttribPointer(loc, 4, GL_FLOAT, GL_FALSE, 16 * sizeof(float), (void *) ((size_t) col * 4 * sizeof(float)));
+        glVertexAttribPointer(loc, 4, GL_FLOAT, GL_FALSE, stride, (void *) ((size_t) col * 4 * sizeof(float)));
         glEnableVertexAttribArray(loc);
         glVertexAttribDivisor(loc, 1);
     }
@@ -562,7 +566,7 @@ static void scene_inst_ensure_cap(const int count) {
     if (count > g_inst.cpu_cap) {
         int next = g_inst.cpu_cap ? g_inst.cpu_cap : 64;
         while (next < count) next *= 2;
-        float *p = realloc(g_inst.cpu_buf, (size_t) next * 16 * sizeof(float));
+        float *p = realloc(g_inst.cpu_buf, (size_t) next * SCENE_INST_FLOATS * sizeof(float));
         if (!p) return;
         g_inst.cpu_buf = p;
         g_inst.cpu_cap = next;
@@ -761,15 +765,23 @@ void scene_render(const Scene *scene, Camera *camera) {
             scene_inst_ensure_cap((int) batch_count);
             if (g_inst.cpu_buf && (int) batch_count <= g_inst.cpu_cap) {
                 for (size_t k = 0; k < batch_count; k++) {
-                    const float *m = scene->meshes[opaque[i + k].index]->transform_matrix;
-                    float *dst = g_inst.cpu_buf + k * 16;
+                    const Mesh *km = scene->meshes[opaque[i + k].index];
+                    const float *m = km->transform_matrix;
+                    const BasicMaterial *bm = (const BasicMaterial *) km->material;
+                    const int bevel_skip = bm->alpha_test > 0.0f || bm->unlit || bm->sprite || bm->use_flat_normal || km->material->wireframe;
+                    const int bevel_faces = bevel_skip ? 0 : (bm->rt_bevel_faces & 0x3f);
+                    const int flags = bevel_faces | (bm->use_color_gradient ? 64 : 0);
+                    float *dst = g_inst.cpu_buf + k * SCENE_INST_FLOATS;
                     dst[0] = m[0];  dst[1] = m[4];  dst[2] = m[8];   dst[3] = m[12];
                     dst[4] = m[1];  dst[5] = m[5];  dst[6] = m[9];   dst[7] = m[13];
                     dst[8] = m[2];  dst[9] = m[6];  dst[10] = m[10]; dst[11] = m[14];
                     dst[12] = m[3]; dst[13] = m[7]; dst[14] = m[11]; dst[15] = m[15];
+                    dst[16] = bm->uv_size.x; dst[17] = bm->uv_size.y; dst[18] = bm->uv_size.z; dst[19] = (float) flags;
+                    dst[20] = bm->color.x; dst[21] = bm->color.y; dst[22] = bm->color.z; dst[23] = bm->color.w;
+                    dst[24] = bm->color_bottom.x; dst[25] = bm->color_bottom.y; dst[26] = bm->color_bottom.z; dst[27] = bm->color_bottom.w;
                 }
                 glBindBuffer(GL_ARRAY_BUFFER, g_inst.vbo);
-                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) (batch_count * 16 * sizeof(float)), g_inst.cpu_buf, GL_STREAM_DRAW);
+                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) (batch_count * SCENE_INST_FLOATS * sizeof(float)), g_inst.cpu_buf, GL_STREAM_DRAW);
                 gl_uniform_1i(&u_use_instancing, program, 1);
                 glDrawElementsInstanced(GL_TRIANGLES, mesh->geometry->index_count, GL_UNSIGNED_INT, NULL, (GLsizei) batch_count);
                 stat_draws++;
