@@ -784,48 +784,20 @@ static int connect_native(V10Session *s) {
 
 static int is_loopback(const char *a) { return !strcmp(a, "::1") || !strncmp(a, "127.", 4) || !strncmp(a, "::ffff:127.", 11); }
 
-static const char *trim_span(const char *s, size_t *len) {
-    while (*s == ' ' || *s == '\t') s++;
-    size_t n = strlen(s);
-    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
-    *len = n;
-    return s;
-}
-
 /* UTILS.peerAddress: the socket's peer; behind our own loopback proxy, the forwarded client (the
- * rightmost X-Forwarded-For, else X-Real-IP); IPv4-mapped prefix dropped; 48 bytes at most. */
+ * rightmost X-Forwarded-For, else X-Real-IP); IPv4-mapped prefix dropped; 48 bytes at most.
+ * The forwarded address comes from the LAST occurrence of each header: a client that sends
+ * its own X-Forwarded-For must not win over the line the trusted proxy appended. Only a bare
+ * IP literal is accepted (a port, a zone id, brackets or any other text falls back to the peer). */
 static void peer_address(kn_ws *ws, char out[V10_FORWARDED_MAX + 1]) {
     char addr[80];
     const char *raw = kn_ws_remote_addr(ws);
     snprintf(addr, sizeof addr, "%s", raw ? raw : "");
     if (is_loopback(addr)) {
-        const char *xff = kn_ws_header(ws, "X-Forwarded-For");
-        char last[80] = "";
-        size_t ll = 0;
-        if (xff) {
-            const char *comma = strrchr(xff, ',');
-            const char *seg = comma ? comma + 1 : xff;
-            size_t sl = 0;
-            const char *t = trim_span(seg, &sl);
-            if (sl && sl < sizeof last) {
-                memcpy(last, t, sl);
-                last[sl] = 0;
-                ll = sl;
-            }
-        }
-        if (ll) {
-            snprintf(addr, sizeof addr, "%s", last);
-        } else {
-            const char *xri = kn_ws_header(ws, "X-Real-IP");
-            size_t xl = 0;
-            if (xri) {
-                const char *t = trim_span(xri, &xl);
-                if (xl && xl < sizeof addr) {
-                    memcpy(addr, t, xl);
-                    addr[xl] = 0;
-                }
-            }
-        }
+        char fwd[64];
+        kn_http_forwarded_addr(kn_ws_last_header(ws, "X-Forwarded-For"),
+                               kn_ws_last_header(ws, "X-Real-IP"), fwd, sizeof fwd);
+        if (fwd[0]) snprintf(addr, sizeof addr, "%s", fwd);
     }
     const char *a = addr;
     if (!strncmp(a, "::ffff:", 7)) a += 7;

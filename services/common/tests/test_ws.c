@@ -22,6 +22,7 @@ static char srv_close_reason[128];
 static char srv_auth[128];
 static int srv_drains;
 static int srv_messages;
+static char srv_last_xff[128];
 
 static void s_message(kn_ws *ws, const void *d, size_t n, int bin, void *ud) {
     srv_messages++;
@@ -37,6 +38,10 @@ static void s_close(kn_ws *ws, int code, const char *reason, void *ud) {
 static void s_open(kn_ws *ws, void *ud) {
     const char *a = kn_ws_header(ws, "Authorization");
     snprintf(srv_auth, sizeof srv_auth, "%s", a ? a : "");
+    /* the LAST occurrence: a client that sends its own X-Forwarded-For must not win
+     * over the line the trusted proxy appended */
+    const char *last = kn_ws_last_header(ws, "X-Forwarded-For");
+    snprintf(srv_last_xff, sizeof srv_last_xff, "%s", last ? last : "");
 }
 
 static const kn_ws_callbacks echo_cb = {s_open, s_message, s_close, NULL, NULL};
@@ -408,7 +413,17 @@ static void raw_cases(void) {
     usleep(100000);
     CHECK(srv_drains >= 1);
 
-    /* overflow: sends beyond max_send_buffer close the socket with 1008 and return -1 */
+    /* the last occurrence of X-Forwarded-For wins: the spoofed first line must not
+     * beat the line the proxy appended. on_open runs after the 101 was flushed, so the
+     * value is read only after a frame round-trip (the same way srv_auth is checked). */
+    fd = raw_open("/ws", "X-Forwarded-For: 1.2.3.4\r\nX-Forwarded-For: 203.0.113.7\r\n");
+    CHECK(fd >= 0);
+    raw_send(fd, 1, 1, "ping", 4, 1);
+    CHECK_EQ_INT(raw_read_frame(fd, p, sizeof p, &n), 1);
+    CHECK_EQ_STR(srv_last_xff, "203.0.113.7");
+    close(fd);
+
+    /* the overflow case: sends beyond max_send_buffer close the socket with 1008 and return -1 */
     srv_close_code = 0;
     fd = raw_open("/overflow", NULL);
     usleep(200000);

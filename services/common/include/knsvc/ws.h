@@ -100,6 +100,10 @@ const char *kn_ws_remote_addr(const kn_ws *ws); /* honours trust_proxy of the HT
 const char *kn_ws_path(const kn_ws *ws);        /* server: request path; client: URL path */
 const char *kn_ws_query(const kn_ws *ws);       /* server: raw query string ("" if none) */
 const char *kn_ws_header(const kn_ws *ws, const char *name); /* server: upgrade request header */
+/* The LAST occurrence of a header (NULL if absent). kn_ws_header returns the first
+ * one, which a client can pin with its own header line; for forwarded addresses the
+ * trusted proxy appends its line last, so the last occurrence wins. */
+const char *kn_ws_last_header(const kn_ws *ws, const char *name);
 const char *kn_ws_subprotocol(const kn_ws *ws); /* negotiated, or NULL */
 kn_loop *kn_ws_loop(const kn_ws *ws);
 

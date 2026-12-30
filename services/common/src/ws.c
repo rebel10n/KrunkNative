@@ -410,6 +410,16 @@ const char *kn_ws_header(const kn_ws *ws, const char *name) {
     return NULL;
 }
 
+/* The LAST occurrence of a header. kn_ws_header returns the first one, which a
+ * client can pin with its own header line; the proxy that appends the real peer
+ * address does so in a later line, so the last occurrence is the trusted one. */
+const char *kn_ws_last_header(const kn_ws *ws, const char *name) {
+    const char *found = NULL;
+    for (size_t i = 0; i < ws->header_count; i++)
+        if (strcasecmp(ws->headers[i].name, name) == 0) found = ws->headers[i].value;
+    return found;
+}
+
 /* ------------------------------------------------------------------ incoming frames */
 
 static int valid_close_code(int c) {

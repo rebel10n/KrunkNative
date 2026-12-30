@@ -47,7 +47,9 @@ typedef struct kn_http_config {
     int request_timeout_ms;        /* full request must arrive within, default 30000 -> 408 */
     int max_connections;           /* default 4096; extra accepts are closed */
     int max_requests_per_conn;     /* 0 = unlimited */
-    int trust_proxy;               /* remote_addr from X-Real-IP, else the right-most X-Forwarded-For entry */
+    int trust_proxy;               /* remote_addr from the LAST X-Real-IP, else the LAST X-Forwarded-For
+                                     * (the right-most entry of it); only a trusted peer may speak for
+                                     * the client and only a bare IP literal is accepted */
     const char *server_name;       /* "Server:" header, default "knsvc" */
     /* CORS: allowed origins ("*" = any; NULL/0 = CORS disabled). Copied. */
     const char *const *cors_origins;
@@ -88,6 +90,10 @@ void kn_http_set_fallback(kn_http_server *srv, kn_http_handler handler, void *ud
 
 /* ---- request accessors */
 const char *kn_http_header_get(const kn_http_req *req, const char *name); /* case-insensitive, NULL if absent */
+/* The LAST occurrence of a header (NULL if absent). kn_http_header_get returns the
+ * first one, which a client can pin with its own header line; for forwarded
+ * addresses the trusted proxy appends its line last, so the last occurrence wins. */
+const char *kn_http_last_header(const kn_http_req *req, const char *name);
 const char *kn_http_param(const kn_http_req *req, const char *name);      /* route :param, NULL if absent */
 /* URL-decoded query value; returns its length, -1 if absent, -2 if present but it
  * does not fit in cap (out is then ""). out is always NUL-terminated. */
@@ -97,6 +103,18 @@ int kn_http_req_alive(const kn_http_req *req);        /* 0 once the client went 
 int kn_http_is_ws_upgrade(const kn_http_req *req);
 /* Bearer token from "Authorization: Bearer x" (NULL if absent). Points into the header. */
 const char *kn_http_bearer(const kn_http_req *req);
+
+/* Is this peer a proxy we trust to speak for the client? Loopback and the private
+ * ranges only: a public peer's forwarded headers are never believed. */
+int kn_http_peer_is_trusted_proxy(const char *peer);
+
+/* The client address behind a trusted proxy. xff is the last X-Forwarded-For
+ * occurrence and xri the last X-Real-IP one (NULL when absent). X-Real-IP wins
+ * over X-Forwarded-For; inside one value the right-most comma separated entry
+ * wins (the one the closest trusted proxy added); only a bare IPv4/IPv6 literal
+ * is accepted (a port, a zone id, brackets or any other text is refused).
+ * out is NUL-terminated and stays empty when nothing was usable. */
+void kn_http_forwarded_addr(const char *xff, const char *xri, char *out, size_t cap);
 
 /* ---- responses (each releases the request) */
 /* Extra response header; call before responding. Content-Length/Connection/Date/CORS are automatic. */

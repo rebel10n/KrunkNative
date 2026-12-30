@@ -244,6 +244,16 @@ const char *kn_http_header_get(const kn_http_req *req, const char *name) {
     return NULL;
 }
 
+/* The LAST occurrence of a header. kn_http_header_get returns the first one, which
+ * a client can pin with its own header line; the proxy that appends the real peer
+ * address does so in a later line, so the last occurrence is the trusted one. */
+const char *kn_http_last_header(const kn_http_req *req, const char *name) {
+    const char *found = NULL;
+    for (size_t i = 0; i < req->header_count; i++)
+        if (strcasecmp(req->headers[i].name, name) == 0) found = req->headers[i].value;
+    return found;
+}
+
 const char *kn_http_param(const kn_http_req *req, const char *name) {
     const req_impl *r = (const req_impl *)req;
     for (int i = 0; i < r->nparams; i++)
@@ -605,7 +615,9 @@ static void dispatch(kn_http_conn *c, req_impl *r) {
 
 /* ------------------------------------------------------------------ connection processing */
 
-static int peer_is_trusted_proxy(const char *peer) {
+/* Is this peer a proxy we trust to speak for the client? Loopback and the private
+ * ranges only: a public peer never gets its headers believed. */
+int kn_http_peer_is_trusted_proxy(const char *peer) {
     if (!peer || !*peer) return 0;
     if (!strcmp(peer, "127.0.0.1") || !strcmp(peer, "::1") || !strncmp(peer, "::ffff:127.", 11)) return 1;
     if (!strncmp(peer, "10.", 3) || !strncmp(peer, "192.168.", 8)) return 1;
@@ -616,35 +628,63 @@ static int peer_is_trusted_proxy(const char *peer) {
     return 0;
 }
 
-static int valid_ip_literal(const char *s, const size_t len) {
+/* A bare IPv4 or IPv6 literal and nothing else: inet_pton refuses a port
+ * ("1.2.3.4:5678"), a zone id ("fe80::1%eth0"), brackets ("[::1]") and every
+ * other decoration, so only a plain address passes. */
+static int ip_literal_ok(const char *s, size_t len) {
     if (len == 0 || len > 45) return 0;
-    for (size_t i = 0; i < len; i++) {
-        const unsigned char c = (unsigned char) s[i];
-        const int ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '.' || c == ':';
-        if (!ok) return 0;
+    char buf[46];
+    memcpy(buf, s, len);
+    buf[len] = 0;
+    struct in_addr v4;
+    struct in6_addr v6;
+    return inet_pton(AF_INET, buf, &v4) == 1 || inet_pton(AF_INET6, buf, &v6) == 1;
+}
+
+/* The client address behind a trusted proxy. xff is the last X-Forwarded-For
+ * occurrence and xri the last X-Real-IP one (NULL when absent). X-Real-IP wins
+ * over X-Forwarded-For; inside one value the right-most comma separated entry
+ * wins (the one the closest trusted proxy added); only a bare IP literal is
+ * accepted. out is NUL-terminated and stays empty when nothing was usable. */
+void kn_http_forwarded_addr(const char *xff, const char *xri, char *out, size_t cap) {
+    if (!out || !cap) return;
+    out[0] = 0;
+    if (xri && *xri) {
+        /* X-Real-IP is a single address, never a list: the whole value has to be
+         * a bare literal. A value that is not usable falls back to the peer. */
+        const char *v = xri;
+        while (*v == ' ' || *v == '\t') v++;
+        size_t len = strlen(v);
+        while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
+        if (!ip_literal_ok(v, len)) return;
+        if (len >= cap) len = cap - 1;
+        memcpy(out, v, len);
+        out[len] = 0;
+        return;
     }
-    return 1;
+    if (xff && *xff) {
+        /* the right-most comma separated entry was added by our (trusted) proxy */
+        const char *comma = strrchr(xff, ',');
+        const char *entry = comma ? comma + 1 : xff;
+        while (*entry == ' ' || *entry == '\t') entry++;
+        size_t len = strlen(entry);
+        while (len > 0 && (entry[len - 1] == ' ' || entry[len - 1] == '\t')) len--;
+        if (!ip_literal_ok(entry, len)) return;
+        if (len >= cap) len = cap - 1;
+        memcpy(out, entry, len);
+        out[len] = 0;
+    }
 }
 
 static void forwarded_addr(const kn_http_server *s, req_impl *r, const char *peer) {
     snprintf(r->remote, sizeof r->remote, "%s", peer);
-    if (!s->cfg.trust_proxy || !peer_is_trusted_proxy(peer)) return;
-    const char *real = kn_http_header_get(&r->pub, "X-Real-IP");
-    const char *xff = kn_http_header_get(&r->pub, "X-Forwarded-For");
-    if (real && *real) {
-        while (*real == ' ') real++;
-        size_t len = strlen(real);
-        while (len > 0 && real[len - 1] == ' ') len--;
-        if (valid_ip_literal(real, len)) snprintf(r->remote, sizeof r->remote, "%.*s", (int) len, real);
-    } else if (xff && *xff) {
-        /* the right-most entry was added by our (trusted) proxy */
-        const char *last = strrchr(xff, ',');
-        last = last ? last + 1 : xff;
-        while (*last == ' ') last++;
-        size_t len = strlen(last);
-        while (len > 0 && last[len - 1] == ' ') len--;
-        if (valid_ip_literal(last, len)) snprintf(r->remote, sizeof r->remote, "%.*s", (int) len, last);
-    }
+    if (!s->cfg.trust_proxy || !kn_http_peer_is_trusted_proxy(peer)) return;
+    /* the LAST occurrence of each header: a client that sent its own
+     * X-Forwarded-For must not win over the line the trusted proxy appended */
+    char addr[64];
+    kn_http_forwarded_addr(kn_http_last_header(&r->pub, "X-Forwarded-For"),
+                           kn_http_last_header(&r->pub, "X-Real-IP"), addr, sizeof addr);
+    if (addr[0]) snprintf(r->remote, sizeof r->remote, "%s", addr);
 }
 
 static void send_error_and_close(kn_http_conn *c, int status) {
