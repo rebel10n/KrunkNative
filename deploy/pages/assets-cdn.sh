@@ -56,7 +56,7 @@ order+=("$KN_SHARD_DEFAULT")
 for s in "${order[@]}"; do
     project_var="KN_SHARD_${s}_PROJECT"
     project=${!project_var}
-    npx --yes "wrangler@$WRANGLER_VERSION" pages deploy "$KN_ASSET_CDN_STAGE/$s" \
+    bunx --bun "wrangler@$WRANGLER_VERSION" pages deploy "$KN_ASSET_CDN_STAGE/$s" \
         --project-name "$project" --branch "$KN_ASSET_CDN_BRANCH" \
         --commit-hash "$(git rev-parse HEAD 2>/dev/null || echo 0)" --commit-message "assets $version ($s)" --commit-dirty=true
     echo "assets-cdn.sh: deployed shard $s (assets $version) to $project"
