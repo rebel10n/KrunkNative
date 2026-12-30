@@ -59,17 +59,15 @@ float max_history(float dynamic_flag, bool moved) {
 }
 
 void main() {
-    vec4 current = texture(rt_input, uv);
-    float depth = texture(rt_depth, uv).r;
-    if (depth >= 1.0) {
-        frag_out = vec4(0.0);
-        return;
-    }
-    vec3 pos = world_at(uv, depth);
-    vec4 nd = texture(rt_normal, uv);
-    vec3 n = nd.xyz;
-
     if (pass == 0) {
+        vec4 current = texture(rt_input, uv);
+        float depth = texture(rt_depth, uv).r;
+        if (depth >= 1.0) {
+            frag_out = vec4(0.0);
+            return;
+        }
+        vec3 pos = world_at(uv, depth);
+        vec4 nd = texture(rt_normal, uv);
         vec2 prev_uv;
         float view_depth;
         bool moved;
@@ -115,24 +113,48 @@ void main() {
         }
         frag_out = vec4(value, min(history_length + 1.0, 32.0));
     } else {
-        float depth_scale = 1.0 / max(length(pos - camera_position) * 0.03, 1e-3);
+        // Linearize hardware depth from cached 1-channel rt_depth via inv_vp row 3 (2 scalars, 1 rcp)
+        // with integer texelFetch instead of 8x world_at() or wide RGBA history reads.
+        ivec2 gi_size = textureSize(rt_input, 0);
+        ivec2 rt_size = textureSize(rt_depth, 0);
+        ivec2 gi_px = ivec2(gl_FragCoord.xy);
+        ivec2 scale = max(rt_size / gi_size, ivec2(1));
+        ivec2 c_rt = clamp(gi_px * scale, ivec2(0), rt_size - 1);
+        float c_d = texelFetch(rt_depth, c_rt, 0).r;
+        if (c_d >= 1.0) {
+            frag_out = vec4(0.0);
+            return;
+        }
+        float inv_w_z = inverse_view_projection[2][3];
+        float inv_w_w = inverse_view_projection[3][3];
+        float center_depth = 1.0 / max((c_d * 2.0 - 1.0) * inv_w_z + inv_w_w, 1e-6);
+        vec4 current = texelFetch(rt_input, gi_px, 0);
+        vec3 n = texelFetch(rt_normal, c_rt, 0).xyz;
+        float depth_scale = 1.0 / max(center_depth * 0.03, 1e-3);
         vec3 sum = current.rgb * 0.25;
         float weight_sum = 0.25;
+        ivec2 rt_step = scale * step_size;
+        ivec2 gi_max = gi_size - 1;
+        ivec2 rt_max = rt_size - 1;
         for (int y = -1; y <= 1; y++) {
+            float ky = y == 0 ? 0.5 : 0.25;
+            int dy_gi = y * step_size;
+            int dy_rt = y * rt_step.y;
             for (int x = -1; x <= 1; x++) {
                 if (x == 0 && y == 0) continue;
-                vec2 at = uv + vec2(float(x), float(y)) * float(step_size) * rt_texel;
-                float d = texture(rt_depth, at).r;
+                ivec2 s_gi = clamp(gi_px + ivec2(x * step_size, dy_gi), ivec2(0), gi_max);
+                ivec2 s_rt = clamp(c_rt + ivec2(x * rt_step.x, dy_rt), ivec2(0), rt_max);
+                float d = texelFetch(rt_depth, s_rt, 0).r;
                 if (d >= 1.0) continue;
-                vec4 sample_nd = texture(rt_normal, at);
-                vec3 p = world_at(at, d);
-                float plane_distance = length(p - pos);
-                float dot_n = max(dot(n, sample_nd.xyz), 0.0);
+                float sample_depth = 1.0 / max((d * 2.0 - 1.0) * inv_w_z + inv_w_w, 1e-6);
+                float depth_diff = abs(sample_depth - center_depth);
+                vec3 sn = texelFetch(rt_normal, s_rt, 0).xyz;
+                float dot_n = max(dot(n, sn), 0.0);
                 float d2 = dot_n * dot_n;
                 float d4 = d2 * d2;
-                float kernel = (x == 0 ? 0.5 : 0.25) * (y == 0 ? 0.5 : 0.25);
-                float w = kernel * exp(-plane_distance * depth_scale * 0.5) * d4;
-                sum += texture(rt_input, at).rgb * w;
+                float kernel = (x == 0 ? 0.5 : 0.25) * ky;
+                float w = kernel * exp(-depth_diff * depth_scale * 0.5) * d4;
+                sum += texelFetch(rt_input, s_gi, 0).rgb * w;
                 weight_sum += w;
             }
         }

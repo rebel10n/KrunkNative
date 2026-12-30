@@ -144,6 +144,8 @@ vec3 fogged(vec3 color, float depth) {
 // is irradiance; rt_gi's output is radiance (basic.frag reads G = PI x L), so it adds E / PI.
 #define RT_EMISSIVE_MAX 64
 #define RT_EMISSIVE_TEXELS 5
+#define RT_EMISSIVE_NEAR 8
+#define RT_EMISSIVE_STRATA 4
 uniform sampler2D rt_emissive;
 uniform int rt_emissive_count; // 0: no list (the bit off, KRUNKNATIVE_RT_NO_EMISSIVE_LIGHTS, no emitters near)
 
@@ -151,12 +153,16 @@ vec4 emissive_texel(int light, int t) {
     return texelFetch(rt_emissive, ivec2(light * RT_EMISSIVE_TEXELS + t, 0), 0);
 }
 
-float emissive_weight(int light, vec3 p, vec3 n) {
+// Distance/attenuation + backface-culled weight; returns 0 without fetching texel 1 or calling inversesqrt when culled.
+float emissive_weight(int light, vec3 p, vec3 n, float cull_k) {
     vec4 t0 = emissive_texel(light, 0); // centre, power (rt_gpu.c)
-    float size2 = emissive_texel(light, 1).w;
     vec3 d = t0.xyz - p;
     float dd = dot(d, d);
-    float facing = clamp(dot(n, d) * inversesqrt(max(dd, 1e-6)) + 0.35, 0.0, 1.0); // a light behind the surface may still reach round its edge
+    if (t0.w < cull_k * (dd + 1.0)) return 0.0;
+    float nd = dot(n, d);
+    if (nd <= 0.0 && nd * nd >= 0.1225 * dd) return 0.0; // facing <= 0 (0.35^2 = 0.1225)
+    float size2 = emissive_texel(light, 1).w;
+    float facing = clamp(nd * inversesqrt(max(dd, 1e-6)) + 0.35, 0.0, 1.0); // a light behind the surface may still reach round its edge
     return t0.w * facing / (dd + size2); // the near field capped by the box's own size
 }
 
@@ -171,15 +177,34 @@ bool emissive_listed(int instance) {
 
 vec3 emissive_direct(vec3 p, vec3 n, vec3 origin, float dist, uvec3 seed, inout int steps) {
     if (rt_emissive_count <= 0) return vec3(0.0);
-    // one pass, weighted reservoir sampling: light i replaces the pick with probability w_i / (running total)
+    // Strict upper-bound attenuation cutoff against 2% of ambient (avoids texel 1 fetch + inversesqrt + hash on distant lights).
+    const vec3 LUM_E = vec3(0.2126, 0.7152, 0.0722);
+    float cull_k = max(0.02 * dot(ambient_light, LUM_E) / max(rt_gi_emissive, 1e-4), 1e-4);
+    // Bounded stratified weighted reservoir sampling: always inspect the top RT_EMISSIVE_NEAR lights (sorted by
+    // power / distance^2 to the camera on CPU) plus RT_EMISSIVE_STRATA uniform picks from the remaining tail.
     float total = 0.0, w = 0.0;
     int light = -1;
-    for (int i = 0; i < RT_EMISSIVE_MAX; i++) {
-        if (i >= rt_emissive_count) break;
-        float wi = emissive_weight(i, p, n);
+    int n_near = min(rt_emissive_count, RT_EMISSIVE_NEAR);
+    for (int i = 0; i < RT_EMISSIVE_NEAR; i++) {
+        if (i >= n_near) break;
+        float wi = emissive_weight(i, p, n, cull_k);
         if (wi <= 0.0) continue;
         total += wi;
         if (rt_hash(seed + uvec3(97u + uint(i) * 131u, 13u, 5u)) * total < wi) { light = i; w = wi; }
+    }
+    int tail = rt_emissive_count - n_near;
+    if (tail > 0) {
+        int n_tail = min(tail, RT_EMISSIVE_STRATA);
+        float tail_scale = float(tail) / float(n_tail);
+        int base = int(rt_hash(seed + uvec3(193u, 47u, 23u)) * float(tail));
+        for (int s = 0; s < RT_EMISSIVE_STRATA; s++) {
+            if (s >= n_tail) break;
+            int idx = n_near + ((base + (s * tail) / n_tail) % tail);
+            float wi = emissive_weight(idx, p, n, cull_k) * tail_scale;
+            if (wi <= 0.0) continue;
+            total += wi;
+            if (rt_hash(seed + uvec3(97u + uint(idx) * 131u, 13u, 5u)) * total < wi) { light = idx; w = wi; }
+        }
     }
     if (light < 0 || total <= 0.0) return vec3(0.0);
     float p_light = w / total;
@@ -226,11 +251,8 @@ vec3 emissive_direct(vec3 p, vec3 n, vec3 origin, float dist, uvec3 seed, inout 
     float g = min(cos_s * cos_l / d2 * face_area / p_face, 2.0 * PI);
     vec3 e = le * g / p_light;
     if (fog_far > fog_near) e *= 1.0 - smoothstep(fog_near, fog_far, d);
-    // The pick never comes up empty while any light is listed (the weights have no range), so every pixel would
-    // shoot this shadow ray even at a sign across the map. Below 2 % of the ambient the light cannot show: it is
-    // added unshadowed, without the ray (the ray is the second link in each pixel's chain; ~0.2-0.4 ms at 1080p).
-    const vec3 LUM_E = vec3(0.2126, 0.7152, 0.0722);
-    if (dot(e, LUM_E) * rt_gi_emissive / PI < max(0.02 * dot(ambient_light, LUM_E) / PI, 1e-4)) return e;
+    // Skip the serialized occlusion ray below 8% of ambient where the light barely registers over ambient.
+    if (dot(e, LUM_E) * rt_gi_emissive / PI < max(0.08 * dot(ambient_light, LUM_E) / PI, 1e-4)) return e;
     vec3 o = origin;
     float reach = d - (0.05 + d * 0.002);
     if (reach > 0.0 && rt_occluded(o, wi, reach, steps)) return vec3(0.0);
