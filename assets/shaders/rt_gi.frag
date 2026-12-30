@@ -177,9 +177,14 @@ bool emissive_listed(int instance) {
 
 vec3 emissive_direct(vec3 p, vec3 n, vec3 origin, float dist, uvec3 seed, inout int steps) {
     if (rt_emissive_count <= 0) return vec3(0.0);
+    // Whole-warp 8x8 tile temporal alternation: skip both WRS and the serialized second BVH occlusion
+    // ray uniformly across inactive subgroups, and scale active tiles by 2x to keep the estimate unbiased.
+    ivec2 tile = ivec2(gl_FragCoord.xy) >> 3;
+    if (((tile.x + tile.y + frame_index) & 1) != 0) return vec3(0.0);
     // Strict upper-bound attenuation cutoff against 2% of ambient (avoids texel 1 fetch + inversesqrt + hash on distant lights).
     const vec3 LUM_E = vec3(0.2126, 0.7152, 0.0722);
-    float cull_k = max(0.02 * dot(ambient_light, LUM_E) / max(rt_gi_emissive, 1e-4), 1e-4);
+    float amb_lum = dot(ambient_light, LUM_E);
+    float cull_k = max(0.02 * amb_lum / max(rt_gi_emissive, 1e-4), 1e-4);
     // Bounded stratified weighted reservoir sampling: always inspect the top RT_EMISSIVE_NEAR lights (sorted by
     // power / distance^2 to the camera on CPU) plus RT_EMISSIVE_STRATA uniform picks from the remaining tail.
     float total = 0.0, w = 0.0;
@@ -249,10 +254,12 @@ vec3 emissive_direct(vec3 p, vec3 n, vec3 origin, float dist, uvec3 seed, inout 
     // The geometric term of one sample, capped at a full hemisphere (2 PI): a light can never give more than its
     // radiance x PI, and right next to a small emitter the 1 / d^2 of a single sample is what turns into blotches
     float g = min(cos_s * cos_l / d2 * face_area / p_face, 2.0 * PI);
-    vec3 e = le * g / p_light;
-    if (fog_far > fog_near) e *= 1.0 - smoothstep(fog_near, fog_far, d);
-    // Skip the serialized occlusion ray below 8% of ambient where the light barely registers over ambient.
-    if (dot(e, LUM_E) * rt_gi_emissive / PI < max(0.08 * dot(ambient_light, LUM_E) / PI, 1e-4)) return e;
+    vec3 e_raw = le * g;
+    if (fog_far > fog_near) e_raw *= 1.0 - smoothstep(fog_near, fog_far, d);
+    vec3 e = (e_raw / p_light) * 2.0; // 2x compensates for 1-of-2 whole-warp tile alternation above
+    // Skip the serialized occlusion ray for weak/distant emissive contributions whose uninflated
+    // radiance (without 1/p_light variance) is below 25% of ambient.
+    if (dot(e_raw, LUM_E) * rt_gi_emissive / PI < max(0.25 * amb_lum / PI, 1e-4)) return e;
     vec3 o = origin;
     float reach = d - (0.05 + d * 0.002);
     if (reach > 0.0 && rt_occluded(o, wi, reach, steps)) return vec3(0.0);

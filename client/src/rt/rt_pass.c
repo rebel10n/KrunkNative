@@ -1539,8 +1539,9 @@ static void gi_pass(const float inverse_view_projection[16], const Camera *camer
     glViewport(0, 0, g_rt.width, g_rt.height); // the main denoiser runs next at RT resolution
 }
 
-// rt_gi_denoise.frag: temporal (validated against the main denoiser's previous history), then three
-// widening a-trous steps. `main_previous` is the main history the temporal pass just read.
+// rt_gi_denoise.frag: temporal (validated against the main denoiser's previous history), then two
+// widening a-trous steps (1, 3) to cut bandwidth overhead. `main_previous` is the main history the
+// temporal pass just read.
 static void gi_denoise(const float inverse_view_projection[16], const Camera *camera, const unsigned int main_previous, const int history_was_valid) {
     const unsigned int program = g_rt.gi_denoise_program;
     use_program(program);
@@ -1575,8 +1576,8 @@ static void gi_denoise(const float inverse_view_projection[16], const Camera *ca
 
     gl_uniform_1i(&u_gi_pass, program, 1);
     unsigned int source = g_rt.gi_history_texture[write];
-    const int steps[3] = {1, 2, 4};
-    for (int i = 0; i < 3; i++) {
+    const int steps[2] = {1, 3};
+    for (int i = 0; i < 2; i++) {
         glBindFramebuffer(GL_FRAMEBUFFER, g_rt.gi_filter_fbo[i & 1]);
         bind_unit(0, source);
         gl_uniform_1i(&u_gi_step_size, program, steps[i]);
