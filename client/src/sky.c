@@ -274,6 +274,10 @@ void sky_tick(const float delta) {
 }
 
 void sky_render(Camera *camera) {
+    if (sky_physical_is_deferred()) {
+        sky_physical_prepare(camera);
+        return;
+    }
     if (sky_physical_render(camera)) return; // Box Office rtSky replaces the dome / clear colour (sky_physical.c)
     if (!sky.enabled) return;
 

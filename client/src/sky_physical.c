@@ -35,6 +35,7 @@ static PhysicalSky g_psky;
 static int g_psky_logs; // the log line is printed for the first few distinct skies (a day cycle would spam it)
 static unsigned int g_psky_program, g_psky_vao;
 static int g_psky_failed;
+static int g_psky_deferred;
 
 static float psky_clamp(const float v, const float lo, const float hi) { return v < lo ? lo : v > hi ? hi : v; }
 static float psky_mix(const float a, const float b, const float t) { return a + (b - a) * t; }
@@ -346,10 +347,24 @@ static int psky_invert(const float m[16], float out[16]) { // row-major 4x4 inve
     return 1;
 }
 
+void sky_physical_set_deferred(const int deferred) {
+    g_psky_deferred = deferred ? 1 : 0;
+}
+
+int sky_physical_is_deferred(void) {
+    return g_psky_deferred && g_psky.active && !g_psky_failed;
+}
+
+int sky_physical_prepare(Camera *camera) {
+    if (!g_psky.active || g_psky_failed) return 0;
+    if (camera) psky_update_disk(camera->position);
+    return 1;
+}
+
 int sky_physical_render(Camera *camera) {
     if (!g_psky.active || g_psky_failed) return 0;
     if (!g_psky_program) {
-        char *vert = concat(assets_path(), "shaders/scene_composite.vert");
+        char *vert = concat(assets_path(), "shaders/rt_sky.vert");
         char *frag = concat(assets_path(), "shaders/rt_sky.frag");
         g_psky_program = shader_compile(vert, frag);
         free(vert);
@@ -380,7 +395,10 @@ int sky_physical_render(Camera *camera) {
     psky_update_disk(camera->position); // the sky pass runs first in the frame: the RT passes and krunker_fog reuse it
     sky_physical_uniforms(g_psky_program, 1);
 
-    glDisable(GL_DEPTH_TEST);
+    // Far-plane fullscreen triangle (rt_sky.vert outputs NDC z = 1.0): GL_LEQUAL skips every pixel
+    // where opaque world geometry already wrote depth < 1.0 when deferred into scene_render().
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_FALSE);
     glDisable(GL_CULL_FACE);
     glDisable(GL_BLEND);
@@ -388,6 +406,7 @@ int sky_physical_render(Camera *camera) {
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glBindVertexArray(0);
     glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
     glEnable(GL_DEPTH_TEST);
     return 1;
 }

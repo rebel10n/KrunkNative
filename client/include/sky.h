@@ -47,4 +47,8 @@ int sky_physical_sun_color(float out[3]);
 void sky_physical_uniforms(unsigned int program, int on);
 // Draws the physical sky (sky_render calls it first); 1 when it drew.
 int sky_physical_render(Camera *camera);
+// Deferring the physical sky until after opaque world geometry lets GL_LEQUAL reject covered pixels.
+void sky_physical_set_deferred(int deferred);
+int sky_physical_is_deferred(void);
+int sky_physical_prepare(Camera *camera);
 void sky_physical_fini(void);

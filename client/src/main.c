@@ -3378,6 +3378,7 @@ static void client_tick_game(Client *client, const float now, const float frame_
         ocean_update(client->scene, &client->camera, delta * 1000.0f); // v7 ocean: time + mirror reflection pass (ocean.c)
         sky_tick(delta * 1000.0f);
         gpu_timer_mark(GPU_PASS_PRE);
+        sky_physical_set_deferred(1);
         sky_render(&client->camera); // Krunker's backgroundScene pass: sky dome first (sky.c)
         gpu_timer_mark(GPU_PASS_SKY);
         shadow_begin_world();
@@ -3405,6 +3406,7 @@ static void client_tick_game(Client *client, const float now, const float frame_
         const int warming = scene_warm_frame(client->scene, glfwGetTime() * 1000.0); // warmScene: culling off this frame
         if (warming) scene_set_frustum_culling(0);
         scene_render(client->scene, &client->camera);
+        sky_physical_set_deferred(0);
         if (warming) scene_set_frustum_culling(1);
         if (tp_me) {
             scene_remove_player_mesh(client->scene, tp_me->mesh, tp_me->loadout_size);

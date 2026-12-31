@@ -4,6 +4,7 @@
 #include <pets.h>
 #include <player_class_model.h>
 #include <shadow.h>
+#include <sky.h>
 #include <rt.h> // rt_apply_mesh_uniforms: the ray-traced result of the world pass
 #include <render_settings.h>
 #include <skin_counter.h> // the arms' counter skin meshes
@@ -755,8 +756,14 @@ void scene_render(const Scene *scene, Camera *camera) {
     // the water copy below may not, so the tracking restarts after it.
     unsigned int vao_bound = 0;
     size_t stat_draws = 0, stat_inst_calls = 0, stat_inst_objs = 0, stat_single = 0;
+    int deferred_sky_done = 0;
     for (size_t i = 0; i < draw_count; i++) {
         if (i == opaque_count) {
+            if (!deferred_sky_done && sky_physical_is_deferred()) {
+                sky_physical_render(camera);
+                deferred_sky_done = 1;
+                g_draw_current = (SceneDrawState) {-1, -1, -1, -1, 0, 0};
+            }
             rt_water_copy_scene(scene);
             vao_bound = 0;
             basic_material_reset_texture_cache();
@@ -903,6 +910,12 @@ void scene_render(const Scene *scene, Camera *camera) {
         if (polygon_line) glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 #endif
         if (wire_ebo) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->geometry->ebo);
+    }
+
+    if (!deferred_sky_done && sky_physical_is_deferred()) {
+        sky_physical_render(camera);
+        g_draw_current = (SceneDrawState) {-1, -1, -1, -1, 0, 0};
+        basic_material_reset_texture_cache();
     }
 
     if (g_inst.stats_enabled < 0) {

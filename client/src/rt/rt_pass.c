@@ -312,7 +312,7 @@ static void prewarm_first_use(const int units) {
         prewarm_path("shaders/scene_composite.vert", "shaders/rt_shafts_denoise.frag");
         prewarm_path("shaders/scene_composite.vert", "shaders/rt_shafts_composite.frag");
     }
-    if (e->rt_sky) prewarm_path("shaders/scene_composite.vert", "shaders/rt_sky.frag");
+    if (e->rt_sky) prewarm_path("shaders/rt_sky.vert", "shaders/rt_sky.frag");
     if (e->rt_mode >= RT_MODE_REFLECTIONS && units >= RT_REFL_TEXTURE_UNIT + 1)
         prewarm_path("shaders/scene_composite.vert", "shaders/rt_atlas.frag");
     if (!env_on("KRUNKNATIVE_RT_NO_MASKS") && !env_on("KRUNKNATIVE_RT_MASK_CPU")) {

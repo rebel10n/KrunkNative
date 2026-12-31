@@ -849,6 +849,9 @@ vec3 krunker_rt_spec_occlusion(vec3 sky_radiance, vec3 n, vec3 v, float r) {
 
 vec3 krunker_rt_mat_specular(vec3 albedo, float metalness, float roughness, vec3 n, vec3 v) {
     float r = clamp(max(roughness, 0.0525), 0.0, 1.0);
+    // H84a: matte dielectric surfaces with no traced reflection (stone, cloth) skip the second
+    // scene_env_map lookup (asin + texture fetch), DFG lookup, and spec-occlusion check.
+    if (r >= 0.85 && metalness <= 0.05 && rt_mat_reflect <= 0.0) return vec3(0.0);
     vec2 dfg = texture(scene_env_dfg, vec2(r, clamp(dot(n, v), 0.0, 1.0))).rg;
     vec3 weight = mix(vec3(0.04), albedo, metalness) * dfg.x + dfg.y;
     vec3 radiance;
