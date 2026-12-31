@@ -1596,9 +1596,63 @@ static uint64_t basic_hash_bytes(uint64_t h, const void *data, const size_t len)
     return h;
 }
 
+typedef struct {
+    uintptr_t rt_class;
+    unsigned int program;
+    unsigned int vao;
+    int no_shadow_receive;
+    unsigned int texture;
+    unsigned int normal_texture;
+    unsigned int rt_bump_texture;
+    float normal_scale;
+    float rt_metalness;
+    float rt_roughness;
+    float rt_reflect;
+    float rt_f0;
+    float rt_bump;
+    int uv_mode;
+    int uv_flip_sides;
+    int uv_flip_top;
+    float alpha_test;
+    float ramp_shade_width;
+    int unlit;
+    int ambient_enabled;
+    int fog_enabled;
+    int double_sided;
+    int cull_front;
+    int additive_blend;
+    int no_depth_write;
+    int texture_srgb;
+    int emissive_srgb;
+    int gltf_srgb_maps;
+    float scene_env_intensity;
+    int scene_env_override;
+    vec4 emissive;
+    vec2 texture_repeat;
+    vec2 texture_offset;
+    vec2 texture_base_offset;
+    unsigned int pad;
+} BasicInstKeySnapshot;
+
+#define BASIC_INST_CACHE_SIZE 1024u
+typedef struct {
+    const BasicMaterial *mat;
+    uint64_t hash;
+    BasicInstKeySnapshot snap;
+} BasicInstCacheEntry;
+
+static BasicInstCacheEntry g_inst_key_cache[BASIC_INST_CACHE_SIZE];
+
+static inline uint32_t basic_inst_cache_slot(const BasicMaterial *m) {
+    const uintptr_t p = (uintptr_t) m;
+    return (uint32_t) (((p >> 4) ^ (p >> 14)) & (BASIC_INST_CACHE_SIZE - 1u));
+}
+
 // Returns 1 if `mesh` can share a glDrawElementsInstanced draw with another cube matching
 // shared fragment-stage and GL-state uniforms. Per-cube uv_size, color, color_bottom,
 // use_color_gradient, and rt_bevel_faces are passed as divisor-1 instance attributes.
+// BasicMaterial fields are mutated directly across the codebase without setters, so cache
+// hits validate the full snapshot with memcmp to prevent stale keys.
 int basic_material_instancing_key(const Mesh *mesh, uint64_t *hash_out) {
     if (!mesh || !mesh->geometry || !mesh->material || mesh->material->vtable != &basic_material_vtable) return 0;
     if (mesh->material->transparent || mesh->material->wireframe || mesh->prewarm) return 0;
@@ -1613,42 +1667,54 @@ int basic_material_instancing_key(const Mesh *mesh, uint64_t *hash_out) {
     if (m->decal_texture || m->specular_texture || m->phong || m->maps_flip_v) return 0;
     if (m->texture_rotation != 0.0f) return 0;
 
-    uint64_t h = 14695981039346656037ULL;
-    const int no_shadow_receive = mesh->no_shadow_receive ? 1 : 0;
-    h = basic_hash_bytes(h, &mesh->material->program, sizeof(mesh->material->program));
-    h = basic_hash_bytes(h, &mesh->geometry->vao, sizeof(mesh->geometry->vao));
-    h = basic_hash_bytes(h, &no_shadow_receive, sizeof(no_shadow_receive));
-    h = basic_hash_bytes(h, &m->texture, sizeof(m->texture));
-    h = basic_hash_bytes(h, &m->normal_texture, sizeof(m->normal_texture));
-    h = basic_hash_bytes(h, &m->rt_bump_texture, sizeof(m->rt_bump_texture));
-    h = basic_hash_bytes(h, &m->normal_scale, sizeof(m->normal_scale));
-    h = basic_hash_bytes(h, &m->rt_class, sizeof(m->rt_class));
-    h = basic_hash_bytes(h, &m->rt_metalness, sizeof(m->rt_metalness));
-    h = basic_hash_bytes(h, &m->rt_roughness, sizeof(m->rt_roughness));
-    h = basic_hash_bytes(h, &m->rt_reflect, sizeof(m->rt_reflect));
-    h = basic_hash_bytes(h, &m->rt_f0, sizeof(m->rt_f0));
-    h = basic_hash_bytes(h, &m->rt_bump, sizeof(m->rt_bump));
-    h = basic_hash_bytes(h, &m->uv_mode, sizeof(m->uv_mode));
-    h = basic_hash_bytes(h, &m->uv_flip_sides, sizeof(m->uv_flip_sides));
-    h = basic_hash_bytes(h, &m->uv_flip_top, sizeof(m->uv_flip_top));
-    h = basic_hash_bytes(h, &m->alpha_test, sizeof(m->alpha_test));
-    h = basic_hash_bytes(h, &m->ramp_shade_width, sizeof(m->ramp_shade_width));
-    h = basic_hash_bytes(h, &m->unlit, sizeof(m->unlit));
-    h = basic_hash_bytes(h, &m->ambient_enabled, sizeof(m->ambient_enabled));
-    h = basic_hash_bytes(h, &m->fog_enabled, sizeof(m->fog_enabled));
-    h = basic_hash_bytes(h, &m->double_sided, sizeof(m->double_sided));
-    h = basic_hash_bytes(h, &m->cull_front, sizeof(m->cull_front));
-    h = basic_hash_bytes(h, &m->additive_blend, sizeof(m->additive_blend));
-    h = basic_hash_bytes(h, &m->no_depth_write, sizeof(m->no_depth_write));
-    h = basic_hash_bytes(h, &m->texture_srgb, sizeof(m->texture_srgb));
-    h = basic_hash_bytes(h, &m->emissive_srgb, sizeof(m->emissive_srgb));
-    h = basic_hash_bytes(h, &m->gltf_srgb_maps, sizeof(m->gltf_srgb_maps));
-    h = basic_hash_bytes(h, &m->scene_env_intensity, sizeof(m->scene_env_intensity));
-    h = basic_hash_bytes(h, &m->scene_env_override, sizeof(m->scene_env_override));
-    h = basic_hash_bytes(h, &m->emissive, sizeof(m->emissive));
-    h = basic_hash_bytes(h, &m->texture_repeat, sizeof(m->texture_repeat));
-    h = basic_hash_bytes(h, &m->texture_offset, sizeof(m->texture_offset));
-    h = basic_hash_bytes(h, &m->texture_base_offset, sizeof(m->texture_base_offset));
+    const BasicInstKeySnapshot snap = {
+        .rt_class = (uintptr_t) m->rt_class,
+        .program = mesh->material->program,
+        .vao = mesh->geometry->vao,
+        .no_shadow_receive = mesh->no_shadow_receive ? 1 : 0,
+        .texture = m->texture,
+        .normal_texture = m->normal_texture,
+        .rt_bump_texture = m->rt_bump_texture,
+        .normal_scale = m->normal_scale,
+        .rt_metalness = m->rt_metalness,
+        .rt_roughness = m->rt_roughness,
+        .rt_reflect = m->rt_reflect,
+        .rt_f0 = m->rt_f0,
+        .rt_bump = m->rt_bump,
+        .uv_mode = (int) m->uv_mode,
+        .uv_flip_sides = m->uv_flip_sides,
+        .uv_flip_top = m->uv_flip_top,
+        .alpha_test = m->alpha_test,
+        .ramp_shade_width = m->ramp_shade_width,
+        .unlit = m->unlit,
+        .ambient_enabled = m->ambient_enabled,
+        .fog_enabled = m->fog_enabled,
+        .double_sided = m->double_sided,
+        .cull_front = m->cull_front,
+        .additive_blend = m->additive_blend,
+        .no_depth_write = m->no_depth_write,
+        .texture_srgb = m->texture_srgb,
+        .emissive_srgb = m->emissive_srgb,
+        .gltf_srgb_maps = m->gltf_srgb_maps,
+        .scene_env_intensity = m->scene_env_intensity,
+        .scene_env_override = m->scene_env_override,
+        .emissive = m->emissive,
+        .texture_repeat = m->texture_repeat,
+        .texture_offset = m->texture_offset,
+        .texture_base_offset = m->texture_base_offset,
+        .pad = 0u,
+    };
+
+    BasicInstCacheEntry *entry = &g_inst_key_cache[basic_inst_cache_slot(m)];
+    if (entry->mat == m && memcmp(&entry->snap, &snap, sizeof(snap)) == 0) {
+        *hash_out = entry->hash;
+        return 1;
+    }
+
+    const uint64_t h = basic_hash_bytes(14695981039346656037ULL, &snap, sizeof(snap));
+    entry->mat = m;
+    entry->hash = h;
+    entry->snap = snap;
     *hash_out = h;
     return 1;
 }
