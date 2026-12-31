@@ -177,10 +177,6 @@ bool emissive_listed(int instance) {
 
 vec3 emissive_direct(vec3 p, vec3 n, vec3 origin, float dist, uvec3 seed, inout int steps) {
     if (rt_emissive_count <= 0) return vec3(0.0);
-    // Whole-warp 8x8 tile temporal alternation: skip both WRS and the serialized second BVH occlusion
-    // ray uniformly across inactive subgroups, and scale active tiles by 2x to keep the estimate unbiased.
-    ivec2 tile = ivec2(gl_FragCoord.xy) >> 3;
-    if (((tile.x + tile.y + frame_index) & 1) != 0) return vec3(0.0);
     // Strict upper-bound attenuation cutoff against 2% of ambient (avoids texel 1 fetch + inversesqrt + hash on distant lights).
     const vec3 LUM_E = vec3(0.2126, 0.7152, 0.0722);
     float amb_lum = dot(ambient_light, LUM_E);
@@ -256,7 +252,7 @@ vec3 emissive_direct(vec3 p, vec3 n, vec3 origin, float dist, uvec3 seed, inout 
     float g = min(cos_s * cos_l / d2 * face_area / p_face, 2.0 * PI);
     vec3 e_raw = le * g;
     if (fog_far > fog_near) e_raw *= 1.0 - smoothstep(fog_near, fog_far, d);
-    vec3 e = (e_raw / p_light) * 2.0; // 2x compensates for 1-of-2 whole-warp tile alternation above
+    vec3 e = e_raw / p_light; // co-phased with main bounce: skipped static tiles hold history, active tiles run at 1x
     // Skip the serialized occlusion ray for weak/distant emissive contributions whose uninflated
     // radiance (without 1/p_light variance) is below 25% of ambient.
     if (dot(e_raw, LUM_E) * rt_gi_emissive / PI < max(0.25 * amb_lum / PI, 1e-4)) return e;
@@ -272,8 +268,14 @@ void main() {
         frag_out = vec4(0.0);
         return;
     }
+    vec4 normal_dyn = texture(rt_normal, uv);
+    ivec2 tile = ivec2(gl_FragCoord.xy) >> 3;
+    if (normal_dyn.w <= 0.5 && (((tile.x + tile.y + frame_index) & 1) != 0)) {
+        frag_out = vec4(0.0, 0.0, 0.0, -1.0); // co-phased 8x8 static skip: rt_gi_denoise.frag holds history
+        return;
+    }
     vec3 pos = world_at(uv, depth);
-    vec3 n = rt_prepass_normal_only != 0 ? normalize(texture(rt_normal, uv).xyz) : surface_normal(pos, depth, texture(rt_normal, uv).xyz);
+    vec3 n = rt_prepass_normal_only != 0 ? normalize(normal_dyn.xyz) : surface_normal(pos, depth, normal_dyn.xyz);
     float dist = length(pos - camera_position);
     vec3 origin = pos + n * (0.02 + dist * 0.0015);
 

@@ -375,7 +375,7 @@ int rt_selftest(const Scene *scene, const char *map_path);
 #define RT_GI_TEXTURE_UNIT 17   // basic.frag `rt_gi`
 #define RT_GI_TINT 0.6f         // how much of the bounce's colour tints the ambient (0 = brightness only, 1 = the bounce's hue)
 #define RT_GI_EMISSIVE 1.0f       // emissive / unlit radiance at a GI hit (the neon bleed strength)
-#define RT_GI_DIVISOR 2           // the GI ray and its denoiser run at RT resolution / this (bounce light is low frequency;
+#define RT_GI_DIVISOR 4           // the GI ray and its denoiser run at RT resolution / this (bounce light is low frequency;
                                   // basic.frag's bilinear sample upsamples it; full RT resolution cost 2x the budget)
 #define RT_VM_DIVISOR 2           // the first-person viewmodel's RT target set: the world's RT resolution / this (rt_pass.c)
 #define RT_GI_SKY_MIX 0.5f        // a miss: how far the ambient-equivalent radiance leans to the sky colour (0 = Krunker's ambient)

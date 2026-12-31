@@ -60,12 +60,15 @@ float max_history(float dynamic_flag, bool moved) {
 
 void main() {
     if (pass == 0) {
-        vec4 current = texture(rt_input, uv);
+        ivec2 gi_size = textureSize(rt_input, 0);
+        ivec2 gi_px = clamp(ivec2(gl_FragCoord.xy), ivec2(0), gi_size - 1);
+        vec4 current = texelFetch(rt_input, gi_px, 0);
         float depth = texture(rt_depth, uv).r;
         if (depth >= 1.0) {
             frag_out = vec4(0.0);
             return;
         }
+        bool current_skipped = current.a < 0.0;
         vec3 pos = world_at(uv, depth);
         vec4 nd = texture(rt_normal, uv);
         vec2 prev_uv;
@@ -73,45 +76,84 @@ void main() {
         bool moved;
         float history_length = 0.0;
         vec3 value = current.rgb;
+        bool used_history = false;
         if (history_valid != 0 && reproject(pos, prev_uv, view_depth, moved)) {
             vec4 hist = texture(rt_history, prev_uv);
             vec4 main_hist = texture(rt_depth_history, prev_uv);
             float tolerance = 0.01 * view_depth + 0.2;
             if (hist.a > 0.0 && main_hist.a > 0.0 && abs(main_hist.b - view_depth) < tolerance) {
+                used_history = true;
                 history_length = min(hist.a, max_history(nd.w, moved));
                 vec3 h = hist.rgb;
-                if (rt_gi_gradient != 0) {
-                    // temporal gradient (rt_denoise.frag's AO clip, per channel): this frame's 3x3 GI mean and spread;
-                    // a history outside mean +- 2.5 sigma (+ a floor relative to the mean) belongs to a lighting that
-                    // changed (a moving object's bounce or occlusion, a door, an emissive that moved): it is clipped
-                    // into the band and kept young. One noisy sample per pixel makes sigma large on a static surface,
-                    // so a converged history (~ the mean) is rarely touched.
-                    vec3 s = current.rgb, sq = current.rgb * current.rgb;
-                    float n_ok = 1.0;
-                    for (int y = -1; y <= 1; y++) {
-                        for (int x = -1; x <= 1; x++) {
-                            if (x == 0 && y == 0) continue;
-                            vec2 at = uv + vec2(float(x), float(y)) * rt_texel;
-                            if (texture(rt_depth, at).r >= 1.0) continue;
-                            vec3 c = texture(rt_input, at).rgb;
-                            s += c;
-                            sq += c * c;
-                            n_ok += 1.0;
+                if (current_skipped) {
+                    // Co-phased 8x8 static tile skip: keep reprojected history verbatim.
+                    value = h;
+                } else {
+                    if (rt_gi_gradient != 0) {
+                        // temporal gradient (rt_denoise.frag's AO clip, per channel): this frame's 3x3 GI mean and spread;
+                        // skip untraced (a < 0.0) neighbors so skipped 8x8 tile borders never pull the mean toward 0.
+                        vec3 s = current.rgb, sq = current.rgb * current.rgb;
+                        float n_ok = 1.0;
+                        for (int y = -1; y <= 1; y++) {
+                            for (int x = -1; x <= 1; x++) {
+                                if (x == 0 && y == 0) continue;
+                                ivec2 spx = clamp(gi_px + ivec2(x, y), ivec2(0), gi_size - 1);
+                                vec2 at = (vec2(spx) + 0.5) / vec2(gi_size);
+                                if (texture(rt_depth, at).r >= 1.0) continue;
+                                vec4 c = texelFetch(rt_input, spx, 0);
+                                if (c.a < 0.0) continue;
+                                s += c.rgb;
+                                sq += c.rgb * c.rgb;
+                                n_ok += 1.0;
+                            }
+                        }
+                        if (n_ok >= 3.0) {
+                            vec3 mean = s / n_ok;
+                            vec3 sigma = sqrt(max(sq / n_ok - mean * mean, vec3(0.0)));
+                            vec3 band = 2.5 * sigma + 0.1 * mean + 0.01;
+                            vec3 clipped = clamp(h, mean - band, mean + band);
+                            if (any(greaterThan(abs(clipped - h), 0.05 * mean + 0.01))) history_length = min(history_length, 4.0);
+                            h = clipped;
                         }
                     }
-                    if (n_ok >= 3.0) {
-                        vec3 mean = s / n_ok;
-                        vec3 sigma = sqrt(max(sq / n_ok - mean * mean, vec3(0.0)));
-                        vec3 band = 2.5 * sigma + 0.1 * mean + 0.01;
-                        vec3 clipped = clamp(h, mean - band, mean + band);
-                        if (any(greaterThan(abs(clipped - h), 0.05 * mean + 0.01))) history_length = min(history_length, 4.0);
-                        h = clipped;
-                    }
+                    value = mix(h, current.rgb, 1.0 / (history_length + 1.0));
                 }
-                value = mix(h, current.rgb, 1.0 / (history_length + 1.0));
             }
         }
-        frag_out = vec4(value, min(history_length + 1.0, 32.0));
+        if (current_skipped && !used_history) {
+            // Skipped tile with no valid history (reset or depth disocclusion): fill from valid active 3x3 neighbors,
+            // then +-8 texel active tile neighbors so skipped tile interiors never write black.
+            vec3 fill_sum = vec3(0.0);
+            float fill_n = 0.0;
+            for (int y = -1; y <= 1; y++) {
+                for (int x = -1; x <= 1; x++) {
+                    if (x == 0 && y == 0) continue;
+                    ivec2 spx = clamp(gi_px + ivec2(x, y), ivec2(0), gi_size - 1);
+                    vec2 at = (vec2(spx) + 0.5) / vec2(gi_size);
+                    if (texture(rt_depth, at).r >= 1.0) continue;
+                    vec4 c = texelFetch(rt_input, spx, 0);
+                    if (c.a < 0.0) continue;
+                    fill_sum += c.rgb;
+                    fill_n += 1.0;
+                }
+            }
+            if (fill_n <= 0.0) {
+                for (int k = 0; k < 4; k++) {
+                    ivec2 off = k == 0 ? ivec2(-8, 0) : k == 1 ? ivec2(8, 0) : k == 2 ? ivec2(0, -8) : ivec2(0, 8);
+                    ivec2 spx = clamp(gi_px + off, ivec2(0), gi_size - 1);
+                    vec2 at = (vec2(spx) + 0.5) / vec2(gi_size);
+                    if (texture(rt_depth, at).r >= 1.0) continue;
+                    vec4 c = texelFetch(rt_input, spx, 0);
+                    if (c.a < 0.0) continue;
+                    fill_sum += c.rgb;
+                    fill_n += 1.0;
+                }
+            }
+            if (fill_n > 0.0) value = fill_sum / fill_n;
+            history_length = 0.0;
+        }
+        float out_hist = current_skipped && used_history ? min(history_length, 32.0) : min(history_length + 1.0, 32.0);
+        frag_out = vec4(value, out_hist);
     } else {
         // Linearize hardware depth from cached 1-channel rt_depth via inv_vp row 3 (2 scalars, 1 rcp)
         // with integer texelFetch instead of 8x world_at() or wide RGBA history reads.
