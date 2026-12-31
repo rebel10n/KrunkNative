@@ -154,7 +154,8 @@ void main() {
                 // shadowed area the neighbourhood agrees and the history snaps to it, in a penumbra it
                 // spans [0, 1] and clamps nothing (the soft edge keeps accumulating). AO (G) is too noisy
                 // at a few samples for the same treatment and keeps its full history.
-                float vis_min = current.r, vis_max = current.r;
+                float vis_min = 1.0, vis_max = 0.0, vis_n = 0.0;
+                if (current.r >= 0.0) { vis_min = current.r; vis_max = current.r; vis_n = 1.0; }
                 // AO (G) temporal gradient: the 3x3 mean / spread of this frame's AO samples (untraced -1 entries
                 // skipped). A moving caster changes the occlusion of the static surface under it while the surface
                 // reprojects perfectly; with 32 frames of history its contact darkness lingered about half a second
@@ -169,12 +170,15 @@ void main() {
                         vec2 at = uv + vec2(float(x), float(y)) * rt_texel;
                         if (texture(rt_depth, at).r >= 1.0) continue;
                         vec2 v = texture(rt_input, at).rg;
-                        vis_min = min(vis_min, v.r);
-                        vis_max = max(vis_max, v.r);
+                        if (v.r >= 0.0) {
+                            vis_min = min(vis_min, v.r);
+                            vis_max = max(vis_max, v.r);
+                            vis_n += 1.0;
+                        }
                         if (rt_ao_gradient != 0 && v.g >= 0.0) { ao_sum += v.g; ao_sq += v.g * v.g; ao_n += 1.0; }
                     }
                 }
-                float hist_vis = clamp(hist.r, vis_min, vis_max);
+                float hist_vis = vis_n > 0.0 ? clamp(hist.r, vis_min, vis_max) : hist.r;
                 if (hist_vis != hist.r) history_length = min(history_length, 4.0); // a clamped history is a young one
                 float hist_ao = hist.g;
                 if (ao_n >= 3.0 && rt_ao_gradient != 0) {
@@ -187,10 +191,24 @@ void main() {
                 }
                 float alpha = 1.0 / (history_length + 1.0);
                 value = mix(vec2(hist_vis, hist_ao), current.rg, alpha);
+                if (current.r < 0.0) value.x = hist.r;
                 // Box Office specular occlusion at rtMode 1 (rt_trace.frag rt_sky_vis 2): G < 0 = not traced this
                 // frame (a quarter of the pixels are, rotating): the history's value stands
                 if (current.g < 0.0) value.y = hist.g;
             }
+        }
+        if (value.x < 0.0) {
+            float fill = 0.0, fill_n = 0.0;
+            for (int k = 0; k < 4; k++) {
+                vec2 off = k == 0 ? vec2(-8.0, 0.0) : k == 1 ? vec2(8.0, 0.0) : k == 2 ? vec2(0.0, -8.0) : vec2(0.0, 8.0);
+                vec2 at = uv + off * rt_texel;
+                if (texture(rt_depth, at).r >= 1.0) continue;
+                float g = texture(rt_input, at).r;
+                if (g < 0.0) continue;
+                fill += g;
+                fill_n += 1.0;
+            }
+            value.x = fill_n > 0.0 ? fill / fill_n : 1.0;
         }
         if (value.y < 0.0) {
             // untraced without a history (reset, disocclusion) at rtMode 1's opt-in sky-visibility ray (8 x 8 cells, a

@@ -1102,6 +1102,14 @@ static void trace(const float inverse_view_projection[16], const Camera *camera,
         gl_uniform_1i(&u_rt_ao_split, program, ao_samples > 1 && s->rt_denoise && !ao_full);
     }
     {
+        // Sun shadow split over frames (rt_trace.frag rt_sun_split): whole-warp 8x8 checkerboard on static surfaces.
+        // KRUNKNATIVE_RT_SUN_FULL=1 (dev) traces all sun rays every frame (A/B).
+        static GlUniform u_rt_sun_split = GL_UNIFORM_INIT("rt_sun_split");
+        static int sun_full = -1;
+        if (sun_full < 0) sun_full = getenv("KRUNKNATIVE_RT_SUN_FULL") != NULL;
+        gl_uniform_1i(&u_rt_sun_split, program, s->rt_denoise && !sun_full);
+    }
+    {
         static GlUniform u_rt_sky_vis = GL_UNIFORM_INIT("rt_sky_vis");
         static GlUniform u_rt_sky_vis_radius = GL_UNIFORM_INIT("rt_sky_vis_radius");
         gl_uniform_1i(&u_rt_sky_vis, program, (effects & RT_EFFECT_SKY_VIS) && !ao_samples ? (s->rt_denoise ? 2 : 1) : 0);
