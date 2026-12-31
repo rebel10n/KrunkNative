@@ -477,7 +477,7 @@ static GlUniform u_use_instancing = GL_UNIFORM_INIT("use_instancing");
 // Per-instance layout (28 floats): 4x4 column-major model (0..15), uv_size+flags (16..19),
 // color (20..23), color_bottom (24..27).
 #define SCENE_INST_FLOATS 28
-#define SCENE_INST_VAO_CACHE 64
+#define SCENE_INST_VAO_CACHE 256
 typedef struct {
     unsigned int vao;
     unsigned int src_vao;

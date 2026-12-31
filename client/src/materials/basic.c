@@ -1628,6 +1628,7 @@ typedef struct {
     float scene_env_intensity;
     int scene_env_override;
     vec4 emissive;
+    float texture_rotation;
     vec2 texture_repeat;
     vec2 texture_offset;
     vec2 texture_base_offset;
@@ -1659,13 +1660,11 @@ int basic_material_instancing_key(const Mesh *mesh, uint64_t *hash_out) {
     if (mesh->geometry->draw_mode && mesh->geometry->draw_mode != GL_TRIANGLES) return 0;
 
     const BasicMaterial *m = (const BasicMaterial *) mesh->material;
-    if (mesh->geometry != g_cube_geometry && m->uv_mode != BASIC_UV_CUBE) return 0;
     if (m->ambient_group || m->sprite || m->wave_height != 0.0f) return 0;
     if (m->use_vertex_color || m->use_flat_normal || m->use_vertex_normal) return 0;
     if (m->emissive_texture || m->light_map || m->env_map || m->projection_uv) return 0;
     if (m->paint_enabled || m->wear_texture || m->metal_rough_texture || m->ao_texture) return 0;
     if (m->decal_texture || m->specular_texture || m->phong || m->maps_flip_v) return 0;
-    if (m->texture_rotation != 0.0f) return 0;
 
     const BasicInstKeySnapshot snap = {
         .rt_class = (uintptr_t) m->rt_class,
@@ -1699,6 +1698,7 @@ int basic_material_instancing_key(const Mesh *mesh, uint64_t *hash_out) {
         .scene_env_intensity = m->scene_env_intensity,
         .scene_env_override = m->scene_env_override,
         .emissive = m->emissive,
+        .texture_rotation = m->texture_rotation,
         .texture_repeat = m->texture_repeat,
         .texture_offset = m->texture_offset,
         .texture_base_offset = m->texture_base_offset,
@@ -1753,6 +1753,7 @@ int basic_material_instancing_equal(const Mesh *a, const Mesh *b) {
            ma->scene_env_intensity == mb->scene_env_intensity &&
            ma->scene_env_override == mb->scene_env_override &&
            ma->emissive.x == mb->emissive.x && ma->emissive.y == mb->emissive.y && ma->emissive.z == mb->emissive.z && ma->emissive.w == mb->emissive.w &&
+           ma->texture_rotation == mb->texture_rotation &&
            ma->texture_repeat.x == mb->texture_repeat.x && ma->texture_repeat.y == mb->texture_repeat.y &&
            ma->texture_offset.x == mb->texture_offset.x && ma->texture_offset.y == mb->texture_offset.y &&
            ma->texture_base_offset.x == mb->texture_base_offset.x && ma->texture_base_offset.y == mb->texture_base_offset.y;
