@@ -1188,27 +1188,19 @@ static void denoise(const float view_projection[16], const float inverse_view_pr
     g_rt.history_index = write;
     g_rt.history_valid = 1;
 
-    // spatial: two a-trous steps on R (and G when AO/sky-vis is active), then a third, wider one on
-    // the AO alone (it is low frequency; the shadow edges would smear)
-    gl_uniform_1i(&u_pass, program, 1);
+    // spatial: separable 1D 5-tap a-trous (pass 1 horizontal, pass 3 vertical) gives the exact
+    // 5x5 [1,4,6,4,1]/16 outer product in 2 passes and 8 neighbor taps instead of 3 3x3 passes (24 taps).
     gl_uniform_2f(&u_filter_mask, program, 1.0f, has_g_channel ? 1.0f : 0.0f);
+    gl_uniform_1i(&u_step_size, program, 1);
     glBindFramebuffer(GL_FRAMEBUFFER, g_rt.filter_fbo[0]);
     bind_unit(0, g_rt.history_texture[write]);
-    gl_uniform_1i(&u_step_size, program, 1);
+    gl_uniform_1i(&u_pass, program, 1);
     fullscreen();
     glBindFramebuffer(GL_FRAMEBUFFER, g_rt.filter_fbo[1]);
     bind_unit(0, g_rt.filter_texture[0]);
-    gl_uniform_1i(&u_step_size, program, 2);
+    gl_uniform_1i(&u_pass, program, 3);
     fullscreen();
     g_rt.result_texture = g_rt.filter_texture[1];
-    if (effects & RT_EFFECT_AO) {
-        gl_uniform_2f(&u_filter_mask, program, 0.0f, 1.0f);
-        glBindFramebuffer(GL_FRAMEBUFFER, g_rt.filter_fbo[0]);
-        bind_unit(0, g_rt.filter_texture[1]);
-        gl_uniform_1i(&u_step_size, program, 4);
-        fullscreen();
-        g_rt.result_texture = g_rt.filter_texture[0];
-    }
 }
 
 // ---------------------------------------------------------------- phase 4: reflections
@@ -1629,15 +1621,15 @@ static void gi_denoise(const float inverse_view_projection[16], const Camera *ca
     g_rt.gi_history_index = write;
     g_rt.gi_history_valid = 1;
 
-    gl_uniform_1i(&u_gi_pass, program, 1);
+    // spatial: separable 1D 5-tap a-trous (pass 1 horizontal, pass 2 vertical) at step_size 1.
     unsigned int source = g_rt.gi_history_texture[write];
-    const int steps[2] = {1, 3};
+    gl_uniform_1i(&u_gi_step_size, program, 1);
     for (int i = 0; i < 2; i++) {
-        glBindFramebuffer(GL_FRAMEBUFFER, g_rt.gi_filter_fbo[i & 1]);
+        glBindFramebuffer(GL_FRAMEBUFFER, g_rt.gi_filter_fbo[i]);
         bind_unit(0, source);
-        gl_uniform_1i(&u_gi_step_size, program, steps[i]);
+        gl_uniform_1i(&u_gi_pass, program, i + 1);
         fullscreen();
-        source = g_rt.gi_filter_texture[i & 1];
+        source = g_rt.gi_filter_texture[i];
     }
     g_rt.gi_result_texture = source;
     glViewport(0, 0, g_rt.width, g_rt.height);

@@ -71,10 +71,11 @@ uniform int rt_velocity_valid;
 // Where this pixel's surface point was last frame: prev_uv and its view depth then. 0 = nowhere usable.
 // With a velocity the moving meshes reproject onto themselves, so their history can stay longer; the
 // static world gets the same answer either way (velocity = camera motion).
-bool reproject(vec3 pos, out vec2 prev_uv, out float view_depth, out bool moved) {
+// Avoids world_at() on pixels with a valid motion vector.
+bool reproject_lazy(ivec2 px, float depth, out vec2 prev_uv, out float view_depth, out bool moved) {
     moved = false;
     if (rt_velocity_valid != 0) {
-        vec4 v = texture(rt_velocity, uv);
+        vec4 v = texelFetch(rt_velocity, px, 0);
         if (v.w > 0.5) {
             if (v.z <= 0.0) return false;
             prev_uv = uv - v.xy;
@@ -83,11 +84,20 @@ bool reproject(vec3 pos, out vec2 prev_uv, out float view_depth, out bool moved)
             return all(greaterThanEqual(prev_uv, vec2(0.0))) && all(lessThanEqual(prev_uv, vec2(1.0)));
         }
     }
+    vec3 pos = world_at(uv, depth);
     vec4 prev_clip = previous_view_projection * vec4(pos, 1.0);
     if (prev_clip.w <= 0.0) return false;
     view_depth = prev_clip.w;
     prev_uv = prev_clip.xy / prev_clip.w * 0.5 + 0.5;
     return all(greaterThanEqual(prev_uv, vec2(0.0))) && all(lessThanEqual(prev_uv, vec2(1.0)));
+}
+
+float view_depth_from_hw(float depth) {
+    vec2 clip_xy = uv * 2.0 - 1.0;
+    float clip_z = depth * 2.0 - 1.0;
+    float world_w = inverse_view_projection[0][3] * clip_xy.x + inverse_view_projection[1][3] * clip_xy.y
+                  + inverse_view_projection[2][3] * clip_z + inverse_view_projection[3][3];
+    return 1.0 / max(world_w, 1e-6);
 }
 
 // History a pixel may keep: 32 frames on the static world; a dynamic mesh (prepass normal.w) 16 when its
@@ -98,30 +108,108 @@ float max_history(float dynamic_flag, bool moved) {
 }
 
 void main() {
-    vec4 current = texture(rt_input, uv);
-    float depth = texture(rt_depth, uv).r;
+    ivec2 rt_size = textureSize(rt_input, 0);
+    ivec2 rt_max = rt_size - 1;
+    ivec2 px = clamp(ivec2(gl_FragCoord.xy), ivec2(0), rt_max);
+    vec4 current = texelFetch(rt_input, px, 0);
+
+    // Spatial passes (1 = horizontal, 3 = vertical) skip rt_depth completely and early-out on sky via current.b.
+    if (pass == 1 || pass == 3) {
+        if (current.b <= 0.0) {
+            frag_out = current;
+            return;
+        }
+        vec3 n = texelFetch(rt_normal, px, 0).xyz;
+        float center_depth = current.b;
+        float depth_k = -1.44269504 / max(center_depth * 0.02, 1e-3);
+        ivec2 dir = pass == 1 ? ivec2(step_size, 0) : ivec2(0, step_size);
+        const int offs[4] = int[4](-2, -1, 1, 2);
+        const float kw[4] = float[4](0.0625, 0.25, 0.25, 0.0625);
+        if (filter_mask.y <= 0.0) {
+            float sum = current.r * 0.375;
+            float weight_sum = 0.375;
+            for (int i = 0; i < 4; i++) {
+                ivec2 spx = clamp(px + dir * offs[i], ivec2(0), rt_max);
+                vec4 s = texelFetch(rt_input, spx, 0);
+                if (s.b <= 0.0) continue;
+                float depth_diff = abs(s.b - center_depth);
+                vec3 sn = texelFetch(rt_normal, spx, 0).xyz;
+                float dot_n = max(dot(n, sn), 0.0);
+                float d2 = dot_n * dot_n;
+                float d4 = d2 * d2;
+                float d8 = d4 * d4;
+                float d16 = d8 * d8;
+                float w = kw[i] * exp2(depth_diff * depth_k) * d16;
+                sum += s.r * w;
+                weight_sum += w;
+            }
+            float filtered = weight_sum > 0.0 ? sum / weight_sum : current.r;
+            frag_out = vec4(mix(current.r, filtered, filter_mask.x), current.g, current.ba);
+        } else if (filter_mask.x <= 0.0) {
+            float sum = current.g * 0.375;
+            float weight_sum = 0.375;
+            for (int i = 0; i < 4; i++) {
+                ivec2 spx = clamp(px + dir * offs[i], ivec2(0), rt_max);
+                vec4 s = texelFetch(rt_input, spx, 0);
+                if (s.b <= 0.0) continue;
+                float depth_diff = abs(s.b - center_depth);
+                vec3 sn = texelFetch(rt_normal, spx, 0).xyz;
+                float dot_n = max(dot(n, sn), 0.0);
+                float d2 = dot_n * dot_n;
+                float d4 = d2 * d2;
+                float w = kw[i] * exp2(depth_diff * depth_k * 0.5) * d4;
+                sum += s.g * w;
+                weight_sum += w;
+            }
+            float filtered = weight_sum > 0.0 ? sum / weight_sum : current.g;
+            frag_out = vec4(current.r, mix(current.g, filtered, filter_mask.y), current.ba);
+        } else {
+            vec2 sum = current.rg * 0.375;
+            vec2 weight_sum = vec2(0.375);
+            for (int i = 0; i < 4; i++) {
+                ivec2 spx = clamp(px + dir * offs[i], ivec2(0), rt_max);
+                vec4 s = texelFetch(rt_input, spx, 0);
+                if (s.b <= 0.0) continue;
+                float depth_diff = abs(s.b - center_depth);
+                vec3 sn = texelFetch(rt_normal, spx, 0).xyz;
+                float dot_n = max(dot(n, sn), 0.0);
+                float d2 = dot_n * dot_n;
+                float d4 = d2 * d2;
+                float d8 = d4 * d4;
+                float d16 = d8 * d8;
+                float e_ao = exp2(depth_diff * depth_k * 0.5);
+                float e_vis = e_ao * e_ao;
+                vec2 w = kw[i] * vec2(e_vis * d16, e_ao * d4);
+                sum += s.rg * w;
+                weight_sum += w;
+            }
+            vec2 filtered = vec2(weight_sum.x > 0.0 ? sum.x / weight_sum.x : current.r, weight_sum.y > 0.0 ? sum.y / weight_sum.y : current.g);
+            frag_out = vec4(mix(current.rg, filtered, filter_mask), current.ba);
+        }
+        return;
+    }
+
+    float depth = texelFetch(rt_depth, px, 0).r;
     if (depth >= 1.0) {
         frag_out = pass == 0 ? vec4(current.rg, 0.0, 0.0) : current;
         return;
     }
-    vec4 nd = texture(rt_normal, uv);
-    vec3 n = nd.xyz;
 
     if (pass == 2) {
-        vec3 pos = world_at(uv, depth);
         vec2 prev_uv;
         float view_depth;
         bool moved;
         frag_out = current;
-        if (history_valid != 0 && reproject(pos, prev_uv, view_depth, moved)) { // motion vectors (phase 6)
+        if (history_valid != 0 && reproject_lazy(px, depth, prev_uv, view_depth, moved)) { // motion vectors (phase 6)
             vec4 main_hist = texture(rt_history_main, prev_uv);
             float tolerance = 0.01 * view_depth + 0.2;
             if (main_hist.a > 0.0 && abs(main_hist.b - view_depth) < tolerance) {
-                float history_length = min(main_hist.a, max_history(nd.w, moved));
+                float dyn_flag = texelFetch(rt_normal, px, 0).w;
+                float history_length = min(main_hist.a, max_history(dyn_flag, moved));
                 float alpha = 1.0 / (history_length + 1.0);
                 // the history was written with nearest sampling in mind: fetch the texel the
                 // reprojected point falls in, filtering packed values would mix the lights
-                vec4 hist = texelFetch(rt_history, ivec2(prev_uv / rt_texel), 0);
+                vec4 hist = texelFetch(rt_history, clamp(ivec2(prev_uv / rt_texel), ivec2(0), rt_max), 0);
                 // a slot not traced this frame (rt_local_mask, round robin) keeps its history as is
                 vec4 blended;
                 blended.x = local_pack(local_blend_fresh(local_unpack(hist.x), local_unpack(current.x), alpha, rt_local_mask, rt_local_fresh));
@@ -134,181 +222,89 @@ void main() {
         return;
     }
 
-    if (pass == 0) {
-        vec3 pos = world_at(uv, depth);
-        vec2 prev_uv;
-        float view_depth;
-        bool moved;
-        float history_length = 0.0;
-        vec2 value = current.rg;
-        if (history_valid != 0 && reproject(pos, prev_uv, view_depth, moved)) { // motion vectors (phase 6)
-            vec4 hist = texture(rt_history, prev_uv);
-            // the same surface: the stored view depth matches what this point had last frame
-            float tolerance = 0.01 * view_depth + 0.2;
-            if (hist.a > 0.0 && abs(hist.b - view_depth) < tolerance) {
-                history_length = hist.a;
-                history_length = min(history_length, max_history(nd.w, moved)); // dynamic pixels forget faster
-                // A shadow sweeping over a static surface (a walking player's) reprojects perfectly and
-                // still trails: the surface's history holds the old visibility. Clamp the history's R to
-                // the 3x3 neighbourhood of this frame's sun visibility (0 / 1 per pixel): inside a lit or
-                // shadowed area the neighbourhood agrees and the history snaps to it, in a penumbra it
-                // spans [0, 1] and clamps nothing (the soft edge keeps accumulating). AO (G) is too noisy
-                // at a few samples for the same treatment and keeps its full history.
-                float vis_min = 1.0, vis_max = 0.0, vis_n = 0.0;
-                if (current.r >= 0.0) { vis_min = current.r; vis_max = current.r; vis_n = 1.0; }
-                // AO (G) temporal gradient: the 3x3 mean / spread of this frame's AO samples (untraced -1 entries
-                // skipped). A moving caster changes the occlusion of the static surface under it while the surface
-                // reprojects perfectly; with 32 frames of history its contact darkness lingered about half a second
-                // behind a walking player or a moving prop. History outside mean +- 2 sigma (plus a floor for the
-                // few-sample noise) is clipped to that band and kept young, so a real change shows within a few
-                // frames while the static image (history ~ the true mean, inside the band) keeps its full length.
-                float ao_sum = 0.0, ao_sq = 0.0, ao_n = 0.0;
-                if (rt_ao_gradient != 0 && current.g >= 0.0) { ao_sum = current.g; ao_sq = current.g * current.g; ao_n = 1.0; }
-                for (int y = -1; y <= 1; y++) {
-                    for (int x = -1; x <= 1; x++) {
-                        if (x == 0 && y == 0) continue;
-                        vec2 at = uv + vec2(float(x), float(y)) * rt_texel;
-                        if (texture(rt_depth, at).r >= 1.0) continue;
-                        vec2 v = texture(rt_input, at).rg;
-                        if (v.r >= 0.0) {
-                            vis_min = min(vis_min, v.r);
-                            vis_max = max(vis_max, v.r);
-                            vis_n += 1.0;
-                        }
-                        if (rt_ao_gradient != 0 && v.g >= 0.0) { ao_sum += v.g; ao_sq += v.g * v.g; ao_n += 1.0; }
+    vec2 prev_uv;
+    float view_depth;
+    bool moved;
+    float history_length = 0.0;
+    vec2 value = current.rg;
+    if (history_valid != 0 && reproject_lazy(px, depth, prev_uv, view_depth, moved)) { // motion vectors (phase 6)
+        vec4 hist = texture(rt_history, prev_uv);
+        // the same surface: the stored view depth matches what this point had last frame
+        float tolerance = 0.01 * view_depth + 0.2;
+        if (hist.a > 0.0 && abs(hist.b - view_depth) < tolerance) {
+            float dyn_flag = texelFetch(rt_normal, px, 0).w;
+            history_length = min(hist.a, max_history(dyn_flag, moved)); // dynamic pixels forget faster
+            // A shadow sweeping over a static surface (a walking player's) reprojects perfectly and
+            // still trails: the surface's history holds the old visibility. Clamp the history's R to
+            // the 3x3 neighbourhood of this frame's sun visibility (0 / 1 per pixel): inside a lit or
+            // shadowed area the neighbourhood agrees and the history snaps to it, in a penumbra it
+            // spans [0, 1] and clamps nothing (the soft edge keeps accumulating). AO (G) is too noisy
+            // at a few samples for the same treatment and keeps its full history.
+            float vis_min = 1.0, vis_max = 0.0, vis_n = 0.0;
+            if (current.r >= 0.0) { vis_min = current.r; vis_max = current.r; vis_n = 1.0; }
+            float ao_sum = 0.0, ao_sq = 0.0, ao_n = 0.0;
+            if (rt_ao_gradient != 0 && current.g >= 0.0) { ao_sum = current.g; ao_sq = current.g * current.g; ao_n = 1.0; }
+            for (int y = -1; y <= 1; y++) {
+                for (int x = -1; x <= 1; x++) {
+                    if (x == 0 && y == 0) continue;
+                    ivec2 spx = clamp(px + ivec2(x, y), ivec2(0), rt_max);
+                    if (texelFetch(rt_depth, spx, 0).r >= 1.0) continue;
+                    vec2 v = texelFetch(rt_input, spx, 0).rg;
+                    if (v.r >= 0.0) {
+                        vis_min = min(vis_min, v.r);
+                        vis_max = max(vis_max, v.r);
+                        vis_n += 1.0;
                     }
-                }
-                float hist_vis = vis_n > 0.0 ? clamp(hist.r, vis_min, vis_max) : hist.r;
-                if (hist_vis != hist.r) history_length = min(history_length, 4.0); // a clamped history is a young one
-                float hist_ao = hist.g;
-                if (ao_n >= 3.0 && rt_ao_gradient != 0) {
-                    float mean = ao_sum / ao_n;
-                    float sigma = sqrt(max(ao_sq / ao_n - mean * mean, 0.0));
-                    float band = 2.0 * sigma + 0.08;
-                    float clipped = clamp(hist.g, mean - band, mean + band);
-                    if (abs(clipped - hist.g) > 0.02) history_length = min(history_length, 4.0);
-                    hist_ao = clipped;
-                }
-                float alpha = 1.0 / (history_length + 1.0);
-                value = mix(vec2(hist_vis, hist_ao), current.rg, alpha);
-                if (current.r < 0.0) value.x = hist.r;
-                // Box Office specular occlusion at rtMode 1 (rt_trace.frag rt_sky_vis 2): G < 0 = not traced this
-                // frame (a quarter of the pixels are, rotating): the history's value stands
-                if (current.g < 0.0) value.y = hist.g;
-            }
-        }
-        if (value.x < 0.0) {
-            float fill = 0.0, fill_n = 0.0;
-            for (int k = 0; k < 4; k++) {
-                vec2 off = k == 0 ? vec2(-8.0, 0.0) : k == 1 ? vec2(8.0, 0.0) : k == 2 ? vec2(0.0, -8.0) : vec2(0.0, 8.0);
-                vec2 at = uv + off * rt_texel;
-                if (texture(rt_depth, at).r >= 1.0) continue;
-                float g = texture(rt_input, at).r;
-                if (g < 0.0) continue;
-                fill += g;
-                fill_n += 1.0;
-            }
-            value.x = fill_n > 0.0 ? fill / fill_n : 1.0;
-        }
-        if (value.y < 0.0) {
-            // untraced without a history (reset, disocclusion) at rtMode 1's opt-in sky-visibility ray (8 x 8 cells, a
-            // quarter traced each frame): the pixels one cell away that were traced stand in, else open until a ray lands
-            float fill = 0.0, fill_n = 0.0;
-            for (int k = 0; k < 4; k++) {
-                vec2 off = k == 0 ? vec2(-8.0, 0.0) : k == 1 ? vec2(8.0, 0.0) : k == 2 ? vec2(0.0, -8.0) : vec2(0.0, 8.0);
-                vec2 at = uv + off * rt_texel;
-                if (texture(rt_depth, at).r >= 1.0) continue;
-                float g = texture(rt_input, at).g;
-                if (g < 0.0) continue;
-                fill += g;
-                fill_n += 1.0;
-            }
-            value.y = fill_n > 0.0 ? fill / fill_n : 1.0;
-        }
-        float view_depth_now = (view_projection * vec4(pos, 1.0)).w;
-        frag_out = vec4(value, view_depth_now, min(history_length + 1.0, 32.0));
-    } else {
-        float center_depth = current.b;
-        float depth_scale = 1.0 / max(center_depth * 0.02, 1e-3);
-        vec2 step_texel = float(step_size) * rt_texel;
-        if (filter_mask.y <= 0.0) {
-            // Shadow-only pass (rtMode 1 without AO/sky-vis): skip AO weights and channel G sum.
-            float sum = current.r * 0.25;
-            float weight_sum = 0.25;
-            for (int y = -1; y <= 1; y++) {
-                float ky = y == 0 ? 0.5 : 0.25;
-                for (int x = -1; x <= 1; x++) {
-                    if (x == 0 && y == 0) continue;
-                    vec2 at = uv + vec2(float(x), float(y)) * step_texel;
-                    vec4 s = texture(rt_input, at);
-                    if (s.b <= 0.0) continue;
-                    float depth_diff = abs(s.b - center_depth);
-                    vec3 sn = texture(rt_normal, at).xyz;
-                    float dot_n = max(dot(n, sn), 0.0);
-                    float d2 = dot_n * dot_n;
-                    float d4 = d2 * d2;
-                    float d8 = d4 * d4;
-                    float d16 = d8 * d8;
-                    float w = (x == 0 ? 0.5 : 0.25) * ky * exp(-depth_diff * depth_scale) * d16;
-                    sum += s.r * w;
-                    weight_sum += w;
+                    if (rt_ao_gradient != 0 && v.g >= 0.0) { ao_sum += v.g; ao_sq += v.g * v.g; ao_n += 1.0; }
                 }
             }
-            float filtered = weight_sum > 0.0 ? sum / weight_sum : current.r;
-            frag_out = vec4(mix(current.r, filtered, filter_mask.x), current.g, current.ba);
-        } else if (filter_mask.x <= 0.0) {
-            // AO-only pass (third wider step at step_size 4): skip shadow weights and channel R sum.
-            float sum = current.g * 0.25;
-            float weight_sum = 0.25;
-            for (int y = -1; y <= 1; y++) {
-                float ky = y == 0 ? 0.5 : 0.25;
-                for (int x = -1; x <= 1; x++) {
-                    if (x == 0 && y == 0) continue;
-                    vec2 at = uv + vec2(float(x), float(y)) * step_texel;
-                    vec4 s = texture(rt_input, at);
-                    if (s.b <= 0.0) continue;
-                    float depth_diff = abs(s.b - center_depth);
-                    vec3 sn = texture(rt_normal, at).xyz;
-                    float dot_n = max(dot(n, sn), 0.0);
-                    float d2 = dot_n * dot_n;
-                    float d4 = d2 * d2;
-                    float w = (x == 0 ? 0.5 : 0.25) * ky * exp(-depth_diff * depth_scale * 0.5) * d4;
-                    sum += s.g * w;
-                    weight_sum += w;
-                }
+            float hist_vis = vis_n > 0.0 ? clamp(hist.r, vis_min, vis_max) : hist.r;
+            if (hist_vis != hist.r) history_length = min(history_length, 4.0); // a clamped history is a young one
+            float hist_ao = hist.g;
+            if (ao_n >= 3.0 && rt_ao_gradient != 0) {
+                float mean = ao_sum / ao_n;
+                float sigma = sqrt(max(ao_sq / ao_n - mean * mean, 0.0));
+                float band = 2.0 * sigma + 0.08;
+                float clipped = clamp(hist.g, mean - band, mean + band);
+                if (abs(clipped - hist.g) > 0.02) history_length = min(history_length, 4.0);
+                hist_ao = clipped;
             }
-            float filtered = weight_sum > 0.0 ? sum / weight_sum : current.g;
-            frag_out = vec4(current.r, mix(current.g, filtered, filter_mask.y), current.ba);
-        } else {
-            vec2 sum = current.rg * 0.25;
-            vec2 weight_sum = vec2(0.25);
-            for (int y = -1; y <= 1; y++) {
-                float ky = y == 0 ? 0.5 : 0.25;
-                for (int x = -1; x <= 1; x++) {
-                    if (x == 0 && y == 0) continue;
-                    vec2 at = uv + vec2(float(x), float(y)) * step_texel;
-                    vec4 s = texture(rt_input, at);
-                    if (s.b <= 0.0) continue;
-                    float depth_diff = abs(s.b - center_depth);
-                    vec3 sn = texture(rt_normal, at).xyz;
-                    float dot_n = max(dot(n, sn), 0.0);
-                    float d2 = dot_n * dot_n;
-                    float d4 = d2 * d2;
-                    float d8 = d4 * d4;
-                    float d16 = d8 * d8;
-                    float kernel = (x == 0 ? 0.5 : 0.25) * ky;
-                    // R (shadow): tight stops keep the penumbra edges; G (AO): twice the depth reach and a
-                    // softer normal stop (corners of a box still separate at dot 0, which both stops keep)
-                    float e_ao = exp(-depth_diff * depth_scale * 0.5);
-                    float e_vis = e_ao * e_ao;
-                    vec2 w = kernel * vec2(e_vis * d16, e_ao * d4);
-                    sum += s.rg * w;
-                    weight_sum += w;
-                }
-            }
-            vec2 filtered = vec2(weight_sum.x > 0.0 ? sum.x / weight_sum.x : current.r, weight_sum.y > 0.0 ? sum.y / weight_sum.y : current.g);
-            vec2 value = mix(current.rg, filtered, filter_mask);
-            frag_out = vec4(value, current.ba);
+            float alpha = 1.0 / (history_length + 1.0);
+            value = mix(vec2(hist_vis, hist_ao), current.rg, alpha);
+            if (current.r < 0.0) value.x = hist.r;
+            // Box Office specular occlusion at rtMode 1 (rt_trace.frag rt_sky_vis 2): G < 0 = not traced this
+            // frame (a quarter of the pixels are, rotating): the history's value stands
+            if (current.g < 0.0) value.y = hist.g;
         }
     }
+    if (value.x < 0.0) {
+        float fill = 0.0, fill_n = 0.0;
+        for (int k = 0; k < 4; k++) {
+            ivec2 off = k == 0 ? ivec2(-8, 0) : k == 1 ? ivec2(8, 0) : k == 2 ? ivec2(0, -8) : ivec2(0, 8);
+            ivec2 spx = clamp(px + off, ivec2(0), rt_max);
+            if (texelFetch(rt_depth, spx, 0).r >= 1.0) continue;
+            float g = texelFetch(rt_input, spx, 0).r;
+            if (g < 0.0) continue;
+            fill += g;
+            fill_n += 1.0;
+        }
+        value.x = fill_n > 0.0 ? fill / fill_n : 1.0;
+    }
+    if (value.y < 0.0) {
+        // untraced without a history (reset, disocclusion) at rtMode 1's opt-in sky-visibility ray (8 x 8 cells, a
+        // quarter traced each frame): the pixels one cell away that were traced stand in, else open until a ray lands
+        float fill = 0.0, fill_n = 0.0;
+        for (int k = 0; k < 4; k++) {
+            ivec2 off = k == 0 ? ivec2(-8, 0) : k == 1 ? ivec2(8, 0) : k == 2 ? ivec2(0, -8) : ivec2(0, 8);
+            ivec2 spx = clamp(px + off, ivec2(0), rt_max);
+            if (texelFetch(rt_depth, spx, 0).r >= 1.0) continue;
+            float g = texelFetch(rt_input, spx, 0).g;
+            if (g < 0.0) continue;
+            fill += g;
+            fill_n += 1.0;
+        }
+        value.y = fill_n > 0.0 ? fill / fill_n : 1.0;
+    }
+    float view_depth_now = view_depth_from_hw(depth);
+    frag_out = vec4(value, view_depth_now, min(history_length + 1.0, 32.0));
 }
