@@ -142,7 +142,6 @@ vec3 fogged(vec3 color, float depth) {
 // list: the total, then the pick), one point on a box face that faces the point (faces in proportion to their
 // area x cosine toward the point), one shadow ray. The estimate E = Le cos_s cos_l / d^2 x A / (p_face p_light)
 // is irradiance; rt_gi's output is radiance (basic.frag reads G = PI x L), so it adds E / PI.
-#define RT_EMISSIVE_MAX 64
 #define RT_EMISSIVE_TEXELS 5
 #define RT_EMISSIVE_NEAR 8
 #define RT_EMISSIVE_STRATA 4
@@ -164,15 +163,6 @@ float emissive_weight(int light, vec3 p, vec3 n, float cull_k) {
     float size2 = emissive_texel(light, 1).w;
     float facing = clamp(nd * inversesqrt(max(dd, 1e-6)) + 0.35, 0.0, 1.0); // a light behind the surface may still reach round its edge
     return t0.w * facing / (dd + size2); // the near field capped by the box's own size
-}
-
-// is `instance` one of the listed lights (a bounce that hits it leaves the emission to the sampled estimate)
-bool emissive_listed(int instance) {
-    for (int i = 0; i < RT_EMISSIVE_MAX; i++) {
-        if (i >= rt_emissive_count) break;
-        if (int(emissive_texel(i, 2).w + 0.5) == instance) return true;
-    }
-    return false;
 }
 
 vec3 emissive_direct(vec3 p, vec3 n, vec3 origin, float dist, uvec3 seed, inout int steps) {
@@ -306,7 +296,7 @@ void main() {
         vec3 albedo = hit_albedo(hit, m0, m2);
         if (m3.w > 0.5 || (hit.flags & RT_INST_UNLIT) != 0) {
             radiance = (albedo + m1.rgb) * rt_gi_emissive; // a sign / light cone / glowing skin: its colour is its light
-            if (emissive_listed(hit.instance)) radiance = vec3(0.0); // its light comes from the sampled estimate below
+            if ((hit.flags & RT_INST_EMISSIVE_LISTED) != 0) radiance = vec3(0.0); // its light comes from the sampled estimate below
         } else {
             vec3 irradiance = ambient_radiance * PI; // the hit's own constant ambient stands in for the next bounce
             float ndl = dot(hit.normal, sun_direction);

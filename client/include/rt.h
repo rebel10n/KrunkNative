@@ -139,6 +139,7 @@ typedef enum {
 #define RT_INST_SHADOW_ONLY 64   // the local player's first-person shadow proxy (rt_self.c): occludes shadow / AO /
                                  // local-light rays, but the prepass never draws it and closest-hit rays (reflections,
                                  // GI) pass through it, so you cast a shadow without ever seeing your own body in a mirror
+#define RT_INST_EMISSIVE_LISTED 128 // in this frame's GI emissive-light NEE list (rt_gi.frag skips its direct bounce emission)
 
 typedef struct {
     float world_to_local[12]; // 3x4 row-major

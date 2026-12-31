@@ -30,6 +30,7 @@ uniform int rt_tlas_count;   // 0 = nothing to trace
 #define RT_INST_DYNAMIC 16
 #define RT_INST_UNLIT 32
 #define RT_INST_SHADOW_ONLY 64 // the local player's shadow proxy (rt_self.c): occludes, never a closest hit
+#define RT_INST_EMISSIVE_LISTED 128 // in this frame's GI emissive-light NEE list
 
 vec4 rt_fetch(sampler2D table, int texel) {
     return texelFetch(table, ivec2(texel & RT_TEX_MASK, texel >> RT_TEX_SHIFT), 0);

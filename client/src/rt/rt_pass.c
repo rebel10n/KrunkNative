@@ -1099,7 +1099,7 @@ static void trace(const float inverse_view_projection[16], const Camera *camera,
         static GlUniform u_rt_ao_split = GL_UNIFORM_INIT("rt_ao_split");
         static int ao_full = -1;
         if (ao_full < 0) ao_full = getenv("KRUNKNATIVE_RT_AO_FULL") != NULL;
-        gl_uniform_1i(&u_rt_ao_split, program, ao_samples > 1 && s->rt_denoise && !ao_full);
+        gl_uniform_1i(&u_rt_ao_split, program, ao_samples >= 1 && s->rt_denoise && !ao_full);
     }
     {
         // Sun shadow split over frames (rt_trace.frag rt_sun_split): whole-warp 8x8 checkerboard on static surfaces.
@@ -1410,13 +1410,60 @@ static int g_emissive_logged;
 static GlUniform u_gi_emissive_table = GL_UNIFORM_INIT("rt_emissive");
 static GlUniform u_gi_emissive_count = GL_UNIFORM_INIT("rt_emissive_count");
 
-// rt_frame, after rt_scene_build: this frame's list around the camera, uploaded (only while GI runs)
+// rt_frame, before rt_gpu_upload: this frame's list around the camera, stamped on RtInstance.flags and uploaded
 static void emissive_lights_frame(const Camera *camera, const int gi) {
-    if (!gi) { g_emissive.count = 0; return; }
-    const float eye[3] = {camera->position.x, camera->position.y, camera->position.z};
-    const int n = rt_scene_emissive_lights(&g_rt.scene, eye, g_emissive_lights, RT_EMISSIVE_MAX);
-    rt_gpu_upload_emissive(&g_emissive, g_emissive_lights, n);
-    if (!g_emissive_logged) {
+    static int prev_inst[RT_EMISSIVE_MAX];
+    static int prev_count;
+    static int prev_static[RT_EMISSIVE_MAX];
+    static int prev_static_count;
+    static unsigned prev_static_tlas_epoch;
+
+    const int same_static = (prev_static_tlas_epoch == g_rt.scene.static_tlas_epoch);
+    if (same_static) {
+        for (int i = 0; i < prev_count; i++) {
+            const int idx = prev_inst[i];
+            if (idx >= 0 && idx < g_rt.scene.instance_count) {
+                g_rt.scene.instances[idx].flags &= ~RT_INST_EMISSIVE_LISTED;
+            }
+        }
+    }
+    prev_count = 0;
+
+    int new_static[RT_EMISSIVE_MAX];
+    int new_static_count = 0;
+    int n = 0;
+    if (!gi) {
+        g_emissive.count = 0;
+    } else {
+        const float eye[3] = {camera->position.x, camera->position.y, camera->position.z};
+        n = rt_scene_emissive_lights(&g_rt.scene, eye, g_emissive_lights, RT_EMISSIVE_MAX);
+        for (int i = 0; i < n; i++) {
+            const int idx = g_emissive_lights[i].instance;
+            if (idx >= 0 && idx < g_rt.scene.instance_count) {
+                g_rt.scene.instances[idx].flags |= RT_INST_EMISSIVE_LISTED;
+                prev_inst[prev_count++] = idx;
+                if (idx < g_rt.scene.static_instance_count) new_static[new_static_count++] = idx;
+            }
+        }
+        rt_gpu_upload_emissive(&g_emissive, g_emissive_lights, n);
+    }
+
+    int static_changed = !same_static || (new_static_count != prev_static_count);
+    if (!static_changed) {
+        for (int i = 0; i < new_static_count; i++) {
+            int found = 0;
+            for (int j = 0; j < prev_static_count; j++) {
+                if (prev_static[j] == new_static[i]) { found = 1; break; }
+            }
+            if (!found) { static_changed = 1; break; }
+        }
+    }
+    if (same_static && static_changed) g_rt.scene.static_tlas_epoch++;
+    for (int i = 0; i < new_static_count; i++) prev_static[i] = new_static[i];
+    prev_static_count = new_static_count;
+    prev_static_tlas_epoch = g_rt.scene.static_tlas_epoch;
+
+    if (gi && !g_emissive_logged) {
         g_emissive_logged = 1;
         fprintf(stderr, "[rt] emissive lights: %d sampled by the GI pass (of up to %d)\n", n, RT_EMISSIVE_MAX);
         if (getenv("KRUNKNATIVE_RT_EMISSIVE_LOG")) for (int i = 0; i < n; i++) { const RtEmissiveLight *l = &g_emissive_lights[i];
@@ -2049,6 +2096,8 @@ void rt_frame(const Scene *scene, Camera *camera) {
         return;
     }
     rtt_begin();
+    const int gi_active = s->rt_mode >= RT_MODE_AO && gi_ready(); // one-bounce GI rides with AO
+    emissive_lights_frame(camera, gi_active); // stamp RT_INST_EMISSIVE_LISTED before uploading the instance table
     if (!rt_gpu_upload(&g_rt.gpu, &g_rt.scene)) { rtt_end(); restore_state(previous_fbo, viewport); return; }
 
     int effects = RT_EFFECT_SHADOWS;
@@ -2066,8 +2115,6 @@ void rt_frame(const Scene *scene, Camera *camera) {
     g_rt.refl_active = s->rt_mode >= RT_MODE_REFLECTIONS && refl_ready(); // phase 4 (the prepass reads it)
     if (g_rt.refl_active) effects |= RT_EFFECT_REFLECTIONS;
     if (g_rt.refl_active && rt_atlas_force_reflections()) effects |= RT_EFFECT_FORCE_REFL;
-    const int gi_active = s->rt_mode >= RT_MODE_AO && gi_ready(); // one-bounce GI rides with AO
-    emissive_lights_frame(camera, gi_active); // the neon / emissive surfaces the GI pass samples directly
     if (gi_active) effects |= RT_EFFECT_GI;
     use_program(g_rt.trace_program);
     if (select_local_lights(g_rt.trace_program, camera) > 0) effects |= RT_EFFECT_LOCAL_LIGHTS;
