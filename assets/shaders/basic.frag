@@ -367,16 +367,25 @@ vec3 krunker_model_pos() {
     return use_instancing ? vec3(inst_r0.w, inst_r1.w, inst_r2.w) : transform[3].xyz;
 }
 
+bool krunker_rt_bevel_near_edge() {
+    vec3 scale = obj_scale;
+    if (min(scale.x, min(scale.y, scale.z)) < 1e-4) return false;
+    vec3 d = local_pos - vec3(0.0, 0.5, 0.0);
+    vec3 ed = (vec3(0.5) - abs(d)) * scale;
+    float max_w = rt_cine ? max(rt_bevel_width, 1.0) : rt_bevel_width;
+    return max(min(ed.x, ed.y), max(min(ed.y, ed.z), min(ed.x, ed.z))) <= max_w;
+}
+
 vec3 krunker_rt_bevel(vec3 n, vec3 g) {
     int bevel_faces = krunker_rt_bevel_faces();
     if ((rt_effects & 1024) == 0 || bevel_faces == 0) return n; // RT_EFFECT_BEVEL
     vec3 scale = obj_scale;
     if (min(scale.x, min(scale.y, scale.z)) < 1e-4) return n;
+    vec3 d = local_pos - vec3(0.0, 0.5, 0.0); // from the cube's centre, components in [-0.5, 0.5]
     mat3 m = krunker_model_mat3();
     vec3 gloc = transpose(m) * g; // the local direction of the geometric normal (M^T n_w is parallel to n_l for TRS)
     vec3 ag = abs(gloc);
     int f = ag.x >= ag.y && ag.x >= ag.z ? 0 : (ag.y >= ag.z ? 1 : 2);
-    vec3 d = local_pos - vec3(0.0, 0.5, 0.0); // from the cube's centre, components in [-0.5, 0.5]
     float facing = gloc[f] * d[f] >= 0.0 ? 1.0 : -1.0; // -1: an inside (back) face of a double-sided / BackSide box
     vec3 nl = vec3(0.0);
     nl[f] = d[f] >= 0.0 ? 1.0 : -1.0;
@@ -818,8 +827,12 @@ vec3 krunker_rt_spec_occlusion(vec3 sky_radiance, vec3 n, vec3 v, float r) {
     float so = 1.0;
     if ((rt_effects & 2) != 0) {
         float ao = krunker_rt_result().g;
-        float ndv = clamp(dot(n, v), 0.0, 1.0);
-        so = clamp(pow(ndv + ao, exp2(-16.0 * r - 1.0)) - 1.0 + ao, 0.0, 1.0);
+        if (ao >= 0.999) {
+            so = 1.0;
+        } else {
+            float ndv = clamp(dot(n, v), 0.0, 1.0);
+            so = clamp(pow(ndv + ao, exp2(-16.0 * r - 1.0)) - 1.0 + ao, 0.0, 1.0);
+        }
     } else if ((rt_effects & 8192) != 0) {
         so = krunker_rt_result().g;
     } else if ((rt_effects & 16384) != 0) {
@@ -1551,8 +1564,9 @@ void main() {
     pbr_active = false;
     if (lighting_enabled && !basic_material) {
         vec3 normal;
+        bool bevel_near = (rt_effects & 1024) != 0 && krunker_rt_bevel_faces() != 0 && krunker_rt_bevel_near_edge();
         bool need_geom = (!use_flat_normal && !use_vertex_normal) ||
-                         (krunker_rt_bevel_faces() != 0 && ((rt_effects & 1024) != 0 || rt_cine));
+                         (krunker_rt_bevel_faces() != 0 && (bevel_near || rt_cine));
         vec3 geom_normal = need_geom ? normalize(cross(dFdx(world_pos), dFdy(world_pos))) : vec3(0.0, 1.0, 0.0);
 
         if (use_flat_normal) {
@@ -1583,7 +1597,7 @@ void main() {
             map_n.xy *= normal_scale;
             normal = krunker_perturb_normal(normal, t_tex_coord.xy, map_n);
         }
-        normal = krunker_rt_bevel(normal, geom_normal); // Box Office RT bevelled cube edges (no-op unless RT_EFFECT_BEVEL on a map cube)
+        if (bevel_near) normal = krunker_rt_bevel(normal, geom_normal); // Box Office RT bevelled cube edges (no-op unless RT_EFFECT_BEVEL on a map cube)
         float metalness = 0.0, roughness = 1.0, mat_ao = 1.0;
         bool rt_mat_active = (rt_effects & 128) != 0 && rt_mat_enabled; // RT_EFFECT_MATERIALS: a Box Office class
         bool rt_water_on = (rt_effects & 32768) != 0 && rt_water_kind > 0 && rt_mat_active; // RT_EFFECT_WATER (rt.h)

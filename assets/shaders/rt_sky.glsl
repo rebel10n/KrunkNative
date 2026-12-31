@@ -49,7 +49,8 @@ vec3 psky_scatter(vec3 d) {
     float c = dot(d, psky_disk);
     float pr = 0.0596831 * (1.0 + c * c);
     const float g = 0.76;
-    float pm = 0.0795775 * (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * c, 1.5);
+    float inv_denom = 1.0 / (1.0 + g * g - 2.0 * g * c);
+    float pm = 0.0795775 * (1.0 - g * g) * inv_denom * sqrt(inv_denom);
     vec3 inscatter = sun_t * (rayleigh * pr + vec3(mie * pm)) / beta * (vec3(1.0) - exp(-beta * psky_airmass(mu)));
     if (d.y < 0.0) inscatter *= 1.0 - 0.7 * smoothstep(0.0, 0.4, -d.y); // below the horizon: towards the ground
     return inscatter;
@@ -65,7 +66,8 @@ vec3 psky_chroma(vec3 c) {
 float psky_glow(vec3 d, float k) {
     const float g = 0.95;
     float c = dot(d, psky_disk);
-    float hg = 0.0795775 * (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * c, 1e-6), 1.5) * 12.566371;
+    float denom = max(1.0 + g * g - 2.0 * g * c, 1e-6);
+    float hg = 0.0795775 * (1.0 - g * g) / (denom * sqrt(denom)) * 12.566371;
     float x = k * (psky_cine != 0 ? 2.5 : 1.0) * max(hg - 1.0, 0.0);
     return 1.0 + (psky_cine != 0 ? 0.6 : 0.35) * x / (1.0 + x);
 }
@@ -81,13 +83,16 @@ float psky_keep(vec3 a) {
     return mix(psky_cine != 0 ? 0.15 : 0.4, 0.85, smoothstep(0.08, 0.25, sat));
 }
 
-vec3 psky_base(vec3 d) {
-    vec3 a = psky_authored(d);
+vec3 psky_base_with_authored(vec3 d, vec3 a) {
     // single scattering leaves the horizon cyan; multiple scattering whitens it: blend the hue towards white there
     vec3 hue = mix(psky_chroma(psky_scatter(d)), vec3(1.0), 0.75 * exp(-max(d.y, 0.0) * 6.0));
     vec3 day = mix(hue * psky_lum(a), a, psky_keep(a));
     if (psky_cine != 0) day = max(mix(vec3(psky_lum(day)), day, 1.2), vec3(0.0)); // sky_physical.c mirrors this
     return mix(a, day, psky_day) * psky_glow(d, mix(0.001, 0.004, psky_day));
+}
+
+vec3 psky_base(vec3 d) {
+    return psky_base_with_authored(d, psky_authored(d));
 }
 
 float psky_hash(vec3 p) {
@@ -136,18 +141,21 @@ float psky_fbm_cover(vec2 p, float lo, float hi) {
 // The full sky towards `d`: the base, faint stars at night, the cloud layer, the disk (with_disk 0: GI misses,
 // where the sun is the direct term already).
 vec3 psky_radiance(vec3 d, int with_disk) {
-    vec3 col = psky_base(d);
     vec3 a = psky_authored(d);
+    vec3 col = psky_base_with_authored(d, a);
     float cover = 0.0;
-    if (d.y > 0.0 && psky_clouds > 0.0) {
+    if (d.y > 0.02 && psky_clouds > 0.0) {
         vec2 p = d.xz / (d.y + 0.08) * 1.6 + vec2(psky_time * 0.010, psky_time * 0.004);
         cover = (psky_cine != 0 ? psky_fbm_cover(p, 0.45, 0.74) : psky_fbm_cover(p, 0.52, 0.78)) * smoothstep(0.02, 0.25, d.y) * psky_clouds;
-        float forward = pow(max(dot(d, psky_disk), 0.0), 8.0);
-        vec3 lit = vec3(psky_lum(a) + 0.15) * mix(vec3(1.0), psky_sun_color, 0.5) * 1.15;
-        vec3 cloud = mix(a * 0.85, lit, psky_day) * (0.85 + 0.3 * forward);
-        col = mix(col, cloud, cover * (psky_cine != 0 ? 0.85 : 0.7));
+        if (cover > 0.0) {
+            float f = max(dot(d, psky_disk), 0.0);
+            f *= f; f *= f; f *= f;
+            vec3 lit = vec3(psky_lum(a) + 0.15) * mix(vec3(1.0), psky_sun_color, 0.5) * 1.15;
+            vec3 cloud = mix(a * 0.85, lit, psky_day) * (0.85 + 0.3 * f);
+            col = mix(col, cloud, cover * (psky_cine != 0 ? 0.85 : 0.7));
+        }
     }
-    if (d.y > 0.0 && psky_day < 1.0) {
+    if (d.y > 0.05 && psky_day < 1.0 && cover < 1.0) {
         vec3 q = d * 180.0;
         vec3 f = fract(q) - 0.5;
         float star = step(0.9965, psky_hash(floor(q))) * smoothstep(0.35, 0.0, length(f));
@@ -172,7 +180,8 @@ vec3 psky_radiance(vec3 d, int with_disk) {
 vec3 psky_fog_color(vec3 d, vec3 fog) {
     float c = dot(d, psky_disk);
     const float g = 0.6;
-    float hg = 0.0795775 * (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * c, 1.5) * 12.566371;
+    float denom = 1.0 + g * g - 2.0 * g * c;
+    float hg = 0.0795775 * (1.0 - g * g) / (denom * sqrt(denom)) * 12.566371;
     float k = mix(0.12, 0.45, psky_day);
     vec3 tint = mix(vec3(1.0), psky_sun_color, clamp((hg - 1.0) * 0.25, 0.0, 1.0) * psky_day);
     return fog * tint * clamp(mix(1.0, hg, k), 0.7, 2.2);
