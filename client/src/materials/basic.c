@@ -431,6 +431,8 @@ U(u_emissive_srgb, "emissive_srgb");
 // Box Office sky-dome ambient (rt.h RT_EFFECT_SKY_AMBIENT): basic.frag krunker_ambient_irradiance
 U(u_sky_ambient_mode, "sky_ambient_mode");   // 0 constant ambient, 1 the PMREM table (unit 9), 2 sky_color / fog blend
 U(u_sky_ambient_scale, "sky_ambient_scale"); // luminance match (basic_sky_ambient_scale)
+U(u_sky_ambient_sh_valid, "sky_ambient_sh_valid"); // 1 when sky_ambient_sh holds L2 SH for mode 1
+U(u_sky_ambient_sh, "sky_ambient_sh[0]");    // 9 RGB coeffs (Y-up, pre-multiplied by basis constants)
 U(u_sky_color, "sky_color");
 #undef U
 
@@ -543,6 +545,7 @@ typedef struct {
     int rt_effects, rt_cine, vm_drawing, rt_program;
     vec3 sky_color;
     unsigned int scene_env_texture;
+    unsigned int env_sh_gen;
 } BasicGlobalsKey;
 
 typedef struct {
@@ -617,6 +620,7 @@ void basic_material_begin_scene(void) {
     k->vm_drawing = rt_viewmodel_drawing();
     k->sky_color = (vec3) {g_render_lighting.sky_color.x, g_render_lighting.sky_color.y, g_render_lighting.sky_color.z};
     k->scene_env_texture = g_scene_env_texture;
+    k->env_sh_gen = env_map_sh_gen();
 
     g_scene_globals.ambient_shading = render_settings->ambient_shading;
     g_scene_globals.object_anim = render_settings->object_anim;
@@ -846,13 +850,21 @@ void basic_material_update_uniforms(Material *base) {
                         sky_physical_uniforms(program, rt_effects_now != 0);
                         if (rt_effects_now & RT_EFFECT_SKY_AMBIENT) {
                             float up[3];
+                            float sh[9][3];
+                            int sh_valid = 0;
                             if ((gkey.hemi_enabled || sky_physical_active()) && g_scene_env_texture && env_map_sky_up(up)) {
                                 gentry->sky_ambient_mode_lit = 1;
+                                sh_valid = env_map_ambient_sh(sh);
                             } else {
                                 up[0] = g_render_lighting.sky_color.x; up[1] = g_render_lighting.sky_color.y; up[2] = g_render_lighting.sky_color.z;
                                 gentry->sky_ambient_mode_lit = 2;
                             }
                             gl_uniform_1f(&u_sky_ambient_scale, program, basic_sky_ambient_scale(up, light_units));
+                            gl_uniform_1i(&u_sky_ambient_sh_valid, program, sh_valid);
+                            if (sh_valid) {
+                                const int loc = gl_uniform_location(&u_sky_ambient_sh, program);
+                                if (loc >= 0) glUniform3fv(loc, 9, &sh[0][0]);
+                            }
                             gl_uniform_3f(&u_sky_color, program, g_render_lighting.sky_color.x, g_render_lighting.sky_color.y, g_render_lighting.sky_color.z);
                         }
                     }
@@ -928,6 +940,7 @@ void basic_material_update_uniforms(Material *base) {
         gkey.rt_program = rt_program;
         gkey.sky_color = (vec3) {g_render_lighting.sky_color.x, g_render_lighting.sky_color.y, g_render_lighting.sky_color.z};
         gkey.scene_env_texture = g_scene_env_texture;
+        gkey.env_sh_gen = env_map_sh_gen();
 
         int globals_unchanged = 0;
         BasicGlobalsEntry *gentry = basic_globals_lookup(&gkey, &globals_unchanged);
@@ -958,13 +971,21 @@ void basic_material_update_uniforms(Material *base) {
                 sky_physical_uniforms(program, rt_effects_now != 0);
                 if (rt_effects_now & RT_EFFECT_SKY_AMBIENT) {
                     float up[3];
+                    float sh[9][3];
+                    int sh_valid = 0;
                     if ((gkey.hemi_enabled || sky_physical_active()) && g_scene_env_texture && env_map_sky_up(up)) {
                         gentry->sky_ambient_mode_lit = 1;
+                        sh_valid = env_map_ambient_sh(sh);
                     } else {
                         up[0] = g_render_lighting.sky_color.x; up[1] = g_render_lighting.sky_color.y; up[2] = g_render_lighting.sky_color.z;
                         gentry->sky_ambient_mode_lit = 2;
                     }
                     gl_uniform_1f(&u_sky_ambient_scale, program, basic_sky_ambient_scale(up, light_units));
+                    gl_uniform_1i(&u_sky_ambient_sh_valid, program, sh_valid);
+                    if (sh_valid) {
+                        const int loc = gl_uniform_location(&u_sky_ambient_sh, program);
+                        if (loc >= 0) glUniform3fv(loc, 9, &sh[0][0]);
+                    }
                     gl_uniform_3f(&u_sky_color, program, g_render_lighting.sky_color.x, g_render_lighting.sky_color.y, g_render_lighting.sky_color.z);
                 }
             }

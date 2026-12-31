@@ -91,11 +91,14 @@ const int rt_effects = 0;
 uniform vec2 rt_inv_viewport;
 // Box Office sky-dome ambient (RT_EFFECT_SKY_AMBIENT, bit 64; basic.c): krunker_ambient_irradiance
 #if KN_RT
-uniform int sky_ambient_mode;    // 0 Krunker's constant AmbientLight, 1 the PMREM table along the normal, 2 sky_color / fog blend
-uniform float sky_ambient_scale; // luminance match for an upward normal (basic.c basic_sky_ambient_scale)
+uniform int sky_ambient_mode;      // 0 Krunker's constant AmbientLight, 1 the PMREM table along the normal, 2 sky_color / fog blend
+uniform float sky_ambient_scale;   // luminance match for an upward normal (basic.c basic_sky_ambient_scale)
+uniform int sky_ambient_sh_valid;  // 0 fallback, 1 zonal L2 SH [0..2] (Horner in n.y), 2 full L2 SH [0..8]
+uniform vec3 sky_ambient_sh[9];    // Y-up real L2 SH coeffs pre-multiplied by basis constants (env_map.c)
 #else
 const int sky_ambient_mode = 0;
 uniform float sky_ambient_scale;
+const int sky_ambient_sh_valid = 0;
 #endif
 uniform vec3 sky_color;          // the map's sky colour (mode 2, maps without a sky dome)
 uniform sampler2D rt_result;
@@ -780,6 +783,23 @@ void krunker_multiscatter(vec3 f0, vec2 dfg, out vec3 single_scatter, out vec3 m
 // bottom as fog * 0.25, which stands in for a ground tint). Mode 1 reads the PMREM table's roughest level
 // (env_map.h; a cosine-lobe filtered sky), mode 2 (no dome) blends sky_color above the horizon and fog below,
 // down to fog * 0.25, the same shape as the painted gradient. Light maps are added by the caller as before.
+vec3 krunker_ambient_sh(vec3 n) {
+#if KN_RT
+    vec3 r = sky_ambient_sh[0]
+           + sky_ambient_sh[1] * n.y
+           + sky_ambient_sh[2] * n.z
+           + sky_ambient_sh[3] * n.x
+           + sky_ambient_sh[4] * (n.x * n.y)
+           + sky_ambient_sh[5] * (n.y * n.z)
+           + sky_ambient_sh[6] * (3.0 * n.y * n.y - 1.0)
+           + sky_ambient_sh[7] * (n.x * n.z)
+           + sky_ambient_sh[8] * (n.x * n.x - n.z * n.z);
+    return max(r, vec3(0.0));
+#else
+    return vec3(0.0);
+#endif
+}
+
 vec3 krunker_ambient_irradiance(vec3 normal) {
     float light_scale = correct_lights ? 1.0 : PI;
     vec3 flat_ambient = ambient_color.rgb * ambient_intensity * light_scale;
@@ -795,7 +815,18 @@ vec3 krunker_ambient_irradiance(vec3 normal) {
     }
     vec3 sky;
     if (sky_ambient_mode == 1) {
+#if KN_RT
+        if (sky_ambient_sh_valid == 1) {
+            float ny = normal.y;
+            sky = max(sky_ambient_sh[0] + ny * (sky_ambient_sh[1] + ny * sky_ambient_sh[2]), vec3(0.0));
+        } else if (sky_ambient_sh_valid == 2) {
+            sky = krunker_ambient_sh(normal);
+        } else {
+            sky = krunker_scene_env_sample(normal, 1.0);
+        }
+#else
         sky = krunker_scene_env_sample(normal, 1.0);
+#endif
     } else {
         float t = clamp(normal.y, -1.0, 1.0);
         sky = t >= 0.0 ? mix(fog_color.rgb, sky_color, t) : mix(fog_color.rgb, fog_color.rgb * 0.25, -t);

@@ -47,6 +47,10 @@ void env_map_fini(void);
 // blends the map's sky_color / fog instead).
 int env_map_sky_up(float rgb[3]);
 int env_map_has_dome(void);
+// L2 spherical harmonics (9 RGB coeffs, Y-up, pre-multiplied by real SH basis constants) for the
+// active env map's roughest level (matching krunker_scene_env_sample(normal, 1.0)). Returns 1 when valid.
+int env_map_ambient_sh(float sh[9][3]);
+unsigned int env_map_sh_gen(void);
 // 1 when g_scene_env_texture holds a 2D equirectangular mipmap chain from a 3D cubemap probe capture.
 int env_map_is_equirect(void);
 // One-shot 6-face (128x128) GPU reflection probe capture from `pos` into an equirectangular mipmap chain.

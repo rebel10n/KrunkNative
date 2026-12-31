@@ -64,6 +64,102 @@ static const uint16_t env_dfg_lut[512] = {
 
 typedef struct { float r, g, b; } EnvRgb; // THREE.Color channels 0..1 (ColorManagement is off: raw sRGB values)
 static EnvRgb g_env_rough_up;             // the roughest level towards +y (env_map_sky_up), valid while g_env_texture is
+static float g_env_sky_sh[9][3];          // L2 SH for the non-probe sky PMREM table (zonal packed in [0..2]: a + y*(b + y*c))
+static int g_env_sky_sh_valid;            // 1 = zonal (sky_ambient_sh[0..2])
+static float g_env_sh[9][3];              // L2 SH for the active scene env (sky or equirect probe)
+static int g_env_sh_valid;                // 0 = invalid, 1 = zonal [0..2], 2 = full L2 [0..8]
+static unsigned int g_env_sh_gen = 1;
+
+static void env_sh_finalize(float sh[9][3], const float sum_w) {
+    if (sum_w <= 1e-6f) {
+        memset(sh, 0, sizeof(float) * 9 * 3);
+        return;
+    }
+    // K_k^2 * (4*pi / sum_w): integrates f(d) * Y_k(d) dOmega and folds Y_k's constant back in so
+    // the shader only evaluates the Y-up polynomial terms (zero constants or trig per pixel).
+    static const float K2[9] = {
+        0.07957747f, // 1 / (4*pi)
+        0.23873241f, // 3 / (4*pi)
+        0.23873241f, // 3 / (4*pi)
+        0.23873241f, // 3 / (4*pi)
+        1.19366207f, // 15 / (4*pi)
+        1.19366207f, // 15 / (4*pi)
+        0.09947184f, // 5 / (16*pi)
+        1.19366207f, // 15 / (4*pi)
+        0.29841552f, // 15 / (16*pi)
+    };
+    const float norm = (float) (4.0 * M_PI) / sum_w;
+    for (int k = 0; k < 9; k++) {
+        const float s = K2[k] * norm;
+        sh[k][0] *= s;
+        sh[k][1] *= s;
+        sh[k][2] *= s;
+    }
+}
+
+static void env_sh_project_zonal(const EnvRgb rows[ENV_ROWS], float sh[9][3]) {
+    memset(sh, 0, sizeof(float) * 9 * 3);
+    float sum_w = 0.0f;
+    for (int j = 0; j < ENV_ROWS; j++) {
+        const float elev = (((float) j + 0.5f) / (float) ENV_ROWS - 0.5f) * (float) M_PI;
+        const float y = sinf(elev);
+        const float w = cosf(elev);
+        sh[0][0] += rows[j].r * w;
+        sh[0][1] += rows[j].g * w;
+        sh[0][2] += rows[j].b * w;
+        const float wy = w * y;
+        sh[1][0] += rows[j].r * wy;
+        sh[1][1] += rows[j].g * wy;
+        sh[1][2] += rows[j].b * wy;
+        const float w2 = w * (3.0f * y * y - 1.0f);
+        sh[6][0] += rows[j].r * w2;
+        sh[6][1] += rows[j].g * w2;
+        sh[6][2] += rows[j].b * w2;
+        sum_w += w;
+    }
+    env_sh_finalize(sh, sum_w);
+    // Pack the azimuthally symmetric L2 polynomial into Horner form in sh[0..2]:
+    // (sh[0] - sh[6]) + y * (sh[1] + y * (3 * sh[6])) so the shader executes 2 vec3 FMAs.
+    for (int c = 0; c < 3; c++) {
+        const float c0 = sh[0][c];
+        const float c1 = sh[1][c];
+        const float c6 = sh[6][c];
+        sh[0][c] = c0 - c6;
+        sh[1][c] = c1;
+        sh[2][c] = 3.0f * c6;
+        sh[6][c] = 0.0f;
+    }
+}
+
+static void env_sh_project_equirect(const float *pixels, const int w, const int h, float sh[9][3]) {
+    memset(sh, 0, sizeof(float) * 9 * 3);
+    float sum_w = 0.0f;
+    for (int y = 0; y < h; y++) {
+        const float v = ((float) y + 0.5f) / (float) h;
+        const float elev = (v - 0.5f) * (float) M_PI;
+        const float ce = cosf(elev), se = sinf(elev);
+        for (int x = 0; x < w; x++) {
+            const float u = ((float) x + 0.5f) / (float) w;
+            const float azim = (u - 0.5f) * 2.0f * (float) M_PI;
+            const float dx = ce * cosf(azim);
+            const float dy = se;
+            const float dz = ce * sinf(azim);
+            const float *p = pixels + ((size_t) y * (size_t) w + (size_t) x) * 4;
+            const float basis[9] = {
+                1.0f, dy, dz, dx,
+                dx * dy, dy * dz, 3.0f * dy * dy - 1.0f, dx * dz, dx * dx - dz * dz,
+            };
+            for (int k = 0; k < 9; k++) {
+                const float bw = basis[k] * ce;
+                sh[k][0] += p[0] * bw;
+                sh[k][1] += p[1] * bw;
+                sh[k][2] += p[2] * bw;
+            }
+            sum_w += ce;
+        }
+    }
+    env_sh_finalize(sh, sum_w);
+}
 
 // new THREE.Color("#hex") with ColorManagement off (no sRGB conversion, deob:34566); an unparsable colour stays white
 static EnvRgb env_color(const char *hex) {
@@ -308,8 +404,13 @@ void env_map_update(const vec4 *fog_color) {
     }
     env_upload(levels);
     g_env_rough_up = env_level_at(levels[ENV_LEVELS - 1], 1.0f);
+    env_sh_project_zonal(levels[ENV_LEVELS - 1], g_env_sky_sh);
+    g_env_sky_sh_valid = 1;
     snprintf(g_env_key, sizeof(g_env_key), "%s", key);
     if (!g_env_is_equirect) {
+        memcpy(g_env_sh, g_env_sky_sh, sizeof(g_env_sh));
+        g_env_sh_valid = 1;
+        g_env_sh_gen++;
         basic_material_set_scene_env(g_env_texture, g_dfg_texture);
     }
 }
@@ -331,6 +432,16 @@ int env_map_sky_up(float rgb[3]) {
 
 int env_map_has_dome(void) {
     return g_dome_count > 0;
+}
+
+int env_map_ambient_sh(float sh[9][3]) {
+    if (!g_env_sh_valid) return 0;
+    memcpy(sh, g_env_sh, sizeof(g_env_sh));
+    return g_env_sh_valid;
+}
+
+unsigned int env_map_sh_gen(void) {
+    return g_env_sh_gen;
 }
 
 int env_map_is_equirect(void) {
@@ -631,8 +742,14 @@ int env_map_capture_probe(const Scene *scene, const vec3 pos) {
     int mw = PROBE_EQ_W, mh = PROBE_EQ_H;
     float *src_mip = mip_a;
     float *dst_mip = mip_b;
+    float probe_sh[9][3];
+    int probe_sh_valid = 0;
     for (int level = 0; level < PROBE_MIP_LEVELS; level++) {
         glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA16F, mw, mh, 0, GL_RGBA, GL_FLOAT, src_mip);
+        if (level == 6) {
+            env_sh_project_equirect(src_mip, mw, mh, probe_sh);
+            probe_sh_valid = 1;
+        }
         if (level + 1 >= PROBE_MIP_LEVELS) break;
         const int nw = mw > 1 ? mw / 2 : 1;
         const int nh = mh > 1 ? mh / 2 : 1;
@@ -679,6 +796,11 @@ int env_map_capture_probe(const Scene *scene, const vec3 pos) {
     if (avg_up_n > 0) {
         g_env_rough_up = (EnvRgb) {avg_up[0] / (float) avg_up_n, avg_up[1] / (float) avg_up_n, avg_up[2] / (float) avg_up_n};
     }
+    if (probe_sh_valid) {
+        memcpy(g_env_sh, probe_sh, sizeof(g_env_sh));
+        g_env_sh_valid = 2;
+        g_env_sh_gen++;
+    }
     g_env_is_equirect = 1;
     basic_material_set_scene_env(g_probe_texture, g_dfg_texture);
     return 1;
@@ -691,6 +813,13 @@ void env_map_clear_probe(void) {
         g_probe_texture = 0;
     }
     g_env_is_equirect = 0;
+    if (g_env_sky_sh_valid) {
+        memcpy(g_env_sh, g_env_sky_sh, sizeof(g_env_sh));
+        g_env_sh_valid = 1;
+    } else {
+        g_env_sh_valid = 0;
+    }
+    g_env_sh_gen++;
     basic_material_set_scene_env(g_env_texture, g_dfg_texture);
 }
 
@@ -701,5 +830,7 @@ void env_map_fini(void) {
     if (g_dfg_texture) glDeleteTextures(1, &g_dfg_texture);
     g_probe_texture = g_env_texture = g_dfg_texture = 0;
     g_env_is_equirect = 0;
+    g_env_sky_sh_valid = g_env_sh_valid = 0;
+    g_env_sh_gen++;
     g_env_key[0] = 0;
 }
