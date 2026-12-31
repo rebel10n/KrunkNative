@@ -128,7 +128,8 @@ void main() {
         }
         if (current_skipped && !used_history) {
             // Skipped tile with no valid history (reset or depth disocclusion): fill from valid active 3x3 neighbors,
-            // then +-8 texel active tile neighbors so skipped tile interiors never write black.
+            // then cardinal +-8 texel neighbors, then diagonal (+-8, +-8) neighbors for the opposite cell of 1-of-4
+            // rotating tiles so skipped tile interiors never write black.
             vec3 fill_sum = vec3(0.0);
             float fill_n = 0.0;
             for (int y = -1; y <= 1; y++) {
@@ -146,6 +147,18 @@ void main() {
             if (fill_n <= 0.0) {
                 for (int k = 0; k < 4; k++) {
                     ivec2 off = k == 0 ? ivec2(-8, 0) : k == 1 ? ivec2(8, 0) : k == 2 ? ivec2(0, -8) : ivec2(0, 8);
+                    ivec2 spx = clamp(gi_px + off, ivec2(0), gi_max);
+                    ivec2 srt = clamp(spx * scale, ivec2(0), rt_max);
+                    if (texelFetch(rt_depth, srt, 0).r >= 1.0) continue;
+                    vec4 c = texelFetch(rt_input, spx, 0);
+                    if (c.a < 0.0) continue;
+                    fill_sum += c.rgb;
+                    fill_n += 1.0;
+                }
+            }
+            if (fill_n <= 0.0) {
+                for (int k = 0; k < 4; k++) {
+                    ivec2 off = k == 0 ? ivec2(-8, -8) : k == 1 ? ivec2(8, -8) : k == 2 ? ivec2(-8, 8) : ivec2(8, 8);
                     ivec2 spx = clamp(gi_px + off, ivec2(0), gi_max);
                     ivec2 srt = clamp(spx * scale, ivec2(0), rt_max);
                     if (texelFetch(rt_depth, srt, 0).r >= 1.0) continue;
