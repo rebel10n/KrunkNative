@@ -2362,6 +2362,35 @@ static int join(Client *client, const char *game_id, const char *region, const i
     snprintf(K.seek_map, sizeof(K.seek_map), "%s", g_play_next); // krunker_net_join_map's, for this join only
     g_play_next[0] = 0;
     K.play_host = 0;
+    // Zero-RTT Bot POV fast-path: skip ping race, account, build.json, token, and seek-game.
+    if (krunker_pov_mirror_enabled() && K.game_id[0]) {
+#ifdef __EMSCRIPTEN__
+        char *origin_ws = (char *) EM_ASM_PTR({
+            try {
+                var scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
+                return stringToNewUTF8(scheme + location.host);
+            } catch (e) { return 0; }
+        });
+        const char *base = (origin_ws && origin_ws[0]) ? origin_ws : "wss://krunkbots.int.eli.gift";
+        snprintf(K.ws_url, sizeof(K.ws_url), "%s/ws?gameId=%s&clientKey=pov_%s", base, K.game_id, K.game_id);
+        free(origin_ws);
+#else
+        snprintf(K.ws_url, sizeof(K.ws_url), "ws://127.0.0.1:18911/ws?gameId=%s&clientKey=pov_%s", K.game_id, K.game_id);
+#endif
+        snprintf(K.ws_log, sizeof(K.ws_log), "%s", K.ws_url);
+        load_ws_texts();
+        K.state = KS_CONNECTING;
+        kmap_reset();
+        pthread_mutex_lock(&K.lock);
+        krunker_session_init(&K.link.codec, krunker_build()->ahkey);
+        krunker_link_reset(&K.link);
+        krunker_link_pov_reset();
+        K.rpc_pending_n = 0;
+        K.link.account = 0;
+        pthread_mutex_unlock(&K.lock);
+        ws_open();
+        return K.state != KS_CLOSED;
+    }
     if (K.match[0] || K.bypass[0]) { // a ranked match's socket (v10's _33929) or a queue hand-off: no region, no seek; the token first
         if (K.match[0]) KN_LOG_DEBUG1("[krunker] joining the ranked match at %s (game %s)\n", K.match, K.game_id[0] ? K.game_id : "(any)");
         else KN_LOG_DEBUG1("[krunker] joining game %s at %s through its queue hand-off\n", K.game_id, K.queue_host);
