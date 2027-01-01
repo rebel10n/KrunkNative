@@ -533,7 +533,8 @@ float krunker_rt_detail(inout vec3 albedo, inout vec3 normal, int bevel_faces, m
     float obj = rt_hash12(obj_pos.xz * 0.37 + obj_pos.y * 1.31);
     albedo *= 1.0 + (obj - 0.5) * 0.08 * strength;
 
-    if (rt_cine_detail == 0) return 0.0;
+    // Early-out distant cubes before tu/tv tangent frame and fwidth(p) (procedural detail is sub-pixel past 90u).
+    if (rt_cine_detail == 0 || view_depth > 90.0) return 0.0;
     vec3 ag = abs(gloc);
     int f = ag.x >= ag.y && ag.x >= ag.z ? 0 : (ag.y >= ag.z ? 1 : 2);
     int ua = f == 0 ? 1 : 0;

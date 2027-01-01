@@ -56,7 +56,8 @@ void main() {
         return;
     }
 #endif
-    vec4 v = texture(velocity, uv);
+    // texelFetch nearest velocity + 3-tap L-neighborhood clamp (cuts 2 RGBA16F fetches/px vs 5-tap cross).
+    vec4 v = texelFetch(velocity, clamp(pix >> 1, ivec2(0), textureSize(velocity, 0) - 1), 0);
     vec2 prev_uv;
     if (v.w > 0.5) {
         prev_uv = uv - v.xy;
@@ -68,22 +69,19 @@ void main() {
     }
     bool inside = prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0;
 
-    // 5-tap cross neighbourhood bounds of the current frame; the history is clamped into them
     vec4 n0 = texelFetch(scene, clamp(pix + ivec2(-1, 0), ivec2(0), limit), 0);
-    vec4 n1 = texelFetch(scene, clamp(pix + ivec2(1, 0), ivec2(0), limit), 0);
     vec4 n2 = texelFetch(scene, clamp(pix + ivec2(0, -1), ivec2(0), limit), 0);
-    vec4 n3 = texelFetch(scene, clamp(pix + ivec2(0, 1), ivec2(0), limit), 0);
-    vec3 lo = min(current, min(min(n0.rgb, n1.rgb), min(n2.rgb, n3.rgb)));
-    vec3 hi = max(current, max(max(n0.rgb, n1.rgb), max(n2.rgb, n3.rgb)));
-    vec3 mean = (current + n0.rgb + n1.rgb + n2.rgb + n3.rgb) * 0.2;
+    vec3 lo = min(current, min(n0.rgb, n2.rgb));
+    vec3 hi = max(current, max(n0.rgb, n2.rgb));
+    vec3 mean = (current + n0.rgb + n2.rgb) * (1.0 / 3.0);
     vec3 out_color = current;
     if (inside) {
         vec4 prev4 = texture(history, prev_uv);
         vec3 prev = clamp(prev4.rgb, lo, hi);
         out_color = mix(prev, current, blend);
         if (keep_alpha) {
-            float alo = min(current4.a, min(min(n0.a, n1.a), min(n2.a, n3.a)));
-            float ahi = max(current4.a, max(max(n0.a, n1.a), max(n2.a, n3.a)));
+            float alo = min(current4.a, min(n0.a, n2.a));
+            float ahi = max(current4.a, max(n0.a, n2.a));
             out_alpha = mix(clamp(prev4.a, alo, ahi), current4.a, blend);
         }
     }
