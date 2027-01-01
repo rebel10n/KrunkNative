@@ -541,11 +541,13 @@ float krunker_rt_detail(inout vec3 albedo, inout vec3 normal, int bevel_faces, m
     float footprint = max(length(fwidth(p)), 1e-4);
     int kind = rt_cine_detail;
 
+    // Keep grazing-aware fwidth(p), but skip the faint period=7.0 stone tail before LUT sampling (H132).
+    float max_p = kind == 1 ? 1.7 : kind == 2 ? 0.11 : 1.25;
+    if (footprint >= 0.35 * max_p) return 0.0;
     // the octaves' fade weights, once (rt_detail_height_grad skips an octave that has faded out entirely)
     vec3 fade = kind == 1 ? vec3(rt_octave_fade(7.0, footprint), rt_octave_fade(1.7, footprint), rt_octave_fade(0.4, footprint))
               : kind == 2 ? vec3(rt_octave_fade(0.11, footprint), 0.0, 0.0)
                           : vec3(rt_octave_fade(1.25, footprint), rt_octave_fade(0.08, footprint), 0.0);
-    if (all(lessThanEqual(fade, vec3(0.0)))) return 0.0;
     vec3 hg = rt_detail_height_grad(p, fade, kind);
     float h = hg.x;
     // slope gain per class; stone 0.45 bent the normal of slab-scale noise enough that grazing (moon / sun) light
