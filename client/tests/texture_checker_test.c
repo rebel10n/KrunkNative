@@ -41,6 +41,8 @@ void scene_draw_state(int cull_back, int additive_blend, int depth_write) { (voi
 void scene_draw_cull_front(void) {}
 // sky.c's Box Office physical sky hooks (client/src/sky_physical.c is not linked: rtSky stays off here)
 void sky_physical_frame(float delta_ms) { (void) delta_ms; }
+int sky_physical_is_deferred(void) { return 0; }
+int sky_physical_prepare(Camera *camera) { (void) camera; return 0; }
 int sky_physical_render(Camera *camera) { (void) camera; return 0; }
 void sky_physical_fini(void) {}
 float rt_grade_exposure(void) { return 0.0f; } // sky.c: the Cinematic curve (rt_grade.c), off here

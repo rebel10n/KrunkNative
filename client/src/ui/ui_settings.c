@@ -144,13 +144,27 @@ static int elem_is_checkbox(const HtmlElem el) {
     return html_dom_get_attr(el, "type", type, sizeof(type)) >= 0 && !strcmp(type, "checkbox");
 }
 
+#define UI_SETTINGS_SYNC_CHANNEL "kn-settings-sync"
+
 static int g_save_batch; // > 0: many setSetting calls in a row, saved once at the end
+static int g_syncing_remote; // 1 while applying a remote sync reload so we do not re-broadcast
+static int g_sync_channel_state; // 0 = untried, 1 = open, -1 = unavailable
+
+static int ensure_sync_channel(void) {
+    if (g_sync_channel_state == 0) {
+        g_sync_channel_state = html_channel_open(UI_SETTINGS_SYNC_CHANNEL) ? 1 : -1;
+    }
+    return g_sync_channel_state > 0;
+}
 
 static void ui_settings_save(void) {
     if (g_save_batch) return;
     char *text = cJSON_PrintUnformatted(g_settings);
     if (text) html_storage_set(UI_SETTINGS_STORAGE_KEY, text);
     free(text);
+    if (!g_syncing_remote && ensure_sync_channel()) {
+        html_channel_post(UI_SETTINGS_SYNC_CHANNEL, "sync");
+    }
 }
 
 // ---------------------------------------------------------------- load / defaults
@@ -1036,9 +1050,9 @@ static void preset_visit(const char *key, const cJSON *def, void *user) {
 
 // selectSettingPre(hj, hk, hl) after the confirm: hj 0 Default, 1 Pro, 3 Performance,
 // 2 Custom (restores what was saved in krk_customPre when leaving Custom), 4 / 5 KN_PRESETS.
-static void preset_apply(const int target, const int keep_custom, const int silent) {
+static void preset_apply_ex(const int target, const int keep_custom, const int silent, const int force) {
     const int from = preset_index();
-    if (from == target) return;
+    if (!force && from == target) return;
     g_save_batch++;
     if (target == 0 || target == 1 || target == 3 || is_kn_preset(target)) {
         PresetRun r = {target, from, cJSON_CreateObject()};
@@ -1061,12 +1075,136 @@ static void preset_apply(const int target, const int keep_custom, const int sile
         }
         free(buf);
     }
-    g_save_batch--;
-    ui_settings_save();
     char idx[16];
     snprintf(idx, sizeof(idx), "%d", target);
     html_storage_set("preIndex", idx);
+    g_save_batch--;
+    ui_settings_save();
     if (!silent) menu_show_window(1, 1);
+}
+
+static void preset_apply(const int target, const int keep_custom, const int silent) {
+    preset_apply_ex(target, keep_custom, silent, 0);
+}
+
+static int str_eq_ci(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (tolower((unsigned char) *a) != tolower((unsigned char) *b)) return 0;
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+int ui_settings_parse_preset_name(const char *name) {
+    if (!name || !*name) return -1;
+    if (!strcmp(name, "0") || str_eq_ci(name, "default")) return 0;
+    if (!strcmp(name, "1") || str_eq_ci(name, "pro")) return 1;
+    if (!strcmp(name, "3") || str_eq_ci(name, "performance") || str_eq_ci(name, "chromebook") || str_eq_ci(name, "low")) return 3;
+    if (!strcmp(name, "4") || str_eq_ci(name, "beautiful")) return 4;
+    if (!strcmp(name, "5") || str_eq_ci(name, "raytraced")) return 5;
+    return -1;
+}
+
+void ui_settings_apply_preset_silent(const int target) {
+    if (target < 0 || target > 5) return;
+    if (!g_settings) ui_settings_load();
+    preset_apply_ex(target, 0, 1, 1);
+    ui_settings_push_saved();
+}
+
+#ifdef __EMSCRIPTEN__
+EM_JS(void, kn_js_settings_bridge_init, (void), {
+    if (window.__knSettingsBridgeInstalled) return;
+    window.__knSettingsBridgeInstalled = true;
+    var q = window.__knSettingsMsgQ || (window.__knSettingsMsgQ = []);
+    var allowed = {
+        "https://krunkbots.int.eli.gift": true,
+        "http://127.0.0.1:18911": true,
+        "http://localhost:18911": true
+    };
+    window.addEventListener("message", function (ev) {
+        try {
+            if (!ev || (ev.origin !== location.origin && !allowed[ev.origin])) return;
+            var d = ev.data;
+            if (!d || typeof d !== "object") return;
+            if (q.length >= 64) return;
+            if (d.type === "kn_set_preset") {
+                var p = Number(d.preset);
+                if (Number.isInteger(p) && p >= 0 && p <= 5) {
+                    q.push(JSON.stringify({type: "kn_set_preset", preset: p}));
+                }
+            } else if (d.type === "kn_set_setting") {
+                if (typeof d.key === "string" && d.key.length > 0 && d.key.length < 128) {
+                    q.push(JSON.stringify({type: "kn_set_setting", key: d.key, value: d.value}));
+                }
+            }
+        } catch (e) {}
+    });
+});
+
+EM_JS(char *, kn_js_settings_bridge_take, (void), {
+    var q = window.__knSettingsMsgQ;
+    if (!q || !q.length) return 0;
+    var s = q.shift();
+    return typeof s === "string" ? stringToNewUTF8(s) : 0;
+});
+#endif
+
+static void sync_preset_select(void);
+
+void ui_settings_sync_tick(void) {
+    int need_reload = 0;
+    if (ensure_sync_channel()) {
+        for (;;) {
+            char *msg = html_channel_take(UI_SETTINGS_SYNC_CHANNEL);
+            if (!msg) break;
+            if (!strcmp(msg, "sync")) need_reload = 1;
+            free(msg);
+        }
+    }
+    if (need_reload) {
+        g_syncing_remote = 1;
+        ui_settings_load();
+        ui_settings_push_saved();
+        sync_preset_select();
+        g_syncing_remote = 0;
+    }
+
+#ifdef __EMSCRIPTEN__
+    kn_js_settings_bridge_init();
+    for (;;) {
+        char *raw = kn_js_settings_bridge_take();
+        if (!raw) break;
+        cJSON *msg = cJSON_Parse(raw);
+        free(raw);
+        if (!cJSON_IsObject(msg)) {
+            cJSON_Delete(msg);
+            continue;
+        }
+        const cJSON *type_item = cJSON_GetObjectItem(msg, "type");
+        const char *type = cJSON_GetStringValue(type_item);
+        if (type && !strcmp(type, "kn_set_preset")) {
+            const cJSON *preset_item = cJSON_GetObjectItem(msg, "preset");
+            if (cJSON_IsNumber(preset_item)) {
+                const int target = (int) cJSON_GetNumberValue(preset_item);
+                if (target >= 0 && target <= 5) {
+                    ui_settings_apply_preset_silent(target);
+                    sync_preset_select();
+                }
+            }
+        } else if (type && !strcmp(type, "kn_set_setting")) {
+            const cJSON *key_item = cJSON_GetObjectItem(msg, "key");
+            const cJSON *val_item = cJSON_GetObjectItem(msg, "value");
+            const char *key = cJSON_GetStringValue(key_item);
+            if (key && *key && val_item) {
+                store_setting(key, cJSON_Duplicate(val_item, 1));
+            }
+        }
+        cJSON_Delete(msg);
+    }
+#endif
 }
 
 // The preset <select> shows the current preset (the static capture says Custom), with

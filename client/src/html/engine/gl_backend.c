@@ -169,6 +169,9 @@ typedef struct {
 
 struct GlBackend {
     GLuint program, vao, vbo, ibo, gamma_tex, gradient_tex;
+    GLuint blit_program, blit_vao;
+    GLint blit_loc_tex, blit_loc_rect;
+    int blit_failed;
     GlbImageResolver image_resolver;   // SVG rasters at device size (glb_set_image_resolver)
     GlbLazyImageResolver lazy_resolver; // lazy rasters (glb_set_lazy_image_resolver)
     void *lazy_resolver_user;
@@ -227,6 +230,8 @@ struct GlBackend {
     unsigned grad_tick;
 
     GlbStats stats, frame_stats;
+    int has_draw_bounds;
+    float draw_min_x, draw_min_y, draw_max_x, draw_max_y;
 };
 
 // ---------------------------------------------------------------------------
@@ -328,6 +333,42 @@ static void flush(GlBackend *b) {
     if (!b->ni) {
         b->batch_tex = 0;
         return;
+    }
+
+    if (b->target.entry < 0 && !b->stencil_pass && b->nv > 0) {
+        float x0 = b->verts[0].x, x1 = x0;
+        float y0 = b->verts[0].y, y1 = y0;
+        for (int k = 1; k < b->nv; k++) {
+            const float vx = b->verts[k].x, vy = b->verts[k].y;
+            if (vx < x0) x0 = vx;
+            if (vx > x1) x1 = vx;
+            if (vy < y0) y0 = vy;
+            if (vy > y1) y1 = vy;
+        }
+        if (b->gl_scissor_on) {
+            const float sx0 = (float) b->gl_scissor[0];
+            const float sx1 = (float) (b->gl_scissor[0] + b->gl_scissor[2]);
+            const float sy0 = (float) (b->fb_h - (b->gl_scissor[1] + b->gl_scissor[3]));
+            const float sy1 = (float) (b->fb_h - b->gl_scissor[1]);
+            if (sx0 > x0) x0 = sx0;
+            if (sx1 < x1) x1 = sx1;
+            if (sy0 > y0) y0 = sy0;
+            if (sy1 < y1) y1 = sy1;
+        }
+        if (x1 > x0 && y1 > y0) {
+            if (!b->has_draw_bounds) {
+                b->draw_min_x = x0;
+                b->draw_min_y = y0;
+                b->draw_max_x = x1;
+                b->draw_max_y = y1;
+                b->has_draw_bounds = 1;
+            } else {
+                if (x0 < b->draw_min_x) b->draw_min_x = x0;
+                if (y0 < b->draw_min_y) b->draw_min_y = y0;
+                if (x1 > b->draw_max_x) b->draw_max_x = x1;
+                if (y1 > b->draw_max_y) b->draw_max_y = y1;
+            }
+        }
     }
 
     const size_t vbytes = (size_t) b->nv * sizeof(GlbVertex);
@@ -2419,6 +2460,8 @@ void glb_destroy(GlBackend *b) {
     glDeleteBuffers(1, &b->ibo);
     glDeleteVertexArrays(1, &b->vao);
     glDeleteProgram(b->program);
+    if (b->blit_vao) glDeleteVertexArrays(1, &b->blit_vao);
+    if (b->blit_program) glDeleteProgram(b->blit_program);
     free(b->verts);
     free(b->idx);
     free(b);
@@ -2453,6 +2496,7 @@ void glb_begin(GlBackend *b, int fb_w, int fb_h, float device_scale) {
     b->fb_h = fb_h;
     b->scale = device_scale > 0.0f ? device_scale : 1.0f;
     memset(&b->frame_stats, 0, sizeof(b->frame_stats));
+    b->has_draw_bounds = 0;
 
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &b->window_fbo);
     b->cull_was_on = glIsEnabled(GL_CULL_FACE);
@@ -2682,23 +2726,108 @@ void glb_end(GlBackend *b) {
     g_active_texture = 0;
 }
 
-void glb_blit_fullscreen(GlBackend *b, unsigned tex, int fb_w, int fb_h) {
+static int glb_ensure_blit_program(GlBackend *b) {
+    if (b->blit_program) return 1;
+    if (b->blit_failed) return 0;
+#ifdef KN_GLES
+    static const char *vs_src =
+        "#version 300 es\n"
+        "precision highp float;\n"
+        "uniform vec4 u_rect;\n"
+        "void main() {\n"
+        "    vec2 p = vec2((gl_VertexID & 1) == 0 ? u_rect.x : u_rect.z,\n"
+        "                  (gl_VertexID & 2) == 0 ? u_rect.y : u_rect.w);\n"
+        "    gl_Position = vec4(p, 0.0, 1.0);\n"
+        "}\n";
+    static const char *fs_src =
+        "#version 300 es\n"
+        "precision mediump float;\n"
+        "uniform sampler2D u_tex;\n"
+        "out vec4 frag_color;\n"
+        "void main() {\n"
+        "    frag_color = texelFetch(u_tex, ivec2(gl_FragCoord.xy), 0);\n"
+        "}\n";
+#else
+    static const char *vs_src =
+        "#version 330 core\n"
+        "uniform vec4 u_rect;\n"
+        "void main() {\n"
+        "    vec2 p = vec2((gl_VertexID & 1) == 0 ? u_rect.x : u_rect.z,\n"
+        "                  (gl_VertexID & 2) == 0 ? u_rect.y : u_rect.w);\n"
+        "    gl_Position = vec4(p, 0.0, 1.0);\n"
+        "}\n";
+    static const char *fs_src =
+        "#version 330 core\n"
+        "uniform sampler2D u_tex;\n"
+        "out vec4 frag_color;\n"
+        "void main() {\n"
+        "    frag_color = texelFetch(u_tex, ivec2(gl_FragCoord.xy), 0);\n"
+        "}\n";
+#endif
+    GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(vs, 1, &vs_src, NULL);
+    glCompileShader(vs);
+    GLint ok = 0;
+    glGetShaderiv(vs, GL_COMPILE_STATUS, &ok);
+    if (!ok) { glDeleteShader(vs); b->blit_failed = 1; return 0; }
+
+    GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(fs, 1, &fs_src, NULL);
+    glCompileShader(fs);
+    glGetShaderiv(fs, GL_COMPILE_STATUS, &ok);
+    if (!ok) { glDeleteShader(vs); glDeleteShader(fs); b->blit_failed = 1; return 0; }
+
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) { glDeleteProgram(prog); b->blit_failed = 1; return 0; }
+
+    b->blit_program = prog;
+    b->blit_loc_tex = glGetUniformLocation(prog, "u_tex");
+    b->blit_loc_rect = glGetUniformLocation(prog, "u_rect");
+    glUseProgram(prog);
+    glUniform1i(b->blit_loc_tex, 0);
+    glGenVertexArrays(1, &b->blit_vao);
+    return 1;
+}
+
+int glb_get_draw_bounds(const GlBackend *b, int *x0, int *y0, int *x1, int *y1) {
+    if (!b || !b->has_draw_bounds || b->fb_w <= 0 || b->fb_h <= 0) return 0;
+    int ix0 = (int) floorf(b->draw_min_x) - 1;
+    int iy0 = (int) floorf(b->draw_min_y) - 1;
+    int ix1 = (int) ceilf(b->draw_max_x) + 1;
+    int iy1 = (int) ceilf(b->draw_max_y) + 1;
+    if (ix0 < 0) ix0 = 0;
+    if (iy0 < 0) iy0 = 0;
+    if (ix1 > b->fb_w) ix1 = b->fb_w;
+    if (iy1 > b->fb_h) iy1 = b->fb_h;
+    if (ix1 <= ix0 || iy1 <= iy0) return 0;
+    if (x0) *x0 = ix0;
+    if (y0) *y0 = iy0;
+    if (x1) *x1 = ix1;
+    if (y1) *y1 = iy1;
+    return 1;
+}
+
+void glb_blit_rect(GlBackend *b, unsigned tex, int fb_w, int fb_h, int x0, int y0, int x1, int y1) {
     if (!b || !tex || fb_w <= 0 || fb_h <= 0 || b->in_frame) return;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > fb_w) x1 = fb_w;
+    if (y1 > fb_h) y1 = fb_h;
+    if (x1 <= x0 || y1 <= y0) return;
 
     const GLint cull_was_on = glIsEnabled(GL_CULL_FACE);
     GLint blend_eq_rgb = GL_FUNC_ADD, blend_eq_a = GL_FUNC_ADD;
     glGetIntegerv(GL_BLEND_EQUATION_RGB, &blend_eq_rgb);
     glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &blend_eq_a);
 
-    glUseProgram(b->program);
-    g_active_shader = b->program;
-    glBindVertexArray(b->vao);
-    glBindBuffer(GL_ARRAY_BUFFER, b->vbo);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b->ibo);
-
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, (GLuint) tex);
-
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
     glDisable(GL_SCISSOR_TEST);
@@ -2708,59 +2837,77 @@ void glb_blit_fullscreen(GlBackend *b, unsigned tex, int fb_w, int fb_h) {
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glColorMask(1, 1, 1, 1);
     glViewport(0, 0, fb_w, fb_h);
-    glUniform2f(b->loc_viewport, (float) fb_w, (float) fb_h);
-    glUniform1i(b->loc_stencil_pass, 0);
-    if (b->up_poly_n != 0) {
-        glUniform1i(b->loc_poly_n, 0);
-        b->up_poly_n = 0;
-    }
 
-    const float w = (float) fb_w, h = (float) fb_h;
-    GlbVertex v[4];
-    memset(v, 0, sizeof(v));
-    const float xs[4] = {0.0f, w, w, 0.0f};
-    const float ys[4] = {0.0f, 0.0f, h, h};
-    const float us[4] = {0.0f, 1.0f, 1.0f, 0.0f};
-    const float vs[4] = {1.0f, 1.0f, 0.0f, 0.0f};
-    for (int i = 0; i < 4; i++) {
-        v[i].x = xs[i];
-        v[i].y = ys[i];
-        v[i].u = us[i];
-        v[i].v = vs[i];
-        v[i].rgba[0] = v[i].rgba[1] = v[i].rgba[2] = v[i].rgba[3] = 255;
-        v[i].mode = (float) MODE_IMAGE;
+    if (glb_ensure_blit_program(b)) {
+        const float nx0 = (float) x0 / (float) fb_w * 2.0f - 1.0f;
+        const float nx1 = (float) x1 / (float) fb_w * 2.0f - 1.0f;
+        const float ny0 = 1.0f - (float) y1 / (float) fb_h * 2.0f;
+        const float ny1 = 1.0f - (float) y0 / (float) fb_h * 2.0f;
+        glUseProgram(b->blit_program);
+        g_active_shader = b->blit_program;
+        glUniform4f(b->blit_loc_rect, nx0, ny0, nx1, ny1);
+        glBindVertexArray(b->blit_vao);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    } else {
+        glUseProgram(b->program);
+        g_active_shader = b->program;
+        glBindVertexArray(b->vao);
+        glBindBuffer(GL_ARRAY_BUFFER, b->vbo);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b->ibo);
+        glUniform2f(b->loc_viewport, (float) fb_w, (float) fb_h);
+        glUniform1i(b->loc_stencil_pass, 0);
+        if (b->up_poly_n != 0) {
+            glUniform1i(b->loc_poly_n, 0);
+            b->up_poly_n = 0;
+        }
+        const float fx0 = (float) x0, fx1 = (float) x1, fy0 = (float) y0, fy1 = (float) y1;
+        const float u0 = fx0 / (float) fb_w, u1 = fx1 / (float) fb_w;
+        const float v0 = 1.0f - fy0 / (float) fb_h, v1 = 1.0f - fy1 / (float) fb_h;
+        GlbVertex v[4];
+        memset(v, 0, sizeof(v));
+        const float xs[4] = {fx0, fx1, fx1, fx0};
+        const float ys[4] = {fy0, fy0, fy1, fy1};
+        const float us[4] = {u0, u1, u1, u0};
+        const float vs[4] = {v0, v0, v1, v1};
+        for (int i = 0; i < 4; i++) {
+            v[i].x = xs[i];
+            v[i].y = ys[i];
+            v[i].u = us[i];
+            v[i].v = vs[i];
+            v[i].rgba[0] = v[i].rgba[1] = v[i].rgba[2] = v[i].rgba[3] = 255;
+            v[i].clip[0] = v[i].clip[1] = -1e7f;
+            v[i].clip[2] = v[i].clip[3] = 1e7f;
+            v[i].mode = (float) MODE_IMAGE;
+        }
+        const uint32_t idx[6] = {0, 1, 2, 0, 2, 3};
+        const size_t vbytes = sizeof(v);
+        const size_t ibytes = sizeof(idx);
+        if (vbytes > b->vbo_cap) {
+            b->vbo_cap = GLB_VBO_RING_BYTES;
+            b->vbo_off = 0;
+            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) b->vbo_cap, NULL, GL_STREAM_DRAW);
+        } else if (b->vbo_off + vbytes > b->vbo_cap) {
+            b->vbo_off = 0;
+            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) b->vbo_cap, NULL, GL_STREAM_DRAW);
+        }
+        const uint32_t base_vertex = (uint32_t) (b->vbo_off / sizeof(GlbVertex));
+        glBufferSubData(GL_ARRAY_BUFFER, (GLintptr) b->vbo_off, (GLsizeiptr) vbytes, v);
+        b->vbo_off += vbytes;
+        uint32_t adj[6];
+        for (int i = 0; i < 6; i++) adj[i] = idx[i] + base_vertex;
+        if (ibytes > b->ibo_cap) {
+            b->ibo_cap = GLB_IBO_RING_BYTES;
+            b->ibo_off = 0;
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr) b->ibo_cap, NULL, GL_STREAM_DRAW);
+        } else if (b->ibo_off + ibytes > b->ibo_cap) {
+            b->ibo_off = 0;
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr) b->ibo_cap, NULL, GL_STREAM_DRAW);
+        }
+        const size_t draw_ibo_off = b->ibo_off;
+        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, (GLintptr) draw_ibo_off, (GLsizeiptr) ibytes, adj);
+        b->ibo_off += ibytes;
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, (const void *) (uintptr_t) draw_ibo_off);
     }
-    const uint32_t idx[6] = {0, 1, 2, 0, 2, 3};
-    const size_t vbytes = sizeof(v);
-    const size_t ibytes = sizeof(idx);
-
-    if (vbytes > b->vbo_cap) {
-        b->vbo_cap = GLB_VBO_RING_BYTES;
-        b->vbo_off = 0;
-        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) b->vbo_cap, NULL, GL_STREAM_DRAW);
-    } else if (b->vbo_off + vbytes > b->vbo_cap) {
-        b->vbo_off = 0;
-        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) b->vbo_cap, NULL, GL_STREAM_DRAW);
-    }
-    const uint32_t base_vertex = (uint32_t) (b->vbo_off / sizeof(GlbVertex));
-    glBufferSubData(GL_ARRAY_BUFFER, (GLintptr) b->vbo_off, (GLsizeiptr) vbytes, v);
-    b->vbo_off += vbytes;
-
-    uint32_t adj[6];
-    for (int i = 0; i < 6; i++) adj[i] = idx[i] + base_vertex;
-    if (ibytes > b->ibo_cap) {
-        b->ibo_cap = GLB_IBO_RING_BYTES;
-        b->ibo_off = 0;
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr) b->ibo_cap, NULL, GL_STREAM_DRAW);
-    } else if (b->ibo_off + ibytes > b->ibo_cap) {
-        b->ibo_off = 0;
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr) b->ibo_cap, NULL, GL_STREAM_DRAW);
-    }
-    const size_t draw_ibo_off = b->ibo_off;
-    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, (GLintptr) draw_ibo_off, (GLsizeiptr) ibytes, adj);
-    b->ibo_off += ibytes;
-
-    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, (const void *) (uintptr_t) draw_ibo_off);
 
     b->stats.draw_calls = 1;
     b->stats.vertices = 4;
@@ -2774,6 +2921,10 @@ void glb_blit_fullscreen(GlBackend *b, unsigned tex, int fb_w, int fb_h) {
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, 0);
     g_active_texture = 0;
+}
+
+void glb_blit_fullscreen(GlBackend *b, unsigned tex, int fb_w, int fb_h) {
+    glb_blit_rect(b, tex, fb_w, fb_h, 0, 0, fb_w, fb_h);
 }
 
 GlbStats glb_stats(const GlBackend *b) {

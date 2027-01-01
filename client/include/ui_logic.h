@@ -271,6 +271,9 @@ void ui_settings_export(void);                   // exportSettings (log)
 char *ui_settings_export_text(void);             // exportSettings(true): the text, malloc'd (account settings upload)
 void ui_settings_apply_values(HtmlElem root);    // applySettingValues
 void ui_settings_push_saved(void);               // pushSavedSettings (CORE_SETTINGS first)
+int  ui_settings_parse_preset_name(const char *name); // ?kn_preset= name/index -> 0..5, or -1
+void ui_settings_apply_preset_silent(int target);     // apply preset silently (even if already active) and push
+void ui_settings_sync_tick(void);                     // O(1) poll for cross-tab sync + Theatre postMessage bridge
 int  ui_settings_reload(void);                   // F5: knSettings read again and pushed (game_reload.c); changed count
 void ui_settings_search(const char *query);      // windows[0].searchList body
 void ui_settings_collapse_folder(HtmlElem header); // windows[0].collapseFolder

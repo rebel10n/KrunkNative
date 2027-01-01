@@ -1452,6 +1452,16 @@ int main(int argc, char **argv) {
             ui_settings_load();
             seek_prefs_migrate_servers(); // once per profile: knSeekServersMigrated
             ui_settings_push_saved();
+#ifdef __EMSCRIPTEN__
+            {
+                char *kn_preset = web_query_string("kn_preset");
+                if (kn_preset) {
+                    const int target = ui_settings_parse_preset_name(kn_preset);
+                    free(kn_preset);
+                    if (target >= 0) ui_settings_apply_preset_silent(target);
+                }
+            }
+#endif
             mods_ui_autoload_last(); // autoLoadLast: the last loaded mod again
         }
 #endif
@@ -2881,6 +2891,7 @@ void client_tick(Client *client, const float now, const float delta) {
 #ifndef KN_SDK_EMBED
     html_ui_update(); // pumps the HTML engine and runs the bridge handlers (menu/play/...)
 #endif
+    ui_settings_sync_tick();
     rt_prewarm_tick(); // rtMode > 0: the ray tracing shaders compile on the driver's threads before the first match (rt.h)
 #ifndef KN_SDK_EMBED
     backend_frame(client); // brain HTTP / social socket delivery, account header, matchmaker (backend_startup.c)

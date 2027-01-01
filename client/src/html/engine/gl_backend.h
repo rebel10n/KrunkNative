@@ -66,5 +66,10 @@ void glb_end(GlBackend *b);
 // textured quad with GL_ONE / GL_ONE_MINUS_SRC_ALPHA blending. Preserves
 // depth test disabled / client blend / shader cache contract of glb_end().
 void glb_blit_fullscreen(GlBackend *b, unsigned tex, int fb_w, int fb_h);
+// Same as glb_blit_fullscreen(), clipped to the top-down pixel rect [x0, x1) x [y0, y1).
+void glb_blit_rect(GlBackend *b, unsigned tex, int fb_w, int fb_h, int x0, int y0, int x1, int y1);
+// Tight top-down pixel bounds of all draws flushed to the root target in the last
+// glb_begin()..glb_end() frame (expanded by 1 px for AA). Returns 0 if empty.
+int glb_get_draw_bounds(const GlBackend *b, int *x0, int *y0, int *x1, int *y1);
 
 GlbStats glb_stats(const GlBackend *b);

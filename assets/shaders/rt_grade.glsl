@@ -13,7 +13,8 @@ vec3 rt_grade(vec3 color, vec2 uv) {
     float scale = (grade_lut_size - 1.0) / grade_lut_size, offset = 0.5 / grade_lut_size;
     c = texture(grade_lut, c * scale + offset).rgb;
     vec2 p = (uv - 0.5) * vec2(grade_aspect, 1.0);
-    float r = length(p) / length(vec2(grade_aspect, 1.0) * 0.5); // 1 in the corners
-    c *= 1.0 - grade_vignette * smoothstep(0.35, 1.0, r * r);
+    vec2 h = vec2(grade_aspect, 1.0) * 0.5;
+    float r2 = dot(p, p) / dot(h, h); // 1 in the corners
+    c *= 1.0 - grade_vignette * smoothstep(0.35, 1.0, r2);
     return c;
 }

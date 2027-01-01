@@ -192,6 +192,8 @@ struct Engine {
         int start, end;
         int dirty;
         int has_draw;
+        int bx0, by0, bx1, by1;
+        int has_bounds;
     } page_layers[HTML_PAGE_MAX_FBO_LAYERS];
     int page_n_layers;
     struct PageRun {
@@ -3478,6 +3480,7 @@ void html_ui_backend_render(UI *ui, const int layers)
                 const DisplayList *slice = page_build_slice(g, L->start, L->end);
                 if (slice->n) glb_submit(g->glb, slice);
                 glb_end(g->glb);
+                L->has_bounds = glb_get_draw_bounds(g->glb, &L->bx0, &L->by0, &L->bx1, &L->by1);
                 /* If any lazy image decode was deferred, keep this layer dirty. */
                 L->dirty = g->decodes_deferred > 0 ? 1 : 0;
                 g->prof_fbo_layers_miss++;
@@ -3492,8 +3495,11 @@ void html_ui_backend_render(UI *ui, const int layers)
         for (int r = 0; r < g->page_n_runs; r++) {
             const int li = g->page_runs[r].layer_idx;
             if (li >= 0) {
-                glb_blit_fullscreen(g->glb, g->page_layers[li].tex, g->fb_w, g->fb_h);
-                total_draws += 1;
+                const struct PageFboLayer *L = &g->page_layers[li];
+                if (L->has_bounds) {
+                    glb_blit_rect(g->glb, L->tex, g->fb_w, g->fb_h, L->bx0, L->by0, L->bx1, L->by1);
+                    total_draws += 1;
+                }
             } else {
                 glb_begin(g->glb, g->fb_w, g->fb_h, g->paint.device_scale);
                 const DisplayList *slice = page_build_slice(g, g->page_runs[r].start, g->page_runs[r].end);
