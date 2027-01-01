@@ -3505,7 +3505,10 @@ static void client_tick_game(Client *client, const float now, const float frame_
             // Box Office ray tracing (rt.h): the weapon / arms reflect the world and take its bounce
             if (!scenario) rt_viewmodel_frame(client->fps_scene, &fps_camera);
             if (!scenario) rt_begin_viewmodel();
-            if (!scenario && scene_target) render_target_note_viewmodel();
+            // Only mark viewmodel drawn when a first-person model can actually exist; menu/inactive frames skip
+            // the TAA depth blit and select the KN_TAA_VM_DEPTH=0 resolve variant.
+            if (!scenario && scene_target && !html_menu && ((client->me && client->me->active) || spectate_active() || kn_sdk_client_viewmodel_anim_visible()))
+                render_target_note_viewmodel();
             scene_render(client->fps_scene, &fps_camera);
             if (!scenario) rt_end_viewmodel();
             if (!scenario) shadow_end_world();

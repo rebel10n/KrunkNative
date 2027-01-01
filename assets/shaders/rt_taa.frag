@@ -1,4 +1,7 @@
 #version 450 core
+#ifndef KN_TAA_VM_DEPTH
+#define KN_TAA_VM_DEPTH 1
+#endif
 // Temporal anti-aliasing resolve (client/src/render_target.c, rtTaa): the scene frame, rendered with a
 // sub-pixel camera jitter (camera_set_jitter, Halton 2/3 over 8 frames), blended into a history that is
 // reprojected with the ray tracer's motion vectors (rt_prepass.frag frag_velocity at RT resolution,
@@ -18,8 +21,10 @@ out vec4 frag_color;
 uniform sampler2D scene;         // unit 0: this frame's (MSAA-resolved) scene colour
 uniform sampler2D history;       // unit 1: the previous resolve
 uniform sampler2D velocity;      // unit 2: rt_prepass.frag's motion vectors (.xy uv delta, .w written)
+#if KN_TAA_VM_DEPTH
 uniform sampler2D scene_depth;   // unit 3: this frame's scene depth (render_target.c copies it); < 1 = viewmodel
 uniform bool depth_valid;        // 0: no depth copy (every pixel is treated as the world, as before)
+#endif
 uniform vec2 texel;              // 1 / scene size
 uniform mat4 sky_reproject;      // previous_view_projection * inverse(view_projection), unjittered
 uniform bool history_valid;
@@ -41,6 +46,7 @@ void main() {
         frag_color = vec4(current, out_alpha);
         return;
     }
+#if KN_TAA_VM_DEPTH
     if (depth_valid && texelFetch(scene_depth, pix, 0).r < 1.0) {
         // The viewmodel has no motion vectors, and it moves on screen every frame while walking (bob, sway), aiming,
         // recoiling and swapping: any history read for it lags behind and smeared the watch dial and doubled the
@@ -49,6 +55,7 @@ void main() {
         frag_color = vec4(current, out_alpha);
         return;
     }
+#endif
     vec4 v = texture(velocity, uv);
     vec2 prev_uv;
     if (v.w > 0.5) {

@@ -85,10 +85,12 @@ static struct {
     int fb_width, fb_height;                             // default framebuffer size at begin()
     int last_width, last_height;                         // render_target_size()
 
-    // TAA (rtTaa): the resolve program and the two history targets at scene size
+    // TAA (rtTaa): two resolve programs (with and without viewmodel depth) and two history targets
     int taa_initialized;
     unsigned int taa_program;
     int taa_loc_scene, taa_loc_history, taa_loc_velocity, taa_loc_texel, taa_loc_sky, taa_loc_valid, taa_loc_blend, taa_loc_sharpen;
+    unsigned int taa_program_nd;
+    int taa_nd_scene, taa_nd_history, taa_nd_velocity, taa_nd_texel, taa_nd_sky, taa_nd_valid, taa_nd_blend, taa_nd_sharpen, taa_nd_keep_alpha;
     unsigned int taa_fbo[2], taa_tex[2];
     unsigned int taa_depth_fbo, taa_depth_tex;           // the scene depth, copied for rt_taa.frag's viewmodel test
     int taa_loc_depth, taa_loc_depth_valid;
@@ -338,10 +340,14 @@ static int taa_init_program(void) {
     rt.taa_initialized = 1;
     char *vert = concat(assets_path(), "shaders/scene_composite.vert");
     char *frag = concat(assets_path(), "shaders/rt_taa.frag");
-    if (vert && frag) rt.taa_program = shader_compile(vert, frag);
+    if (vert && frag) {
+        rt.taa_program = shader_compile(vert, frag);
+        rt.taa_program_nd = shader_compile_defines(vert, frag, "#define KN_TAA_VM_DEPTH 0\n");
+    }
     free(vert);
     free(frag);
     if (!rt.taa_program) {
+        if (rt.taa_program_nd) { glDeleteProgram(rt.taa_program_nd); rt.taa_program_nd = 0; }
         fprintf(stderr, "render_target: TAA shader unavailable, rtTaa ignored\n");
         return 0;
     }
@@ -356,6 +362,17 @@ static int taa_init_program(void) {
     rt.taa_loc_keep_alpha = glGetUniformLocation(rt.taa_program, "keep_alpha");
     rt.taa_loc_depth = glGetUniformLocation(rt.taa_program, "scene_depth");
     rt.taa_loc_depth_valid = glGetUniformLocation(rt.taa_program, "depth_valid");
+    if (rt.taa_program_nd) {
+        rt.taa_nd_scene = glGetUniformLocation(rt.taa_program_nd, "scene");
+        rt.taa_nd_history = glGetUniformLocation(rt.taa_program_nd, "history");
+        rt.taa_nd_velocity = glGetUniformLocation(rt.taa_program_nd, "velocity");
+        rt.taa_nd_texel = glGetUniformLocation(rt.taa_program_nd, "texel");
+        rt.taa_nd_sky = glGetUniformLocation(rt.taa_program_nd, "sky_reproject");
+        rt.taa_nd_valid = glGetUniformLocation(rt.taa_program_nd, "history_valid");
+        rt.taa_nd_blend = glGetUniformLocation(rt.taa_program_nd, "blend");
+        rt.taa_nd_sharpen = glGetUniformLocation(rt.taa_program_nd, "sharpen");
+        rt.taa_nd_keep_alpha = glGetUniformLocation(rt.taa_program_nd, "keep_alpha");
+    }
     return 1;
 }
 
@@ -452,28 +469,34 @@ static unsigned int taa_resolve(void) {
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
     glDisable(GL_CULL_FACE);
-    glUseProgram(rt.taa_program);
-    g_active_shader = rt.taa_program;
+    const int use_nd = !has_vm_depth && rt.taa_program_nd;
+    const unsigned int taa_prog = use_nd ? rt.taa_program_nd : rt.taa_program;
+    glUseProgram(taa_prog);
+    g_active_shader = taa_prog;
     glActiveTexture(GL_TEXTURE0 + TAA_VELOCITY_UNIT);
     glBindTexture(GL_TEXTURE_2D, velocity);
-    glActiveTexture(GL_TEXTURE0 + TAA_DEPTH_UNIT);
-    glBindTexture(GL_TEXTURE_2D, has_vm_depth ? depth_src : 0); // 0 without viewmodel depth: depth_valid 0 then
+    if (!use_nd) {
+        glActiveTexture(GL_TEXTURE0 + TAA_DEPTH_UNIT);
+        glBindTexture(GL_TEXTURE_2D, has_vm_depth ? depth_src : 0); // 0 without viewmodel depth: depth_valid 0 then
+    }
     glActiveTexture(GL_TEXTURE0 + TAA_HISTORY_UNIT);
     glBindTexture(GL_TEXTURE_2D, rt.taa_valid ? rt.taa_tex[read] : rt.color_tex);
     glActiveTexture(GL_TEXTURE0 + RT_SCENE_TEXTURE_UNIT);
     glBindTexture(GL_TEXTURE_2D, rt.color_tex);
     g_active_texture = rt.color_tex;
-    glUniform1i(rt.taa_loc_scene, RT_SCENE_TEXTURE_UNIT);
-    glUniform1i(rt.taa_loc_history, TAA_HISTORY_UNIT);
-    glUniform1i(rt.taa_loc_velocity, TAA_VELOCITY_UNIT);
-    glUniform1i(rt.taa_loc_depth, TAA_DEPTH_UNIT);
-    glUniform1i(rt.taa_loc_depth_valid, has_vm_depth);
-    glUniform2f(rt.taa_loc_texel, 1.0f / (float) rt.width, 1.0f / (float) rt.height);
-    glUniformMatrix4fv(rt.taa_loc_sky, 1, GL_TRUE, sky);
-    glUniform1i(rt.taa_loc_valid, rt.taa_valid);
-    glUniform1f(rt.taa_loc_blend, TAA_BLEND);
-    glUniform1f(rt.taa_loc_sharpen, TAA_SHARPEN);
-    glUniform1i(rt.taa_loc_keep_alpha, rt.hdr); // bloom: the weight in alpha survives the resolve
+    glUniform1i(use_nd ? rt.taa_nd_scene : rt.taa_loc_scene, RT_SCENE_TEXTURE_UNIT);
+    glUniform1i(use_nd ? rt.taa_nd_history : rt.taa_loc_history, TAA_HISTORY_UNIT);
+    glUniform1i(use_nd ? rt.taa_nd_velocity : rt.taa_loc_velocity, TAA_VELOCITY_UNIT);
+    if (!use_nd) {
+        glUniform1i(rt.taa_loc_depth, TAA_DEPTH_UNIT);
+        glUniform1i(rt.taa_loc_depth_valid, has_vm_depth);
+    }
+    glUniform2f(use_nd ? rt.taa_nd_texel : rt.taa_loc_texel, 1.0f / (float) rt.width, 1.0f / (float) rt.height);
+    glUniformMatrix4fv(use_nd ? rt.taa_nd_sky : rt.taa_loc_sky, 1, GL_TRUE, sky);
+    glUniform1i(use_nd ? rt.taa_nd_valid : rt.taa_loc_valid, rt.taa_valid);
+    glUniform1f(use_nd ? rt.taa_nd_blend : rt.taa_loc_blend, TAA_BLEND);
+    glUniform1f(use_nd ? rt.taa_nd_sharpen : rt.taa_loc_sharpen, TAA_SHARPEN);
+    glUniform1i(use_nd ? rt.taa_nd_keep_alpha : rt.taa_loc_keep_alpha, rt.hdr); // bloom: the weight in alpha survives the resolve
     glBindVertexArray(rt.vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glBindVertexArray(0);
@@ -1041,6 +1064,7 @@ void render_target_fini(void) {
     if (rt.program) glDeleteProgram(rt.program);
     if (rt.laced_program) glDeleteProgram(rt.laced_program);
     if (rt.taa_program) glDeleteProgram(rt.taa_program);
+    if (rt.taa_program_nd) glDeleteProgram(rt.taa_program_nd);
     if (rt.bloom_program) glDeleteProgram(rt.bloom_program);
     if (rt.upscale_program) glDeleteProgram(rt.upscale_program);
     if (rt.sharpen_program) glDeleteProgram(rt.sharpen_program);
@@ -1051,7 +1075,7 @@ void render_target_fini(void) {
     rt.bloom_program = 0;
     rt.bloom_initialized = 0;
     if (rt.vao) glDeleteVertexArrays(1, &rt.vao);
-    if (g_active_shader == rt.program || g_active_shader == rt.laced_program || g_active_shader == rt.taa_program) g_active_shader = 0;
-    rt.program = rt.laced_program = rt.taa_program = rt.vao = 0;
+    if (g_active_shader == rt.program || g_active_shader == rt.laced_program || g_active_shader == rt.taa_program || g_active_shader == rt.taa_program_nd) g_active_shader = 0;
+    rt.program = rt.laced_program = rt.taa_program = rt.taa_program_nd = rt.vao = 0;
     rt.initialized = rt.laced_initialized = rt.taa_initialized = 0;
 }
