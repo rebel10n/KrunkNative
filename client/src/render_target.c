@@ -59,6 +59,7 @@
 #include <nettspend.h>
 #include <render_settings.h>
 #include <rt.h>
+#include <sky.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -215,27 +216,21 @@ static float bloom_strength_now(void) {
 }
 static int grade_uniforms(const unsigned int program, const int out_w, const int out_h) {
     static GlUniform u_grade_on = GL_UNIFORM_INIT("grade_on");
-    static GlUniform u_grade_lut = GL_UNIFORM_INIT("grade_lut");
-    static GlUniform u_grade_lut_size = GL_UNIFORM_INIT("grade_lut_size");
+    static GlUniform u_grade_day = GL_UNIFORM_INIT("grade_day");
+    static GlUniform u_grade_warmth = GL_UNIFORM_INIT("grade_warmth");
     static GlUniform u_grade_vignette = GL_UNIFORM_INIT("grade_vignette");
     static GlUniform u_grade_aspect = GL_UNIFORM_INIT("grade_aspect");
-    const int on = rt_grade_bind();
+    const int on = rt_cinematic();
     gl_uniform_1i(&u_grade_on, program, on);
-    // Always give the sampler3D its own unit, even with the grade off: left at its default (unit 0) it shares the
-    // 2D `scene` sampler's unit, which ES 3.0 / WebGL / ANGLE reject as a draw error (two sampler types on one
-    // unit), so the composite drew nothing there and the window showed only the clear colour.
-    gl_uniform_1i(&u_grade_lut, program, RT_GRADE_UNIT);
     if (!on) return 0;
-    gl_uniform_1f(&u_grade_lut_size, program, (float) RT_GRADE_LUT_SIZE);
+    gl_uniform_1f(&u_grade_day, program, sky_physical_day());
+    gl_uniform_1f(&u_grade_warmth, program, sky_physical_warmth());
     gl_uniform_1f(&u_grade_vignette, program, RT_GRADE_VIGNETTE);
     gl_uniform_1f(&u_grade_aspect, program, out_h > 0 ? (float) out_w / (float) out_h : 1.0f);
     return 1;
 }
 static void grade_unbind(const int on) {
-    if (!on) return;
-    glActiveTexture(GL_TEXTURE0 + RT_GRADE_UNIT);
-    glBindTexture(GL_TEXTURE_3D, 0);
-    glActiveTexture(GL_TEXTURE0 + RT_SCENE_TEXTURE_UNIT);
+    (void) on;
 }
 #define BLOOM_UNIT 1            // the composite's `bloom` sampler
 
