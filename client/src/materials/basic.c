@@ -399,6 +399,7 @@ U(u_rt_cine, "rt_cine");                       // Cinematic surface detail (rt.h
 U(u_rt_cine_detail, "rt_cine_detail");
 U(u_rt_cine_untextured, "rt_cine_untextured");
 U(u_rt_cine_cavity, "rt_cine_cavity");
+U(u_rt_cine_lut, "rt_cine_lut");
 U(u_rt_filmic, "rt_filmic");       // basic.frag krunker_filmic_shoulder (any rtMode > 0)
 U(u_rt_bloom_out, "rt_bloom_out"); // basic.frag: alpha = 1 + bloom weight (rtBloom, render_target.c)
 U(u_rt_bloom_scale, "rt_bloom_scale"); // basic.frag: RT_VM_BLOOM_SCALE for the viewmodel, else 1
@@ -437,6 +438,7 @@ U(u_sky_color, "sky_color");
 #undef U
 
 static unsigned int g_scene_env_texture, g_scene_env_dfg;
+static unsigned int g_rt_detail_lut;
 
 // Per-unit GL_TEXTURE_2D binding cache for texture units 0..15, valid within one scene_render()
 // call. Eliminates redundant glActiveTexture/glBindTexture calls for persistent units such as
@@ -448,6 +450,68 @@ static unsigned int g_bound_textures[BASIC_TEX_CACHE_UNITS];
 static int g_active_tex_unit = 0;
 static unsigned int g_scene_serial = 1;
 static int g_in_scene = 0;
+
+// Deterministic periodic hash in [0, 1] for the 32x32 cell tileable detail noise LUT.
+static float rt_lut_hash(int ix, int iy) {
+    int px = ((ix % 32) + 32) % 32;
+    int py = ((iy % 32) + 32) % 32;
+    unsigned int h = (unsigned int) (px * 374761393 + py * 668265263);
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h = h ^ (h >> 16);
+    return (float) (h & 0xFFFFFFu) / (float) 0xFFFFFFu;
+}
+
+static unsigned int rt_detail_lut_texture(void) {
+    if (g_rt_detail_lut) return g_rt_detail_lut;
+    const int N = 256;
+    const float P = 32.0f;
+    unsigned char *pix = malloc((size_t) N * (size_t) N * 4u);
+    if (!pix) return 0;
+    for (int y = 0; y < N; y++) {
+        float py = ((float) y + 0.5f) / (float) N * P;
+        int cy = (int) floorf(py);
+        float fy = py - (float) cy;
+        float uy = fy * fy * (3.0f - 2.0f * fy);
+        float duy = 6.0f * fy * (1.0f - fy);
+        for (int x = 0; x < N; x++) {
+            float px = ((float) x + 0.5f) / (float) N * P;
+            int cx = (int) floorf(px);
+            float fx = px - (float) cx;
+            float ux = fx * fx * (3.0f - 2.0f * fx);
+            float dux = 6.0f * fx * (1.0f - fx);
+            float h00 = rt_lut_hash(cx, cy);
+            float h10 = rt_lut_hash(cx + 1, cy);
+            float h01 = rt_lut_hash(cx, cy + 1);
+            float h11 = rt_lut_hash(cx + 1, cy + 1);
+            float ab = h10 - h00;
+            float ac = h01 - h00;
+            float abcd = h00 - h10 - h01 + h11;
+            float h = h00 + ab * ux + ac * uy + abcd * ux * uy;
+            float dhx = (ab + abcd * uy) * dux;
+            float dhy = (ac + abcd * ux) * duy;
+            float r = fminf(fmaxf(h, 0.0f), 1.0f);
+            float g = fminf(fmaxf(dhx / 3.0f + 0.5f, 0.0f), 1.0f);
+            float b = fminf(fmaxf(dhy / 3.0f + 0.5f, 0.0f), 1.0f);
+            unsigned char *p = pix + ((size_t) y * (size_t) N + (size_t) x) * 4u;
+            p[0] = (unsigned char) (r * 255.0f + 0.5f);
+            p[1] = (unsigned char) (g * 255.0f + 0.5f);
+            p[2] = (unsigned char) (b * 255.0f + 0.5f);
+            p[3] = 255;
+        }
+    }
+    glGenTextures(1, &g_rt_detail_lut);
+    glActiveTexture(GL_TEXTURE0 + (GLenum) BASIC_WEAR_TEXTURE_UNIT);
+    g_active_tex_unit = BASIC_WEAR_TEXTURE_UNIT;
+    glBindTexture(GL_TEXTURE_2D, g_rt_detail_lut);
+    g_bound_textures[BASIC_WEAR_TEXTURE_UNIT] = g_rt_detail_lut;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, N, N, 0, GL_RGBA, GL_UNSIGNED_BYTE, pix);
+    free(pix);
+    return g_rt_detail_lut;
+}
 
 typedef struct {
     unsigned int program;
@@ -489,7 +553,7 @@ typedef struct {
     int rt_bloom_out;
     int rt_mat_enabled;
     float rt_mat_metalness, rt_mat_roughness, rt_mat_reflect, rt_mat_f0;
-    int rt_cine, rt_cine_detail, rt_cine_untextured, rt_cine_cavity;
+    int rt_cine, rt_cine_detail, rt_cine_untextured, rt_cine_cavity, rt_cine_lut;
     int use_normal_map, normal_sampler_set;
     float normal_scale;
     int use_specular_map, specular_sampler_set;
@@ -1436,6 +1500,19 @@ void basic_material_update_uniforms(Material *base) {
             gl_uniform_1i(&u_rt_cine_cavity, program, rt_bump_generated);
             if (mc) mc->rt_cine_cavity = rt_bump_generated;
         }
+        const unsigned int detail_lut = (!wear_enabled && detail != 0) ? rt_detail_lut_texture() : 0;
+        const int use_detail_lut = detail_lut != 0;
+        if (!valid || mc->rt_cine_lut != use_detail_lut) {
+            gl_uniform_1i(&u_rt_cine_lut, program, use_detail_lut);
+            if (mc) mc->rt_cine_lut = use_detail_lut;
+        }
+        if (use_detail_lut) {
+            if (!valid || !mc->wear_sampler_set) {
+                gl_uniform_1i(&u_wear_map, program, BASIC_WEAR_TEXTURE_UNIT);
+                if (mc) mc->wear_sampler_set = 1;
+            }
+            basic_bind_texture_unit(BASIC_WEAR_TEXTURE_UNIT, detail_lut);
+        }
     }
     const int use_normal_map = normal_texture != 0;
     if (!valid || mc->use_normal_map != use_normal_map) {
@@ -1539,7 +1616,7 @@ void basic_material_update_uniforms(Material *base) {
         if (!use_ao) mc->ao_strength = -1.0f;
         if (!rt_program) { mc->rt_mat_enabled = -1; mc->rt_cine = -1; mc->sky_ambient_mode = -1; }
         if (!rt_mat) { mc->rt_mat_metalness = -1.0f; mc->rt_mat_roughness = -1.0f; mc->rt_mat_reflect = -1.0f; mc->rt_mat_f0 = -1.0f; }
-        if (!rt_cine) { mc->rt_cine_detail = -1; mc->rt_cine_untextured = -1; mc->rt_cine_cavity = -1; }
+        if (!rt_cine) { mc->rt_cine_detail = -1; mc->rt_cine_untextured = -1; mc->rt_cine_cavity = -1; mc->rt_cine_lut = -1; }
         if (!use_normal_map) { mc->normal_sampler_set = 0; mc->normal_scale = -1.0f; }
         if (!material->phong) { mc->material_shininess = -1.0f; mc->material_specular = (vec3) {-1, -1, -1}; }
         if (!use_specular_map) mc->specular_sampler_set = 0;

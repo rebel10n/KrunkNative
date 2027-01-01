@@ -354,6 +354,7 @@ const bool rt_cine = false;
 uniform int rt_cine_detail;
 uniform bool rt_cine_untextured;
 uniform bool rt_cine_cavity;
+uniform bool rt_cine_lut;
 
 int krunker_rt_bevel_faces() {
     return use_instancing ? (int(inst_uv_bevel.w + 0.5) & 63) : rt_bevel_faces;
@@ -437,6 +438,12 @@ float rt_octave_fade(float period, float footprint) {
 // Value noise and its analytical partial derivatives (h, dh/dx, dh/dy) in vectorized SoA corner hashes
 // with shared x/y pre-fract and no lattice-edge branch (avoids SIMD wave divergence on radeonsi).
 vec3 rt_vnoise_grad(vec2 p) {
+    if (rt_cine_lut) {
+        // Sample precomputed tileable 256x256 RGBA8 periodic value-noise + analytical derivative LUT
+        // bound on BASIC_WEAR_TEXTURE_UNIT (wear_map, unused on static map cubes).
+        vec3 s = texture(wear_map, p * (1.0 / 32.0)).rgb;
+        return vec3(s.r, (s.g - 0.5) * 3.0, (s.b - 0.5) * 3.0);
+    }
     vec2 i = floor(p);
     vec2 f = p - i;
     vec2 u = f * f * (3.0 - 2.0 * f);
