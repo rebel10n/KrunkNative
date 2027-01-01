@@ -79,7 +79,13 @@ void main() {
     float lit = shafts.r, lit_fog = shafts.b;
     float total_fog = smoothstep(fog_near, fog_far, d); // basic.frag krunker_fog at this pixel
 
-    if (term == 1) {
+    if (term == 2) {
+        // Fused RGBA16F pass: dst + (scatter - shadowed_fog) in one draw instead of two fullscreen passes.
+        float phase = phase_iso + hg(dot(dir, sun_direction), phase_g) / hg(1.0, phase_g);
+        vec3 add_t = sun_light * strength * phase * lit;
+        vec3 sub_t = fog_color * shadow_strength * max(total_fog - lit_fog, 0.0);
+        frag_out = vec4(add_t - sub_t, 0.0);
+    } else if (term == 1) {
         float phase = phase_iso + hg(dot(dir, sun_direction), phase_g) / hg(1.0, phase_g);
         frag_out = vec4(sun_light * strength * phase * lit, 0.0);
     } else {

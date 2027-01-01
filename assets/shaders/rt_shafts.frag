@@ -79,9 +79,9 @@ void main() {
         frag_out = vec4(0.0, haze, 0.0, d);
         return;
     }
-    // 1-of-4 rotating 8x8 whole-warp tiles skip marching; rt_shafts_denoise.frag holds history on R < 0.
-    int cell = ((int(gl_FragCoord.x) >> 3) & 1) + 2 * ((int(gl_FragCoord.y) >> 3) & 1);
-    if (cell != (frame_index & 3)) {
+    // 1-of-8 rotating 8x8 whole-warp tiles skip marching; rt_shafts_denoise.frag holds history on R < 0.
+    int cell = ((int(gl_FragCoord.x) >> 3) & 3) + 4 * ((int(gl_FragCoord.y) >> 3) & 1);
+    if (cell != (frame_index & 7)) {
         frag_out = vec4(-1.0, 0.0, 0.0, d);
         return;
     }

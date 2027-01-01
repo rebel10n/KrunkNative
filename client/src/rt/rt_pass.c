@@ -1840,14 +1840,21 @@ void rt_shafts_composite(void) {
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE); // the target's alpha (the page composite) is not ours
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE);
-    if (g_shafts.shadow_strength > 0.0f) {
-        glBlendEquation(GL_FUNC_REVERSE_SUBTRACT); // dst - shadowed fog
-        gl_uniform_1i(&u_sh_term, program, 0);
+    if (g_shafts.shadow_strength > 0.0f && render_target_bloom_active()) {
+        // Signed RGBA16F target holds negative deltas, so fuse reverse-subtract + add into one pass.
+        glBlendEquation(GL_FUNC_ADD);
+        gl_uniform_1i(&u_sh_term, program, 2);
+        fullscreen();
+    } else {
+        if (g_shafts.shadow_strength > 0.0f) {
+            glBlendEquation(GL_FUNC_REVERSE_SUBTRACT); // dst - shadowed fog
+            gl_uniform_1i(&u_sh_term, program, 0);
+            fullscreen();
+        }
+        glBlendEquation(GL_FUNC_ADD); // dst + in-scattered sun light
+        gl_uniform_1i(&u_sh_term, program, 1);
         fullscreen();
     }
-    glBlendEquation(GL_FUNC_ADD); // dst + in-scattered sun light
-    gl_uniform_1i(&u_sh_term, program, 1);
-    fullscreen();
 
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
