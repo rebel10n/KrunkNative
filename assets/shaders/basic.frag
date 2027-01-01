@@ -10,6 +10,9 @@
 #ifndef KN_RT_CINE
 #define KN_RT_CINE 1
 #endif
+#ifndef KN_RECT_LIGHTS
+#define KN_RECT_LIGHTS 1
+#endif
 #ifdef KN_NO_DISCARD
 #if !defined(GL_ES) && __VERSION__ >= 420
 layout(early_fragment_tests) in;
@@ -1060,6 +1063,7 @@ vec3 krunker_lambert(vec3 diffuse, vec3 normal, float mat_ao, vec3 view_dir) {
         for (int i = 0; i < point_light_count && i < MAX_LIGHTS; i++) {
             int type = lt_type[i];
             vec4 params = lt_params[i];
+#if KN_RECT_LIGHTS
             if (type == 3) {
                 vec3 hw = lt_half_width[i], hh = lt_half_height[i], lp = lt_position[i];
                 vec3 rect[4];
@@ -1070,6 +1074,7 @@ vec3 krunker_lambert(vec3 diffuse, vec3 normal, float mat_ao, vec3 view_dir) {
                 outgoing += lt_color[i] * diffuse * ltc_diffuse(normal, view_dir, world_pos, rect);
                 continue;
             }
+#endif
             vec3 l;
             float dot_nl;
             vec3 c = lt_color[i];

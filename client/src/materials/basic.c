@@ -35,20 +35,32 @@ int basic_material_failed(void) { return g_basic_failed; }
 
 // basic.frag's compile-time variants (the header of basic.frag): [0..2] keep clip/alpha-test discard,
 // [3..5] define KN_NO_DISCARD (early_fragment_tests on GLSL 420+) for opaque draws without clip or alpha test.
-// [0]/[3] Krunker's path, every Box Office ray-tracing block compiled out; [1]/[4] ray tracing without
-// Cinematic-only blocks; [2]/[5] everything. [1..5] compile on first use (or via prewarm); failures fall back
-// to the discard twin, then [2], then [0].
-#define BASIC_VARIANT_COUNT 6
+// [6..11] mirror [0..5] with KN_RECT_LIGHTS 1 (LTC rect-area lights); lazy-compiled only on scenes that have
+// a visible BASIC_LIGHT_RECT light so standard maps avoid ltc_diffuse() VGPR bloat inside the point-light loop.
+#define BASIC_VARIANT_COUNT 12
 static unsigned int g_basic_variants[BASIC_VARIANT_COUNT];
 static unsigned char g_basic_variant_tried[BASIC_VARIANT_COUNT];
 static const char *const BASIC_VARIANT_DEFINES[BASIC_VARIANT_COUNT] = {
-    "#define KN_RT 0\n#define KN_RT_CINE 0\n",
-    "#define KN_RT 1\n#define KN_RT_CINE 0\n",
-    "#define KN_RT 1\n#define KN_RT_CINE 1\n",
-    "#define KN_RT 0\n#define KN_RT_CINE 0\n#define KN_NO_DISCARD 1\n",
-    "#define KN_RT 1\n#define KN_RT_CINE 0\n#define KN_NO_DISCARD 1\n",
-    "#define KN_RT 1\n#define KN_RT_CINE 1\n#define KN_NO_DISCARD 1\n",
+    "#define KN_RT 0\n#define KN_RT_CINE 0\n#define KN_RECT_LIGHTS 0\n",
+    "#define KN_RT 1\n#define KN_RT_CINE 0\n#define KN_RECT_LIGHTS 0\n",
+    "#define KN_RT 1\n#define KN_RT_CINE 1\n#define KN_RECT_LIGHTS 0\n",
+    "#define KN_RT 0\n#define KN_RT_CINE 0\n#define KN_NO_DISCARD 1\n#define KN_RECT_LIGHTS 0\n",
+    "#define KN_RT 1\n#define KN_RT_CINE 0\n#define KN_NO_DISCARD 1\n#define KN_RECT_LIGHTS 0\n",
+    "#define KN_RT 1\n#define KN_RT_CINE 1\n#define KN_NO_DISCARD 1\n#define KN_RECT_LIGHTS 0\n",
+    "#define KN_RT 0\n#define KN_RT_CINE 0\n#define KN_RECT_LIGHTS 1\n",
+    "#define KN_RT 1\n#define KN_RT_CINE 0\n#define KN_RECT_LIGHTS 1\n",
+    "#define KN_RT 1\n#define KN_RT_CINE 1\n#define KN_RECT_LIGHTS 1\n",
+    "#define KN_RT 0\n#define KN_RT_CINE 0\n#define KN_NO_DISCARD 1\n#define KN_RECT_LIGHTS 1\n",
+    "#define KN_RT 1\n#define KN_RT_CINE 0\n#define KN_NO_DISCARD 1\n#define KN_RECT_LIGHTS 1\n",
+    "#define KN_RT 1\n#define KN_RT_CINE 1\n#define KN_NO_DISCARD 1\n#define KN_RECT_LIGHTS 1\n",
 };
+
+static int basic_is_rt_program(const unsigned int program) {
+    return program != 0 && (program == g_basic_variants[1] || program == g_basic_variants[2] ||
+                            program == g_basic_variants[4] || program == g_basic_variants[5] ||
+                            program == g_basic_variants[7] || program == g_basic_variants[8] ||
+                            program == g_basic_variants[10] || program == g_basic_variants[11]);
+}
 
 static unsigned int g_basic_variant_started[BASIC_VARIANT_COUNT]; // basic_material_prewarm_rt's shader_compile_async id
 
@@ -193,17 +205,21 @@ static void basic_paint_graph_uniforms(const BasicPaintGraph *g) {
     }
 }
 
+static int basic_has_active_rect_light(const int lighting);
+
 void basic_material_select_program(Material *base) {
     if (!base || base->vtable != &basic_material_vtable || !shader_program) return;
     const BasicMaterial *material = (const BasicMaterial *) base;
     const ClientRenderSettings *render_settings = client_render_settings();
     const int hide_ao_planes = material->ambient_group && (!render_settings->ambient_shading || (rt_world_effects() & RT_EFFECT_AO));
     const int no_discard = material->alpha_test <= 0.0f && !hide_ao_planes && !base->transparent && !g_clip_enabled;
+    const int rect_off = basic_has_active_rect_light(render_settings->lighting) ? 6 : 0;
     unsigned int program = shader_program;
     if (rt_world_effects()) {
         const int rt_idx = rt_cinematic() ? 2 : 1;
-        program = no_discard ? basic_variant_program(rt_idx + 3) : 0;
-        if (!program) program = basic_variant_program(rt_idx);
+        program = no_discard ? basic_variant_program(rt_idx + 3 + rect_off) : 0;
+        if (!program) program = basic_variant_program(rt_idx + rect_off);
+        if (!program && rect_off) program = basic_variant_program(rt_idx);
         if (!program) program = basic_variant_program(2);
         if (!program) program = shader_program;
     } else {
@@ -211,7 +227,11 @@ void basic_material_select_program(Material *base) {
         if (g) {
             program = g->program;
         } else if (no_discard) {
-            program = basic_variant_program(3);
+            program = basic_variant_program(3 + rect_off);
+            if (!program && rect_off) program = basic_variant_program(3);
+            if (!program) program = shader_program;
+        } else if (rect_off) {
+            program = basic_variant_program(rect_off);
             if (!program) program = shader_program;
         }
     }
@@ -753,6 +773,18 @@ static vec3 basic_vec3_normalize(const vec3 v) {
 // v10.0.2 (THREE r186, physical lights only) multiplies the map's point / spot / directional
 // intensities by config.lightIntensityScaling = PI instead (render.js addPointLight etc.,
 // L200274-200296); rect-area lights keep intensity || 1. The factor is the ruleset's.
+static int basic_has_active_rect_light(const int lighting) {
+    if (lighting < 2) return 0;
+    const int overridden = g_lights_override_count >= 0;
+    const int limit = overridden ? g_lights_override_count : BASIC_MAX_LIGHTS;
+    for (int i = 0; i < limit; i++) {
+        const BasicLight *light = overridden ? &g_lights_override[i] : &g_lights[i];
+        if ((!overridden && !g_lights_used[i]) || !light->visible) continue;
+        if (light->type == BASIC_LIGHT_RECT) return 1;
+    }
+    return 0;
+}
+
 static void basic_upload_lights(const unsigned int program, const int lighting) {
     if (gl_uniform_location(&u_point_light_count, program) < 0) return;
 
@@ -880,8 +912,7 @@ void basic_material_update_uniforms(Material *base) {
                 rt_program = g_scene_globals.done_rt_program[found];
                 sky_ambient_mode_lit = g_scene_globals.done_sky_ambient_lit[found];
             } else {
-                rt_program = program != 0 && (program == g_basic_variants[1] || program == g_basic_variants[2] ||
-                                              program == g_basic_variants[4] || program == g_basic_variants[5]);
+                rt_program = basic_is_rt_program(program);
                 BasicGlobalsKey gkey = g_scene_globals.base_key;
                 gkey.program = program;
                 gkey.rt_program = rt_program;
@@ -960,8 +991,7 @@ void basic_material_update_uniforms(Material *base) {
         lighting = render_settings->lighting;
         light_units = ruleset_current()->light_unit_factor;
         rt_effects_now = rt_world_effects();
-        rt_program = program != 0 && (program == g_basic_variants[1] || program == g_basic_variants[2] ||
-                                      program == g_basic_variants[4] || program == g_basic_variants[5]);
+        rt_program = basic_is_rt_program(program);
         rt_cine_now = rt_cinematic();
         vm_drawing_now = rt_viewmodel_drawing();
         if (g_scene_globals.no_filmic < 1 && g_scene_globals.no_filmic != -1) {
