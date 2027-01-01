@@ -289,6 +289,19 @@ void main() {
             fill += g;
             fill_n += 1.0;
         }
+        if (fill_n <= 0.0) {
+            for (int k = 0; k < 6; k++) {
+                ivec2 off = k == 0 ? ivec2(-16, 0) : k == 1 ? ivec2(16, 0)
+                          : k == 2 ? ivec2(-16, -8) : k == 3 ? ivec2(16, -8)
+                          : k == 4 ? ivec2(-16, 8) : ivec2(16, 8);
+                ivec2 spx = clamp(px + off, ivec2(0), rt_max);
+                if (texelFetch(rt_depth, spx, 0).r >= 1.0) continue;
+                float g = texelFetch(rt_input, spx, 0).r;
+                if (g < 0.0) continue;
+                fill += g;
+                fill_n += 1.0;
+            }
+        }
         value.x = fill_n > 0.0 ? fill / fill_n : 1.0;
     }
     if (value.y < 0.0) {
