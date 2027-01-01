@@ -20,21 +20,94 @@ CMake + w64devkit/MinGW should work out of the box
 
 ## Linux
 
-Please install the following Debian packages to build GLFW:
+Install the compiler toolchain, CMake, Wayland/X11/OpenGL headers (for GLFW), OpenSSL, libcurl, and WebKitGTK:
 
-- libwayland-dev
-- wayland-protocols
-- pkg-config
-- libx11-dev
-- libxcursor-dev
-- libxinerama-dev
-- libxrandr-dev
-- libxi-dev
-- libgl1-mesa-dev
-- libglu1-mesa-dev
-- libxkbcommon-dev
+### Fedora / RHEL / Rocky / Alma
 
-Full command: `apt install -y libwayland-dev wayland-protocols pkg-config libx11-dev libxcursor-dev libxinerama-dev libxrandr-dev libxi-dev libgl1-mesa-dev libglu1-mesa-dev libxkbcommon-dev`
+```sh
+sudo dnf install -y gcc gcc-c++ cmake ninja-build make pkgconf-pkg-config python3 git \
+  wayland-devel wayland-protocols-devel libX11-devel libXcursor-devel libXinerama-devel \
+  libXrandr-devel libXi-devel libxkbcommon-devel libxcb-devel libglvnd-devel \
+  mesa-libGL-devel mesa-libEGL-devel openssl-devel libcurl-devel webkit2gtk4.1-devel
+```
+
+### Debian / Ubuntu / Mint / Pop!_OS
+
+```sh
+sudo apt update && sudo apt install -y build-essential cmake ninja-build pkg-config python3 git \
+  libwayland-dev wayland-protocols libx11-dev libxcursor-dev libxinerama-dev \
+  libxrandr-dev libxi-dev libxkbcommon-dev libxcb-present-dev libgl1-mesa-dev \
+  libegl-dev libssl-dev libcurl4-openssl-dev libwebkit2gtk-4.1-dev
+```
+
+### Arch / Manjaro / EndeavourOS / CachyOS
+
+```sh
+sudo pacman -S --needed base-devel cmake ninja pkgconf python git \
+  wayland wayland-protocols libx11 libxcursor libxinerama libxrandr libxi \
+  libxkbcommon libxcb mesa libglvnd openssl curl webkit2gtk-4.1
+```
+
+### openSUSE (Tumbleweed / Leap)
+
+```sh
+sudo zypper install -y gcc gcc-c++ cmake ninja make pkg-config python3 git \
+  wayland-devel wayland-protocols-devel libX11-devel libXcursor-devel libXinerama-devel \
+  libXrandr-devel libXi-devel libxkbcommon-devel libxcb-devel Mesa-libGL-devel \
+  Mesa-libEGL-devel libopenssl-devel libcurl-devel webkit2gtk3-devel
+```
+
+### Alpine Linux
+
+```sh
+sudo apk add build-base cmake ninja pkgconf python3 git \
+  wayland-dev wayland-protocols libx11-dev libxcursor-dev libxinerama-dev \
+  libxrandr-dev libxi-dev libxkbcommon-dev libxcb-dev mesa-dev openssl-dev \
+  curl-dev webkit2gtk-4.1-dev
+```
+
+### Void Linux
+
+```sh
+sudo xbps-install -Sy base-devel cmake ninja pkg-config python3 git \
+  wayland-devel wayland-protocols libX11-devel libXcursor-devel libXinerama-devel \
+  libXrandr-devel libXi-devel libxkbcommon-devel libxcb-devel MesaLib-devel \
+  openssl-devel libcurl-devel webkit2gtk41-devel
+```
+
+### Gentoo
+
+```sh
+sudo emerge --noreplace dev-build/cmake dev-build/ninja dev-util/pkgconf dev-lang/python \
+  dev-vcs/git dev-libs/wayland dev-libs/wayland-protocols x11-libs/libX11 \
+  x11-libs/libXcursor x11-libs/libXinerama x11-libs/libXrandr x11-libs/libXi \
+  x11-libs/libxkbcommon x11-libs/libxcb media-libs/mesa dev-libs/openssl \
+  net-misc/curl net-libs/webkit-gtk
+```
+
+### NixOS
+
+```sh
+nix-shell -p gcc cmake ninja gnumake pkg-config python3 git \
+  wayland wayland-protocols xorg.libX11 xorg.libXcursor xorg.libXinerama \
+  xorg.libXrandr xorg.libXi libxkbcommon xorg.libxcb libGL libGLU openssl curl webkitgtk_4_1
+```
+
+Optional dependencies:
+
+- `webkit2gtk` enables the native krunker.io captcha webview (`KN_WEBVIEW=AUTO` detects it). Omit the package or pass `CMAKE_FLAGS=-DKN_WEBVIEW=OFF` to build without it.
+- `ccache` and `mold` are optional and auto-detected (`KRUNKNATIVE_FAST_BUILD=ON`) for faster rebuilds.
+
+### Build on Linux
+
+```sh
+make release                                                 # optimized client, server, and tests
+make                                                         # debug build
+cmake --preset release && cmake --build --preset release -j$(nproc)  # direct CMake release build
+make run-release ARGS=--offline                              # run release client offline
+make server-release                                          # build dedicated server only
+make test                                                    # run unit tests
+```
 
 ## macOS: ANGLE / Metal
 
