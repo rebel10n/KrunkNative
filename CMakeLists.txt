@@ -76,6 +76,15 @@ add_library(kn_klog STATIC shared/src/klog.c shared/include/klog.h)
 
 file(GLOB_RECURSE SHARED_SOURCES CONFIGURE_DEPENDS shared/src/*.c)
 file(GLOB_RECURSE SHARED_HEADERS CONFIGURE_DEPENDS shared/include/*.h)
+list(FILTER SHARED_SOURCES EXCLUDE REGEX "/asm/.*_test\\.c$")
+
+# x86-64 GNU GAS kernels (non-Emscripten ELF builds).
+set(KN_X86_64_ASM_ENABLED OFF)
+if (NOT EMSCRIPTEN AND NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    enable_language(ASM)
+    set(KN_X86_64_ASM_ENABLED ON)
+    list(APPEND SHARED_SOURCES ${CMAKE_SOURCE_DIR}/shared/src/asm/kn_math_x86_64.S)
+endif ()
 
 # Build version (shared/include/build_info.h): cmake/kn_version.cmake writes
 # generated/kn_version.h (git describe, commit, commit time, build time) at configure time and
@@ -106,6 +115,7 @@ set(CLIENT_BINARY client_bin)
 option(KN_SDK_EMBED "Build lean canvas-only client embed runtime (suppresses built-in Krunker menu and social overlays)" OFF)
 file(GLOB_RECURSE CLIENT_SOURCES CONFIGURE_DEPENDS client/src/*.c)
 file(GLOB_RECURSE CLIENT_HEADERS CONFIGURE_DEPENDS client/include/*.h)
+list(FILTER CLIENT_SOURCES EXCLUDE REGEX "/asm/.*_test\\.c$")
 
 # client/src/html is added per target below (engine, web_dom.c or stub.c); the C UI
 # logic in client/src/ui is part of every client build.
@@ -209,6 +219,8 @@ endif ()
 set(SERVER_BINARY server_bin)
 file(GLOB_RECURSE SERVER_SOURCES CONFIGURE_DEPENDS server/src/*.c)
 file(GLOB_RECURSE SERVER_HEADERS CONFIGURE_DEPENDS server/include/*.h)
+list(FILTER SERVER_SOURCES EXCLUDE REGEX "/asm/.*_test\\.c$")
+list(FILTER SERVER_SOURCES EXCLUDE REGEX "/server/src/asm/kn_server_wasm_entry\\.c$")
 
 # Server core (server/include/server.h): connections, packet dispatch, broadcast, the tick
 # step, accounts and config. server_bin links it with its network frontend (the rest of
@@ -625,6 +637,9 @@ else ()
     # CLIENT
     add_executable(${CLIENT_BINARY} ${CLIENT_HEADERS} ${CLIENT_SOURCES} ${SHARED_HEADERS} ${SHARED_SOURCES}
                    sdk/include/kn_sdk_client.h sdk/src/kn_sdk_client.c)
+    if (KN_X86_64_ASM_ENABLED)
+        target_sources(${CLIENT_BINARY} PRIVATE client/src/asm/kn_client_x86_64.S)
+    endif ()
     target_compile_definitions(${CLIENT_BINARY} PRIVATE KRUNKNATIVE_CLIENT)
     if (KN_SDK_EMBED)
         target_compile_definitions(${CLIENT_BINARY} PRIVATE KN_SDK_EMBED=1)
@@ -727,6 +742,9 @@ else ()
     target_link_libraries(kn_server_core PUBLIC kn_build_info Threads::Threads m)
 
     add_executable(${SERVER_BINARY} ${SERVER_HEADERS} ${SERVER_SOURCES} ${SHARED_HEADERS} ${SHARED_SOURCES})
+    if (KN_X86_64_ASM_ENABLED)
+        target_sources(${SERVER_BINARY} PRIVATE server/src/asm/kn_server_x86_64.S)
+    endif ()
     target_compile_definitions(${SERVER_BINARY} PRIVATE KRUNKNATIVE_SERVER)
     target_link_libraries(${SERVER_BINARY} PRIVATE kn_server_core replxx Threads::Threads m)
     target_include_directories(${SERVER_BINARY} PRIVATE server/include)
@@ -821,6 +839,38 @@ else ()
     add_executable(kn_wire_test shared/include/kn_wire.h shared/src/kn_wire.c shared/tests/kn_wire_test.c)
     target_include_directories(kn_wire_test PRIVATE shared/include)
     add_test(NAME kn_wire_test COMMAND kn_wire_test)
+
+    # ASM + SIMD128 kernel parity/benchmark tests (shared, client, server).
+    if (EXISTS ${CMAKE_SOURCE_DIR}/tests/test_kn_asm_shared.c)
+        add_executable(test_kn_asm_shared tests/test_kn_asm_shared.c)
+        if (KN_X86_64_ASM_ENABLED)
+            target_sources(test_kn_asm_shared PRIVATE shared/src/asm/kn_math_x86_64.S)
+        endif ()
+        target_link_libraries(test_kn_asm_shared PRIVATE kn_shared m)
+        target_include_directories(test_kn_asm_shared PRIVATE shared/include)
+        add_test(NAME test_kn_asm_shared COMMAND test_kn_asm_shared)
+    endif ()
+
+    if (EXISTS ${CMAKE_SOURCE_DIR}/tests/test_kn_client_asm.c AND EXISTS ${CMAKE_SOURCE_DIR}/client/src/asm/kn_client_simd.c)
+        add_executable(test_kn_client_asm tests/test_kn_client_asm.c client/src/asm/kn_client_simd.c)
+        target_compile_definitions(test_kn_client_asm PRIVATE KN_CLIENT_ASM_TEST)
+        target_include_directories(test_kn_client_asm PRIVATE client/include shared/include)
+        if (KN_X86_64_ASM_ENABLED)
+            target_sources(test_kn_client_asm PRIVATE client/src/asm/kn_client_x86_64.S)
+        endif ()
+        target_link_libraries(test_kn_client_asm PRIVATE m)
+        add_test(NAME test_kn_client_asm COMMAND test_kn_client_asm)
+    endif ()
+
+    if (EXISTS ${CMAKE_SOURCE_DIR}/tests/test_kn_server_asm.c)
+        add_executable(test_kn_server_asm tests/test_kn_server_asm.c)
+        target_include_directories(test_kn_server_asm PRIVATE shared/include server/include)
+        if (KN_X86_64_ASM_ENABLED)
+            target_sources(test_kn_server_asm PRIVATE shared/src/asm/kn_math_x86_64.S server/src/asm/kn_server_x86_64.S)
+        endif ()
+        target_link_libraries(test_kn_server_asm PRIVATE kn_shared m)
+        add_test(NAME test_kn_server_asm COMMAND test_kn_server_asm)
+    endif ()
 
     # KNWP2 neural/adaptive + structural + tANS wire protocol (shared/src/knwp2.c)
     add_executable(knwp2_wire_test shared/include/knwp2.h shared/src/knwp2.c shared/tests/knwp2_wire_test.c)

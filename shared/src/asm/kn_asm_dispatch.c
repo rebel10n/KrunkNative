@@ -1,0 +1,346 @@
+#include "kn_asm.h"
+
+#include <stdatomic.h>
+#include <string.h>
+
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
+
+/* =========================================================================
+ * Portable C11 scalar fallbacks
+ * ========================================================================= */
+
+void kn_mat4_mul_scalar(float out[16], const float a[16], const float b[16]) {
+    float tmp[16];
+    for (int r = 0; r < 4; r++) {
+        const float a0 = a[r * 4 + 0];
+        const float a1 = a[r * 4 + 1];
+        const float a2 = a[r * 4 + 2];
+        const float a3 = a[r * 4 + 3];
+        for (int c = 0; c < 4; c++) {
+            tmp[r * 4 + c] =
+                a0 * b[0 * 4 + c] +
+                a1 * b[1 * 4 + c] +
+                a2 * b[2 * 4 + c] +
+                a3 * b[3 * 4 + c];
+        }
+    }
+    memcpy(out, tmp, sizeof(tmp));
+}
+
+uint32_t kn_ray_aabb4_scalar(
+    const float origin[3],
+    const float inv_dir[3],
+    const float minx[4],
+    const float miny[4],
+    const float minz[4],
+    const float maxx[4],
+    const float maxy[4],
+    const float maxz[4],
+    float t_max,
+    float out_tmin[4]) {
+    uint32_t mask = 0;
+    const float ox = origin[0];
+    const float oy = origin[1];
+    const float oz = origin[2];
+    const float ix = inv_dir[0];
+    const float iy = inv_dir[1];
+    const float iz = inv_dir[2];
+
+    for (int i = 0; i < 4; i++) {
+        float tmin = 0.0f;
+        float tmax = t_max;
+
+        float tx1 = (minx[i] - ox) * ix;
+        float tx2 = (maxx[i] - ox) * ix;
+        float txlo = (tx1 < tx2) ? tx1 : tx2;
+        float txhi = (tx1 > tx2) ? tx1 : tx2;
+        tmin = (txlo > tmin) ? txlo : tmin;
+        tmax = (txhi < tmax) ? txhi : tmax;
+
+        float ty1 = (miny[i] - oy) * iy;
+        float ty2 = (maxy[i] - oy) * iy;
+        float tylo = (ty1 < ty2) ? ty1 : ty2;
+        float tyhi = (ty1 > ty2) ? ty1 : ty2;
+        tmin = (tylo > tmin) ? tylo : tmin;
+        tmax = (tyhi < tmax) ? tyhi : tmax;
+
+        float tz1 = (minz[i] - oz) * iz;
+        float tz2 = (maxz[i] - oz) * iz;
+        float tzlo = (tz1 < tz2) ? tz1 : tz2;
+        float tzhi = (tz1 > tz2) ? tz1 : tz2;
+        tmin = (tzlo > tmin) ? tzlo : tmin;
+        tmax = (tzhi < tmax) ? tzhi : tmax;
+
+        if (out_tmin) {
+            out_tmin[i] = tmin;
+        }
+        if (tmin <= tmax) {
+            mask |= (1u << i);
+        }
+    }
+    return mask;
+}
+
+/* Castagnoli CRC32C table generated lazily once (poly 0x82F63B78u). */
+static uint32_t g_crc32c_table[256];
+static atomic_int g_crc32c_table_ready = 0;
+
+static void kn_crc32c_init_table(void) {
+    if (atomic_load_explicit(&g_crc32c_table_ready, memory_order_acquire) == 2) {
+        return;
+    }
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_crc32c_table_ready, &expected, 1,
+            memory_order_acq_rel, memory_order_acquire)) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t crc = i;
+            for (int b = 0; b < 8; b++) {
+                crc = (crc >> 1) ^ ((crc & 1u) ? 0x82F63B78u : 0u);
+            }
+            g_crc32c_table[i] = crc;
+        }
+        atomic_store_explicit(&g_crc32c_table_ready, 2, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&g_crc32c_table_ready, memory_order_acquire) != 2) {
+            /* Spin until initializing thread publishes the completed table. */
+        }
+    }
+}
+
+uint32_t kn_crc32c_scalar(uint32_t seed, const uint8_t *data, size_t len) {
+    kn_crc32c_init_table();
+    uint32_t crc = ~seed;
+    if (data && len > 0) {
+        for (size_t i = 0; i < len; i++) {
+            crc = (crc >> 8) ^ g_crc32c_table[(crc ^ data[i]) & 0xFFu];
+        }
+    }
+    return ~crc;
+}
+
+void kn_ws_unmask_scalar(uint8_t *buf, size_t len, uint32_t mask) {
+    if (!buf || len == 0) {
+        return;
+    }
+    uint8_t key[4];
+    memcpy(key, &mask, 4);
+    for (size_t i = 0; i < len; i++) {
+        buf[i] ^= key[i & 3u];
+    }
+}
+
+/* =========================================================================
+ * WASM SIMD128 implementations
+ * ========================================================================= */
+
+#if defined(__wasm_simd128__)
+
+void kn_mat4_mul_wasm_simd128(float out[16], const float a[16], const float b[16]) {
+    const v128_t b0 = wasm_v128_load(b + 0);
+    const v128_t b1 = wasm_v128_load(b + 4);
+    const v128_t b2 = wasm_v128_load(b + 8);
+    const v128_t b3 = wasm_v128_load(b + 12);
+
+    v128_t r[4];
+    for (int i = 0; i < 4; i++) {
+        const float *ar = a + i * 4;
+        v128_t acc = wasm_f32x4_mul(wasm_f32x4_splat(ar[0]), b0);
+        acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_f32x4_splat(ar[1]), b1));
+        acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_f32x4_splat(ar[2]), b2));
+        acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_f32x4_splat(ar[3]), b3));
+        r[i] = acc;
+    }
+
+    wasm_v128_store(out + 0, r[0]);
+    wasm_v128_store(out + 4, r[1]);
+    wasm_v128_store(out + 8, r[2]);
+    wasm_v128_store(out + 12, r[3]);
+}
+
+uint32_t kn_ray_aabb4_wasm_simd128(
+    const float origin[3],
+    const float inv_dir[3],
+    const float minx[4],
+    const float miny[4],
+    const float minz[4],
+    const float maxx[4],
+    const float maxy[4],
+    const float maxz[4],
+    float t_max,
+    float out_tmin[4]) {
+    v128_t tmin = wasm_f32x4_splat(0.0f);
+    v128_t tmax = wasm_f32x4_splat(t_max);
+
+    /* pmin(b, a) computes a < b ? a : b; pmax(b, a) computes a > b ? a : b. */
+    {
+        const v128_t ox = wasm_f32x4_splat(origin[0]);
+        const v128_t ix = wasm_f32x4_splat(inv_dir[0]);
+        const v128_t t1 = wasm_f32x4_mul(wasm_f32x4_sub(wasm_v128_load(minx), ox), ix);
+        const v128_t t2 = wasm_f32x4_mul(wasm_f32x4_sub(wasm_v128_load(maxx), ox), ix);
+        tmin = wasm_f32x4_pmax(tmin, wasm_f32x4_pmin(t2, t1));
+        tmax = wasm_f32x4_pmin(tmax, wasm_f32x4_pmax(t2, t1));
+    }
+    {
+        const v128_t oy = wasm_f32x4_splat(origin[1]);
+        const v128_t iy = wasm_f32x4_splat(inv_dir[1]);
+        const v128_t t1 = wasm_f32x4_mul(wasm_f32x4_sub(wasm_v128_load(miny), oy), iy);
+        const v128_t t2 = wasm_f32x4_mul(wasm_f32x4_sub(wasm_v128_load(maxy), oy), iy);
+        tmin = wasm_f32x4_pmax(tmin, wasm_f32x4_pmin(t2, t1));
+        tmax = wasm_f32x4_pmin(tmax, wasm_f32x4_pmax(t2, t1));
+    }
+    {
+        const v128_t oz = wasm_f32x4_splat(origin[2]);
+        const v128_t iz = wasm_f32x4_splat(inv_dir[2]);
+        const v128_t t1 = wasm_f32x4_mul(wasm_f32x4_sub(wasm_v128_load(minz), oz), iz);
+        const v128_t t2 = wasm_f32x4_mul(wasm_f32x4_sub(wasm_v128_load(maxz), oz), iz);
+        tmin = wasm_f32x4_pmax(tmin, wasm_f32x4_pmin(t2, t1));
+        tmax = wasm_f32x4_pmin(tmax, wasm_f32x4_pmax(t2, t1));
+    }
+
+    if (out_tmin) {
+        wasm_v128_store(out_tmin, tmin);
+    }
+    return (uint32_t)wasm_i32x4_bitmask(wasm_f32x4_le(tmin, tmax));
+}
+
+void kn_ws_unmask_wasm_simd128(uint8_t *buf, size_t len, uint32_t mask) {
+    if (!buf || len == 0) {
+        return;
+    }
+    const v128_t vmask = wasm_i32x4_splat((int32_t)mask);
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        v128_t v = wasm_v128_load(buf + i);
+        wasm_v128_store(buf + i, wasm_v128_xor(v, vmask));
+    }
+    uint8_t key[4];
+    memcpy(key, &mask, 4);
+    for (; i < len; i++) {
+        buf[i] ^= key[i & 3u];
+    }
+}
+
+#endif /* __wasm_simd128__ */
+
+/* =========================================================================
+ * Runtime CPU capability detection and dispatch
+ * ========================================================================= */
+
+static atomic_uint g_caps_cached = 0;
+static atomic_int g_caps_init = 0;
+
+uint32_t kn_asm_cpu_caps(void) {
+    if (atomic_load_explicit(&g_caps_init, memory_order_acquire)) {
+        return atomic_load_explicit(&g_caps_cached, memory_order_relaxed);
+    }
+    uint32_t caps = 0;
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("sse4.2")) {
+        caps |= KN_ASM_CAP_SSE42;
+    }
+    if (__builtin_cpu_supports("avx2")) {
+        caps |= KN_ASM_CAP_AVX2;
+    }
+    if (__builtin_cpu_supports("fma")) {
+        caps |= KN_ASM_CAP_FMA;
+    }
+#endif
+#if defined(__wasm_simd128__)
+    caps |= KN_ASM_CAP_WASM_SIMD128;
+#endif
+    atomic_store_explicit(&g_caps_cached, caps, memory_order_relaxed);
+    atomic_store_explicit(&g_caps_init, 1, memory_order_release);
+    return caps;
+}
+
+const char *kn_asm_backend_name(void) {
+    const uint32_t caps = kn_asm_cpu_caps();
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if ((caps & (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA | KN_ASM_CAP_SSE42)) ==
+        (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA | KN_ASM_CAP_SSE42)) {
+        return "x86_64-avx2-fma-sse4.2";
+    }
+    if (caps & KN_ASM_CAP_AVX2) {
+        return "x86_64-avx2";
+    }
+    if (caps & KN_ASM_CAP_SSE42) {
+        return "x86_64-sse4.2";
+    }
+#elif defined(__wasm_simd128__)
+    if (caps & KN_ASM_CAP_WASM_SIMD128) {
+        return "wasm-simd128";
+    }
+#endif
+    (void)caps;
+    return "c11-scalar";
+}
+
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+/* Weak references so targets that glob shared/src/*.c without .S still link cleanly. */
+#pragma weak kn_mat4_mul_avx2
+#pragma weak kn_ray_aabb4_avx2
+#pragma weak kn_crc32c_sse42
+#pragma weak kn_ws_unmask_avx2
+#endif
+
+void kn_asm_mat4_mul(float out[16], const float a[16], const float b[16]) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    const uint32_t caps = kn_asm_cpu_caps();
+    if (kn_mat4_mul_avx2 &&
+        (caps & (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) == (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) {
+        kn_mat4_mul_avx2(out, a, b);
+        return;
+    }
+#elif defined(__wasm_simd128__)
+    kn_mat4_mul_wasm_simd128(out, a, b);
+    return;
+#endif
+    kn_mat4_mul_scalar(out, a, b);
+}
+
+uint32_t kn_asm_ray_aabb4(
+    const float origin[3],
+    const float inv_dir[3],
+    const float minx[4],
+    const float miny[4],
+    const float minz[4],
+    const float maxx[4],
+    const float maxy[4],
+    const float maxz[4],
+    float t_max,
+    float out_tmin[4]) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_ray_aabb4_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_ray_aabb4_avx2(origin, inv_dir, minx, miny, minz, maxx, maxy, maxz, t_max, out_tmin);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_ray_aabb4_wasm_simd128(origin, inv_dir, minx, miny, minz, maxx, maxy, maxz, t_max, out_tmin);
+#endif
+    return kn_ray_aabb4_scalar(origin, inv_dir, minx, miny, minz, maxx, maxy, maxz, t_max, out_tmin);
+}
+
+uint32_t kn_asm_crc32c(uint32_t seed, const uint8_t *data, size_t len) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_crc32c_sse42 && (kn_asm_cpu_caps() & KN_ASM_CAP_SSE42)) {
+        return kn_crc32c_sse42(seed, data, len);
+    }
+#endif
+    return kn_crc32c_scalar(seed, data, len);
+}
+
+void kn_asm_ws_unmask(uint8_t *buf, size_t len, uint32_t mask) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_ws_unmask_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        kn_ws_unmask_avx2(buf, len, mask);
+        return;
+    }
+#elif defined(__wasm_simd128__)
+    kn_ws_unmask_wasm_simd128(buf, len, mask);
+    return;
+#endif
+    kn_ws_unmask_scalar(buf, len, mask);
+}

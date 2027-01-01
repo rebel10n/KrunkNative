@@ -30,6 +30,7 @@
 #include <shadow.h> // shadow_sun_map: the sun shadow map as a cheap sun visibility at GI / reflection hits
 #include <render_settings.h>
 #include <ruleset.h> // light_unit_factor: the local lights' luminance as basic.c scales it
+#include <kn_client_asm.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2480,14 +2481,29 @@ static void vm_scissor_rect(const Scene *scene, const float view_projection[16],
         if (!vm_local_box(geometry, lo, hi)) { whole = 1; break; }
         float mvp[16];
         mat4x4(view_projection, mesh->transform_matrix, mvp); // row-major, like scene.c
+        // Transpose row-major mvp to column-major for kn_xform_vec4_batch (8 AABB corners).
+        const float mvp_col[16] = {
+            mvp[0], mvp[4], mvp[8],  mvp[12],
+            mvp[1], mvp[5], mvp[9],  mvp[13],
+            mvp[2], mvp[6], mvp[10], mvp[14],
+            mvp[3], mvp[7], mvp[11], mvp[15],
+        };
+        float corners[8 * 4];
+        float xformed[8 * 4];
+        for (int c = 0; c < 8; c++) {
+            corners[c * 4 + 0] = c & 1 ? hi[0] : lo[0];
+            corners[c * 4 + 1] = c & 2 ? hi[1] : lo[1];
+            corners[c * 4 + 2] = c & 4 ? hi[2] : lo[2];
+            corners[c * 4 + 3] = 1.0f;
+        }
+        kn_xform_vec4_batch(xformed, mvp_col, corners, 8);
         // clip space x, y, w and the near-plane distance d = z + w (GL: visible where z >= -w)
         float clip[8][4];
         for (int c = 0; c < 8; c++) {
-            const float p[3] = {c & 1 ? hi[0] : lo[0], c & 2 ? hi[1] : lo[1], c & 4 ? hi[2] : lo[2]};
-            clip[c][0] = mvp[0] * p[0] + mvp[1] * p[1] + mvp[2] * p[2] + mvp[3];
-            clip[c][1] = mvp[4] * p[0] + mvp[5] * p[1] + mvp[6] * p[2] + mvp[7];
-            clip[c][2] = mvp[12] * p[0] + mvp[13] * p[1] + mvp[14] * p[2] + mvp[15];
-            clip[c][3] = mvp[8] * p[0] + mvp[9] * p[1] + mvp[10] * p[2] + mvp[11] + clip[c][2];
+            clip[c][0] = xformed[c * 4 + 0];
+            clip[c][1] = xformed[c * 4 + 1];
+            clip[c][2] = xformed[c * 4 + 3];
+            clip[c][3] = xformed[c * 4 + 2] + xformed[c * 4 + 3];
         }
         if (g_vm_centres < VM_CENTRES) { // the box centre's screen position (the motion test), 0 0 behind the camera
             float cx = 0.0f, cy = 0.0f, cw = 0.0f;

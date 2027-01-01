@@ -1,0 +1,280 @@
+/*
+ * GNU GAS x86-64 AVX2 / FMA / SSE4.2 math and framing kernels (AT&T syntax).
+ * System V AMD64 ABI. Non-executable stack.
+ */
+#if defined(__x86_64__)
+
+.text
+
+/*
+ * void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16])
+ *   %rdi = out, %rsi = a, %rdx = b
+ * Row-major multiply matching shared.h:mat4x4: out = a * b.
+ * All 4 output rows are accumulated in xmm4..xmm7 before storing, so aliasing
+ * between out, a, and b is safe.
+ */
+.p2align 4
+.globl kn_mat4_mul_avx2
+.type kn_mat4_mul_avx2, @function
+kn_mat4_mul_avx2:
+    vmovups   0(%rdx), %xmm0
+    vmovups  16(%rdx), %xmm1
+    vmovups  32(%rdx), %xmm2
+    vmovups  48(%rdx), %xmm3
+
+    /* Row 0 */
+    vbroadcastss   0(%rsi), %xmm4
+    vmulps        %xmm0, %xmm4, %xmm4
+    vbroadcastss   4(%rsi), %xmm8
+    vfmadd231ps   %xmm1, %xmm8, %xmm4
+    vbroadcastss   8(%rsi), %xmm9
+    vfmadd231ps   %xmm2, %xmm9, %xmm4
+    vbroadcastss  12(%rsi), %xmm10
+    vfmadd231ps   %xmm3, %xmm10, %xmm4
+
+    /* Row 1 */
+    vbroadcastss  16(%rsi), %xmm5
+    vmulps        %xmm0, %xmm5, %xmm5
+    vbroadcastss  20(%rsi), %xmm8
+    vfmadd231ps   %xmm1, %xmm8, %xmm5
+    vbroadcastss  24(%rsi), %xmm9
+    vfmadd231ps   %xmm2, %xmm9, %xmm5
+    vbroadcastss  28(%rsi), %xmm10
+    vfmadd231ps   %xmm3, %xmm10, %xmm5
+
+    /* Row 2 */
+    vbroadcastss  32(%rsi), %xmm6
+    vmulps        %xmm0, %xmm6, %xmm6
+    vbroadcastss  36(%rsi), %xmm8
+    vfmadd231ps   %xmm1, %xmm8, %xmm6
+    vbroadcastss  40(%rsi), %xmm9
+    vfmadd231ps   %xmm2, %xmm9, %xmm6
+    vbroadcastss  44(%rsi), %xmm10
+    vfmadd231ps   %xmm3, %xmm10, %xmm6
+
+    /* Row 3 */
+    vbroadcastss  48(%rsi), %xmm7
+    vmulps        %xmm0, %xmm7, %xmm7
+    vbroadcastss  52(%rsi), %xmm8
+    vfmadd231ps   %xmm1, %xmm8, %xmm7
+    vbroadcastss  56(%rsi), %xmm9
+    vfmadd231ps   %xmm2, %xmm9, %xmm7
+    vbroadcastss  60(%rsi), %xmm10
+    vfmadd231ps   %xmm3, %xmm10, %xmm7
+
+    vmovups %xmm4,  0(%rdi)
+    vmovups %xmm5, 16(%rdi)
+    vmovups %xmm6, 32(%rdi)
+    vmovups %xmm7, 48(%rdi)
+    ret
+.size kn_mat4_mul_avx2, .-kn_mat4_mul_avx2
+
+/*
+ * uint32_t kn_ray_aabb4_avx2(
+ *     const float origin[3],   %rdi
+ *     const float inv_dir[3],  %rsi
+ *     const float minx[4],     %rdx
+ *     const float miny[4],     %rcx
+ *     const float minz[4],     %r8
+ *     const float maxx[4],     %r9
+ *     const float maxy[4],     8(%rsp)
+ *     const float maxz[4],     16(%rsp)
+ *     float t_max,             %xmm0
+ *     float out_tmin[4])       24(%rsp)
+ *
+ * All three axes compute (min - o) * inv in parallel on independent XMM
+ * registers (no cross-lane insert/extract or vzeroupper transition penalty).
+ * AT&T vminps/vmaxps return the 1st operand on NaN, matching the scalar
+ * ternary comparisons when tmin/tmax are placed as the 1st operand.
+ */
+.p2align 4
+.globl kn_ray_aabb4_avx2
+.type kn_ray_aabb4_avx2, @function
+kn_ray_aabb4_avx2:
+    movq  8(%rsp), %r10          /* maxy */
+    movq 16(%rsp), %r11          /* maxz */
+
+    vxorps       %xmm1, %xmm1, %xmm1         /* tmin = {0,0,0,0} */
+    vshufps      $0x00, %xmm0, %xmm0, %xmm2  /* tmax = {t_max,...} */
+
+    vbroadcastss 0(%rdi), %xmm3
+    vbroadcastss 0(%rsi), %xmm4
+    vbroadcastss 4(%rdi), %xmm5
+    vbroadcastss 4(%rsi), %xmm6
+    vbroadcastss 8(%rdi), %xmm7
+    vbroadcastss 8(%rsi), %xmm8
+
+    /* Parallel X/Y/Z slab distances (eliminates serial axis stalls). */
+    vmovups      (%rdx), %xmm9
+    vmovups      (%r9),  %xmm10
+    vmovups      (%rcx), %xmm11
+    vmovups      (%r10), %xmm12
+    vmovups      (%r8),  %xmm13
+    vmovups      (%r11), %xmm14
+
+    vsubps       %xmm3, %xmm9,  %xmm9
+    vsubps       %xmm3, %xmm10, %xmm10
+    vsubps       %xmm5, %xmm11, %xmm11
+    vsubps       %xmm5, %xmm12, %xmm12
+    vsubps       %xmm7, %xmm13, %xmm13
+    vsubps       %xmm7, %xmm14, %xmm14
+
+    vmulps       %xmm4, %xmm9,  %xmm9
+    vmulps       %xmm4, %xmm10, %xmm10
+    vmulps       %xmm6, %xmm11, %xmm11
+    vmulps       %xmm6, %xmm12, %xmm12
+    vmulps       %xmm8, %xmm13, %xmm13
+    vmulps       %xmm8, %xmm14, %xmm14
+
+    vminps       %xmm10, %xmm9, %xmm3
+    vmaxps       %xmm10, %xmm9, %xmm4
+    vmaxps       %xmm1,  %xmm3, %xmm1
+    vminps       %xmm2,  %xmm4, %xmm2
+
+    vminps       %xmm12, %xmm11, %xmm5
+    vmaxps       %xmm12, %xmm11, %xmm6
+    vmaxps       %xmm1,  %xmm5,  %xmm1
+    vminps       %xmm2,  %xmm6,  %xmm2
+
+    vminps       %xmm14, %xmm13, %xmm7
+    vmaxps       %xmm14, %xmm13, %xmm8
+    vmaxps       %xmm1,  %xmm7,  %xmm1
+    vminps       %xmm2,  %xmm8,  %xmm2
+
+    movq 24(%rsp), %r10          /* out_tmin */
+    testq %r10, %r10
+    jz .Lray_no_store
+    vmovups %xmm1, (%r10)
+.Lray_no_store:
+    vcmpleps  %xmm2, %xmm1, %xmm0
+    vmovmskps %xmm0, %eax
+    ret
+.size kn_ray_aabb4_avx2, .-kn_ray_aabb4_avx2
+
+/*
+ * uint32_t kn_crc32c_sse42(uint32_t seed, const uint8_t *data, size_t len)
+ *   %edi = seed, %rsi = data, %rdx = len
+ * Castagnoli CRC32C using hardware SSE4.2 crc32q (8-byte loop) + crc32b tail.
+ */
+.p2align 4
+.globl kn_crc32c_sse42
+.type kn_crc32c_sse42, @function
+kn_crc32c_sse42:
+    movl  %edi, %eax
+    notl  %eax                   /* zero-extends %rax upper 32 bits */
+    testq %rdx, %rdx
+    jz .Lcrc_done
+    testq %rsi, %rsi
+    jz .Lcrc_done
+
+    cmpq  $8, %rdx
+    jb .Lcrc_tail
+
+.p2align 4
+.Lcrc_qloop:
+    crc32q (%rsi), %rax
+    addq   $8, %rsi
+    subq   $8, %rdx
+    cmpq   $8, %rdx
+    jae .Lcrc_qloop
+
+.Lcrc_tail:
+    testq %rdx, %rdx
+    jz .Lcrc_done
+
+.p2align 4
+.Lcrc_bloop:
+    crc32b (%rsi), %eax
+    incq   %rsi
+    decq   %rdx
+    jnz .Lcrc_bloop
+
+.Lcrc_done:
+    notl %eax
+    ret
+.size kn_crc32c_sse42, .-kn_crc32c_sse42
+
+/*
+ * void kn_ws_unmask_avx2(uint8_t *buf, size_t len, uint32_t mask)
+ *   %rdi = buf, %rsi = len, %edx = mask
+ * In-place RFC 6455 XOR unmask using 256-bit AVX2 vpxor (32-byte loop + tail).
+ */
+.p2align 4
+.globl kn_ws_unmask_avx2
+.type kn_ws_unmask_avx2, @function
+kn_ws_unmask_avx2:
+    testq %rsi, %rsi
+    jz .Lws_ret
+    testq %rdi, %rdi
+    jz .Lws_ret
+
+    cmpq $32, %rsi
+    jb .Lws_tail4
+
+    vmovd        %edx, %xmm0
+    vpbroadcastd %xmm0, %ymm0
+
+    cmpq $128, %rsi
+    jb .Lws_loop32
+
+.p2align 4
+.Lws_loop128:
+    vpxor    0(%rdi), %ymm0, %ymm1
+    vpxor   32(%rdi), %ymm0, %ymm2
+    vpxor   64(%rdi), %ymm0, %ymm3
+    vpxor   96(%rdi), %ymm0, %ymm4
+    vmovdqu %ymm1,  0(%rdi)
+    vmovdqu %ymm2, 32(%rdi)
+    vmovdqu %ymm3, 64(%rdi)
+    vmovdqu %ymm4, 96(%rdi)
+    addq    $128, %rdi
+    subq    $128, %rsi
+    cmpq    $128, %rsi
+    jae .Lws_loop128
+
+    cmpq $32, %rsi
+    jb .Lws_vzero
+
+.p2align 4
+.Lws_loop32:
+    vpxor   (%rdi), %ymm0, %ymm1
+    vmovdqu %ymm1, (%rdi)
+    addq    $32, %rdi
+    subq    $32, %rsi
+    cmpq    $32, %rsi
+    jae .Lws_loop32
+
+.Lws_vzero:
+    vzeroupper
+
+.Lws_tail4:
+    cmpq $4, %rsi
+    jb .Lws_tail1
+
+.p2align 4
+.Lws_loop4:
+    xorl %edx, (%rdi)
+    addq $4, %rdi
+    subq $4, %rsi
+    cmpq $4, %rsi
+    jae .Lws_loop4
+
+.Lws_tail1:
+    testq %rsi, %rsi
+    jz .Lws_ret
+
+.p2align 4
+.Lws_loop1:
+    xorb %dl, (%rdi)
+    rorl $8, %edx
+    incq %rdi
+    decq %rsi
+    jnz .Lws_loop1
+
+.Lws_ret:
+    ret
+.size kn_ws_unmask_avx2, .-kn_ws_unmask_avx2
+
+#endif /* __x86_64__ */
+
+.section .note.GNU-stack,"",@progbits

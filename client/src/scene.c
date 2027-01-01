@@ -8,6 +8,7 @@
 #include <rt.h> // rt_apply_mesh_uniforms: the ray-traced result of the world pass
 #include <render_settings.h>
 #include <skin_counter.h> // the arms' counter skin meshes
+#include <kn_client_asm.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -630,9 +631,64 @@ void scene_render(const Scene *scene, Camera *camera) {
     int last_transparent = -1; // GL_BLEND as the last visible mesh leaves it, culled or not
     const int hide_ao_planes_now = !client_render_settings()->ambient_shading || (rt_world_effects() & RT_EFFECT_AO);
 
-    for (size_t i = 0; i < scene->mesh_count; i++) {
+    /* Batch-cull bounding spheres with kn_frustum_cull_aabb4 (4 equivalent cube AABBs per call). */
+    const size_t mesh_count = scene->mesh_count;
+    unsigned char culled_flags[mesh_count ? mesh_count : 1];
+    memset(culled_flags, 0, mesh_count ? mesh_count : 1);
+    float batch_minx[4], batch_miny[4], batch_minz[4];
+    float batch_maxx[4], batch_maxy[4], batch_maxz[4];
+    size_t batch_idx[4];
+    int batch_n = 0;
+
+    for (size_t i = 0; i < mesh_count; i++) {
         Mesh *mesh = scene->meshes[i];
         mesh_update_transform_matrix(mesh); // hidden ones too: other code reads their matrix (cached: cheap)
+        if (!mesh->visible || mesh->prewarm || !g_frustum_culling) continue;
+        if (hide_ao_planes_now && mesh->material->vtable == &basic_material_vtable &&
+            ((const BasicMaterial *) mesh->material)->ambient_group) continue;
+        const Geometry *geometry = mesh->geometry;
+        if (!geometry || geometry->bound_radius <= 0.0f) continue;
+
+        const float *m = mesh->transform_matrix; // row-major, translation in m[3], m[7], m[11]
+        const float *c = geometry->bound_center;
+        const float cx = m[0] * c[0] + m[1] * c[1] + m[2] * c[2] + m[3];
+        const float cy = m[4] * c[0] + m[5] * c[1] + m[6] * c[2] + m[7];
+        const float cz = m[8] * c[0] + m[9] * c[1] + m[10] * c[2] + m[11];
+        const float sx = m[0] * m[0] + m[4] * m[4] + m[8] * m[8];
+        const float sy = m[1] * m[1] + m[5] * m[5] + m[9] * m[9];
+        const float sz = m[2] * m[2] + m[6] * m[6] + m[10] * m[10];
+        const float r = geometry->bound_radius * sqrtf(fmaxf(sx, fmaxf(sy, sz)));
+
+        batch_minx[batch_n] = cx - r; batch_maxx[batch_n] = cx + r;
+        batch_miny[batch_n] = cy - r; batch_maxy[batch_n] = cy + r;
+        batch_minz[batch_n] = cz - r; batch_maxz[batch_n] = cz + r;
+        batch_idx[batch_n] = i;
+        batch_n++;
+
+        if (batch_n == 4) {
+            const uint32_t mask = kn_frustum_cull_aabb4(&frustum[0][0], batch_minx, batch_miny, batch_minz,
+                                                        batch_maxx, batch_maxy, batch_maxz);
+            for (int k = 0; k < 4; k++) {
+                if (!(mask & (1u << (unsigned) k))) culled_flags[batch_idx[k]] = 1;
+            }
+            batch_n = 0;
+        }
+    }
+    if (batch_n > 0) {
+        for (int k = batch_n; k < 4; k++) {
+            batch_minx[k] = batch_maxx[k] = 0.0f;
+            batch_miny[k] = batch_maxy[k] = 0.0f;
+            batch_minz[k] = batch_maxz[k] = 0.0f;
+        }
+        const uint32_t mask = kn_frustum_cull_aabb4(&frustum[0][0], batch_minx, batch_miny, batch_minz,
+                                                    batch_maxx, batch_maxy, batch_maxz);
+        for (int k = 0; k < batch_n; k++) {
+            if (!(mask & (1u << (unsigned) k))) culled_flags[batch_idx[k]] = 1;
+        }
+    }
+
+    for (size_t i = 0; i < mesh_count; i++) {
+        Mesh *mesh = scene->meshes[i];
         if (!mesh->visible && !mesh->prewarm) continue; // a hidden mesh still to prewarm draws once out of view (below)
 
         // Skip AO-strip meshes when ambient_shading is off or RT AO replaces them: basic.c would
@@ -644,7 +700,11 @@ void scene_render(const Scene *scene, Camera *camera) {
         }
 
         // Cull non-prewarm meshes before sorting so off-screen geometry never enters qsort().
-        if (!mesh->prewarm && g_frustum_culling && scene_mesh_culled(mesh, frustum)) {
+        // Keep exact sphere check as the guard whenever the enclosing AABB is culled.
+        // An AABB strictly encloses its sphere, so AABB-culled guarantees sphere-culled,
+        // and any mesh passing the AABB test still passes the exact sphere test.
+        if (!mesh->prewarm && g_frustum_culling &&
+            (culled_flags[i] || scene_mesh_culled(mesh, frustum))) {
             if (mesh->visible) last_transparent = mesh->material->transparent ? 1 : 0;
             continue;
         }
