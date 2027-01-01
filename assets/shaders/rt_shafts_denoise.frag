@@ -1,17 +1,14 @@
 #version 450 core
-// Ray tracing: temporal accumulation of the volumetric sun shafts (client/src/rt/rt_pass.c, rtShafts).
-// The shafts are a property of the view ray, not of a surface, so the reprojection takes the march's
-// end point (rt_shafts.frag A: its distance along this pixel's ray) into the previous camera: the
-// surface behind the pixel, or a point deep in the fog for the sky. Moving meshes are ignored (their
-// share of the air is small); the 3x3 neighbourhood clamp of R / G / B keeps a reprojected history from
-// trailing when the camera or a shadow moves. Writes (R, G, B blended; A current).
-uniform sampler2D rt_input;    // rt_shafts.frag's output this frame
-uniform sampler2D rt_history;  // the previous accumulated result
+// Ray tracing: temporal accumulation of volumetric sun shafts (client/src/rt/rt_pass.c, rtShafts).
+// rt_shafts.frag skips 3 of 4 8x8 tiles each frame with sentinel R < 0.0; use texelFetch so linear
+// filtering on g_shafts.texture cannot bleed the sentinel across tile borders.
+uniform sampler2D rt_input;
+uniform sampler2D rt_history;
 uniform mat4 inverse_view_projection;
 uniform mat4 previous_view_projection;
 uniform vec3 camera_position;
 uniform int history_valid;
-uniform vec2 rt_texel;         // 1 / the shafts target size
+uniform vec2 rt_texel;
 
 in vec2 uv;
 out vec4 frag_out;
@@ -22,40 +19,69 @@ vec3 world_at(vec2 at, float depth) {
     return world.xyz / world.w;
 }
 
-void main() {
-    vec4 current = texture(rt_input, uv);
-    if (history_valid == 0) {
-        frag_out = current;
-        return;
-    }
-    vec3 lo = current.rgb, hi = current.rgb;
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            vec3 s = texture(rt_input, uv + vec2(float(x), float(y)) * rt_texel).rgb;
-            lo = min(lo, s);
-            hi = max(hi, s);
+// Average active 8x8 tile neighbours when a skipped tile has no valid history (startup or disocclusion).
+vec3 tile_fill(ivec2 px, ivec2 sz, vec3 fallback) {
+    const ivec2 offs[8] = ivec2[8](
+        ivec2(-8, 0), ivec2(8, 0), ivec2(0, -8), ivec2(0, 8),
+        ivec2(-8, -8), ivec2(8, -8), ivec2(-8, 8), ivec2(8, 8)
+    );
+    vec3 sum = vec3(0.0);
+    float cnt = 0.0;
+    for (int i = 0; i < 8; i++) {
+        ivec2 q = clamp(px + offs[i], ivec2(0), sz - ivec2(1));
+        vec4 s = texelFetch(rt_input, q, 0);
+        if (s.r >= 0.0) {
+            sum += s.rgb;
+            cnt += 1.0;
         }
+    }
+    return cnt > 0.0 ? sum / cnt : fallback;
+}
+
+void main() {
+    ivec2 sz = textureSize(rt_input, 0);
+    ivec2 px = clamp(ivec2(gl_FragCoord.xy), ivec2(0), sz - ivec2(1));
+    vec4 current = texelFetch(rt_input, px, 0);
+    bool skipped = current.r < 0.0;
+    vec3 cur_rgb = skipped ? tile_fill(px, sz, vec3(0.0)) : current.rgb;
+    if (history_valid == 0) {
+        frag_out = vec4(cur_rgb, current.a);
+        return;
     }
     vec3 dir = normalize(world_at(uv, 0.5) - camera_position);
     vec3 end = camera_position + dir * current.a;
     vec4 prev = previous_view_projection * vec4(end, 1.0);
     if (prev.w <= 1e-4) {
-        frag_out = current;
+        frag_out = vec4(cur_rgb, current.a);
         return;
     }
     vec2 prev_uv = prev.xy / prev.w * 0.5 + 0.5;
     if (any(lessThan(prev_uv, vec2(0.0))) || any(greaterThan(prev_uv, vec2(1.0)))) {
-        frag_out = current;
+        frag_out = vec4(cur_rgb, current.a);
         return;
     }
     vec4 previous = texture(rt_history, prev_uv);
-    // a different surface (or the sky) behind the pixel last frame: its shafts do not belong here (the clamp
-    // alone lets a sky history slide onto a roof edge, whose 3x3 neighbourhood holds sky too)
+    // Reject history from a different surface or sky depth across silhouettes.
     if (abs(previous.a - current.a) > 0.1 * max(current.a, 1.0)) {
-        frag_out = current;
+        frag_out = vec4(cur_rgb, current.a);
         return;
     }
+    if (skipped) {
+        frag_out = vec4(previous.rgb, current.a);
+        return;
+    }
+    vec3 lo = cur_rgb, hi = cur_rgb;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            ivec2 q = clamp(px + ivec2(x, y), ivec2(0), sz - ivec2(1));
+            vec4 s = texelFetch(rt_input, q, 0);
+            if (s.r >= 0.0) {
+                lo = min(lo, s.rgb);
+                hi = max(hi, s.rgb);
+            }
+        }
+    }
     vec3 history = clamp(previous.rgb, lo, hi);
-    // 1/10 of the new frame: 4 jittered steps x 10 frames resolve the shafts (40 effective samples), the clamp keeps them crisp
-    frag_out = vec4(mix(history, current.rgb, 0.1), current.a);
+    // 1/4 weight per refreshed frame keeps shadow response crisp across the 4-frame tile rotation.
+    frag_out = vec4(mix(history, cur_rgb, 0.25), current.a);
 }
