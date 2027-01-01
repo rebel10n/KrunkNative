@@ -40,29 +40,19 @@ float karis(vec3 c) {
 }
 
 vec3 downsample() {
-    vec3 a = fetch(uv + texel * vec2(-2.0, 2.0));
-    vec3 b = fetch(uv + texel * vec2(0.0, 2.0));
-    vec3 c = fetch(uv + texel * vec2(2.0, 2.0));
-    vec3 d = fetch(uv + texel * vec2(-2.0, 0.0));
-    vec3 e = fetch(uv);
-    vec3 f = fetch(uv + texel * vec2(2.0, 0.0));
-    vec3 g = fetch(uv + texel * vec2(-2.0, -2.0));
-    vec3 h = fetch(uv + texel * vec2(0.0, -2.0));
-    vec3 i = fetch(uv + texel * vec2(2.0, -2.0));
+    // 5-tap bilinear dual-kawase downsample (with per-tap Karis weights on prefilter) cuts 13 -> 5 fetches/px.
     vec3 j = fetch(uv + texel * vec2(-1.0, 1.0));
     vec3 k = fetch(uv + texel * vec2(1.0, 1.0));
     vec3 l = fetch(uv + texel * vec2(-1.0, -1.0));
     vec3 m = fetch(uv + texel * vec2(1.0, -1.0));
+    vec3 e = fetch(uv);
     if (mode == 0) {
-        vec3 g0 = (a + b + d + e) * 0.25, g1 = (b + c + e + f) * 0.25;
-        vec3 g2 = (d + e + g + h) * 0.25, g3 = (e + f + h + i) * 0.25;
-        vec3 g4 = (j + k + l + m) * 0.25;
-        float w0 = karis(g0), w1 = karis(g1), w2 = karis(g2), w3 = karis(g3), w4 = karis(g4);
-        vec3 sum = g0 * w0 * 0.125 + g1 * w1 * 0.125 + g2 * w2 * 0.125 + g3 * w3 * 0.125 + g4 * w4 * 0.5;
-        float wsum = w0 * 0.125 + w1 * 0.125 + w2 * 0.125 + w3 * 0.125 + w4 * 0.5;
+        float w0 = karis(j), w1 = karis(k), w2 = karis(l), w3 = karis(m), w4 = karis(e);
+        vec3 sum = (j * w0 + k * w1 + l * w2 + m * w3) * 0.125 + e * w4 * 0.5;
+        float wsum = (w0 + w1 + w2 + w3) * 0.125 + w4 * 0.5;
         return sum / max(wsum, 1e-4);
     }
-    return e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;
+    return e * 0.5 + (j + k + l + m) * 0.125;
 }
 
 vec3 upsample() {
