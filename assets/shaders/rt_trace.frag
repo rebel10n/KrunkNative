@@ -153,13 +153,19 @@ void main() {
     // see rt_ao_split; a pixel of a moving mesh (prepass normal.w) keeps the full count: its history is short (the
     // denoiser's max_history), so half the samples summed over two frames would leave it with half the AO
     if (g_rays > 0 && rt_ao_samples > 0 && rt_ao_split != 0 && normal_dyn.w <= 0.5) {
+        // Contact AO radius is 12-14u; skip AO rays on distant static geometry (>220u) where crevices are sub-pixel.
+        if (dist > 220.0) {
+            g_rays = 0;
+            ao = 1.0;
+        }
         if (g_rays > 1) {
             g_rays = (g_rays + 1) / 2;
         }
-        int ao_cell = ((int(gl_FragCoord.x) >> 3) & 1) + 2 * ((int(gl_FragCoord.y) >> 3) & 1);
-        if (g_rays == 1 && ao_cell != (frame_index & 3)) {
+        // 1-of-8 rotating 8x8 tiles (133 ms full cycle at 60 FPS, well inside max_history=32).
+        int ao_cell = ((int(gl_FragCoord.x) >> 3) & 3) + 4 * ((int(gl_FragCoord.y) >> 3) & 1);
+        if (g_rays == 1 && ao_cell != (frame_index & 7)) {
             g_rays = 0;
-            // 1-of-4 rotating 8x8 tiles (same pattern as rt_sky_vis 2): rt_denoise.frag holds history
+            // 1-of-8 rotating 8x8 tiles: rt_denoise.frag holds history
             // on G < 0 and fills disocclusions from +-8 px neighbours. On radeonsi raphael_mendocino,
             // 1-of-2 checker/row patterns still hit AO in every wave pair (-0.15 ms), while 1-of-4
             // leaves half the pairs fully skipped (-1.48 ms on 00_burg, -1.76 ms on 10_kanji).
