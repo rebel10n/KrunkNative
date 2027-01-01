@@ -544,8 +544,8 @@ float krunker_rt_detail(inout vec3 albedo, inout vec3 normal, int bevel_faces, m
     float footprint = max(length(fwidth(p)), 1e-4);
     int kind = rt_cine_detail;
 
-    // Keep grazing-aware fwidth(p), but skip the faint period=7.0 stone tail before LUT sampling (H132).
-    float max_p = kind == 1 ? 1.7 : kind == 2 ? 0.11 : 1.25;
+    // Keep grazing-aware fwidth(p); skip broad stone mottling / slab tail on mid-distance surfaces (H132/H149).
+    float max_p = kind == 1 ? 0.40 : kind == 2 ? 0.11 : 1.25;
     if (footprint >= 0.35 * max_p) return 0.0;
     // the octaves' fade weights, once (rt_detail_height_grad skips an octave that has faded out entirely)
     vec3 fade = kind == 1 ? vec3(rt_octave_fade(7.0, footprint), rt_octave_fade(1.7, footprint), rt_octave_fade(0.4, footprint))
