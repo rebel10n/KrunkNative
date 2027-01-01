@@ -56,6 +56,6 @@ void main() {
         return;
     }
     vec3 history = clamp(previous.rgb, lo, hi);
-    // 1/10 of the new frame: 10 jittered steps x 10 frames resolve the shafts, the clamp keeps them crisp
+    // 1/10 of the new frame: 4 jittered steps x 10 frames resolve the shafts (40 effective samples), the clamp keeps them crisp
     frag_out = vec4(mix(history, current.rgb, 0.1), current.a);
 }

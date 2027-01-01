@@ -21,7 +21,8 @@
 //   A  the march end's distance from the camera (the composite's upsample guide)
 #include "rt_common.glsl"
 
-#define RT_SHAFTS_STEPS 10
+// 4 jittered steps x 10-frame temporal accumulation (rt_shafts_denoise.frag) = 40 effective samples (H137).
+#define RT_SHAFTS_STEPS 4
 
 uniform sampler2D rt_depth;    // prepass depth (RT resolution)
 uniform mat4 inverse_view_projection;
