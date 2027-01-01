@@ -279,8 +279,9 @@ void main() {
     }
     if (value.x < 0.0) {
         float fill = 0.0, fill_n = 0.0;
-        for (int k = 0; k < 4; k++) {
-            ivec2 off = k == 0 ? ivec2(-8, 0) : k == 1 ? ivec2(8, 0) : k == 2 ? ivec2(0, -8) : ivec2(0, 8);
+        for (int k = 0; k < 8; k++) {
+            ivec2 off = k == 0 ? ivec2(-8, 0) : k == 1 ? ivec2(8, 0) : k == 2 ? ivec2(0, -8) : k == 3 ? ivec2(0, 8)
+                      : k == 4 ? ivec2(-8, -8) : k == 5 ? ivec2(8, -8) : k == 6 ? ivec2(-8, 8) : ivec2(8, 8);
             ivec2 spx = clamp(px + off, ivec2(0), rt_max);
             if (texelFetch(rt_depth, spx, 0).r >= 1.0) continue;
             float g = texelFetch(rt_input, spx, 0).r;

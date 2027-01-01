@@ -29,7 +29,7 @@ uniform vec2 rt_texel;         // 1 / RT target size
 // the pixels (checkerboards of pixels or tiles) saved ~20 %, halving the chain saves ~0.85 ms at 1080p,
 // rtScale 0.5, rtSamples 2 (Sandstorm: trace 1.97 -> 1.13 ms).
 uniform int rt_ao_split;
-uniform int rt_sun_split;      // whole-warp 8x8 tile alternation for static sun shadow rays (denoiser fills history)
+uniform int rt_sun_split;      // 1-of-4 rotating 8x8 tiles opposite ao_cell (denoiser holds history + 8-neighbor fill)
 
 // Local light shadows (phase 5, rt.h RT_LOCAL_*): up to RT_LOCAL_MAX point / spot lights of the
 // forward list. rt_local_pos = (position, range), rt_local_dir = (direction from the target to the
@@ -118,7 +118,7 @@ void main() {
     if (facing <= 0.0) {
         // the sun is behind the surface: the direct term is 0 whatever we trace
         visibility = 0.0;
-    } else if (rt_sun_split != 0 && normal_dyn.w <= 0.5 && ((((int(gl_FragCoord.x) >> 3) + (int(gl_FragCoord.y) >> 3)) & 1) != (frame_index & 1))) {
+    } else if (rt_sun_split != 0 && normal_dyn.w <= 0.5 && ((((int(gl_FragCoord.x) >> 3) & 1) + 2 * ((int(gl_FragCoord.y) >> 3) & 1)) != ((frame_index + 2) & 3))) {
         visibility = -1.0; // not traced this frame: rt_denoise.frag keeps history
     } else {
         vec3 dir = sun_direction;
