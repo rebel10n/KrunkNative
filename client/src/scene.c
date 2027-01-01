@@ -293,6 +293,7 @@ void scene_remove_map_meshes(Scene *scene, const Map *map) {
 typedef struct {
     uint64_t key;
     uint64_t inst_hash;
+    float depth;
     size_t index;
     int inst_ok;
     int inst_batch_count;
@@ -323,6 +324,8 @@ static int scene_opaque_item_cmp(const void *pa, const void *pb) {
     const SceneOpaqueItem *a = (const SceneOpaqueItem *) pa;
     const SceneOpaqueItem *b = (const SceneOpaqueItem *) pb;
     if (a->key != b->key) return a->key < b->key ? -1 : 1;
+    if (a->inst_hash != b->inst_hash) return a->inst_hash < b->inst_hash ? -1 : 1;
+    if (a->depth != b->depth) return a->depth > b->depth ? -1 : 1;
     return a->index < b->index ? -1 : a->index > b->index;
 }
 
@@ -682,6 +685,7 @@ void scene_render(const Scene *scene, Camera *camera) {
             opaque[opaque_count++] = (SceneOpaqueItem) {
                 .key = key,
                 .inst_hash = inst_hash,
+                .depth = cam_z,
                 .index = i,
                 .inst_ok = inst_ok,
             };
