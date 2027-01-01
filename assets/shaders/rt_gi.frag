@@ -260,10 +260,10 @@ void main() {
     }
     vec4 normal_dyn = texture(rt_normal, uv);
     ivec2 tile = ivec2(gl_FragCoord.xy) >> 3;
-    int gi_cell = (tile.x & 1) + 2 * (tile.y & 1);
-    if (normal_dyn.w <= 0.5 && gi_cell != (frame_index & 3)) {
-        // 1-of-4 rotating 8x8 tiles (same pattern as H74 / rt_sky_vis 2): rt_gi_denoise.frag holds history
-        // on a < 0 and fills disocclusions from cardinal +-8 then diagonal (+-8, +-8) tile neighbours.
+    int gi_cell = (tile.x & 3) + 4 * (tile.y & 1);
+    if (normal_dyn.w <= 0.5 && gi_cell != (frame_index & 7)) {
+        // 1-of-8 rotating 8x8 tiles (133 ms full cycle at 60 FPS, inside max_history=32): rt_gi_denoise.frag holds
+        // history on a < 0 and fills disocclusions from +-8, (+-8, +-8), then +-16 neighbours.
         frag_out = vec4(0.0, 0.0, 0.0, -1.0);
         return;
     }

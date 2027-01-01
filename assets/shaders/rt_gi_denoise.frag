@@ -168,6 +168,20 @@ void main() {
                     fill_n += 1.0;
                 }
             }
+            if (fill_n <= 0.0) {
+                for (int k = 0; k < 6; k++) {
+                    ivec2 off = k == 0 ? ivec2(-16, 0) : k == 1 ? ivec2(16, 0)
+                              : k == 2 ? ivec2(-16, -8) : k == 3 ? ivec2(16, -8)
+                              : k == 4 ? ivec2(-16, 8) : ivec2(16, 8);
+                    ivec2 spx = clamp(gi_px + off, ivec2(0), gi_max);
+                    ivec2 srt = clamp(spx * scale, ivec2(0), rt_max);
+                    if (texelFetch(rt_depth, srt, 0).r >= 1.0) continue;
+                    vec4 c = texelFetch(rt_input, spx, 0);
+                    if (c.a < 0.0) continue;
+                    fill_sum += c.rgb;
+                    fill_n += 1.0;
+                }
+            }
             if (fill_n > 0.0) value = fill_sum / fill_n;
             history_length = 0.0;
         }
