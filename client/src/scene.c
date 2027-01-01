@@ -669,9 +669,10 @@ void scene_render(const Scene *scene, Camera *camera) {
             const uint64_t vao = (uint64_t) ((mesh->geometry ? mesh->geometry->vao : 0u) & 0xFFFFu);
             uint64_t key;
             if (inst_ok) {
-                // Group identical static cubes across depth buckets so glDrawElementsInstanced
-                // merges repeated map cubes (pillars, trims, walls) regardless of distance.
-                key = (1ULL << 63) | (prog << 48) | (vao << 32) | (inst_hash & 0xFFFFFFFFULL);
+                // Sort instanced static cubes by coarse front-to-back depth bucket so early-Z
+                // works across the 62 face-mask VAOs and interleaves with non-instanced cubes (H125).
+                const uint64_t bucket = scene_opaque_depth_bucket(cam_z);
+                key = (bucket << 57) | (prog << 47) | (vao << 31) | (inst_hash & 0x7FFFFFFFULL);
             } else {
                 const uint64_t bucket = scene_opaque_depth_bucket(cam_z);
                 unsigned int tex = 0u, ntex = 0u;
