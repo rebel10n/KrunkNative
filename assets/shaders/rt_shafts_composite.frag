@@ -44,33 +44,38 @@ float hg(float c, float g) {
 
 void main() {
     float depth = texture(rt_depth, uv).r;
-    vec3 dir = normalize(world_at(uv, 0.5) - camera_position);
-    float d = depth < 1.0 ? length(world_at(uv, depth) - camera_position) : fog_far;
+    vec3 to = world_at(uv, depth < 1.0 ? depth : 0.5) - camera_position;
+    float d_raw = length(to);
+    vec3 dir = to / max(d_raw, 1e-6);
+    float d = depth < 1.0 ? d_raw : fog_far;
 
-    // joint bilateral upsample from the shafts target, guided by the march distance
-    vec2 p = uv * shafts_size - 0.5;
-    vec2 base = floor(p);
-    vec2 f = p - base;
-    ivec2 limit = ivec2(shafts_size) - 1;
-    vec3 sum = vec3(0.0);
-    float weight = 0.0;
-    vec3 nearest = vec3(0.0);
-    float nearest_dz = 1e30;
-    for (int y = 0; y <= 1; y++) {
-        for (int x = 0; x <= 1; x++) {
-            ivec2 at = clamp(ivec2(base) + ivec2(x, y), ivec2(0), limit);
-            vec4 s = texelFetch(rt_shafts, at, 0);
-            float bilinear = (x == 1 ? f.x : 1.0 - f.x) * (y == 1 ? f.y : 1.0 - f.y);
-            float dz = abs(s.a - d) / max(d, 1.0);
-            float w = bilinear * exp(-dz * 20.0);
-            sum += s.rgb * w;
-            weight += w;
-            if (dz < nearest_dz) { nearest_dz = dz; nearest = s.rgb; }
+    // Fast path: bilinear sample on smooth depth regions; run 4-tap bilateral only across depth silhouettes.
+    vec4 s_lin = texture(rt_shafts, uv);
+    vec3 shafts = s_lin.rgb;
+    if (abs(s_lin.a - d) > 0.08 * max(d, 1.0)) {
+        vec2 p = uv * shafts_size - 0.5;
+        vec2 base = floor(p);
+        vec2 f = p - base;
+        ivec2 limit = ivec2(shafts_size) - 1;
+        vec3 sum = vec3(0.0);
+        float weight = 0.0;
+        vec3 nearest = vec3(0.0);
+        float nearest_dz = 1e30;
+        for (int y = 0; y <= 1; y++) {
+            for (int x = 0; x <= 1; x++) {
+                ivec2 at = clamp(ivec2(base) + ivec2(x, y), ivec2(0), limit);
+                vec4 s = texelFetch(rt_shafts, at, 0);
+                float bilinear = (x == 1 ? f.x : 1.0 - f.x) * (y == 1 ? f.y : 1.0 - f.y);
+                float dz = abs(s.a - d) / max(d, 1.0);
+                float w = bilinear * exp2(-dz * 28.8539008);
+                sum += s.rgb * w;
+                weight += w;
+                if (dz < nearest_dz) { nearest_dz = dz; nearest = s.rgb; }
+            }
         }
+        // Every tap across an edge: closest in depth if same surface, else nothing (no roof-edge halo).
+        shafts = weight > 1e-4 ? sum / weight : (nearest_dz < 0.15 ? nearest : vec3(0.0));
     }
-    // every tap across an edge (a feature thinner than a shafts texel): the closest in depth if it is the same
-    // surface, else nothing (a sky texel's lit haze on a roof edge reads as a halo)
-    vec3 shafts = weight > 1e-4 ? sum / weight : (nearest_dz < 0.15 ? nearest : vec3(0.0));
     float lit = shafts.r, lit_fog = shafts.b;
     float total_fog = smoothstep(fog_near, fog_far, d); // basic.frag krunker_fog at this pixel
 
