@@ -1616,17 +1616,13 @@ static void gi_denoise(const float inverse_view_projection[16], const Camera *ca
     g_rt.gi_history_index = write;
     g_rt.gi_history_valid = 1;
 
-    // spatial: separable 1D 5-tap a-trous (pass 1 horizontal, pass 2 vertical) at step_size 1.
-    unsigned int source = g_rt.gi_history_texture[write];
+    // spatial: single 2D 5-tap cross filter (pass 1) drops gi_filter_fbo[1] and halves spatial taps.
     gl_uniform_1i(&u_gi_step_size, program, 1);
-    for (int i = 0; i < 2; i++) {
-        glBindFramebuffer(GL_FRAMEBUFFER, g_rt.gi_filter_fbo[i]);
-        bind_unit(0, source);
-        gl_uniform_1i(&u_gi_pass, program, i + 1);
-        fullscreen();
-        source = g_rt.gi_filter_texture[i];
-    }
-    g_rt.gi_result_texture = source;
+    glBindFramebuffer(GL_FRAMEBUFFER, g_rt.gi_filter_fbo[0]);
+    bind_unit(0, g_rt.gi_history_texture[write]);
+    gl_uniform_1i(&u_gi_pass, program, 1);
+    fullscreen();
+    g_rt.gi_result_texture = g_rt.gi_filter_texture[0];
     glViewport(0, 0, g_rt.width, g_rt.height);
 }
 

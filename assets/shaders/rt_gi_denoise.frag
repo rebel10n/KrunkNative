@@ -188,8 +188,7 @@ void main() {
         float out_hist = current_skipped && used_history ? min(history_length, 32.0) : min(history_length + 1.0, 32.0);
         frag_out = vec4(value, out_hist);
     } else {
-        // Separable 1D 5-tap a-trous (pass 1 = horizontal, pass 2 = vertical): exact 5x5 outer product
-        // [1,4,6,4,1]/16 with 4 neighbor taps per pass instead of 8 in 2D 3x3.
+        // Single 2D 5-tap cross filter (drops gi_filter_fbo[1] pass and halves spatial taps).
         float c_d = texelFetch(rt_depth, c_rt, 0).r;
         if (c_d >= 1.0) {
             frag_out = vec4(0.0);
@@ -201,15 +200,12 @@ void main() {
         vec4 current = texelFetch(rt_input, gi_px, 0);
         vec3 n = texelFetch(rt_normal, c_rt, 0).xyz;
         float depth_k = -0.72134752 / max(center_depth * 0.03, 1e-3);
-        vec3 sum = current.rgb * 0.375;
-        float weight_sum = 0.375;
-        ivec2 gi_dir = pass == 1 ? ivec2(step_size, 0) : ivec2(0, step_size);
-        ivec2 rt_dir = gi_dir * scale;
-        const int offs[4] = int[4](-2, -1, 1, 2);
-        const float kw[4] = float[4](0.0625, 0.25, 0.25, 0.0625);
+        vec3 sum = current.rgb * 0.5;
+        float weight_sum = 0.5;
+        const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
         for (int i = 0; i < 4; i++) {
-            ivec2 s_gi = clamp(gi_px + gi_dir * offs[i], ivec2(0), gi_max);
-            ivec2 s_rt = clamp(c_rt + rt_dir * offs[i], ivec2(0), rt_max);
+            ivec2 s_gi = clamp(gi_px + offs[i] * step_size, ivec2(0), gi_max);
+            ivec2 s_rt = clamp(c_rt + offs[i] * step_size * scale, ivec2(0), rt_max);
             float d = texelFetch(rt_depth, s_rt, 0).r;
             if (d >= 1.0) continue;
             float sample_depth = 1.0 / max((d * 2.0 - 1.0) * inv_w_z + inv_w_w, 1e-6);
@@ -218,7 +214,7 @@ void main() {
             float dot_n = max(dot(n, sn), 0.0);
             float d2 = dot_n * dot_n;
             float d4 = d2 * d2;
-            float w = kw[i] * exp2(depth_diff * depth_k) * d4;
+            float w = 0.125 * exp2(depth_diff * depth_k) * d4;
             sum += texelFetch(rt_input, s_gi, 0).rgb * w;
             weight_sum += w;
         }
