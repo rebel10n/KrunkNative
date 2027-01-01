@@ -1458,7 +1458,15 @@ int main(int argc, char **argv) {
                 if (kn_preset) {
                     const int target = ui_settings_parse_preset_name(kn_preset);
                     free(kn_preset);
-                    if (target >= 0) ui_settings_apply_preset_silent(target);
+                    if (target >= 0) {
+                        ui_settings_apply_preset_silent(target);
+                        printf("[ui] kn_preset=%d applied (rtMode=%d, lowSpec=%d, noTex=%d, res=%.2f)\n",
+                               target,
+                               client_render_settings()->rt_mode,
+                               client_render_settings()->low_spec,
+                               client_render_settings()->no_textures,
+                               client_render_settings()->resolution);
+                    }
                 }
             }
 #endif

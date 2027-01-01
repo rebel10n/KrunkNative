@@ -1111,6 +1111,25 @@ void ui_settings_apply_preset_silent(const int target) {
     if (target < 0 || target > 5) return;
     if (!g_settings) ui_settings_load();
     preset_apply_ex(target, 0, 1, 1);
+    if (target == 3) {
+        // Force RT off and core Performance flags directly even when g_defaults is not scraped yet.
+        static const KnPresetValue PERF_FORCE[] = {
+            {"rtMode", "0"}, {"rtPreset", "0"}, {"rtTaa", "false"}, {"rtBloom", "false"},
+            {"rtShafts", "false"}, {"rtSky", "false"}, {"rtLocalLights", "false"},
+            {"lowSpec", "true"}, {"noTex", "true"}, {"shadows", "false"},
+            {"ambientShading", "false"}, {"particles", "false"}, {"lighting", "0"},
+        };
+        Client *client = menu_ui()->client;
+        for (size_t i = 0; i < sizeof(PERF_FORCE) / sizeof(PERF_FORCE[0]); i++) {
+            cJSON *v = cJSON_Parse(PERF_FORCE[i].value);
+            if (v) {
+                cJSON_DeleteItemFromObject(g_settings, PERF_FORCE[i].key);
+                cJSON_AddItemToObject(g_settings, PERF_FORCE[i].key, v);
+            }
+            client_apply_setting(client, PERF_FORCE[i].key, PERF_FORCE[i].value);
+        }
+        ui_settings_save();
+    }
     ui_settings_push_saved();
 }
 

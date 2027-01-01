@@ -132,35 +132,27 @@
     assetRoutes.sort(function (a, b) { return b[0].length - a[0].length; });
   }
 
-  // The content version before main() runs; without one (no file, offline, slow host)
-  // assets are fetched unversioned and revalidated instead.
-  var started = false;
-  function go(version) {
-    if (started) return;
-    started = true;
+  // Start loading client.js immediately in parallel with config + asset version fetches
+  // so startup never stalls on a serial 2-RTT waterfall before WASM downloads.
+  function applyAssets(version) {
     window.Module.krunkNativeAssetBase = assetBase;
     window.Module.krunkNativeAssetFallback = assetFallback;
     window.Module.krunkNativeAssetRoutes = assetRoutes;
     if (version && /^[0-9A-Za-z._-]{1,64}$/.test(version)) window.Module.krunkNativeAssetVersion = version;
-    start();
   }
-  function version() {
-    setTimeout(function () { go(''); }, 3000);
+  function fetchVersion() {
+    if (typeof fetch !== 'function') return;
     fetch(assetBase + 'assets/version.txt', {cache: 'no-store'})
       .then(function (r) { return r.ok ? r.text() : ''; })
-      .then(function (text) { go(String(text).trim()); }, function () { go(''); });
+      .then(function (text) { applyAssets(String(text).trim()); }, function () {});
   }
-  if (typeof fetch !== 'function') { chooseAssets(null); return go(''); }
-  if (!config) { chooseAssets(null); return version(); }
-  var configured = false;
-  function configure(cfg) {
-    if (configured) return;
-    configured = true;
-    chooseAssets(cfg);
-    version();
-  }
-  setTimeout(function () { configure(null); }, 2000);
+  chooseAssets(null);
+  applyAssets('');
+  start();
+  if (typeof fetch !== 'function') return;
+  if (!config) { fetchVersion(); return; }
   fetch(config, {cache: 'no-cache'})
     .then(function (r) { return r.ok ? r.json() : null; })
-    .then(configure, function () { configure(null); });
+    .then(function (cfg) { chooseAssets(cfg); applyAssets(''); fetchVersion(); },
+          function () { fetchVersion(); });
 })();

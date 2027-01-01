@@ -22,16 +22,10 @@
   var now = function () { return window.performance && performance.now ? performance.now() : Date.now(); };
   var q;
   try { q = new URLSearchParams(L.search); } catch (e) { return; }
-  // not a seek into a Box Office lobby: offline / sandbox / test maps, a pinned server or transport,
-  // a map to play, a demo, the editor (each of these is the client's own flow); ?nohot: off (measurements)
-  var skip = ['nohot', 'offline', 'sandbox', 'test', 'map', 'testMap', 'play', 'ws', 'transport', 'demo', 'editor', 'viewer', 'host'];
-  for (var i = 0; i < skip.length; i++) if (q.has(skip[i])) return;
-  if (q.get('mode') === 'offline') return;
   var meta = function (n) {
     var t = document.querySelector('meta[name="' + n + '"]');
     return t ? t.getAttribute('content') || '' : '';
   };
-  if (meta('kn-flavor')) return; // Krunker Strike seeks through its director
   var origin = function (u) { try { return new URL(u, L.href).origin; } catch (e) { return ''; } };
   var hint = function (rel, href, as) {
     if (!href) return;
@@ -42,21 +36,31 @@
     if (as === 'fetch' || rel === 'preconnect') l.crossOrigin = 'anonymous';
     document.head.appendChild(l);
   };
-  var H = window.__knHot = {t0: now(), times: {}, status: 0, body: '', game: q.get('game') || '', used: false, rtc: null, map: null};
-  var mark = function (k) { H.times[k] = Math.round(now() - H.t0); };
 
-  // 1. the client files (loader.js names them the same way: kn-build, kn-root)
+  // 1. Always preload the client files at parse time, even for ?krunker= / ?offline=1 / ?map=
   var build = meta('kn-build'), root = meta('kn-root');
   var file = function (ext) { return root + (build ? 'client.' + build + '.' + ext : 'client.' + ext); };
   hint('preload', file('js'), 'script');
   hint('preload', file('wasm'), 'fetch');
   hint('preload', file('data'), 'fetch');
+  var assetBase = meta('kn-asset-base') || '';
+  if (assetBase && origin(assetBase) !== L.origin) hint('preconnect', origin(assetBase));
+  var krunkerMM = q.get('krunkerMM') || '';
+  if (krunkerMM && origin(krunkerMM) !== L.origin) hint('preconnect', origin(krunkerMM));
+
+  // not a seek into a Box Office lobby: offline / sandbox / test maps, a pinned server or transport,
+  // a map to play, a demo, the editor, official/POV ?krunker= (each of these is the client's own flow);
+  // ?nohot: off (measurements)
+  var skip = ['nohot', 'offline', 'sandbox', 'test', 'map', 'testMap', 'play', 'ws', 'transport', 'demo', 'editor', 'viewer', 'host', 'krunker'];
+  for (var i = 0; i < skip.length; i++) if (q.has(skip[i])) return;
+  if (q.get('mode') === 'offline') return;
+  if (meta('kn-flavor')) return; // Krunker Strike seeks through its director
+  var H = window.__knHot = {t0: now(), times: {}, status: 0, body: '', game: q.get('game') || '', used: false, rtc: null, map: null};
+  var mark = function (k) { H.times[k] = Math.round(now() - H.t0); };
   var brain = (meta('kn-brain') || L.origin).replace(/\/+$/, '');
   var knetUrl = q.get('knet') || q.get('wisp') || meta('kn-knet') || meta('kn-wisp') || 'https://play.krunk.io/knet/';
-  var assetBase = meta('kn-asset-base') || '';
   if (origin(brain) !== L.origin) hint('preconnect', origin(brain));
   if (knetUrl && knetUrl !== 'off' && origin(knetUrl) !== L.origin) hint('preconnect', origin(knetUrl));
-  if (assetBase && origin(assetBase) !== L.origin) hint('preconnect', origin(assetBase));
 
   // 2. the seek: the saved preferences, as the C client reads them (ui_settings.c knSettings,
   //    seek_prefs.c, servers_ui.c's region choice)

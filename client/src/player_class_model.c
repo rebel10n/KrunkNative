@@ -100,14 +100,20 @@ static Geometry *class_sprite_geometry(void) {
 static unsigned int class_texture(const char *rel) {
     char *path = concat(assets_path(), rel);
     if (!path) return 0;
-    FILE *f = ensure_asset_file(path) ? fopen(path, "rb") : NULL;
     unsigned int texture;
+#ifdef __EMSCRIPTEN__
+    // Never block the frame via ASYNCIFY on web: load_texture() shows a placeholder and swaps in when ready.
+    const int st = asset_prefetch(path);
+    texture = st >= 0 ? load_texture(path) : texture_checker();
+#else
+    FILE *f = ensure_asset_file(path) ? fopen(path, "rb") : NULL;
     if (f) {
         fclose(f);
         texture = load_texture(path);
     } else {
         texture = asset_prefetch(path) == 0 ? load_texture(path) : texture_checker();
     }
+#endif
     free(path);
     return texture;
 }
@@ -119,14 +125,20 @@ static unsigned int class_companion_map(const char *id, const char *suffix) {
     snprintf(rel, sizeof(rel), "user-assets/%s/model%s.png", id, suffix);
     char *path = concat(assets_path(), rel);
     if (!path) return 0;
-    FILE *f = ensure_asset_file(path) ? fopen(path, "rb") : NULL;
     unsigned int texture = 0;
+#ifdef __EMSCRIPTEN__
+    if (asset_prefetch(path) >= 0) {
+        texture = load_texture(path);
+    }
+#else
+    FILE *f = ensure_asset_file(path) ? fopen(path, "rb") : NULL;
     if (f) {
         fclose(f);
         texture = load_texture(path);
     } else if (asset_prefetch(path) == 0) {
         texture = load_texture(path); // still downloading: the placeholder, filled when it lands
     }
+#endif
     free(path);
     return texture;
 }

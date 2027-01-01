@@ -3,6 +3,9 @@
 #include <scene_warm_rule.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 static struct {
     int active, frames, stable;
@@ -15,6 +18,19 @@ int scene_warm_enabled(void) {
     if (on < 0) {
         const char *v = getenv("KRUNKNATIVE_SCENE_WARM");
         on = !(v && !strcmp(v, "0"));
+#ifdef __EMSCRIPTEN__
+        if (on) {
+            const int fast = EM_ASM_INT({
+                try {
+                    var q = new URLSearchParams(location.search);
+                    var a = q.get('kn_autoplay');
+                    var f = q.get('kn_fast_boot');
+                    return (a && a !== '0' && a !== 'false') || (f && f !== '0' && f !== 'false') ? 1 : 0;
+                } catch (e) { return 0; }
+            });
+            if (fast) on = 0;
+        }
+#endif
     }
     return on;
 }

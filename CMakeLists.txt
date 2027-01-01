@@ -441,6 +441,8 @@ if (EMSCRIPTEN)
             "SHELL:--preload-file ${CMAKE_SOURCE_DIR}/ui/i18n/kn/en.json@/ui/i18n/kn/en.json"
             # Krunker Strike's screen templates (client/src/ui/strike_ui.c), for the strike/ page
             "SHELL:--preload-file ${CMAKE_SOURCE_DIR}/ui/strike/screens@/ui/strike/screens"
+            # Bundle font2.ttf (40 KB) in MEMFS to avoid a blocking ASYNCIFY fetch before GL init.
+            "SHELL:--preload-file ${CMAKE_SOURCE_DIR}/assets/css/fonts/font2.ttf@/assets/css/fonts/font2.ttf"
         )
     endif ()
 
