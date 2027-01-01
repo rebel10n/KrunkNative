@@ -1681,9 +1681,43 @@ static int ai_object_collides(const Object *o) {
 static void ai_collide_map(Game *game, GameAI *ai, const float q, const float mlt) {
     ai->on_ground = 0;
     if (!game->map) return;
+    // Cache static collider indices per (map, objects, object_count) so AIs skip no_col/trigger/flag
+    // volumes instead of scanning all map objects every tick (00_burg: 1,250 of 1,627 are non-colliding).
+    static _Thread_local const Map *s_col_map;
+    static _Thread_local Object *const *s_col_objs;
+    static _Thread_local size_t s_col_obj_count;
+    static _Thread_local size_t *s_col_idx;
+    static _Thread_local size_t s_col_count;
+    static _Thread_local size_t s_col_cap;
+    const Map *map = game->map;
+    if (s_col_map != map || s_col_objs != map->objects || s_col_obj_count != map->object_count) {
+        s_col_map = map;
+        s_col_objs = map->objects;
+        s_col_obj_count = map->object_count;
+        s_col_count = 0;
+        if (map->object_count > s_col_cap) {
+            size_t *grown = realloc(s_col_idx, map->object_count * sizeof(size_t));
+            if (grown) {
+                s_col_idx = grown;
+                s_col_cap = map->object_count;
+            }
+        }
+        if (s_col_idx && s_col_cap >= map->object_count) {
+            for (size_t i = 0; i < map->object_count; i++) {
+                const Object *o = map->objects[i];
+                if (!o || o->no_ai_col || o->trigger || o->flag || o->complex_coll) continue;
+                if (!o->redirection && o->collision_type == COLLISION_TYPE_NONE) continue;
+                if (o->trig && (o->trig->event_index == 3 || o->trig->event_index == TRIGGER_V7_EVENT_ON_EXIT_OBJECT)) continue;
+                s_col_idx[s_col_count++] = i;
+            }
+        }
+    }
+    const int use_cache = (s_col_idx && s_col_cap >= map->object_count);
+    const size_t loop_count = use_cache ? s_col_count : map->object_count;
     int ramp_set = 0;
     float ramp_top = 0.0f;
-    for (size_t i = 0; i < game->map->object_count; i++) {
+    for (size_t ci = 0; ci < loop_count; ci++) {
+        const size_t i = use_cache ? s_col_idx[ci] : ci;
         const Object *o = game->map->objects[i];
         if (!ai_object_collides(o)) continue;
         // v7 boxes: centre x / y / z, half width / height / length
