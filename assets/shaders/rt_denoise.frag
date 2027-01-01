@@ -113,8 +113,8 @@ void main() {
     ivec2 px = clamp(ivec2(gl_FragCoord.xy), ivec2(0), rt_max);
     vec4 current = texelFetch(rt_input, px, 0);
 
-    // Spatial passes (1 = horizontal, 3 = vertical) skip rt_depth completely and early-out on sky via current.b.
-    if (pass == 1 || pass == 3) {
+    // Spatial pass 1: single 2D 5-tap cross filter (cuts filter_fbo[1] pass and halves spatial taps).
+    if (pass == 1) {
         if (current.b <= 0.0) {
             frag_out = current;
             return;
@@ -122,14 +122,12 @@ void main() {
         vec3 n = texelFetch(rt_normal, px, 0).xyz;
         float center_depth = current.b;
         float depth_k = -1.44269504 / max(center_depth * 0.02, 1e-3);
-        ivec2 dir = pass == 1 ? ivec2(step_size, 0) : ivec2(0, step_size);
-        const int offs[4] = int[4](-2, -1, 1, 2);
-        const float kw[4] = float[4](0.0625, 0.25, 0.25, 0.0625);
+        const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
         if (filter_mask.y <= 0.0) {
-            float sum = current.r * 0.375;
-            float weight_sum = 0.375;
+            float sum = current.r * 0.5;
+            float weight_sum = 0.5;
             for (int i = 0; i < 4; i++) {
-                ivec2 spx = clamp(px + dir * offs[i], ivec2(0), rt_max);
+                ivec2 spx = clamp(px + offs[i] * step_size, ivec2(0), rt_max);
                 vec4 s = texelFetch(rt_input, spx, 0);
                 if (s.b <= 0.0) continue;
                 float depth_diff = abs(s.b - center_depth);
@@ -139,17 +137,17 @@ void main() {
                 float d4 = d2 * d2;
                 float d8 = d4 * d4;
                 float d16 = d8 * d8;
-                float w = kw[i] * exp2(depth_diff * depth_k) * d16;
+                float w = 0.125 * exp2(depth_diff * depth_k) * d16;
                 sum += s.r * w;
                 weight_sum += w;
             }
             float filtered = weight_sum > 0.0 ? sum / weight_sum : current.r;
             frag_out = vec4(mix(current.r, filtered, filter_mask.x), current.g, current.ba);
         } else if (filter_mask.x <= 0.0) {
-            float sum = current.g * 0.375;
-            float weight_sum = 0.375;
+            float sum = current.g * 0.5;
+            float weight_sum = 0.5;
             for (int i = 0; i < 4; i++) {
-                ivec2 spx = clamp(px + dir * offs[i], ivec2(0), rt_max);
+                ivec2 spx = clamp(px + offs[i] * step_size, ivec2(0), rt_max);
                 vec4 s = texelFetch(rt_input, spx, 0);
                 if (s.b <= 0.0) continue;
                 float depth_diff = abs(s.b - center_depth);
@@ -157,17 +155,17 @@ void main() {
                 float dot_n = max(dot(n, sn), 0.0);
                 float d2 = dot_n * dot_n;
                 float d4 = d2 * d2;
-                float w = kw[i] * exp2(depth_diff * depth_k * 0.5) * d4;
+                float w = 0.125 * exp2(depth_diff * depth_k * 0.5) * d4;
                 sum += s.g * w;
                 weight_sum += w;
             }
             float filtered = weight_sum > 0.0 ? sum / weight_sum : current.g;
             frag_out = vec4(current.r, mix(current.g, filtered, filter_mask.y), current.ba);
         } else {
-            vec2 sum = current.rg * 0.375;
-            vec2 weight_sum = vec2(0.375);
+            vec2 sum = current.rg * 0.5;
+            vec2 weight_sum = vec2(0.5);
             for (int i = 0; i < 4; i++) {
-                ivec2 spx = clamp(px + dir * offs[i], ivec2(0), rt_max);
+                ivec2 spx = clamp(px + offs[i] * step_size, ivec2(0), rt_max);
                 vec4 s = texelFetch(rt_input, spx, 0);
                 if (s.b <= 0.0) continue;
                 float depth_diff = abs(s.b - center_depth);
@@ -179,7 +177,7 @@ void main() {
                 float d16 = d8 * d8;
                 float e_ao = exp2(depth_diff * depth_k * 0.5);
                 float e_vis = e_ao * e_ao;
-                vec2 w = kw[i] * vec2(e_vis * d16, e_ao * d4);
+                vec2 w = 0.125 * vec2(e_vis * d16, e_ao * d4);
                 sum += s.rg * w;
                 weight_sum += w;
             }
@@ -234,6 +232,12 @@ void main() {
         if (hist.a > 0.0 && abs(hist.b - view_depth) < tolerance) {
             float dyn_flag = texelFetch(rt_normal, px, 0).w;
             history_length = min(hist.a, max_history(dyn_flag, moved)); // dynamic pixels forget faster
+            if (current.r < 0.0 && current.g < 0.0) {
+                // 6 of 8 static 8x8 tiles skip both sun and AO rays: keep history without the 3x3 loop.
+                float view_depth_now = view_depth_from_hw(depth);
+                frag_out = vec4(hist.rg, view_depth_now, min(history_length, 32.0));
+                return;
+            }
             // A shadow sweeping over a static surface (a walking player's) reprojects perfectly and
             // still trails: the surface's history holds the old visibility. Clamp the history's R to
             // the 3x3 neighbourhood of this frame's sun visibility (0 / 1 per pixel): inside a lit or

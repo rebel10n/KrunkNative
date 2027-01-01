@@ -1188,19 +1188,14 @@ static void denoise(const float view_projection[16], const float inverse_view_pr
     g_rt.history_index = write;
     g_rt.history_valid = 1;
 
-    // spatial: separable 1D 5-tap a-trous (pass 1 horizontal, pass 3 vertical) gives the exact
-    // 5x5 [1,4,6,4,1]/16 outer product in 2 passes and 8 neighbor taps instead of 3 3x3 passes (24 taps).
+    // spatial: single 2D 5-tap cross filter (pass 1) saves the filter_fbo[1] pass and halves spatial taps.
     gl_uniform_2f(&u_filter_mask, program, 1.0f, has_g_channel ? 1.0f : 0.0f);
     gl_uniform_1i(&u_step_size, program, 1);
     glBindFramebuffer(GL_FRAMEBUFFER, g_rt.filter_fbo[0]);
     bind_unit(0, g_rt.history_texture[write]);
     gl_uniform_1i(&u_pass, program, 1);
     fullscreen();
-    glBindFramebuffer(GL_FRAMEBUFFER, g_rt.filter_fbo[1]);
-    bind_unit(0, g_rt.filter_texture[0]);
-    gl_uniform_1i(&u_pass, program, 3);
-    fullscreen();
-    g_rt.result_texture = g_rt.filter_texture[1];
+    g_rt.result_texture = g_rt.filter_texture[0];
 }
 
 // ---------------------------------------------------------------- phase 4: reflections
