@@ -25,20 +25,11 @@ vec3 fetch(ivec2 p, ivec2 limit) {
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
     ivec2 limit = textureSize(source, 0) - 1;
-    vec3 b = fetch(p + ivec2(0, 1), limit);
-    vec3 d = fetch(p + ivec2(-1, 0), limit);
     vec3 e = fetch(p, limit);
-    vec3 f = fetch(p + ivec2(1, 0), limit);
-    vec3 h = fetch(p + ivec2(0, -1), limit);
-
-    vec3 mn = min(min(min(b, d), min(f, h)), e);
-    vec3 mx = max(max(max(b, d), max(f, h)), e);
-    // the lobe that would push the result to 0 (hit_min) or to 1 (hit_max), per channel
-    vec3 hit_min = mn / max(4.0 * mx, vec3(1.0 / 4096.0));
-    vec3 hit_max = (vec3(1.0) - mx) / min(4.0 * mn - 4.0, vec3(-1.0 / 4096.0));
-    vec3 lobe3 = max(-hit_min, hit_max);
-    float lobe = max(-0.1875, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0)) * sharpness;
-    vec3 color = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+    // 2-tap bilinear unsharp mask (replaces 5 texelFetch + per-channel RCAS).
+    vec2 inv_s = 1.0 / vec2(limit + 1);
+    vec3 bl = min(texture(source, (vec2(p) + vec2(1.0)) * inv_s).rgb, vec3(1.0));
+    vec3 color = e + (e - bl) * (sharpness * 0.5);
     color = clamp(color, 0.0, 1.0);
 
     vec2 out_uv = gl_FragCoord.xy / output_size;
