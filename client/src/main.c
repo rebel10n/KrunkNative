@@ -2206,6 +2206,22 @@ static int init_defer_enabled(void) {
     if (v < 0) {
         const char *e = getenv("KRUNKNATIVE_INIT_DEFER");
         v = !(e && !strcmp(e, "0"));
+#ifdef __EMSCRIPTEN__
+        if (v) {
+            const int fast = EM_ASM_INT({
+                try {
+                    var q = new URLSearchParams(location.search);
+                    var a = q.get('kn_autoplay');
+                    var p = q.get('kn_pov');
+                    var f = q.get('kn_fast_boot');
+                    return (a && a !== '0' && a !== 'false') ||
+                           (p && p !== '0' && p !== 'false') ||
+                           (f && f !== '0' && f !== 'false') ? 1 : 0;
+                } catch (e) { return 0; }
+            });
+            if (fast) v = 0;
+        }
+#endif
     }
     return v;
 }

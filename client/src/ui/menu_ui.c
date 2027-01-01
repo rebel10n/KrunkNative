@@ -860,9 +860,42 @@ static int menu_boot_waiting(void) {
     return !g_boot_any && g_ui.client && (const void *) g_ui.client->game.mode == g_boot_mode;
 }
 
+#ifdef __EMSCRIPTEN__
+static int menu_fast_boot(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = EM_ASM_INT({
+            try {
+                var q = new URLSearchParams(location.search);
+                var a = q.get('kn_autoplay');
+                var p = q.get('kn_pov');
+                var f = q.get('kn_fast_boot');
+                return (a && a !== '0' && a !== 'false') ||
+                       (p && p !== '0' && p !== 'false') ||
+                       (f && f !== '0' && f !== 'false') ? 1 : 0;
+            } catch (e) { return 0; }
+        });
+    }
+    return cached;
+}
+#endif
+
 // Per frame: the first INIT after the curtain went up (and was drawn once) starts the fade.
 static void menu_boot_tick(void) {
     if (!g_boot_curtain) return;
+#ifdef __EMSCRIPTEN__
+    if (menu_fast_boot()) {
+        if (menu_boot_waiting()) return;
+        g_boot_curtain = 0;
+        g_boot_settled = 1;
+        set_style("instructionsFadeBG", "transition", "none");
+        set_style("instructionsFadeBG", "opacity", "0");
+        set_display("instructionsFadeBG", "none");
+        menu_update_instructions();
+        g_preview_reveal = 0;
+        return;
+    }
+#endif
     if (!g_boot_settled) {
         g_boot_settled = 1;
         return;

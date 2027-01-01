@@ -4904,15 +4904,16 @@ static void hud_demo(Client *client, const double now) {
 // client_set_menu_open(0). Mirrors the hide half of krunknative.js applyMenuOpen(false)
 // and skips itself as soon as the menu logic has done its job.
 static void hud_autoplay_hide_menu(void) {
-    const HtmlElem holder = html_dom_by_id("menuHolder");
-    char display[16];
-    if (!holder || html_dom_get_style(holder, "display", display, sizeof(display)) < 0 || strcmp(display, "block") != 0) return;
-
-    KN_LOG_VERBOSE2("[hud_ui] autoplay: hiding the menu markup (menu_apply_open not active)\n");
+    KN_LOG_VERBOSE2("[hud_ui] autoplay: hiding menu and loading overlays\n");
     html_dom_set_class(html_dom_root(), "kn-menu-open", 0);
-    html_dom_set_display(holder, "none");
+    dom_display("menuHolder", "none");
     dom_display("menuHider", "none");
     dom_display("instructionHolder", "none");
+    dom_style("instructionsFadeBG", "transition", "none");
+    dom_style("instructionsFadeBG", "opacity", "0");
+    dom_display("instructionsFadeBG", "none");
+    dom_display("loadingBg", "none");
+    dom_display("loadingBg1", "none");
     dom_display("gameNameHolder", "none");
     dom_display("spectButton", "none");
     dom_display("speakerDisplay", "block");
@@ -4927,7 +4928,11 @@ static void hud_autoplay(Client *client) {
         ui->autoplay = hud_test_flag("kn_autoplay", "KRUNKNATIVE_AUTOPLAY");
         ui->demo = hud_test_flag("kn_hud_demo", "KRUNKNATIVE_HUD_DEMO");
     }
-    if (!ui->autoplay || ui->autoplay_done || client->in_game || !client->game.ready || !hud_connected(client)) return;
+    if (!ui->autoplay) return;
+    if (client->in_game || (client->game.ready && hud_connected(client))) {
+        hud_autoplay_hide_menu();
+    }
+    if (ui->autoplay_done || client->in_game || !client->game.ready || !hud_connected(client)) return;
 
     ui->autoplay_done = 1;
     // KRUNKNATIVE_AUTOPLAY_SPECTATE=1 / ?kn_autoplay_spectate=1: enter as a spectator (toggleSpect)

@@ -16,6 +16,9 @@
 
 #include "html_dom.h"
 #include "i18n.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 static int g_loads;          // loads begun this session (iíîíïiì, :223024)
 static int g_visible;        // the card is on screen
@@ -70,7 +73,37 @@ static void write_thumb(const char *thumb) {
     if (thumb) html_dom_set_attr(img, "src", thumb);
 }
 
+#ifdef __EMSCRIPTEN__
+static int v10_loading_fast_boot(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = EM_ASM_INT({
+            try {
+                var q = new URLSearchParams(location.search);
+                var a = q.get('kn_autoplay');
+                var p = q.get('kn_pov');
+                var f = q.get('kn_fast_boot');
+                return (a && a !== '0' && a !== 'false') ||
+                       (p && p !== '0' && p !== 'false') ||
+                       (f && f !== '0' && f !== 'false') ? 1 : 0;
+            } catch (e) { return 0; }
+        });
+    }
+    return cached;
+}
+#endif
+
 void v10_loading_begin(const V10LoadingMap *map, const double now_ms) {
+#ifdef __EMSCRIPTEN__
+    if (v10_loading_fast_boot()) {
+        g_loads++;
+        g_visible = 0;
+        g_hide_at = -1.0;
+        g_gone_at = -1.0;
+        set_display_by_id("loadingBg", "none");
+        return;
+    }
+#endif
     const int loads_before = g_loads++;
     const double hold = v10_loading_hold_ms(loads_before);
     g_hide_at = now_ms + hold; // a newer load replaces an older one's schedule (the generation check, :223011)
