@@ -2519,6 +2519,7 @@ void krunker_net_reconnect(Client *client) {
 
 int krunker_net_send_packet(const NetPacketType type, const void *payload, const uint16_t length) {
     if (K.state != KS_OPEN) return 0;
+    if (krunker_pov_mirror_enabled()) return 0; /* Read-only Bot POV mirror never sends C2S inputs. */
     client_net_log_packet("=>", type, payload, length);
     pthread_mutex_lock(&K.lock);
     const int sent = krunker_link_send_ours(&K.link, type, payload, length);
@@ -2856,6 +2857,39 @@ void krunker_net_tick(Client *client) {
         if (K.access[0] && rp_known) krunker_account_note_points(points);
     }
     if (K.state != KS_OFF) kmap_tick(client ? client : K.client);
+    if (K.state == KS_OPEN && krunker_pov_mirror_enabled()) {
+        Client *pc = client ? client : K.client;
+        Player *me = pc ? pc->me : NULL;
+        KrunkerPovPose pose;
+        static uint32_t s_last_seq;
+        static double s_pose_t;
+        if (me && pc->game.ready && krunker_link_pov_peek(&pose)) {
+            const double now = glfwGetTime();
+            if (pose.seq != s_last_seq) {
+                s_last_seq = pose.seq;
+                s_pose_t = now;
+            }
+            double dt = now - s_pose_t;
+            if (dt < 0.0) dt = 0.0;
+            else if (dt > 0.08) dt = 0.08; /* Bound dead-reckon extrapolation to 80 ms. */
+            me->position.x = pose.x + pose.vx * (float) dt;
+            me->position.y = pose.y + pose.vy * (float) dt;
+            me->position.z = pose.z + pose.vz * (float) dt;
+            me->velocity.x = pose.vx;
+            me->velocity.y = pose.vy;
+            me->velocity.z = pose.vz;
+            me->direction.y = pose.yaw;
+            me->direction.x = pose.pitch;
+            me->on_ground = (pose.flags & 1u) ? 1 : 0;
+            me->crouch_val = (pose.flags & 2u) ? 1.0f : 0.0f;
+            me->aim_val = (pose.flags & 4u) ? 1.0f : 0.0f;
+            me->did_shoot = (pose.flags & 8u) ? 1 : 0;
+            me->active = (pose.flags & 16u) ? 1 : 0;
+            if (pose.health >= 0) me->health = (float) pose.health;
+            pc->camera.rotation.x = pose.pitch;
+            pc->camera.rotation.y = pose.yaw;
+        }
+    }
     trace_sync_tick(client ? client : K.client);
     recps_probe_tick();
     if (K.leave_unsupported && K.state != KS_OFF) {

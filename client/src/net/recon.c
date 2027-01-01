@@ -16,6 +16,7 @@
 // KRUNKNATIVE_NET_JITTER_MS=<+- ms> hold every received packet and every sent input batch
 // that long (order kept, like TCP). KRUNKNATIVE_RECON_LOG=1 prints each correction.
 #include <client.h>
+#include <krunker_link.h>
 #include "klog.h"
 #include <game_config.h> // game_network_data: the "q" window (tickRate)
 #include <ks_client.h> // ks_client_no_prediction
@@ -328,7 +329,7 @@ void client_recon_apply(Client *client, const NetReconPacket *packet) {
     // (net_reconcile's snap leaves these fields alone, so writing them first is the same)
     const int move_vals = g_move_vals.valid && g_move_vals.packet.ack_seq == packet->ack_seq;
     g_move_vals.valid = 0;
-    if (client->game.is_local || !me || !me->active) return;
+    if (client->game.is_local || !me || !me->active || krunker_pov_mirror_enabled()) return;
     if (move_vals) player_movement_apply_vals(me, g_move_vals.packet.scheme, g_move_vals.packet.vals, g_move_vals.packet.count);
 
     const vec3 predicted = me->position;

@@ -379,14 +379,11 @@ bool krunker_rt_bevel_near_edge() {
     return max(min(ed.x, ed.y), max(min(ed.y, ed.z), min(ed.x, ed.z))) <= max_w;
 }
 
-vec3 krunker_rt_bevel(vec3 n, vec3 g) {
-    int bevel_faces = krunker_rt_bevel_faces();
+vec3 krunker_rt_bevel(vec3 n, vec3 g, int bevel_faces, mat3 m, vec3 gloc) {
     if ((rt_effects & 1024) == 0 || bevel_faces == 0) return n; // RT_EFFECT_BEVEL
     vec3 scale = obj_scale;
     if (min(scale.x, min(scale.y, scale.z)) < 1e-4) return n;
     vec3 d = local_pos - vec3(0.0, 0.5, 0.0); // from the cube's centre, components in [-0.5, 0.5]
-    mat3 m = krunker_model_mat3();
-    vec3 gloc = transpose(m) * g; // the local direction of the geometric normal (M^T n_w is parallel to n_l for TRS)
     vec3 ag = abs(gloc);
     int f = ag.x >= ag.y && ag.x >= ag.z ? 0 : (ag.y >= ag.z ? 1 : 2);
     float facing = gloc[f] * d[f] >= 0.0 ? 1.0 : -1.0; // -1: an inside (back) face of a double-sided / BackSide box
@@ -437,68 +434,85 @@ float rt_octave_fade(float period, float footprint) {
     return 1.0 - smoothstep(0.12 * period, 0.35 * period, footprint);
 }
 
-// rt_vnoise at three points at once (the height and its two finite-difference neighbours): a point in the same
-// lattice cell as the first reuses its four corner hashes. Each component is exactly rt_vnoise of its own point.
-vec3 rt_vnoise3(vec2 q0, vec2 q1, vec2 q2) {
-    vec2 i0 = floor(q0);
-    float a = rt_hash12(i0), b = rt_hash12(i0 + vec2(1.0, 0.0));
-    float c = rt_hash12(i0 + vec2(0.0, 1.0)), d = rt_hash12(i0 + vec2(1.0, 1.0));
-    vec2 f = q0 - i0;
+// Value noise and its analytical partial derivatives (h, dh/dx, dh/dy) in vectorized SoA corner hashes
+// with shared x/y pre-fract and no lattice-edge branch (avoids SIMD wave divergence on radeonsi).
+vec3 rt_vnoise_grad(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = p - i;
     vec2 u = f * f * (3.0 - 2.0 * f);
-    vec3 r;
-    r.x = mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-    vec2 i1 = floor(q1);
-    if (i1 == i0) {
-        f = q1 - i1; u = f * f * (3.0 - 2.0 * f);
-        r.y = mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-    } else {
-        r.y = rt_vnoise(q1);
-    }
-    vec2 i2 = floor(q2);
-    if (i2 == i0) {
-        f = q2 - i2; u = f * f * (3.0 - 2.0 * f);
-        r.z = mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-    } else {
-        r.z = rt_vnoise(q2);
-    }
-    return r;
+    vec2 du = 6.0 * f * (1.0 - f);
+    vec2 hx = fract(vec2(i.x, i.x + 1.0) * 0.1031);
+    vec2 hy = fract(vec2(i.y, i.y + 1.0) * 0.1031);
+    vec4 qx = hx.xyxy;
+    vec4 qy = hy.xxyy;
+    vec4 dd = qx * (2.0 * qy + qx) + 33.33 * (2.0 * qx + qy);
+    vec4 h4 = fract((qx + qy + 2.0 * dd) * (qx + dd));
+    float ab = h4.y - h4.x;
+    float ac = h4.z - h4.x;
+    float abcd = h4.x - h4.y - h4.z + h4.w;
+    float h = h4.x + ab * u.x + ac * u.y + abcd * u.x * u.y;
+    vec2 dh = vec2(ab + abcd * u.y, ac + abcd * u.x) * du;
+    return vec3(h, dh);
 }
 
-// The material's height at the face points p0 (the fragment) and p1, p2 (its finite-difference neighbours; world
-// units, .x along the face's longer side): 0.5 = level. `fade` holds the octaves' rt_octave_fade weights; an octave
-// whose weight is 0 adds exactly 0, so it is not evaluated (most of a frame is far enough that the fine octaves have
-// faded out). Each component is the same arithmetic as one point evaluated on its own.
-vec3 rt_detail_height3(vec2 p0, vec2 p1, vec2 p2, vec3 fade, int kind) {
-    vec3 h = vec3(0.5);
-    if (kind == 1) { // stone: faint broad mottling, slab-scale pitting, a fine grain. The broad (7-unit) octave is
-                     // kept weak: at 0.55 it read as room-sized dirt stains on Kanji's floors under Cinematic.
-        if (fade.x > 0.0) h += (rt_vnoise3(p0 / 7.0, p1 / 7.0, p2 / 7.0) - 0.5) * 0.12 * fade.x;
-        if (fade.y > 0.0) h += (rt_vnoise3(p0 / 1.7 + 11.0, p1 / 1.7 + 11.0, p2 / 1.7 + 11.0) - 0.5) * 0.30 * fade.y;
-        if (fade.z > 0.0) h += (rt_vnoise3(p0 * 2.5 + 23.0, p1 * 2.5 + 23.0, p2 * 2.5 + 23.0) - 0.5) * 0.22 * fade.z;
-        return h;
+// The material's height (0.5 = level) and analytical gradient wrt face point p (world units, .x along the face's
+// longer side). `fade` holds the octaves' rt_octave_fade weights; an octave whose weight is 0 is skipped.
+vec3 rt_detail_height_grad(vec2 p, vec3 fade, int kind) {
+    float h = 0.5;
+    vec2 dh = vec2(0.0);
+    if (kind == 1) { // stone: faint broad mottling, slab-scale pitting, a fine grain
+        if (fade.x > 0.0) {
+            float w = 0.12 * fade.x;
+            vec3 v = rt_vnoise_grad(p * (1.0 / 7.0));
+            h += (v.x - 0.5) * w;
+            dh += v.yz * (w * (1.0 / 7.0));
+        }
+        if (fade.y > 0.0) {
+            float w = 0.30 * fade.y;
+            vec3 v = rt_vnoise_grad(p * (1.0 / 1.7) + 11.0);
+            h += (v.x - 0.5) * w;
+            dh += v.yz * (w * (1.0 / 1.7));
+        }
+        if (fade.z > 0.0) {
+            float w = 0.22 * fade.z;
+            vec3 v = rt_vnoise_grad(p * 2.5 + 23.0);
+            h += (v.x - 0.5) * w;
+            dh += v.yz * (w * 2.5);
+        }
+        return vec3(h, dh);
     }
     if (kind == 2) { // metal: brushed streaks along the long side (long, thin cells)
-        if (fade.x <= 0.0) return h;
-        vec3 streak = rt_vnoise3(vec2(p0.x * 0.12, p0.y * 9.0), vec2(p1.x * 0.12, p1.y * 9.0), vec2(p2.x * 0.12, p2.y * 9.0)) * 0.7
-                    + rt_vnoise3(vec2(p0.x * 0.4 + 5.0, p0.y * 3.0), vec2(p1.x * 0.4 + 5.0, p1.y * 3.0), vec2(p2.x * 0.4 + 5.0, p2.y * 3.0)) * 0.3;
-        return 0.5 + (streak - 0.5) * fade.x;
+        if (fade.x <= 0.0) return vec3(h, dh);
+        vec3 v0 = rt_vnoise_grad(vec2(p.x * 0.12, p.y * 9.0));
+        vec3 v1 = rt_vnoise_grad(vec2(p.x * 0.4 + 5.0, p.y * 3.0));
+        float s = v0.x * 0.7 + v1.x * 0.3;
+        vec2 ds = v0.yz * vec2(0.084, 6.3) + v1.yz * vec2(0.12, 0.9);
+        return vec3(0.5 + (s - 0.5) * fade.x, ds * fade.x);
     }
     if (kind == 3) { // wood: grain lines along the long side, warped
         if (fade.x > 0.0) {
-            vec3 warp = rt_vnoise3(p0 * vec2(0.06, 0.35), p1 * vec2(0.06, 0.35), p2 * vec2(0.06, 0.35)) * 3.0;
-            vec3 rings = 0.5 + 0.5 * sin((vec3(p0.y, p1.y, p2.y) + warp) * 5.0);
-            h += (rings - 0.5) * 0.8 * fade.x;
+            vec3 wv = rt_vnoise_grad(p * vec2(0.06, 0.35));
+            float ang = (p.y + wv.x * 3.0) * 5.0;
+            float rings = 0.5 + 0.5 * sin(ang);
+            float wt = 0.8 * fade.x;
+            h += (rings - 0.5) * wt;
+            dh += (2.5 * cos(ang) * wt) * vec2(wv.y * 0.18, 1.0 + wv.z * 1.05);
         }
-        if (fade.y > 0.0) h += (rt_vnoise3(vec2(p0.x * 0.3, p0.y * 12.0), vec2(p1.x * 0.3, p1.y * 12.0), vec2(p2.x * 0.3, p2.y * 12.0)) - 0.5) * 0.3 * fade.y;
-        return h;
+        if (fade.y > 0.0) {
+            float wt = 0.3 * fade.y;
+            vec3 v = rt_vnoise_grad(vec2(p.x * 0.3, p.y * 12.0));
+            h += (v.x - 0.5) * wt;
+            dh += v.yz * vec2(0.3, 12.0) * wt;
+        }
+        return vec3(h, dh);
     }
-    return h;
+    return vec3(h, dh);
 }
 
-// Albedo variation, a bumped normal and a roughness offset for a map cube's face (rt_cine; rt_bevel_faces != 0 marks
+// Albedo variation, a bumped normal and a roughness offset for a map cube's face (rt_cine; bevel_faces != 0 marks
 // a map cube). Returns the roughness offset (metal streaks vary the gloss).
-float krunker_rt_detail(inout vec3 albedo, inout vec3 normal, vec3 g) {
-    if (!rt_cine || krunker_rt_bevel_faces() == 0) return 0.0;
+float krunker_rt_detail(inout vec3 albedo, inout vec3 normal, int bevel_faces, mat3 m, vec3 gloc) {
+    if (!rt_cine || bevel_faces == 0) return 0.0;
     vec3 scale = obj_scale;
     if (min(scale.x, min(scale.y, scale.z)) < 1e-4) return 0.0;
     float strength = rt_cine_untextured ? 1.0 : 0.35;
@@ -510,8 +524,6 @@ float krunker_rt_detail(inout vec3 albedo, inout vec3 normal, vec3 g) {
     albedo *= 1.0 + (obj - 0.5) * 0.08 * strength;
 
     if (rt_cine_detail == 0) return 0.0;
-    mat3 m = krunker_model_mat3();
-    vec3 gloc = transpose(m) * g;
     vec3 ag = abs(gloc);
     int f = ag.x >= ag.y && ag.x >= ag.z ? 0 : (ag.y >= ag.z ? 1 : 2);
     int ua = f == 0 ? 1 : 0;
@@ -522,17 +534,17 @@ float krunker_rt_detail(inout vec3 albedo, inout vec3 normal, vec3 g) {
     float footprint = max(length(fwidth(p)), 1e-4);
     int kind = rt_cine_detail;
 
-    // the octaves' fade weights, once (rt_detail_height skips an octave that has faded out entirely)
+    // the octaves' fade weights, once (rt_detail_height_grad skips an octave that has faded out entirely)
     vec3 fade = kind == 1 ? vec3(rt_octave_fade(7.0, footprint), rt_octave_fade(1.7, footprint), rt_octave_fade(0.4, footprint))
               : kind == 2 ? vec3(rt_octave_fade(0.11, footprint), 0.0, 0.0)
                           : vec3(rt_octave_fade(1.25, footprint), rt_octave_fade(0.08, footprint), 0.0);
-    float e = 0.15;
-    vec3 hs = rt_detail_height3(p, p + vec2(e, 0.0), p + vec2(0.0, e), fade, kind);
-    float h = hs.x, hx = hs.y, hy = hs.z;
+    if (all(lessThanEqual(fade, vec3(0.0)))) return 0.0;
+    vec3 hg = rt_detail_height_grad(p, fade, kind);
+    float h = hg.x;
     // slope gain per class; stone 0.45 bent the normal of slab-scale noise enough that grazing (moon / sun) light
     // drew diagonal streaks across Kanji's flat floors: stone reads through its albedo grain, the relief stays faint
     float amp = (kind == 1 ? 0.1 : kind == 2 ? 0.05 : 0.18) * strength;
-    vec3 grad = (tu * (hx - h) + tv * (hy - h)) / e;
+    vec3 grad = tu * hg.y + tv * hg.z;
     normal = normalize(normal - grad * amp);
 
     float tint = kind == 1 ? 0.22 : kind == 2 ? 0.10 : 0.30; // albedo contrast per class (stone 0.32 read as dirt)
@@ -542,12 +554,10 @@ float krunker_rt_detail(inout vec3 albedo, inout vec3 normal, vec3 g) {
 
 // Contact creases: a cube face darkens within ~0.6 units of an edge where the map masked the neighbour face (the
 // box meets another object there: a concave corner the bevel leaves sharp).
-float krunker_rt_crease(vec3 g) {
-    int bevel_faces = krunker_rt_bevel_faces();
-    if (!rt_cine || bevel_faces == 0) return 1.0;
+float krunker_rt_crease(int bevel_faces, float edge_d, vec3 gloc) {
+    if (!rt_cine || bevel_faces == 0 || bevel_faces == 63 || edge_d >= 0.6) return 1.0;
     vec3 scale = obj_scale;
     if (min(scale.x, min(scale.y, scale.z)) < 1e-4) return 1.0;
-    vec3 gloc = transpose(krunker_model_mat3()) * g;
     vec3 ag = abs(gloc);
     int f = ag.x >= ag.y && ag.x >= ag.z ? 0 : (ag.y >= ag.z ? 1 : 2);
     vec3 d = local_pos - vec3(0.0, 0.5, 0.0);
@@ -1598,9 +1608,16 @@ void main() {
     pbr_active = false;
     if (lighting_enabled && !basic_material) {
         vec3 normal;
-        bool bevel_near = (rt_effects & 1024) != 0 && krunker_rt_bevel_faces() != 0 && krunker_rt_bevel_near_edge();
+        int bevel_faces = krunker_rt_bevel_faces();
+        float edge_d = 1e9;
+        if (bevel_faces != 0 && min(obj_scale.x, min(obj_scale.y, obj_scale.z)) >= 1e-4) {
+            vec3 ed = (vec3(0.5) - abs(local_pos - vec3(0.0, 0.5, 0.0))) * obj_scale;
+            edge_d = max(min(ed.x, ed.y), max(min(ed.y, ed.z), min(ed.x, ed.z)));
+        }
+        float bevel_max_w = rt_cine ? max(rt_bevel_width, 1.0) : rt_bevel_width;
+        bool bevel_near = (rt_effects & 1024) != 0 && bevel_faces != 0 && edge_d <= bevel_max_w;
         bool need_geom = (!use_flat_normal && !use_vertex_normal) ||
-                         (krunker_rt_bevel_faces() != 0 && (bevel_near || rt_cine));
+                         (bevel_faces != 0 && (bevel_near || rt_cine));
         vec3 geom_normal = need_geom ? normalize(cross(dFdx(world_pos), dFdy(world_pos))) : vec3(0.0, 1.0, 0.0);
 
         if (use_flat_normal) {
@@ -1619,10 +1636,17 @@ void main() {
         if (use_normal_map) {
             norm_tex = texture(normal_map, maps_flip_v ? vec2(t_tex_coord.x, 1.0 - t_tex_coord.y) : t_tex_coord.xy);
         }
-        float rt_detail_rough = krunker_rt_detail(albedo, normal, geom_normal); // Cinematic surface detail (0 / no-op without rt_cine)
+        bool need_cube_frame = bevel_faces != 0 && (bevel_near || (rt_cine && (rt_cine_detail != 0 || (bevel_faces != 63 && edge_d < 0.6))));
+        mat3 cube_m = mat3(1.0);
+        vec3 cube_gloc = vec3(0.0);
+        if (need_cube_frame) {
+            cube_m = krunker_model_mat3();
+            cube_gloc = transpose(cube_m) * geom_normal;
+        }
+        float rt_detail_rough = krunker_rt_detail(albedo, normal, bevel_faces, cube_m, cube_gloc); // Cinematic surface detail (0 / no-op without rt_cine)
         if (rt_cine) {
             float cav = (rt_cine_cavity && use_normal_map) ? (1.0 - 0.45 * clamp((0.5 - norm_tex.a) * 2.0, 0.0, 1.0)) : 1.0;
-            albedo *= krunker_rt_crease(geom_normal) * cav;
+            albedo *= krunker_rt_crease(bevel_faces, edge_d, cube_gloc) * cav;
         }
         vec3 diffuse = albedo;
         if (use_specular_map) specular_strength = texture(specular_map, maps_flip_v ? vec2(t_tex_coord.x, 1.0 - t_tex_coord.y) : t_tex_coord.xy).r;
@@ -1631,7 +1655,7 @@ void main() {
             map_n.xy *= normal_scale;
             normal = krunker_perturb_normal(normal, t_tex_coord.xy, map_n);
         }
-        if (bevel_near) normal = krunker_rt_bevel(normal, geom_normal); // Box Office RT bevelled cube edges (no-op unless RT_EFFECT_BEVEL on a map cube)
+        if (bevel_near) normal = krunker_rt_bevel(normal, geom_normal, bevel_faces, cube_m, cube_gloc); // Box Office RT bevelled cube edges (no-op unless RT_EFFECT_BEVEL on a map cube)
         float metalness = 0.0, roughness = 1.0, mat_ao = 1.0;
         bool rt_mat_active = (rt_effects & 128) != 0 && rt_mat_enabled; // RT_EFFECT_MATERIALS: a Box Office class
         bool rt_water_on = (rt_effects & 32768) != 0 && rt_water_kind > 0 && rt_mat_active; // RT_EFFECT_WATER (rt.h)

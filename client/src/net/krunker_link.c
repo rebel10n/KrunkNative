@@ -17,6 +17,9 @@
 //     (recon.c, NET_PACKET_INPUT_BATCH): that window becomes one delta-compressed "q".
 //   - cosmetics / skins / account fields are not mapped (a guest has none): SPAWNs carry none.
 #include <krunker_link.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 #include <player_names.h> // Hide player names (player_names.h)
 #include "krunker_link_internal.h" // krunker_link_world.c: mode objectives / world objects
 #include <ks_net.h> // GAME.NETWORK "sd" (ks_net_official.c)
@@ -3073,12 +3076,77 @@ static void account_frame(KrunkerLink *l, const KrunkerFrame *f) {
     account_emit(l, name, f->args, argc);
 }
 
+static KrunkerPovPose g_kn_pov_pose;
+
+int krunker_link_pov_peek(KrunkerPovPose *out) {
+    if (!g_kn_pov_pose.valid || !out) return 0;
+    *out = g_kn_pov_pose;
+    return 1;
+}
+
+void krunker_link_pov_reset(void) {
+    memset(&g_kn_pov_pose, 0, sizeof(g_kn_pov_pose));
+}
+
+int krunker_pov_mirror_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+#ifdef __EMSCRIPTEN__
+        cached = EM_ASM_INT({
+            try {
+                var v = new URLSearchParams(location.search).get('kn_pov');
+                return (v && v !== '0' && v !== 'false') ? 1 : 0;
+            } catch (e) { return 0; }
+        });
+#else
+        const char *env = getenv("KRUNKNATIVE_POV_MIRROR");
+        cached = (env && env[0] && strcmp(env, "0") != 0) ? 1 : 0;
+#endif
+    }
+    return cached;
+}
+
 int krunker_link_on_frame(KrunkerLink *l, const uint8_t *data, const size_t len) {
     KrunkerFrame f;
     const int err = krunker_proto_decode(data, len, 0, &f);
     if (err != KRUNKER_PROTO_OK) {
         note(l, KRUNKER_LINK_EV_NOTE, "malformed frame (%zu bytes): %s", len, krunker_proto_strerror(err));
         return 0;
+    }
+    if (f.name_len == 4 && memcmp(f.name, "kn_b", 4) == 0) {
+        const KrunkerValue *arr = arg(&f, 0);
+        int ok = 0;
+        if (krunker_is(arr, KRUNKER_ARRAY)) {
+            for (uint32_t i = 0; i < arr->len; i++) {
+                const KrunkerValue *item = &arr->u.items[i];
+                if (krunker_is(item, KRUNKER_BIN) && item->u.str && item->len > 0) {
+                    ok += krunker_link_on_frame(l, (const uint8_t *) item->u.str, item->len);
+                }
+            }
+        }
+        krunker_frame_free(&f);
+        return ok > 0 ? 1 : 0;
+    }
+    if (f.name_len == 6 && memcmp(f.name, "kn_pov", 6) == 0) {
+        const KrunkerValue *arr = arg(&f, 0);
+        if (krunker_is(arr, KRUNKER_ARRAY) && arr->len >= 12) {
+            g_kn_pov_pose.x = (float) num(&arr->u.items[0], 0) * 0.01f;
+            g_kn_pov_pose.y = (float) num(&arr->u.items[1], 0) * 0.01f;
+            g_kn_pov_pose.z = (float) num(&arr->u.items[2], 0) * 0.01f;
+            g_kn_pov_pose.vx = (float) num(&arr->u.items[3], 0) * 0.01f;
+            g_kn_pov_pose.vy = (float) num(&arr->u.items[4], 0) * 0.01f;
+            g_kn_pov_pose.vz = (float) num(&arr->u.items[5], 0) * 0.01f;
+            g_kn_pov_pose.yaw = (float) num(&arr->u.items[6], 0) * 0.0001f;
+            g_kn_pov_pose.pitch = (float) num(&arr->u.items[7], 0) * 0.0001f;
+            g_kn_pov_pose.flags = (uint8_t) num(&arr->u.items[8], 0);
+            g_kn_pov_pose.weapon = (int) num(&arr->u.items[9], 0);
+            g_kn_pov_pose.ammo = (int) num(&arr->u.items[10], 0);
+            g_kn_pov_pose.health = (int) num(&arr->u.items[11], 0);
+            g_kn_pov_pose.seq++;
+            g_kn_pov_pose.valid = 1;
+        }
+        krunker_frame_free(&f);
+        return 1;
     }
     l->frames_in++;
     krunker_link_log_text(l->last_recv, sizeof(l->last_recv), f.name, f.name_len);

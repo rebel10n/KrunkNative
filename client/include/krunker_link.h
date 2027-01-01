@@ -440,6 +440,21 @@ void krunker_link_init(KrunkerLink *link, const KrunkerLinkIO *io, int64_t ahkey
 void krunker_link_reset(KrunkerLink *link);
 // One received binary frame. 0 = malformed (logged and dropped; the session goes on).
 int krunker_link_on_frame(KrunkerLink *link, const uint8_t *data, size_t len);
+// 60 Hz quantized Bot POV mirror state carried by ["kn_pov", [...]] frames.
+typedef struct {
+    int valid;
+    uint32_t seq;
+    float x, y, z;
+    float vx, vy, vz;
+    float yaw, pitch;
+    uint8_t flags; /* bit0=on_ground, bit1=crouch, bit2=ads, bit3=shoot, bit4=alive */
+    int weapon;
+    int ammo;
+    int health;
+} KrunkerPovPose;
+int krunker_link_pov_peek(KrunkerPovPose *out);
+void krunker_link_pov_reset(void);
+int krunker_pov_mirror_enabled(void);
 // One of our outbound packets: translated and sent, or dropped. 1 = something was sent.
 int krunker_link_send_ours(KrunkerLink *link, NetPacketType type, const void *payload, uint16_t length);
 // The frame at `index` of the open "q" window fired (a shot or a melee: v10 sets the input's syncTime):
