@@ -89,7 +89,8 @@
 #include <lobby_ui.h> // WP-E: lobby packets, match vote cards (net/lobby_events.c)
 #include <krunker_captcha.h> // krunker_captcha_needs_player: the challenge modal takes the pointer
 #include <kn_webview.h>       // the challenge drawn in the game UI: its pointer / key codes
-#include <krunker_net.h> // KN_KRUNKER_OFFICIAL: --krunker / ?krunker= joins an official krunker.io game (net/krunker_net.c)
+#include <krunker_net.h>
+#include <krunker_link.h> // KN_KRUNKER_OFFICIAL: --krunker / ?krunker= joins an official krunker.io game (net/krunker_net.c)
 #include <game_config.h> // WP-E: GAME_CONFIG on INIT, the round's networkData
 #include <map_catalog.h> // startup map lookup (--map, --sandbox, ?map=, ?sandbox)
 #include <game_reload.h> // F5: the full reload (game_reload.c)
@@ -1398,7 +1399,11 @@ int main(int argc, char **argv) {
         audio_init();
     }
 #else
+#ifdef __EMSCRIPTEN__
+    if (!SCENARIO_ACTIVE() && !krunker_pov_mirror_enabled()) audio_init();
+#else
     if (!SCENARIO_ACTIVE()) audio_init();
+#endif
 #endif
 
     // Krunker v10.0.3 is the only version (shared/include/ruleset.h): the version toggle's saved
@@ -1468,9 +1473,19 @@ int main(int argc, char **argv) {
                                client_render_settings()->resolution);
                     }
                 }
+                char *kn_fps = web_query_string("kn_fps");
+                if (kn_fps) {
+                    int fps = atoi(kn_fps);
+                    free(kn_fps);
+                    if (fps >= 10 && fps <= 240) {
+                        char fps_buf[16];
+                        snprintf(fps_buf, sizeof(fps_buf), "%d", fps);
+                        client_apply_setting(&INSTANCE, "updateRate", fps_buf);
+                    }
+                }
             }
 #endif
-            mods_ui_autoload_last(); // autoLoadLast: the last loaded mod again
+            if (!krunker_pov_mirror_enabled()) mods_ui_autoload_last(); // autoLoadLast: the last loaded mod again
         }
 #endif
     }

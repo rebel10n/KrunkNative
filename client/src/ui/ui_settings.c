@@ -1118,6 +1118,7 @@ void ui_settings_apply_preset_silent(const int target) {
             {"rtShafts", "false"}, {"rtSky", "false"}, {"rtLocalLights", "false"},
             {"lowSpec", "true"}, {"noTex", "true"}, {"shadows", "false"},
             {"ambientShading", "false"}, {"particles", "false"}, {"lighting", "0"},
+            {"postProcessing", "false"}, {"antiAlias", "false"},
         };
         Client *client = menu_ui()->client;
         for (size_t i = 0; i < sizeof(PERF_FORCE) / sizeof(PERF_FORCE[0]); i++) {
