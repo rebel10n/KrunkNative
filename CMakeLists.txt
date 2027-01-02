@@ -86,7 +86,8 @@ if (NOT EMSCRIPTEN AND NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AM
     list(APPEND SHARED_SOURCES
         ${CMAKE_SOURCE_DIR}/shared/src/asm/kn_math_x86_64.S
         ${CMAKE_SOURCE_DIR}/shared/src/asm/kn_physics_x86_64.S
-        ${CMAKE_SOURCE_DIR}/shared/src/asm/kn_net_dsp_x86_64.S)
+        ${CMAKE_SOURCE_DIR}/shared/src/asm/kn_net_dsp_x86_64.S
+        ${CMAKE_SOURCE_DIR}/shared/src/asm/kn_k2b2_x86_64.S)
 endif ()
 
 # Build version (shared/include/build_info.h): cmake/kn_version.cmake writes
@@ -882,6 +883,26 @@ else ()
     add_executable(knwp2_wire_test shared/include/knwp2.h shared/src/knwp2.c shared/tests/knwp2_wire_test.c)
     target_include_directories(knwp2_wire_test PRIVATE shared/include)
     add_test(NAME knwp2_wire_test COMMAND knwp2_wire_test)
+
+    # K2B2 x86-64 AVX2/BMI2 LZ77 + 4-way tANS + long-range dedup codec
+    add_executable(test_kn_k2b2 tests/test_kn_k2b2.c shared/src/kn_k2b2.c)
+    target_include_directories(test_kn_k2b2 PRIVATE shared/include)
+    if (KN_X86_64_ASM_ENABLED)
+        target_sources(test_kn_k2b2 PRIVATE shared/src/asm/kn_k2b2_x86_64.S)
+    endif ()
+    if (NOT WIN32)
+        target_link_libraries(test_kn_k2b2 PRIVATE pthread)
+    endif ()
+    add_test(NAME test_kn_k2b2 COMMAND test_kn_k2b2)
+
+    add_executable(kn_k2b2 tools/kn_k2b2_cli.c shared/src/kn_k2b2.c)
+    target_include_directories(kn_k2b2 PRIVATE shared/include)
+    if (KN_X86_64_ASM_ENABLED)
+        target_sources(kn_k2b2 PRIVATE shared/src/asm/kn_k2b2_x86_64.S)
+    endif ()
+    if (NOT WIN32)
+        target_link_libraries(kn_k2b2 PRIVATE pthread)
+    endif ()
 
     # Embeddable KrunkNative Server SDK static library (zero sockets, zero GL) + unit test
     add_library(kn_sdk_server STATIC
