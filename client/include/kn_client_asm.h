@@ -488,6 +488,22 @@ extern "C" {
  * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
  * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
  * WASM SIMD128.
+ *
+ * kn_rgba_copy_rgb_keep_alpha* copies R, G, B bytes from src into dst while
+ * preserving dst's existing alpha byte:
+ *   dst[4*i + 0..2] = src[4*i + 0..2]
+ *   dst[4*i + 3]    = dst[4*i + 3]
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
+ * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
+ * WASM SIMD128.
+ *
+ * kn_rgba_invert_alpha* inverts only the alpha byte (255 - A, or A ^ 0xFF)
+ * while leaving R, G, B bytes untouched:
+ *   dst[4*i + 0..2] = src[4*i + 0..2]
+ *   dst[4*i + 3]    = 255 - src[4*i + 3]
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
+ * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
+ * WASM SIMD128.
  */
 
 enum {
@@ -859,6 +875,14 @@ void kn_rgba_permute_scalar(uint8_t *dst_rgba,
                             uint8_t p3,
                             size_t pixel_count);
 
+void kn_rgba_copy_rgb_keep_alpha_scalar(uint8_t *dst_rgba,
+                                        const uint8_t *src_rgba,
+                                        size_t pixel_count);
+
+void kn_rgba_invert_alpha_scalar(uint8_t *dst_rgba,
+                                 const uint8_t *src_rgba,
+                                 size_t pixel_count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -1221,6 +1245,14 @@ void kn_rgba_permute(uint8_t *dst_rgba,
                      uint8_t p2,
                      uint8_t p3,
                      size_t pixel_count);
+
+void kn_rgba_copy_rgb_keep_alpha(uint8_t *dst_rgba,
+                                 const uint8_t *src_rgba,
+                                 size_t pixel_count);
+
+void kn_rgba_invert_alpha(uint8_t *dst_rgba,
+                          const uint8_t *src_rgba,
+                          size_t pixel_count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -1588,6 +1620,14 @@ void kn_rgba_permute_avx2(uint8_t *dst_rgba,
                           uint8_t p2,
                           uint8_t p3,
                           size_t pixel_count);
+
+void kn_rgba_copy_rgb_keep_alpha_avx2(uint8_t *dst_rgba,
+                                      const uint8_t *src_rgba,
+                                      size_t pixel_count);
+
+void kn_rgba_invert_alpha_avx2(uint8_t *dst_rgba,
+                               const uint8_t *src_rgba,
+                               size_t pixel_count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -1953,6 +1993,14 @@ void kn_rgba_permute_wasm_simd(uint8_t *dst_rgba,
                                uint8_t p2,
                                uint8_t p3,
                                size_t pixel_count);
+
+void kn_rgba_copy_rgb_keep_alpha_wasm_simd(uint8_t *dst_rgba,
+                                           const uint8_t *src_rgba,
+                                           size_t pixel_count);
+
+void kn_rgba_invert_alpha_wasm_simd(uint8_t *dst_rgba,
+                                    const uint8_t *src_rgba,
+                                    size_t pixel_count);
 #endif
 
 #ifdef __cplusplus

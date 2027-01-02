@@ -7867,6 +7867,159 @@ kn_rgba_permute_avx2:
     ret
     .size kn_rgba_permute_avx2, .-kn_rgba_permute_avx2
 
+
+/*
+ * void kn_rgba_copy_rgb_keep_alpha_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     size_t pixel_count)      // %rdx
+ *
+ * Copies R, G, B bytes from src into dst while preserving dst's existing alpha
+ * byte using 0x00FFFFFF / ~0x00FFFFFF masks (vpand / vpandn / vpor).
+ * Processes 8 px (32 B) per YMM iteration, 4 px (16 B) XMM tail, and 1 px
+ * (4 B) scalar tail. Zero stack allocation; safe in-place dst == src; zero
+ * over-read; 0-LSB exact parity with scalar.
+ */
+    .globl kn_rgba_copy_rgb_keep_alpha_avx2
+    .type  kn_rgba_copy_rgb_keep_alpha_avx2, @function
+    .p2align 4
+kn_rgba_copy_rgb_keep_alpha_avx2:
+    testq           %rdx, %rdx
+    jz              .Lcrka_ret
+
+    movl            $0x00ffffff, %eax
+    vmovd           %eax, %xmm2
+    vpbroadcastd    %xmm2, %ymm2            /* RGB mask (0x00FFFFFF) */
+
+    cmpq            $8, %rdx
+    jb              .Lcrka_tail4
+
+    .p2align 4
+.Lcrka_loop8:
+    vmovdqu         0(%rsi), %ymm0          /* src */
+    vmovdqu         0(%rdi), %ymm1          /* dst */
+    vpand           %ymm2, %ymm0, %ymm0     /* src RGB */
+    vpandn          %ymm1, %ymm2, %ymm1     /* dst A (~0x00FFFFFF & dst) */
+    vpor            %ymm1, %ymm0, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    subq            $8, %rdx
+    cmpq            $8, %rdx
+    jae             .Lcrka_loop8
+
+.Lcrka_tail4:
+    cmpq            $4, %rdx
+    jb              .Lcrka_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vmovdqu         0(%rdi), %xmm1
+    vpand           %xmm2, %xmm0, %xmm0
+    vpandn          %xmm1, %xmm2, %xmm1
+    vpor            %xmm1, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    subq            $4, %rdx
+
+.Lcrka_tail1:
+    testq           %rdx, %rdx
+    jz              .Lcrka_done
+
+    .p2align 4
+.Lcrka_tloop:
+    vmovd           0(%rsi), %xmm0
+    vmovd           0(%rdi), %xmm1
+    vpand           %xmm2, %xmm0, %xmm0
+    vpandn          %xmm1, %xmm2, %xmm1
+    vpor            %xmm1, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    decq            %rdx
+    jnz             .Lcrka_tloop
+
+.Lcrka_done:
+    vzeroupper
+.Lcrka_ret:
+    ret
+    .size kn_rgba_copy_rgb_keep_alpha_avx2, .-kn_rgba_copy_rgb_keep_alpha_avx2
+
+
+/*
+ * void kn_rgba_invert_alpha_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     size_t pixel_count)      // %rdx
+ *
+ * Inverts only the alpha byte (dst[4*i+3] = 255 - src[4*i+3] = A ^ 0xFF)
+ * while leaving R, G, B untouched via vpbroadcastd(0xFF000000) + vpxor.
+ * Processes 8 px (32 B) per YMM iteration, 4 px (16 B) XMM tail, and 1 px
+ * (4 B) scalar tail. Zero stack allocation; safe in-place dst == src; zero
+ * over-read; 0-LSB exact parity with scalar.
+ */
+    .globl kn_rgba_invert_alpha_avx2
+    .type  kn_rgba_invert_alpha_avx2, @function
+    .p2align 4
+kn_rgba_invert_alpha_avx2:
+    testq           %rdx, %rdx
+    jz              .Linva_ret
+
+    movl            $0xff000000, %eax
+    vmovd           %eax, %xmm2
+    vpbroadcastd    %xmm2, %ymm2            /* Alpha mask (0xFF000000) */
+
+    cmpq            $8, %rdx
+    jb              .Linva_tail4
+
+    .p2align 4
+.Linva_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vpxor           %ymm2, %ymm0, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    subq            $8, %rdx
+    cmpq            $8, %rdx
+    jae             .Linva_loop8
+
+.Linva_tail4:
+    cmpq            $4, %rdx
+    jb              .Linva_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vpxor           %xmm2, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    subq            $4, %rdx
+
+.Linva_tail1:
+    testq           %rdx, %rdx
+    jz              .Linva_done
+
+    .p2align 4
+.Linva_tloop:
+    vmovd           0(%rsi), %xmm0
+    vpxor           %xmm2, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    decq            %rdx
+    jnz             .Linva_tloop
+
+.Linva_done:
+    vzeroupper
+.Linva_ret:
+    ret
+    .size kn_rgba_invert_alpha_avx2, .-kn_rgba_invert_alpha_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:

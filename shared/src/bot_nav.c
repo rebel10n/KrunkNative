@@ -64,15 +64,38 @@ typedef struct {
 } NavBucketBox;
 
 typedef struct {
+    int32_t dst[NAV_CLIMB_MAX];
+} NavClimbEntry;
+
+typedef struct {
+    uint32_t gen;                // 0 unset, open_gen open, open_gen + 1 closed
+    float g;
+    int32_t parent;              // -1 none
+    uint32_t pkind;              // parent link kind (0 walk, 1 jump, 2 drop)
+} NavAStarState;
+
+static inline uint32_t nav_f32_bits(const float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+
+static inline uint32_t nav_heap_fbits(const uint64_t e) { return (uint32_t) e; }
+static inline int32_t nav_heap_node(const uint64_t e) { return (int32_t) (e >> 32); }
+
+typedef struct {
     float x, y, z;               // the sample point (feet): the cell centre, or an offset inside the cell
-    int32_t link[8];             // node per direction, -1 none
-    uint8_t kind[8];             // 0 walk, 1 jump, 2 drop
-    int32_t climb[NAV_CLIMB_MAX]; // ladder climbs: the node at the other end (base <-> ledge), -1 none
-    uint8_t climbs;              // climb links in use
+    float penalty_until;         // game time (ms) until which the node costs NAV_BLOCK_COST extra (0 none)
     int32_t component;
     uint8_t void_edge;           // an orthogonal neighbour cell has nothing to land on
-    float penalty_until;         // game time (ms) until which the node costs NAV_BLOCK_COST extra (0 none)
+    uint8_t climbs;              // climb links in use (0..NAV_CLIMB_MAX)
+    uint16_t climb_idx;          // index into nav->climb_entries when climbs > 0
+    uint8_t kind[8];             // 0 walk, 1 jump, 2 drop
+    int32_t link[8];             // node per direction, -1 none
 } NavNode;
+
+_Static_assert(sizeof(NavNode) == 64, "NavNode must fit one 64-byte cache line");
+_Static_assert(sizeof(NavAStarState) == 16, "NavAStarState must be 16 bytes");
 
 typedef struct {
     float x0, x1, y0, y1, z0, z1;
@@ -93,6 +116,9 @@ struct BotNav_t {
     int32_t *cell_first;         // w * h + 1 offsets into nodes
     NavNode *nodes;
     int node_count;
+    NavClimbEntry *climb_entries;
+    int climb_count;
+    int climb_cap;
     NavBox *boxes;
     int box_count;
     NavHazard *hazards;
@@ -107,15 +133,11 @@ struct BotNav_t {
     int comp_count;
     int32_t *comp_first;         // comp_count + 1 offsets into comp_nodes
     int32_t *comp_nodes;         // non-void-edge node indices grouped by component
+    float max_penalty_until;
     // A* scratch
-    float *g;
-    int32_t *parent;
-    uint8_t *parent_kind;
-    uint32_t *stamp;
-    uint32_t *closed_stamp;
+    NavAStarState *state;
     uint32_t generation;
-    int32_t *heap;
-    float *heap_f;
+    uint64_t *heap;
     int heap_cap;
     vec3 *raw;
     uint8_t *raw_kind;
@@ -296,7 +318,7 @@ static __attribute__((noinline)) int nav_segment_hits_cyl(
 }
 
 // Assumes the box AABB already overlaps [min(a,b), max(a,b)], so parallel axes are already inside.
-static inline int nav_segment_hits_box_bb(
+static inline int nav_segment_hits_box_bb_gen(
     const NavBucketBox *bb, const NavBox *boxes,
     const float ax, const float ay, const float az, const NavSegRay *r) {
     float t0 = 0.0f, t1 = 1.0f;
@@ -325,7 +347,71 @@ static inline int nav_segment_hits_box_bb(
     return t1 > 0.0f && t0 < 1.0f;
 }
 
-static inline int nav_segment_bucket_hit(
+static inline float nav_fmin(const float a, const float b) { return a < b ? a : b; }
+static inline float nav_fmax(const float a, const float b) { return a > b ? a : b; }
+
+static int nav_segment_bucket_hit_horiz(
+    const BotNav *nav, const int k,
+    const float ax, const float az,
+    const float minx, const float maxx,
+    const float miny, const float maxy,
+    const float minz, const float maxz,
+    const NavSegRay *r) {
+    const NavBucketBox *bucket_boxes = nav->bucket_boxes;
+    const NavBox *boxes = nav->boxes;
+    const float inv_dx = r->inv_dx, inv_dz = r->inv_dz;
+    const int end = nav->bucket_first[k + 1];
+    for (int i = nav->bucket_first[k]; i < end; i++) {
+        const NavBucketBox *bb = &bucket_boxes[i];
+        if (bb->ramp || bb->y1 < miny || bb->y0 > maxy || bb->x1 < minx || bb->x0 > maxx || bb->z1 < minz || bb->z0 > maxz) continue;
+        const float xa = (bb->x0 - ax) * inv_dx, xb = (bb->x1 - ax) * inv_dx;
+        const float za = (bb->z0 - az) * inv_dz, zb = (bb->z1 - az) * inv_dz;
+        const float t0 = nav_fmax(nav_fmin(xa, xb), nav_fmin(za, zb));
+        const float t1 = nav_fmin(nav_fmax(xa, xb), nav_fmax(za, zb));
+        if (t0 > t1 || t1 <= 0.0f || t0 >= 1.0f) continue;
+        if (bb->cyl) {
+            const float ct0 = t0 > 0.0f ? t0 : 0.0f;
+            const float ct1 = t1 < 1.0f ? t1 : 1.0f;
+            if (nav_segment_hits_cyl(&boxes[bb->box_idx], ax, az, r, ct0, ct1)) return 1;
+            continue;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int nav_segment_bucket_hit_3d(
+    const BotNav *nav, const int k,
+    const float ax, const float ay, const float az,
+    const float minx, const float maxx,
+    const float miny, const float maxy,
+    const float minz, const float maxz,
+    const NavSegRay *r) {
+    const NavBucketBox *bucket_boxes = nav->bucket_boxes;
+    const NavBox *boxes = nav->boxes;
+    const float inv_dx = r->inv_dx, inv_dy = r->inv_dy, inv_dz = r->inv_dz;
+    const int end = nav->bucket_first[k + 1];
+    for (int i = nav->bucket_first[k]; i < end; i++) {
+        const NavBucketBox *bb = &bucket_boxes[i];
+        if (bb->ramp || bb->y1 < miny || bb->y0 > maxy || bb->x1 < minx || bb->x0 > maxx || bb->z1 < minz || bb->z0 > maxz) continue;
+        const float xa = (bb->x0 - ax) * inv_dx, xb = (bb->x1 - ax) * inv_dx;
+        const float ya = (bb->y0 - ay) * inv_dy, yb = (bb->y1 - ay) * inv_dy;
+        const float za = (bb->z0 - az) * inv_dz, zb = (bb->z1 - az) * inv_dz;
+        const float t0 = nav_fmax(nav_fmin(xa, xb), nav_fmax(nav_fmin(ya, yb), nav_fmin(za, zb)));
+        const float t1 = nav_fmin(nav_fmax(xa, xb), nav_fmin(nav_fmax(ya, yb), nav_fmax(za, zb)));
+        if (t0 > t1 || t1 <= 0.0f || t0 >= 1.0f) continue;
+        if (bb->cyl) {
+            const float ct0 = t0 > 0.0f ? t0 : 0.0f;
+            const float ct1 = t1 < 1.0f ? t1 : 1.0f;
+            if (nav_segment_hits_cyl(&boxes[bb->box_idx], ax, az, r, ct0, ct1)) return 1;
+            continue;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int nav_segment_bucket_hit_gen(
     const BotNav *nav, const int k,
     const float ax, const float ay, const float az,
     const float minx, const float maxx,
@@ -337,8 +423,8 @@ static inline int nav_segment_bucket_hit(
     const int end = nav->bucket_first[k + 1];
     for (int i = nav->bucket_first[k]; i < end; i++) {
         const NavBucketBox *bb = &bucket_boxes[i];
-        if (bb->ramp || bb->x1 < minx || bb->x0 > maxx || bb->z1 < minz || bb->z0 > maxz || bb->y1 < miny || bb->y0 > maxy) continue;
-        if (nav_segment_hits_box_bb(bb, boxes, ax, ay, az, r)) return 1;
+        if (bb->ramp || bb->y1 < miny || bb->y0 > maxy || bb->x1 < minx || bb->x0 > maxx || bb->z1 < minz || bb->z0 > maxz) continue;
+        if (nav_segment_hits_box_bb_gen(bb, boxes, ax, ay, az, r)) return 1;
     }
     return 0;
 }
@@ -356,13 +442,43 @@ static int nav_segment_clear_ray(const BotNav *nav, const float ax, const float 
     const int ix1 = nav_bucket_clamp(maxx, bx0, inv_bucket, bw);
     const int iz1 = nav_bucket_clamp(maxz, bz0, inv_bucket, bh);
 
+    const int axis_par = r->parx || r->parz;
+    const int horiz = r->pary;
+
+    const int32_t *bf = nav->bucket_first;
     // Small 1x1..2x2 spans (most nav_build and smoothing checks) or near-axis-aligned segments
     // avoid DDA setup overhead and zero-inv_d edge cases.
-    if ((ix1 - ix0 <= 1 && iz1 - iz0 <= 1) || r->parx || r->parz) {
-        for (int gz = iz0; gz <= iz1; gz++) {
-            const int row = gz * bw;
-            for (int gx = ix0; gx <= ix1; gx++) {
-                if (nav_segment_bucket_hit(nav, row + gx, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
+    if (ix0 == ix1 && iz0 == iz1) {
+        const int k = iz0 * bw + ix0;
+        if (bf[k] == bf[k + 1]) return 1;
+        if (axis_par) return !nav_segment_bucket_hit_gen(nav, k, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r);
+        if (horiz) return !nav_segment_bucket_hit_horiz(nav, k, ax, az, minx, maxx, miny, maxy, minz, maxz, r);
+        return !nav_segment_bucket_hit_3d(nav, k, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r);
+    }
+    if ((ix1 - ix0 <= 1 && iz1 - iz0 <= 1) || axis_par) {
+        if (axis_par) {
+            for (int gz = iz0; gz <= iz1; gz++) {
+                const int row = gz * bw;
+                for (int gx = ix0; gx <= ix1; gx++) {
+                    const int k = row + gx;
+                    if (bf[k] != bf[k + 1] && nav_segment_bucket_hit_gen(nav, k, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
+                }
+            }
+        } else if (horiz) {
+            for (int gz = iz0; gz <= iz1; gz++) {
+                const int row = gz * bw;
+                for (int gx = ix0; gx <= ix1; gx++) {
+                    const int k = row + gx;
+                    if (bf[k] != bf[k + 1] && nav_segment_bucket_hit_horiz(nav, k, ax, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
+                }
+            }
+        } else {
+            for (int gz = iz0; gz <= iz1; gz++) {
+                const int row = gz * bw;
+                for (int gx = ix0; gx <= ix1; gx++) {
+                    const int k = row + gx;
+                    if (bf[k] != bf[k + 1] && nav_segment_bucket_hit_3d(nav, k, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
+                }
             }
         }
         return 1;
@@ -383,18 +499,30 @@ static int nav_segment_clear_ray(const BotNav *nav, const float ax, const float 
     const float tdelta_z = sz != 0 ? fabsf(NAV_BUCKET * r->inv_dz) : 1e30f;
     const int max_steps = abs(ex - gx) + abs(ez - gz) + 1;
     for (int step = 0; step < max_steps; step++) {
-        if (nav_segment_bucket_hit(nav, gz * bw + gx, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
+        const int k = gz * bw + gx;
+        const int hit = (bf[k] != bf[k + 1]) && (horiz
+            ? nav_segment_bucket_hit_horiz(nav, k, ax, az, minx, maxx, miny, maxy, minz, maxz, r)
+            : nav_segment_bucket_hit_3d(nav, k, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r));
+        if (hit) return 0;
         if (gx == ex && gz == ez) break;
         const float diff = tmax_x - tmax_z;
         if (fabsf(diff) <= 1e-4f && sx != 0 && sz != 0) {
             // Corner graze: check the adjacent cell along X before stepping diagonally to Z.
             const int nx = gx + sx;
             if (nx >= ix0 && nx <= ix1) {
-                if (nav_segment_bucket_hit(nav, gz * bw + nx, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
+                const int knx = gz * bw + nx;
+                const int h2 = (bf[knx] != bf[knx + 1]) && (horiz
+                    ? nav_segment_bucket_hit_horiz(nav, knx, ax, az, minx, maxx, miny, maxy, minz, maxz, r)
+                    : nav_segment_bucket_hit_3d(nav, knx, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r));
+                if (h2) return 0;
             }
             const int nz = gz + sz;
             if (nz >= iz0 && nz <= iz1) {
-                if (nav_segment_bucket_hit(nav, nz * bw + gx, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
+                const int knz = nz * bw + gx;
+                const int h3 = (bf[knz] != bf[knz + 1]) && (horiz
+                    ? nav_segment_bucket_hit_horiz(nav, knz, ax, az, minx, maxx, miny, maxy, minz, maxz, r)
+                    : nav_segment_bucket_hit_3d(nav, knz, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r));
+                if (h3) return 0;
             }
             gx = nx;
             gz = nz;
@@ -442,6 +570,7 @@ void bot_nav_free(BotNav *nav) {
     if (!nav) return;
     free(nav->cell_first);
     free(nav->nodes);
+    free(nav->climb_entries);
     free(nav->boxes);
     free(nav->hazards);
     free(nav->ladders);
@@ -449,13 +578,8 @@ void bot_nav_free(BotNav *nav) {
     free(nav->bucket_boxes);
     free(nav->comp_first);
     free(nav->comp_nodes);
-    free(nav->g);
-    free(nav->parent);
-    free(nav->parent_kind);
-    free(nav->stamp);
-    free(nav->closed_stamp);
+    free(nav->state);
     free(nav->heap);
-    free(nav->heap_f);
     free(nav->raw);
     free(nav->raw_kind);
     free(nav);
@@ -659,11 +783,14 @@ static int nav_components(BotNav *nav, int *components_out, int *largest_out, in
                 nav->nodes[m].component = components;
                 stack[top++] = m;
             }
-            for (int c = 0; c < nav->nodes[n].climbs; c++) {
-                const int m = nav->nodes[n].climb[c];
-                if (nav->nodes[m].component >= 0) continue;
-                nav->nodes[m].component = components;
-                stack[top++] = m;
+            if (nav->nodes[n].climbs) {
+                const int32_t *cl = nav->climb_entries[nav->nodes[n].climb_idx].dst;
+                for (int c = 0; c < nav->nodes[n].climbs; c++) {
+                    const int m = cl[c];
+                    if (nav->nodes[m].component >= 0) continue;
+                    nav->nodes[m].component = components;
+                    stack[top++] = m;
+                }
             }
         }
         if (size > largest_size) {
@@ -765,11 +892,13 @@ static BotNav *nav_build(const Map *map, const float border_h) {
     }
     if (!nav->box_count || bx1 <= bx0 || bz1 <= bz0) goto fail;
 
+    const float inv_cell = 1.0f / NAV_CELL;
+    const float inv_bucket = 1.0f / NAV_BUCKET;
     // spatial hash
     nav->bx0 = bx0 - NAV_BUCKET;
     nav->bz0 = bz0 - NAV_BUCKET;
-    nav->bw = (int) ceilf((bx1 - bx0) / NAV_BUCKET) + 3;
-    nav->bh = (int) ceilf((bz1 - bz0) / NAV_BUCKET) + 3;
+    nav->bw = (int) ceilf((bx1 - bx0) * inv_bucket) + 3;
+    nav->bh = (int) ceilf((bz1 - bz0) * inv_bucket) + 3;
     nav->bucket_first = calloc((size_t) nav->bw * nav->bh + 1, sizeof(int32_t));
     if (!nav->bucket_first) goto fail;
     size_t items = 0;
@@ -814,8 +943,8 @@ static BotNav *nav_build(const Map *map, const float border_h) {
     // grid
     nav->x0 = bx0;
     nav->z0 = bz0;
-    nav->w = (int) ceilf((bx1 - bx0) / NAV_CELL);
-    nav->h = (int) ceilf((bz1 - bz0) / NAV_CELL);
+    nav->w = (int) ceilf((bx1 - bx0) * inv_cell);
+    nav->h = (int) ceilf((bz1 - bz0) * inv_cell);
     if (nav->w <= 0 || nav->h <= 0 || (long) nav->w * nav->h > NAV_MAX_CELLS) goto fail;
 
     // support candidates: every solid top over a cell centre
@@ -825,8 +954,8 @@ static BotNav *nav_build(const Map *map, const float border_h) {
     for (int i = 0; i < nav->box_count; i++) {
         const NavBox *b = &nav->boxes[i];
         if (b->border) continue; // nobody walks on top of a border
-        const int cx0 = MAX(0, (int) ceilf((b->x0 - nav->x0) / NAV_CELL - 0.5f)), cx1 = MIN(nav->w - 1, (int) floorf((b->x1 - nav->x0) / NAV_CELL - 0.5f));
-        const int cz0 = MAX(0, (int) ceilf((b->z0 - nav->z0) / NAV_CELL - 0.5f)), cz1 = MIN(nav->h - 1, (int) floorf((b->z1 - nav->z0) / NAV_CELL - 0.5f));
+        const int cx0 = MAX(0, (int) ceilf((b->x0 - nav->x0) * inv_cell - 0.5f)), cx1 = MIN(nav->w - 1, (int) floorf((b->x1 - nav->x0) * inv_cell - 0.5f));
+        const int cz0 = MAX(0, (int) ceilf((b->z0 - nav->z0) * inv_cell - 0.5f)), cz1 = MIN(nav->h - 1, (int) floorf((b->z1 - nav->z0) * inv_cell - 0.5f));
         for (int cz = cz0; cz <= cz1; cz++) {
             for (int cx = cx0; cx <= cx1; cx++) {
                 if (count == cap) {
@@ -877,8 +1006,8 @@ static BotNav *nav_build(const Map *map, const float border_h) {
             node->z = nz;
             node->component = -1;
             for (int d = 0; d < 8; d++) node->link[d] = -1;
-            for (int d = 0; d < NAV_CLIMB_MAX; d++) node->climb[d] = -1;
             node->climbs = 0;
+            node->climb_idx = 0;
             last = y;
             layers++;
         }
@@ -1007,8 +1136,32 @@ static BotNav *nav_build(const Map *map, const float border_h) {
         if (base < 0 || top < 0 || base == top || nav->nodes[base].component == nav->nodes[top].component) continue;
         NavNode *nb = &nav->nodes[base], *nt = &nav->nodes[top];
         if (nb->climbs >= NAV_CLIMB_MAX || nt->climbs >= NAV_CLIMB_MAX) continue;
-        nb->climb[nb->climbs++] = top;
-        nt->climb[nt->climbs++] = base;
+        if (!nb->climbs) {
+            if (nav->climb_count >= nav->climb_cap) {
+                if (nav->climb_count >= 65535) continue;
+                const int next_cap = nav->climb_cap ? nav->climb_cap * 2 : 16;
+                NavClimbEntry *grown = realloc(nav->climb_entries, (size_t) next_cap * sizeof(NavClimbEntry));
+                if (!grown) goto fail;
+                nav->climb_entries = grown;
+                nav->climb_cap = next_cap;
+            }
+            nb->climb_idx = (uint16_t) nav->climb_count++;
+            for (int d = 0; d < NAV_CLIMB_MAX; d++) nav->climb_entries[nb->climb_idx].dst[d] = -1;
+        }
+        if (!nt->climbs) {
+            if (nav->climb_count >= nav->climb_cap) {
+                if (nav->climb_count >= 65535) continue;
+                const int next_cap = nav->climb_cap ? nav->climb_cap * 2 : 16;
+                NavClimbEntry *grown = realloc(nav->climb_entries, (size_t) next_cap * sizeof(NavClimbEntry));
+                if (!grown) goto fail;
+                nav->climb_entries = grown;
+                nav->climb_cap = next_cap;
+            }
+            nt->climb_idx = (uint16_t) nav->climb_count++;
+            for (int d = 0; d < NAV_CLIMB_MAX; d++) nav->climb_entries[nt->climb_idx].dst[d] = -1;
+        }
+        nav->climb_entries[nb->climb_idx].dst[nb->climbs++] = top;
+        nav->climb_entries[nt->climb_idx].dst[nt->climbs++] = base;
         climbed++;
     }
     if (climbed && !nav_components(nav, &components, &largest, &largest_size)) goto fail;
@@ -1038,18 +1191,14 @@ static BotNav *nav_build(const Map *map, const float border_h) {
         free(fill);
     }
 
-    nav->g = malloc((size_t) nav->node_count * sizeof(float));
-    nav->parent = malloc((size_t) nav->node_count * sizeof(int32_t));
-    nav->parent_kind = malloc((size_t) nav->node_count * sizeof(uint8_t));
-    nav->stamp = calloc((size_t) nav->node_count, sizeof(uint32_t));
-    nav->closed_stamp = calloc((size_t) nav->node_count, sizeof(uint32_t));
+    const size_t n_alloc = nav->node_count > 0 ? (size_t) nav->node_count : 1u;
+    nav->state = calloc(n_alloc, sizeof(NavAStarState));
     nav->heap_cap = nav->node_count < 1024 ? (nav->node_count > 0 ? nav->node_count : 16) : 1024;
-    nav->heap = malloc((size_t) nav->heap_cap * sizeof(int32_t));
-    nav->heap_f = malloc((size_t) nav->heap_cap * sizeof(float));
+    nav->heap = malloc((size_t) nav->heap_cap * sizeof(uint64_t));
     nav->raw_cap = 4096;
     nav->raw = malloc((size_t) nav->raw_cap * sizeof(vec3));
     nav->raw_kind = malloc((size_t) nav->raw_cap * sizeof(uint8_t));
-    if (!nav->g || !nav->parent || !nav->parent_kind || !nav->stamp || !nav->closed_stamp || !nav->heap || !nav->heap_f || !nav->raw || !nav->raw_kind) goto fail;
+    if (!nav->state || !nav->heap || !nav->raw || !nav->raw_kind) goto fail;
     return nav;
 
 fail:
@@ -1099,7 +1248,8 @@ static int nav_walk_line(const BotNav *nav, const vec3 a, const vec3 b) {
 // one a jump above (a low obstacle the grid skipped); never a floor far overhead or far below
 // (a route from a roof node for a bot in the street walked it into the wall under the roof).
 static int nav_nearest(const BotNav *nav, const vec3 p, const int search) {
-    const int cx = (int) floorf((p.x - nav->x0) / NAV_CELL), cz = (int) floorf((p.z - nav->z0) / NAV_CELL);
+    const float inv_cell = 1.0f / NAV_CELL;
+    const int cx = (int) floorf((p.x - nav->x0) * inv_cell), cz = (int) floorf((p.z - nav->z0) * inv_cell);
     int best = -1;
     float best_score = 1e9f;
     for (int r = 0; r <= search; r++) {
@@ -1141,7 +1291,8 @@ static int nav_nearest(const BotNav *nav, const vec3 p, const int search) {
 // it stands on, and no bot could route to the hill; a point under or above every floor). Planar
 // distance plus twice the height difference.
 static int nav_nearest_any(const BotNav *nav, const vec3 p, const int search) {
-    const int cx = (int) floorf((p.x - nav->x0) / NAV_CELL), cz = (int) floorf((p.z - nav->z0) / NAV_CELL);
+    const float inv_cell = 1.0f / NAV_CELL;
+    const int cx = (int) floorf((p.x - nav->x0) * inv_cell), cz = (int) floorf((p.z - nav->z0) * inv_cell);
     int best = -1;
     float best_score = 1e9f;
     for (int dz = -search; dz <= search; dz++) {
@@ -1162,74 +1313,63 @@ static int nav_nearest_any(const BotNav *nav, const vec3 p, const int search) {
     return best;
 }
 
-static int heap_push(BotNav *nav, int *size, const int node, const float f) {
-    if (*size >= nav->heap_cap) {
-        const int next_cap = nav->heap_cap ? nav->heap_cap * 2 : 1024;
-        if (next_cap <= nav->heap_cap) return 0;
-        int32_t *h = malloc((size_t) next_cap * sizeof(int32_t));
-        float *hf = malloc((size_t) next_cap * sizeof(float));
-        if (!h || !hf) {
-            free(h);
-            free(hf);
-            return 0;
-        }
-        if (*size > 0) {
-            memcpy(h, nav->heap, (size_t) *size * sizeof(int32_t));
-            memcpy(hf, nav->heap_f, (size_t) *size * sizeof(float));
-        }
-        free(nav->heap);
-        free(nav->heap_f);
-        nav->heap = h;
-        nav->heap_f = hf;
-        nav->heap_cap = next_cap;
-    }
-    int i = (*size)++;
-    while (i > 0) {
-        const int parent = (i - 1) / 2;
-        if (nav->heap_f[parent] <= f) break;
-        nav->heap[i] = nav->heap[parent];
-        nav->heap_f[i] = nav->heap_f[parent];
-        i = parent;
-    }
-    nav->heap[i] = node;
-    nav->heap_f[i] = f;
+static __attribute__((noinline)) int heap_grow(BotNav *nav, const int size) {
+    const int next_cap = nav->heap_cap ? nav->heap_cap * 2 : 1024;
+    if (next_cap <= nav->heap_cap) return 0;
+    uint64_t *h = realloc(nav->heap, (size_t) next_cap * sizeof(uint64_t));
+    if (!h) return 0;
+    (void) size;
+    nav->heap = h;
+    nav->heap_cap = next_cap;
     return 1;
 }
 
-static int heap_pop(BotNav *nav, int *size) {
-    const int top = nav->heap[0];
-    const int last = --(*size);
-    const int node = nav->heap[last];
-    const float f = nav->heap_f[last];
-    int i = 0;
-    for (;;) {
-        int child = i * 2 + 1;
-        if (child >= last) break;
-        if (child + 1 < last && nav->heap_f[child + 1] < nav->heap_f[child]) child++;
-        if (nav->heap_f[child] >= f) break;
-        nav->heap[i] = nav->heap[child];
-        nav->heap_f[i] = nav->heap_f[child];
-        i = child;
+static inline int heap_push_fast(BotNav *nav, uint64_t **heap_p, int *cap_p, int *size, const int node, const float f) {
+    if (__builtin_expect(*size >= *cap_p, 0)) {
+        if (!heap_grow(nav, *size)) return 0;
+        *heap_p = nav->heap;
+        *cap_p = nav->heap_cap;
     }
-    if (last > 0) {
-        nav->heap[i] = node;
-        nav->heap_f[i] = f;
+    uint64_t *heap = *heap_p;
+    const uint32_t fb = nav_f32_bits(f);
+    const uint64_t packed = (uint64_t) fb | ((uint64_t) (uint32_t) node << 32);
+    int i = (*size)++;
+    while (i > 0) {
+        const int parent = (i - 1) >> 1;
+        const uint64_t pe = heap[parent];
+        if (nav_heap_fbits(pe) <= fb) break;
+        heap[i] = pe;
+        i = parent;
     }
-    return top;
+    heap[i] = packed;
+    return 1;
 }
 
 // Walkable straight from a to b at about one height: every sample over a node within a step.
 static int nav_ground_line(const BotNav *nav, const vec3 a, const vec3 b) {
     const float len = nav_hypot2(b.x - a.x, b.z - a.z);
-    const int steps = (int) (len / (NAV_CELL * 0.5f)) + 1;
+    const int steps = (int) (len * (1.0f / (NAV_CELL * 0.5f))) + 1;
+    const float inv_steps = 1.0f / (float) steps;
+    const float inv_cell = 1.0f / NAV_CELL;
+    const float x0 = nav->x0, z0 = nav->z0;
+    const int w = nav->w, h = nav->h;
+    const int32_t *cell_first = nav->cell_first;
+    const NavNode *nodes = nav->nodes;
+    const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
     for (int i = 1; i < steps; i++) {
-        const float t = (float) i / (float) steps;
-        const vec3 p = {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
-        const int cx = (int) floorf((p.x - nav->x0) / NAV_CELL), cz = (int) floorf((p.z - nav->z0) / NAV_CELL);
-        if (cx < 0 || cz < 0 || cx >= nav->w || cz >= nav->h) return 0;
+        const float t = (float) i * inv_steps;
+        const float px = a.x + dx * t, py = a.y + dy * t, pz = a.z + dz * t;
+        const int cx = (int) floorf((px - x0) * inv_cell), cz = (int) floorf((pz - z0) * inv_cell);
+        if (cx < 0 || cz < 0 || cx >= w || cz >= h) return 0;
         int ok = 0;
-        const int cell = cz * nav->w + cx;
-        for (int n = nav->cell_first[cell]; n < nav->cell_first[cell + 1] && !ok; n++) ok = fabsf(nav->nodes[n].y - p.y) <= 1.5f;
+        const int cell = cz * w + cx;
+        const int end = cell_first[cell + 1];
+        for (int n = cell_first[cell]; n < end; n++) {
+            if (fabsf(nodes[n].y - py) <= 1.5f) {
+                ok = 1;
+                break;
+            }
+        }
         if (!ok) return 0;
     }
     return nav_body_clear(nav, a, b, NAV_STEP + 0.5f) && nav_body_clear(nav, a, b, NAV_HEIGHT * 0.5f) && nav_body_clear(nav, a, b, NAV_HEIGHT - 2.0f);
@@ -1245,58 +1385,138 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
     if (start < 0) start = nav_nearest_any(nav, from, 3);
     if (goal < 0) goal = nav_nearest_any(nav, to, 6); // the closest the grid gets to it
     if (start < 0 || goal < 0) return 0;
-    const vec3 goal_pos = nav_node_pos(nav, goal);
 
-    if (++nav->generation == 0) {
-        memset(nav->stamp, 0, (size_t) nav->node_count * sizeof(uint32_t));
-        memset(nav->closed_stamp, 0, (size_t) nav->node_count * sizeof(uint32_t));
+    const NavNode *nodes = nav->nodes;
+    const float gx = nodes[goal].x, gy = nodes[goal].y, gz = nodes[goal].z;
+
+    if (nav->generation >= 0xfffffffdU || nav->generation == 0) {
+        if (nav->generation != 0) memset(nav->state, 0, (size_t) nav->node_count * sizeof(NavAStarState));
         nav->generation = 1;
+    } else {
+        nav->generation += 2;
     }
-    const uint32_t gen = nav->generation;
+    const uint32_t open_gen = nav->generation;
+    const uint32_t closed_gen = open_gen + 1;
+    const int has_penalty = nav->max_penalty_until > now_ms;
     const int max_heap = nav->node_count > 1 ? nav->node_count * 8 - 8 : 16;
+
+    NavAStarState *state = nav->state;
+    uint64_t *heap = nav->heap;
+    int heap_cap = nav->heap_cap;
+    const NavClimbEntry *climb_entries = nav->climb_entries;
+
     int size = 0, expanded = 0;
     int closest = start;
     float closest_h = 1e9f;
-    nav->stamp[start] = gen;
-    nav->g[start] = 0.0f;
-    nav->parent[start] = -1;
-    nav->parent_kind[start] = 0;
-    if (!heap_push(nav, &size, start, 0.0f)) return 0;
+    state[start] = (NavAStarState) {.gen = open_gen, .g = 0.0f, .parent = -1, .pkind = 0};
+    if (!heap_push_fast(nav, &heap, &heap_cap, &size, start, 0.0f)) return 0;
+
+    static const float k_step[8] = {
+        NAV_CELL, NAV_CELL, NAV_CELL, NAV_CELL,
+        NAV_CELL * 1.41421356f, NAV_CELL * 1.41421356f, NAV_CELL * 1.41421356f, NAV_CELL * 1.41421356f,
+    };
+    static const float k_kind_cost[4] = {0.0f, NAV_JUMP_COST, NAV_DROP_COST, 0.0f};
+
     int found = 0;
-    // positions: recomputing cells per node is a binary search; cache via the expansion cell
     while (size && expanded < 60000) {
-        const int n = heap_pop(nav, &size);
-        if (nav->closed_stamp[n] == gen) continue;
-        nav->closed_stamp[n] = gen;
-        expanded++;
-        const vec3 pn = nav_node_pos(nav, n);
-        const float h = nav_hypot2(goal_pos.x - pn.x, goal_pos.z - pn.z) + fabsf(goal_pos.y - pn.y);
-        if (h < closest_h) {
-            closest_h = h;
-            closest = n;
+        const int n = nav_heap_node(heap[0]);
+        const int last = --size;
+        if (last > 0) {
+            const uint64_t moved = heap[last];
+            const uint32_t mf = nav_heap_fbits(moved);
+            int i = 0;
+            for (;;) {
+                int child = i * 2 + 1;
+                if (child >= last) break;
+                uint64_t ce = heap[child];
+                uint32_t cf = nav_heap_fbits(ce);
+                if (child + 1 < last) {
+                    const uint64_t ce2 = heap[child + 1];
+                    const uint32_t cf2 = nav_heap_fbits(ce2);
+                    const int use_r = cf2 < cf;
+                    ce = use_r ? ce2 : ce;
+                    cf = use_r ? cf2 : cf;
+                    child += use_r;
+                }
+                if (cf >= mf) break;
+                heap[i] = ce;
+                i = child;
+            }
+            heap[i] = moved;
         }
+        if (state[n].gen == closed_gen) continue;
+        state[n].gen = closed_gen;
+        expanded++;
         if (n == goal) {
             found = 1;
             break;
         }
-        for (int d = 0; d < 8 + NAV_CLIMB_MAX; d++) {
-            const int climb = d >= 8;
-            if (climb && d - 8 >= nav->nodes[n].climbs) break;
-            const int m = climb ? nav->nodes[n].climb[d - 8] : nav->nodes[n].link[d];
-            if (m < 0 || nav->closed_stamp[m] == gen) continue;
-            const uint8_t kind = climb ? 1 : nav->nodes[n].kind[d];
-            const float step = climb ? NAV_CELL : d < 4 ? NAV_CELL : NAV_CELL * 1.41421356f;
-            const float cost = nav->g[n] + step + (kind == 1 ? NAV_JUMP_COST : kind == 2 ? NAV_DROP_COST : 0.0f) +
-                               (nav->nodes[m].void_edge ? NAV_VOID_COST : 0.0f) + (nav->nodes[m].penalty_until > now_ms ? NAV_BLOCK_COST : 0.0f) +
-                               (kind == 2 && nav->nodes[m].component != nav->nodes[n].component ? NAV_TRAP_COST : 0.0f);
-            if (nav->stamp[m] == gen && nav->g[m] <= cost) continue;
-            nav->stamp[m] = gen;
-            nav->g[m] = cost;
-            nav->parent[m] = n;
-            nav->parent_kind[m] = kind;
-            const vec3 pm = {nav->nodes[m].x, nav->nodes[m].y, nav->nodes[m].z};
-            if (!heap_push(nav, &size, m, cost + nav_hypot2(goal_pos.x - pm.x, goal_pos.z - pm.z))) break;
-            if (size >= max_heap) break;
+        const NavNode *nd = &nodes[n];
+        for (int d = 0; d < 8; d++) {
+            const int pm = nd->link[d];
+            if (pm >= 0) {
+                __builtin_prefetch(&state[pm], 0, 1);
+                __builtin_prefetch(&nodes[pm], 0, 1);
+            }
+        }
+        const float dx_g = gx - nd->x, dz_g = gz - nd->z;
+        const float abs_dy_g = fabsf(gy - nd->y);
+        if (abs_dy_g < closest_h) {
+            const float rem = closest_h - abs_dy_g;
+            const float dsq_g = dx_g * dx_g + dz_g * dz_g;
+            if (dsq_g <= rem * rem * 1.00001f) {
+                const float h = sqrtf(dsq_g) + abs_dy_g;
+                if (h < closest_h) {
+                    closest_h = h;
+                    closest = n;
+                }
+            }
+        }
+        const float gn = state[n].g;
+        const int n_comp = nd->component;
+        int stop = 0;
+        for (int d = 0; d < 8; d++) {
+            const int m = nd->link[d];
+            if (m < 0) continue;
+            NavAStarState *sm = &state[m];
+            const uint32_t mgen = sm->gen;
+            if (mgen == closed_gen) continue;
+            const NavNode *nm = &nodes[m];
+            const uint8_t kind = nd->kind[d];
+            float cost = gn + k_step[d] + k_kind_cost[kind & 3u] +
+                         (nm->void_edge ? NAV_VOID_COST : 0.0f) +
+                         (has_penalty && nm->penalty_until > now_ms ? NAV_BLOCK_COST : 0.0f) +
+                         (kind == 2 && nm->component != n_comp ? NAV_TRAP_COST : 0.0f);
+            if (mgen == open_gen && sm->g <= cost) continue;
+            sm->gen = open_gen;
+            sm->g = cost;
+            sm->parent = n;
+            sm->pkind = kind;
+            const float mdx = gx - nm->x, mdz = gz - nm->z;
+            if (!heap_push_fast(nav, &heap, &heap_cap, &size, m, cost + sqrtf(mdx * mdx + mdz * mdz)) || size >= max_heap) {
+                stop = 1;
+                break;
+            }
+        }
+        if (!stop && nd->climbs) {
+            const int32_t *cl = climb_entries[nd->climb_idx].dst;
+            for (int c = 0; c < nd->climbs; c++) {
+                const int m = cl[c];
+                NavAStarState *sm = &state[m];
+                const uint32_t mgen = sm->gen;
+                if (mgen == closed_gen) continue;
+                const NavNode *nm = &nodes[m];
+                const float cost = gn + NAV_CELL + NAV_JUMP_COST +
+                                   (nm->void_edge ? NAV_VOID_COST : 0.0f) +
+                                   (has_penalty && nm->penalty_until > now_ms ? NAV_BLOCK_COST : 0.0f);
+                if (mgen == open_gen && sm->g <= cost) continue;
+                sm->gen = open_gen;
+                sm->g = cost;
+                sm->parent = n;
+                sm->pkind = 1;
+                const float mdx = gx - nm->x, mdz = gz - nm->z;
+                if (!heap_push_fast(nav, &heap, &heap_cap, &size, m, cost + sqrtf(mdx * mdx + mdz * mdz)) || size >= max_heap) break;
+            }
         }
     }
     const int end = found ? goal : closest; // the closest reachable area when the goal is not
@@ -1304,9 +1524,10 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
     vec3 *raw = nav->raw;
     uint8_t *raw_kind = nav->raw_kind;
     int n = 0;
-    for (int at = end; at >= 0 && n < nav->raw_cap; at = nav->parent[at]) {
-        raw[n] = nav_node_pos(nav, at);
-        raw_kind[n] = nav->parent_kind[at];
+    for (int at = end; at >= 0 && n < nav->raw_cap; at = state[at].parent) {
+        const NavNode *na = &nodes[at];
+        raw[n] = (vec3) {na->x, na->y, na->z};
+        raw_kind[n] = (uint8_t) state[at].pkind;
         n++;
         if (at == start) break;
     }
@@ -1383,8 +1604,9 @@ void bot_nav_penalize(Game *game, const vec3 at, const float radius, const float
     BotNav *nav = bot_nav_for(game);
     if (!nav) return;
     const float until = game->now * 1000.0f + ms;
-    const int cx0 = MAX(0, (int) floorf((at.x - radius - nav->x0) / NAV_CELL)), cx1 = MIN(nav->w - 1, (int) floorf((at.x + radius - nav->x0) / NAV_CELL));
-    const int cz0 = MAX(0, (int) floorf((at.z - radius - nav->z0) / NAV_CELL)), cz1 = MIN(nav->h - 1, (int) floorf((at.z + radius - nav->z0) / NAV_CELL));
+    const float inv_cell = 1.0f / NAV_CELL;
+    const int cx0 = MAX(0, (int) floorf((at.x - radius - nav->x0) * inv_cell)), cx1 = MIN(nav->w - 1, (int) floorf((at.x + radius - nav->x0) * inv_cell));
+    const int cz0 = MAX(0, (int) floorf((at.z - radius - nav->z0) * inv_cell)), cz1 = MIN(nav->h - 1, (int) floorf((at.z + radius - nav->z0) * inv_cell));
     for (int cz = cz0; cz <= cz1; cz++) {
         for (int cx = cx0; cx <= cx1; cx++) {
             const int cell = cz * nav->w + cx;
@@ -1392,6 +1614,7 @@ void bot_nav_penalize(Game *game, const vec3 at, const float radius, const float
                 NavNode *node = &nav->nodes[n];
                 if (fabsf(node->y - at.y) > NAV_JUMP || nav_hypot2(node->x - at.x, node->z - at.z) > radius) continue;
                 node->penalty_until = until;
+                if (until > nav->max_penalty_until) nav->max_penalty_until = until;
             }
         }
     }
