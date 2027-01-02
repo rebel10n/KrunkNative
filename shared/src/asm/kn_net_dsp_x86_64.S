@@ -4150,6 +4150,223 @@ kn_ascii_trim_left_avx2:
     ret
 .size kn_ascii_trim_left_avx2, .-kn_ascii_trim_left_avx2
 
+/*
+ * size_t kn_ascii_trim_right_avx2(
+ *     const char *s,           %rdi
+ *     size_t len)              %rsi
+ *
+ * Scans s[0..len-1] backward past trailing ASCII whitespace (' ', '\t', '\n',
+ * '\r') and returns the trimmed length in [0, len]. Returns 0 when len == 0
+ * or s == NULL. Reuses .Lkn_ws_lut via vpshufb + vpcmpeqb.
+ * 32B/iter YMM backward scan with early exit, 16B XMM step, byte tail.
+ * Zero stack usage.
+ */
+.p2align 4
+.globl kn_ascii_trim_right_avx2
+.type kn_ascii_trim_right_avx2, @function
+kn_ascii_trim_right_avx2:
+    testq %rsi, %rsi
+    jz    .Latrr_ret_zero
+    testq %rdi, %rdi
+    jz    .Latrr_ret_zero
+
+    cmpq $32, %rsi
+    jb   .Latrr_check16
+
+    vbroadcasti128 .Lkn_ws_lut(%rip), %ymm1
+
+.p2align 4
+.Latrr_loop32:
+    vmovdqu   -32(%rdi, %rsi), %ymm0
+    vpshufb   %ymm0, %ymm1, %ymm2
+    vpcmpeqb  %ymm0, %ymm2, %ymm2
+    vpmovmskb %ymm2, %eax
+    cmpl      $-1, %eax
+    jne       .Latrr_found_vzero
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Latrr_loop32
+
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Latrr_ret_zero
+
+.Latrr_check16:
+    cmpq $16, %rsi
+    jb   .Latrr_tail
+
+    vmovdqa   .Lkn_ws_lut(%rip), %xmm1
+    vmovdqu   -16(%rdi, %rsi), %xmm0
+    vpshufb   %xmm0, %xmm1, %xmm2
+    vpcmpeqb  %xmm0, %xmm2, %xmm2
+    vpmovmskb %xmm2, %eax
+    cmpl      $0xFFFF, %eax
+    jne       .Latrr_found_xmm
+    subq      $16, %rsi
+    jz        .Latrr_ret_zero
+
+.Latrr_tail:
+    movl $0x13, %ecx
+.p2align 4
+.Latrr_tail_loop:
+    movzbl -1(%rdi, %rsi), %eax
+    cmpl   $0x20, %eax
+    je     .Latrr_tail_next
+    subl   $0x09, %eax
+    cmpl   $0x04, %eax
+    ja     .Latrr_done
+    btl    %eax, %ecx
+    jnc    .Latrr_done
+.Latrr_tail_next:
+    decq   %rsi
+    jnz    .Latrr_tail_loop
+
+.Latrr_done:
+    movq %rsi, %rax
+    ret
+
+.Latrr_found_vzero:
+    vzeroupper
+    notl %eax
+    bsrl %eax, %eax
+    leaq -31(%rsi, %rax), %rax
+    ret
+
+.Latrr_found_xmm:
+    xorl $0xFFFF, %eax
+    bsrl %eax, %eax
+    leaq -15(%rsi, %rax), %rax
+    ret
+
+.Latrr_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_ascii_trim_right_avx2, .-kn_ascii_trim_right_avx2
+
+/*
+ * int kn_u16_minmax_avx2(
+ *     const uint16_t *data,    %rdi
+ *     size_t count,            %rsi
+ *     uint16_t *out_min,       %rdx
+ *     uint16_t *out_max)       %rcx
+ *
+ * Single-pass unsigned 16-bit min/max across count elements.
+ * 16x uint16_t/iter AVX2 vpminuw + vpmaxuw loop, 8x XMM step, horizontal
+ * reduction, scalar tail. Zero stack usage.
+ * Returns 1 if count > 0 and data != NULL, else 0 leaving outputs untouched.
+ * Handles NULL out_min/out_max and out_min == out_max (max written last).
+ */
+.p2align 4
+.globl kn_u16_minmax_avx2
+.type kn_u16_minmax_avx2, @function
+kn_u16_minmax_avx2:
+    testq %rsi, %rsi
+    jz    .Lu16mm_ret_zero
+    testq %rdi, %rdi
+    jz    .Lu16mm_ret_zero
+
+    cmpq $16, %rsi
+    jb   .Lu16mm_check8
+
+    vmovdqu (%rdi), %ymm0
+    vmovdqa %ymm0, %ymm1
+    addq    $32, %rdi
+    subq    $16, %rsi
+    cmpq    $16, %rsi
+    jb      .Lu16mm_fold_ymm
+
+.p2align 4
+.Lu16mm_loop16:
+    vmovdqu (%rdi), %ymm2
+    vpminuw %ymm2, %ymm0, %ymm0
+    vpmaxuw %ymm2, %ymm1, %ymm1
+    addq    $32, %rdi
+    subq    $16, %rsi
+    cmpq    $16, %rsi
+    jae     .Lu16mm_loop16
+
+.Lu16mm_fold_ymm:
+    vextracti128 $1, %ymm0, %xmm2
+    vpminuw      %xmm2, %xmm0, %xmm0
+    vextracti128 $1, %ymm1, %xmm3
+    vpmaxuw      %xmm3, %xmm1, %xmm1
+    vzeroupper
+
+    cmpq $8, %rsi
+    jb   .Lu16mm_reduce_xmm
+    vmovdqu (%rdi), %xmm2
+    vpminuw %xmm2, %xmm0, %xmm0
+    vpmaxuw %xmm2, %xmm1, %xmm1
+    addq    $16, %rdi
+    subq    $8, %rsi
+    jmp     .Lu16mm_reduce_xmm
+
+.Lu16mm_check8:
+    cmpq $8, %rsi
+    jb   .Lu16mm_small
+    vmovdqu (%rdi), %xmm0
+    vmovdqa %xmm0, %xmm1
+    addq    $16, %rdi
+    subq    $8, %rsi
+
+.Lu16mm_reduce_xmm:
+    vpshufd  $0xEE, %xmm0, %xmm2
+    vpminuw  %xmm2, %xmm0, %xmm0
+    vpshufd  $0x55, %xmm0, %xmm2
+    vpminuw  %xmm2, %xmm0, %xmm0
+    vpshuflw $0x01, %xmm0, %xmm2
+    vpminuw  %xmm2, %xmm0, %xmm0
+    vmovd    %xmm0, %r8d
+    movzwl   %r8w, %r8d
+
+    vpshufd  $0xEE, %xmm1, %xmm3
+    vpmaxuw  %xmm3, %xmm1, %xmm1
+    vpshufd  $0x55, %xmm1, %xmm3
+    vpmaxuw  %xmm3, %xmm1, %xmm1
+    vpshuflw $0x01, %xmm1, %xmm3
+    vpmaxuw  %xmm3, %xmm1, %xmm1
+    vmovd    %xmm1, %r9d
+    movzwl   %r9w, %r9d
+
+    testq %rsi, %rsi
+    jz    .Lu16mm_store
+    jmp   .Lu16mm_tail
+
+.Lu16mm_small:
+    movzwl (%rdi), %r8d
+    movl   %r8d, %r9d
+    addq   $2, %rdi
+    decq   %rsi
+    jz     .Lu16mm_store
+
+.p2align 4
+.Lu16mm_tail:
+    movzwl (%rdi), %eax
+    cmpl   %r8d, %eax
+    cmovbl %eax, %r8d
+    cmpl   %r9d, %eax
+    cmoval %eax, %r9d
+    addq   $2, %rdi
+    decq   %rsi
+    jnz    .Lu16mm_tail
+
+.Lu16mm_store:
+    testq %rdx, %rdx
+    jz    .Lu16mm_store_max
+    movw  %r8w, (%rdx)
+.Lu16mm_store_max:
+    testq %rcx, %rcx
+    jz    .Lu16mm_ret_one
+    movw  %r9w, (%rcx)
+.Lu16mm_ret_one:
+    movl  $1, %eax
+    ret
+
+.Lu16mm_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_u16_minmax_avx2, .-kn_u16_minmax_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits

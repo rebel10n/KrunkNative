@@ -6867,6 +6867,266 @@ kn_rgba_blend_min_avx2:
     ret
     .size kn_rgba_blend_min_avx2, .-kn_rgba_blend_min_avx2
 
+
+/*
+ * void kn_rgba_multiply_u8_avx2(
+ *     uint8_t *dst_rgba,     // %rdi
+ *     const uint8_t *a_rgba, // %rsi
+ *     const uint8_t *b_rgba, // %rdx
+ *     size_t pixel_count)    // %rcx
+ *
+ * Computes exact per-byte multiply blend dst[i] = div255(a[i] * b[i]) using
+ * u16 exact rounding ((x + 128 + ((x + 128) >> 8)) >> 8). Max intermediate
+ * value is 65025 + 128 + 254 = 65407 <= 65535 (unsigned u16 exact).
+ * Processes 8 px (32 B) per YMM iteration, 4 px (16 B) XMM tail, and 1 px
+ * (4 B) scalar tail. Zero stack usage; safe aliasing dst == a, dst == b, or
+ * a == b; zero over-read; 0-LSB exact parity across scalar, x86_64 AVX2, and
+ * WASM SIMD128.
+ */
+    .globl kn_rgba_multiply_u8_avx2
+    .type  kn_rgba_multiply_u8_avx2, @function
+    .p2align 4
+kn_rgba_multiply_u8_avx2:
+    testq           %rcx, %rcx
+    jz              .Lmul8_ret
+
+    movl            $128, %eax
+    vmovd           %eax, %xmm5
+    vpbroadcastw    %xmm5, %ymm5            /* 128 (u16x16) */
+    vpxor           %ymm6, %ymm6, %ymm6     /* zero for unpack */
+
+    cmpq            $8, %rcx
+    jb              .Lmul8_tail4
+
+    .p2align 4
+.Lmul8_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vmovdqu         0(%rdx), %ymm1
+
+    /* Low bytes of each 128-bit lane (px 0,1 and px 4,5) */
+    vpunpcklbw      %ymm6, %ymm0, %ymm2
+    vpunpcklbw      %ymm6, %ymm1, %ymm3
+    vpmullw         %ymm3, %ymm2, %ymm2
+    vpaddw          %ymm5, %ymm2, %ymm2
+    vpsrlw          $8, %ymm2, %ymm3
+    vpaddw          %ymm3, %ymm2, %ymm2
+    vpsrlw          $8, %ymm2, %ymm2
+
+    /* High bytes of each 128-bit lane (px 2,3 and px 6,7) */
+    vpunpckhbw      %ymm6, %ymm0, %ymm0
+    vpunpckhbw      %ymm6, %ymm1, %ymm1
+    vpmullw         %ymm1, %ymm0, %ymm0
+    vpaddw          %ymm5, %ymm0, %ymm0
+    vpsrlw          $8, %ymm0, %ymm1
+    vpaddw          %ymm1, %ymm0, %ymm0
+    vpsrlw          $8, %ymm0, %ymm0
+
+    vpackuswb       %ymm0, %ymm2, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    addq            $32, %rdx
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lmul8_loop8
+
+.Lmul8_tail4:
+    cmpq            $4, %rcx
+    jb              .Lmul8_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vmovdqu         0(%rdx), %xmm1
+
+    vpunpcklbw      %xmm6, %xmm0, %xmm2
+    vpunpcklbw      %xmm6, %xmm1, %xmm3
+    vpmullw         %xmm3, %xmm2, %xmm2
+    vpaddw          %xmm5, %xmm2, %xmm2
+    vpsrlw          $8, %xmm2, %xmm3
+    vpaddw          %xmm3, %xmm2, %xmm2
+    vpsrlw          $8, %xmm2, %xmm2
+
+    vpunpckhbw      %xmm6, %xmm0, %xmm0
+    vpunpckhbw      %xmm6, %xmm1, %xmm1
+    vpmullw         %xmm1, %xmm0, %xmm0
+    vpaddw          %xmm5, %xmm0, %xmm0
+    vpsrlw          $8, %xmm0, %xmm1
+    vpaddw          %xmm1, %xmm0, %xmm0
+    vpsrlw          $8, %xmm0, %xmm0
+
+    vpackuswb       %xmm0, %xmm2, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    addq            $16, %rdx
+    subq            $4, %rcx
+
+.Lmul8_tail1:
+    testq           %rcx, %rcx
+    jz              .Lmul8_done
+
+    .p2align 4
+.Lmul8_tloop:
+    vmovd           0(%rsi), %xmm0
+    vmovd           0(%rdx), %xmm1
+    vpmovzxbw       %xmm0, %xmm0
+    vpmovzxbw       %xmm1, %xmm1
+    vpmullw         %xmm1, %xmm0, %xmm0
+    vpaddw          %xmm5, %xmm0, %xmm0
+    vpsrlw          $8, %xmm0, %xmm1
+    vpaddw          %xmm1, %xmm0, %xmm0
+    vpsrlw          $8, %xmm0, %xmm0
+    vpackuswb       %xmm0, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    addq            $4, %rdx
+    decq            %rcx
+    jnz             .Lmul8_tloop
+
+.Lmul8_done:
+    vzeroupper
+.Lmul8_ret:
+    ret
+    .size kn_rgba_multiply_u8_avx2, .-kn_rgba_multiply_u8_avx2
+
+
+/*
+ * void kn_rgba_screen_u8_avx2(
+ *     uint8_t *dst_rgba,     // %rdi
+ *     const uint8_t *a_rgba, // %rsi
+ *     const uint8_t *b_rgba, // %rdx
+ *     size_t pixel_count)    // %rcx
+ *
+ * Computes exact per-byte screen blend:
+ *   dst[i] = 255 - div255((255 - a[i]) * (255 - b[i]))
+ * which equals a[i] + b[i] - div255(a[i] * b[i]) for all 65536 (a, b) pairs
+ * using u16 exact rounding ((x + 128 + ((x + 128) >> 8)) >> 8). Processes
+ * 8 px (32 B) per YMM iteration, 4 px (16 B) XMM tail, and 1 px (4 B) scalar
+ * tail. Zero stack usage; safe aliasing dst == a, dst == b, or a == b; zero
+ * over-read; 0-LSB exact parity across scalar, x86_64 AVX2, and WASM SIMD128.
+ */
+    .globl kn_rgba_screen_u8_avx2
+    .type  kn_rgba_screen_u8_avx2, @function
+    .p2align 4
+kn_rgba_screen_u8_avx2:
+    testq           %rcx, %rcx
+    jz              .Lscr8_ret
+
+    movl            $128, %eax
+    vmovd           %eax, %xmm5
+    vpbroadcastw    %xmm5, %ymm5            /* 128 (u16x16) */
+    vpxor           %ymm6, %ymm6, %ymm6     /* zero for unpack */
+    vpcmpeqb        %ymm7, %ymm7, %ymm7     /* 0xff (u8x32) */
+
+    cmpq            $8, %rcx
+    jb              .Lscr8_tail4
+
+    .p2align 4
+.Lscr8_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vmovdqu         0(%rdx), %ymm1
+    vpxor           %ymm7, %ymm0, %ymm0     /* 255 - a */
+    vpxor           %ymm7, %ymm1, %ymm1     /* 255 - b */
+
+    /* Low bytes of each 128-bit lane (px 0,1 and px 4,5) */
+    vpunpcklbw      %ymm6, %ymm0, %ymm2
+    vpunpcklbw      %ymm6, %ymm1, %ymm3
+    vpmullw         %ymm3, %ymm2, %ymm2
+    vpaddw          %ymm5, %ymm2, %ymm2
+    vpsrlw          $8, %ymm2, %ymm3
+    vpaddw          %ymm3, %ymm2, %ymm2
+    vpsrlw          $8, %ymm2, %ymm2
+
+    /* High bytes of each 128-bit lane (px 2,3 and px 6,7) */
+    vpunpckhbw      %ymm6, %ymm0, %ymm0
+    vpunpckhbw      %ymm6, %ymm1, %ymm1
+    vpmullw         %ymm1, %ymm0, %ymm0
+    vpaddw          %ymm5, %ymm0, %ymm0
+    vpsrlw          $8, %ymm0, %ymm1
+    vpaddw          %ymm1, %ymm0, %ymm0
+    vpsrlw          $8, %ymm0, %ymm0
+
+    vpackuswb       %ymm0, %ymm2, %ymm0
+    vpxor           %ymm7, %ymm0, %ymm0     /* 255 - div255(...) */
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    addq            $32, %rdx
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lscr8_loop8
+
+.Lscr8_tail4:
+    cmpq            $4, %rcx
+    jb              .Lscr8_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vmovdqu         0(%rdx), %xmm1
+    vpxor           %xmm7, %xmm0, %xmm0
+    vpxor           %xmm7, %xmm1, %xmm1
+
+    vpunpcklbw      %xmm6, %xmm0, %xmm2
+    vpunpcklbw      %xmm6, %xmm1, %xmm3
+    vpmullw         %xmm3, %xmm2, %xmm2
+    vpaddw          %xmm5, %xmm2, %xmm2
+    vpsrlw          $8, %xmm2, %xmm3
+    vpaddw          %xmm3, %xmm2, %xmm2
+    vpsrlw          $8, %xmm2, %xmm2
+
+    vpunpckhbw      %xmm6, %xmm0, %xmm0
+    vpunpckhbw      %xmm6, %xmm1, %xmm1
+    vpmullw         %xmm1, %xmm0, %xmm0
+    vpaddw          %xmm5, %xmm0, %xmm0
+    vpsrlw          $8, %xmm0, %xmm1
+    vpaddw          %xmm1, %xmm0, %xmm0
+    vpsrlw          $8, %xmm0, %xmm0
+
+    vpackuswb       %xmm0, %xmm2, %xmm0
+    vpxor           %xmm7, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    addq            $16, %rdx
+    subq            $4, %rcx
+
+.Lscr8_tail1:
+    testq           %rcx, %rcx
+    jz              .Lscr8_done
+
+    .p2align 4
+.Lscr8_tloop:
+    vmovd           0(%rsi), %xmm0
+    vmovd           0(%rdx), %xmm1
+    vpxor           %xmm7, %xmm0, %xmm0
+    vpxor           %xmm7, %xmm1, %xmm1
+    vpmovzxbw       %xmm0, %xmm0
+    vpmovzxbw       %xmm1, %xmm1
+    vpmullw         %xmm1, %xmm0, %xmm0
+    vpaddw          %xmm5, %xmm0, %xmm0
+    vpsrlw          $8, %xmm0, %xmm1
+    vpaddw          %xmm1, %xmm0, %xmm0
+    vpsrlw          $8, %xmm0, %xmm0
+    vpackuswb       %xmm0, %xmm0, %xmm0
+    vpxor           %xmm7, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    addq            $4, %rdx
+    decq            %rcx
+    jnz             .Lscr8_tloop
+
+.Lscr8_done:
+    vzeroupper
+.Lscr8_ret:
+    ret
+    .size kn_rgba_screen_u8_avx2, .-kn_rgba_screen_u8_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:
