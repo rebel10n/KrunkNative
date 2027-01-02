@@ -602,6 +602,30 @@ extern "C" {
  * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
  * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
  * WASM SIMD128.
+ *
+ * kn_rgba_blend_multiply_alpha* multiplies source RGB with destination RGB and
+ * blends the result onto destination RGB using src.a with exact div255 rounding
+ * while leaving destination alpha untouched:
+ *   sa = src[4*i + 3]
+ *   m = div255(src[4*i + c] * dst[4*i + c])
+ *   dst[4*i + c] = div255(m * sa + dst[4*i + c] * (255 - sa))  for c in {0, 1, 2}
+ *   dst[4*i + 3] = dst[4*i + 3]
+ *   where div255(x) = ((x + 128) + ((x + 128) >> 8)) >> 8.
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
+ * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
+ * WASM SIMD128.
+ *
+ * kn_rgba_blend_screen_alpha* screens source RGB with destination RGB and
+ * blends the result onto destination RGB using src.a with exact div255 rounding
+ * while leaving destination alpha untouched:
+ *   sa = src[4*i + 3]
+ *   s = 255 - div255((255 - src[4*i + c]) * (255 - dst[4*i + c]))
+ *   dst[4*i + c] = div255(s * sa + dst[4*i + c] * (255 - sa))  for c in {0, 1, 2}
+ *   dst[4*i + 3] = dst[4*i + 3]
+ *   where div255(x) = ((x + 128) + ((x + 128) >> 8)) >> 8.
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
+ * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
+ * WASM SIMD128.
  */
 
 enum {
@@ -1028,6 +1052,14 @@ void kn_rgba_blend_sub_const_alpha_scalar(uint8_t *dst_rgba,
                                           uint8_t alpha,
                                           size_t pixel_count);
 
+void kn_rgba_blend_multiply_alpha_scalar(uint8_t *dst_rgba,
+                                         const uint8_t *src_rgba,
+                                         size_t pixel_count);
+
+void kn_rgba_blend_screen_alpha_scalar(uint8_t *dst_rgba,
+                                       const uint8_t *src_rgba,
+                                       size_t pixel_count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -1445,6 +1477,14 @@ void kn_rgba_blend_sub_const_alpha(uint8_t *dst_rgba,
                                    const uint8_t *src_rgba,
                                    uint8_t alpha,
                                    size_t pixel_count);
+
+void kn_rgba_blend_multiply_alpha(uint8_t *dst_rgba,
+                                  const uint8_t *src_rgba,
+                                  size_t pixel_count);
+
+void kn_rgba_blend_screen_alpha(uint8_t *dst_rgba,
+                                const uint8_t *src_rgba,
+                                size_t pixel_count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -1867,6 +1907,14 @@ void kn_rgba_blend_sub_const_alpha_avx2(uint8_t *dst_rgba,
                                         const uint8_t *src_rgba,
                                         uint8_t alpha,
                                         size_t pixel_count);
+
+void kn_rgba_blend_multiply_alpha_avx2(uint8_t *dst_rgba,
+                                       const uint8_t *src_rgba,
+                                       size_t pixel_count);
+
+void kn_rgba_blend_screen_alpha_avx2(uint8_t *dst_rgba,
+                                     const uint8_t *src_rgba,
+                                     size_t pixel_count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -2287,6 +2335,14 @@ void kn_rgba_blend_sub_const_alpha_wasm_simd(uint8_t *dst_rgba,
                                              const uint8_t *src_rgba,
                                              uint8_t alpha,
                                              size_t pixel_count);
+
+void kn_rgba_blend_multiply_alpha_wasm_simd(uint8_t *dst_rgba,
+                                            const uint8_t *src_rgba,
+                                            size_t pixel_count);
+
+void kn_rgba_blend_screen_alpha_wasm_simd(uint8_t *dst_rgba,
+                                          const uint8_t *src_rgba,
+                                          size_t pixel_count);
 #endif
 
 #ifdef __cplusplus
