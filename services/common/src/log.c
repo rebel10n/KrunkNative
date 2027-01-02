@@ -10,6 +10,13 @@
 #include <sys/time.h>
 #include <time.h>
 
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+/* Targets that link kn_shared override this weak ref with the AVX2 kernel;
+ * standalone knsvc consumers use the scalar byte loop below. */
+extern size_t kn_asm_json_escape_scan(const char *s, size_t len);
+#pragma weak kn_asm_json_escape_scan
+#endif
+
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static kn_log_level g_level = KN_LOG_NOTICE;
 static int g_json;
@@ -111,6 +118,26 @@ static void format_time(char *out, size_t cap) {
 }
 
 static void json_escape(kn_buf *b, const char *s) {
+    if (!b || !s || !*s) return;
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+    if (kn_asm_json_escape_scan) {
+        size_t rem = strlen(s);
+        while (rem > 0) {
+            size_t clean = kn_asm_json_escape_scan(s, rem);
+            if (clean > 0) kn_buf_append(b, s, clean);
+            if (clean >= rem) break;
+            unsigned char c = (unsigned char)s[clean];
+            if (c == '"') kn_buf_append(b, "\\\"", 2);
+            else if (c == '\\') kn_buf_append(b, "\\\\", 2);
+            else if (c == '\n') kn_buf_append(b, "\\n", 2);
+            else if (c == '\t') kn_buf_append(b, "\\t", 2);
+            else kn_buf_appendf(b, "\\u%04x", c);
+            s += clean + 1;
+            rem -= clean + 1;
+        }
+        return;
+    }
+#endif
     for (; *s; s++) {
         unsigned char c = (unsigned char)*s;
         if (c == '"' || c == '\\') kn_buf_appendf(b, "\\%c", c);

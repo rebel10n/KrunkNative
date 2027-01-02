@@ -675,6 +675,29 @@ void kn_ascii_tolower_scalar(char *dst, const char *src, size_t len) {
     }
 }
 
+void kn_ascii_toupper_scalar(char *dst, const char *src, size_t len) {
+    if (!dst || !src || len == 0) {
+        return;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        dst[i] = (char)((c >= 'a' && c <= 'z') ? (c - 0x20u) : c);
+    }
+}
+
+size_t kn_memchr2_scalar(const void *s, size_t len, uint8_t a, uint8_t b) {
+    if (!s || len == 0) {
+        return 0;
+    }
+    const uint8_t *p = (const uint8_t *)s;
+    for (size_t i = 0; i < len; i++) {
+        if (p[i] == a || p[i] == b) {
+            return i;
+        }
+    }
+    return len;
+}
+
 uint32_t kn_aabb_overlap4_scalar(
     const float qmin[3],
     const float qmax[3],
@@ -1654,6 +1677,50 @@ void kn_ascii_tolower_wasm_simd128(char *dst, const char *src, size_t len) {
     }
 }
 
+void kn_ascii_toupper_wasm_simd128(char *dst, const char *src, size_t len) {
+    if (!dst || !src || len == 0) {
+        return;
+    }
+    const v128_t c60 = wasm_i8x16_splat(0x60);
+    const v128_t c7b = wasm_i8x16_splat(0x7B);
+    const v128_t c20 = wasm_i8x16_splat(0x20);
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const v128_t v = wasm_v128_load(src + i);
+        const v128_t is_lower = wasm_v128_and(wasm_i8x16_gt(v, c60), wasm_i8x16_gt(c7b, v));
+        const v128_t sub = wasm_v128_and(is_lower, c20);
+        wasm_v128_store(dst + i, wasm_i8x16_sub(v, sub));
+    }
+    for (; i < len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        dst[i] = (char)((c >= 'a' && c <= 'z') ? (c - 0x20u) : c);
+    }
+}
+
+size_t kn_memchr2_wasm_simd128(const void *s, size_t len, uint8_t a, uint8_t b) {
+    if (!s || len == 0) {
+        return 0;
+    }
+    const uint8_t *p = (const uint8_t *)s;
+    const v128_t va = wasm_i8x16_splat((int8_t)a);
+    const v128_t vb = wasm_i8x16_splat((int8_t)b);
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const v128_t v = wasm_v128_load(p + i);
+        const v128_t eq = wasm_v128_or(wasm_i8x16_eq(v, va), wasm_i8x16_eq(v, vb));
+        const int mask = wasm_i8x16_bitmask(eq);
+        if (mask != 0) {
+            return i + (size_t)__builtin_ctz((unsigned int)mask);
+        }
+    }
+    for (; i < len; i++) {
+        if (p[i] == a || p[i] == b) {
+            return i;
+        }
+    }
+    return len;
+}
+
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
     const float qmax[3],
@@ -1975,6 +2042,8 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_base64url_decode_avx2
 #pragma weak kn_json_escape_scan_avx2
 #pragma weak kn_ascii_tolower_avx2
+#pragma weak kn_ascii_toupper_avx2
+#pragma weak kn_memchr2_avx2
 #pragma weak kn_aabb_overlap4_avx2
 #pragma weak kn_vec3_dist_sq4_avx2
 #pragma weak kn_vel_integrate_batch_avx2
@@ -2208,6 +2277,30 @@ void kn_asm_ascii_tolower(char *dst, const char *src, size_t len) {
     return;
 #endif
     kn_ascii_tolower_scalar(dst, src, len);
+}
+
+void kn_asm_ascii_toupper(char *dst, const char *src, size_t len) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_ascii_toupper_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        kn_ascii_toupper_avx2(dst, src, len);
+        return;
+    }
+#elif defined(__wasm_simd128__)
+    kn_ascii_toupper_wasm_simd128(dst, src, len);
+    return;
+#endif
+    kn_ascii_toupper_scalar(dst, src, len);
+}
+
+size_t kn_asm_memchr2(const void *s, size_t len, uint8_t a, uint8_t b) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_memchr2_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_memchr2_avx2(s, len, a, b);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_memchr2_wasm_simd128(s, len, a, b);
+#endif
+    return kn_memchr2_scalar(s, len, a, b);
 }
 
 uint32_t kn_asm_aabb_overlap4(

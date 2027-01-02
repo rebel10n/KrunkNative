@@ -3642,6 +3642,419 @@ kn_rgba_swizzle_bgra_avx2:
     ret
     .size kn_rgba_swizzle_bgra_avx2, .-kn_rgba_swizzle_bgra_avx2
 
+
+/*
+ * void kn_rgba_fill_u32_avx2(
+ *     uint8_t *dst_rgba,  // %rdi
+ *     uint32_t rgba_u32,  // %esi
+ *     size_t pixel_count) // %rdx
+ *
+ * Fills pixel_count RGBA8 pixels with rgba_u32 using 32B/iter YMM vpbroadcastd
+ * stores with exact 16B/8B/4B tail. Zero stack usage; unaligned safe.
+ */
+    .globl kn_rgba_fill_u32_avx2
+    .type  kn_rgba_fill_u32_avx2, @function
+    .p2align 4
+kn_rgba_fill_u32_avx2:
+    testq           %rdx, %rdx
+    jz              .Lfill_ret
+
+    vmovd           %esi, %xmm0
+    vpbroadcastd    %xmm0, %ymm0
+
+    cmpq            $8, %rdx
+    jb              .Lfill_tail4
+
+    .p2align 4
+.Lfill_loop8:
+    vmovdqu         %ymm0, 0(%rdi)
+    addq            $32, %rdi
+    subq            $8, %rdx
+    cmpq            $8, %rdx
+    jae             .Lfill_loop8
+
+.Lfill_tail4:
+    cmpq            $4, %rdx
+    jb              .Lfill_tail2
+    vmovdqu         %xmm0, 0(%rdi)
+    addq            $16, %rdi
+    subq            $4, %rdx
+
+.Lfill_tail2:
+    cmpq            $2, %rdx
+    jb              .Lfill_tail1
+    vmovq           %xmm0, 0(%rdi)
+    addq            $8, %rdi
+    subq            $2, %rdx
+
+.Lfill_tail1:
+    testq           %rdx, %rdx
+    jz              .Lfill_done
+    movl            %esi, 0(%rdi)
+
+.Lfill_done:
+    vzeroupper
+.Lfill_ret:
+    ret
+    .size kn_rgba_fill_u32_avx2, .-kn_rgba_fill_u32_avx2
+
+
+/*
+ * void kn_rgba_unpremul_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     size_t pixel_count)      // %rdx
+ *
+ * Exact unpremultiply RGBA8 matching client/src/html/engine/svg.c
+ * svg_unpremultiply() round-half-up:
+ *   a = src[3]
+ *   if a == 0 || a == 255: preserve RGB and A verbatim
+ *   else: dst[c] = min(255, (src[c] * 255 + (a >> 1)) / a), dst[3] = a
+ * Uses 4px/iter YMM float reciprocal with exact bias eps = 2^-12 (0x39800000),
+ * proven 0-LSB bit-exact across all 65,536 (c, a) pairs for both fused FMA
+ * and unfused arithmetic. Zero stack usage; zero over-read; safe for
+ * dst == src and unaligned pointers.
+ */
+    .globl kn_rgba_unpremul_avx2
+    .type  kn_rgba_unpremul_avx2, @function
+    .p2align 4
+kn_rgba_unpremul_avx2:
+    testq           %rdx, %rdx
+    jz              .Lunpm_ret
+
+    movl            $255, %eax
+    vmovd           %eax, %xmm10
+    vpbroadcastd    %xmm10, %xmm10          /* 255 (u32x4) */
+
+    movl            $1, %eax
+    vmovd           %eax, %xmm11
+    vpbroadcastd    %xmm11, %xmm11          /* 1 (u32x4) */
+
+    movl            $0x3f800000, %eax       /* 1.0f */
+    vmovd           %eax, %xmm12
+    vbroadcastss    %xmm12, %xmm12
+
+    movl            $0x39800000, %eax       /* 1.0f / 4096.0f */
+    vmovd           %eax, %xmm13
+    vbroadcastss    %xmm13, %ymm13
+
+    movl            $0x437f0000, %eax       /* 255.0f */
+    vmovd           %eax, %xmm14
+    vbroadcastss    %xmm14, %ymm14
+
+    movl            $0xff000000, %eax       /* alpha byte preserve mask */
+    vmovd           %eax, %xmm15
+    vpbroadcastd    %xmm15, %xmm15
+
+    cmpq            $4, %rdx
+    jb              .Lunpm_tail1
+
+    .p2align 4
+.Lunpm_loop4:
+    vmovdqu         0(%rsi), %xmm0          /* p0, p1, p2, p3 */
+    vpsrld          $24, %xmm0, %xmm2       /* a = [a0, a1, a2, a3] */
+
+    /* preserve_mask = (a == 0) | (a == 255) | 0xff000000 */
+    vpxor           %xmm3, %xmm3, %xmm3
+    vpcmpeqd        %xmm3, %xmm2, %xmm3
+    vpcmpeqd        %xmm10, %xmm2, %xmm1
+    vpor            %xmm1, %xmm3, %xmm3
+    vpor            %xmm15, %xmm3, %xmm3
+
+    vpsrld          $1, %xmm2, %xmm7        /* half = a >> 1 */
+    vpmaxud         %xmm11, %xmm2, %xmm4    /* a_safe = max(a, 1) */
+    vcvtdq2ps       %xmm4, %xmm4
+    vdivps          %xmm4, %xmm12, %xmm4    /* inv = 1.0f / a_safe */
+
+    /* Expand p0,p1 -> ymm5 (8xi32) and p2,p3 -> ymm6 (8xi32). */
+    vpmovzxbd       %xmm0, %ymm5
+    vpsrldq         $8, %xmm0, %xmm1
+    vpmovzxbd       %xmm1, %ymm6
+
+    /* c * 255 = (c << 8) - c */
+    vpslld          $8, %ymm5, %ymm8
+    vpsubd          %ymm5, %ymm8, %ymm5
+    vpslld          $8, %ymm6, %ymm8
+    vpsubd          %ymm6, %ymm8, %ymm6
+
+    /* Add half = a >> 1 per pixel. */
+    vpshufd         $0x00, %xmm7, %xmm8
+    vpshufd         $0x55, %xmm7, %xmm9
+    vinserti128     $1, %xmm9, %ymm8, %ymm8
+    vpaddd          %ymm8, %ymm5, %ymm5
+
+    vpshufd         $0xaa, %xmm7, %xmm8
+    vpshufd         $0xff, %xmm7, %xmm9
+    vinserti128     $1, %xmm9, %ymm8, %ymm8
+    vpaddd          %ymm8, %ymm6, %ymm6
+
+    /* fnum * inv + 2^-12, clamped to [0, 255] before signed pack. */
+    vcvtdq2ps       %ymm5, %ymm5
+    vcvtdq2ps       %ymm6, %ymm6
+
+    vpermilps       $0x00, %xmm4, %xmm8
+    vpermilps       $0x55, %xmm4, %xmm9
+    vinsertf128     $1, %xmm9, %ymm8, %ymm8
+    vfmadd213ps     %ymm13, %ymm8, %ymm5
+    vminps          %ymm14, %ymm5, %ymm5
+
+    vpermilps       $0xaa, %xmm4, %xmm8
+    vpermilps       $0xff, %xmm4, %xmm9
+    vinsertf128     $1, %xmm9, %ymm8, %ymm8
+    vfmadd213ps     %ymm13, %ymm8, %ymm6
+    vminps          %ymm14, %ymm6, %ymm6
+
+    /* Truncate and pack [p0, p1 | p2, p3] back to u8x16 in order. */
+    vcvttps2dq      %ymm5, %ymm5
+    vcvttps2dq      %ymm6, %ymm6
+    vpackusdw       %ymm6, %ymm5, %ymm5     /* lo=[p0,p2], hi=[p1,p3] u16 */
+    vextracti128    $1, %ymm5, %xmm6        /* [p1,p3] u16 */
+    vpackuswb       %xmm6, %xmm5, %xmm5     /* [p0,p2,p1,p3] u8 */
+    vpshufd         $0xd8, %xmm5, %xmm5     /* [p0,p1,p2,p3] u8 */
+
+    /* Preserve original RGB when a == 0 || a == 255, and A always. */
+    vpblendvb       %xmm3, %xmm0, %xmm5, %xmm5
+    vmovdqu         %xmm5, 0(%rdi)
+
+    addq            $16, %rsi
+    addq            $16, %rdi
+    subq            $4, %rdx
+    cmpq            $4, %rdx
+    jae             .Lunpm_loop4
+
+.Lunpm_tail1:
+    testq           %rdx, %rdx
+    jz              .Lunpm_done
+
+    .p2align 4
+.Lunpm_tloop:
+    vmovd           0(%rsi), %xmm0
+    vpsrld          $24, %xmm0, %xmm2
+    vpxor           %xmm3, %xmm3, %xmm3
+    vpcmpeqd        %xmm3, %xmm2, %xmm3
+    vpcmpeqd        %xmm10, %xmm2, %xmm1
+    vpor            %xmm1, %xmm3, %xmm3
+    vpor            %xmm15, %xmm3, %xmm3
+
+    vpsrld          $1, %xmm2, %xmm7
+    vpmaxud         %xmm11, %xmm2, %xmm4
+    vcvtdq2ps       %xmm4, %xmm4
+    vdivss          %xmm4, %xmm12, %xmm4
+    vpermilps       $0x00, %xmm4, %xmm4
+
+    vpmovzxbd       %xmm0, %xmm5
+    vpslld          $8, %xmm5, %xmm8
+    vpsubd          %xmm5, %xmm8, %xmm5
+    vpshufd         $0x00, %xmm7, %xmm7
+    vpaddd          %xmm7, %xmm5, %xmm5
+    vcvtdq2ps       %xmm5, %xmm5
+    vfmadd213ps     %xmm13, %xmm4, %xmm5
+    vminps          %xmm14, %xmm5, %xmm5
+    vcvttps2dq      %xmm5, %xmm5
+    vpackusdw       %xmm5, %xmm5, %xmm5
+    vpackuswb       %xmm5, %xmm5, %xmm5
+
+    vpblendvb       %xmm3, %xmm0, %xmm5, %xmm5
+    vmovd           %xmm5, 0(%rdi)
+
+    addq            $4, %rsi
+    addq            $4, %rdi
+    decq            %rdx
+    jnz             .Lunpm_tloop
+
+.Lunpm_done:
+    vzeroupper
+.Lunpm_ret:
+    ret
+    .size kn_rgba_unpremul_avx2, .-kn_rgba_unpremul_avx2
+
+
+/*
+ * void kn_rgba_bilinear_row_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     size_t dst_width,        // %rdx
+ *     size_t src_width,        // %rcx
+ *     uint32_t u_start_q16,    // %r8d
+ *     uint32_t u_step_q16)     // %r9d
+ *
+ * Horizontal bilinear RGBA8 row resampling with edge clamping and exact
+ * integer 8-bit weights w = ((u & 0xffff) + 128) >> 8 in [0, 256]:
+ *   dst[c] = (s0[c] * (256 - w) + s1[c] * w + 128) >> 8
+ * Max intermediate sum is 255*256 + 128 = 65408 <= 65535 (zero u16 overflow).
+ * 0-LSB exact parity with kn_rgba_bilinear_row_scalar. Zero stack usage;
+ * zero over-read; safe for unaligned pointers.
+ */
+    .globl kn_rgba_bilinear_row_avx2
+    .type  kn_rgba_bilinear_row_avx2, @function
+    .p2align 4
+kn_rgba_bilinear_row_avx2:
+    testq           %rdx, %rdx
+    jz              .Lbil_ret
+    testq           %rcx, %rcx
+    jz              .Lbil_ret
+
+    movl            %r8d, %r8d              /* zero-extend u to 64-bit */
+    movl            %r9d, %r9d              /* zero-extend u_step to 64-bit */
+    decq            %rcx                    /* max_idx = src_width - 1 */
+
+    movl            $0x01000100, %eax
+    vmovd           %eax, %xmm7
+    vpbroadcastd    %xmm7, %ymm7            /* 256 (u16x16) */
+
+    movl            $0x00800080, %eax
+    vmovd           %eax, %xmm8
+    vpbroadcastd    %xmm8, %ymm8            /* 128 (u16x16) */
+
+    vmovdqa         .Lbil_wshuf(%rip), %ymm9
+
+    cmpq            $4, %rdx
+    jb              .Lbil_tail1
+
+    .p2align 4
+.Lbil_loop4:
+    /* Pixel 0 */
+    movq            %r8, %rax
+    shrq            $16, %rax
+    movq            %rax, %r10
+    cmpq            %rcx, %r10
+    cmovaq          %rcx, %r10
+    incq            %rax
+    cmpq            %rcx, %rax
+    cmovaq          %rcx, %rax
+    movzwl          %r8w, %r11d
+    addl            $128, %r11d
+    shrl            $8, %r11d
+    addq            %r9, %r8
+    vmovd           (%rsi,%r10,4), %xmm0
+    vmovd           (%rsi,%rax,4), %xmm1
+    vmovd           %r11d, %xmm2
+
+    /* Pixel 1 */
+    movq            %r8, %rax
+    shrq            $16, %rax
+    movq            %rax, %r10
+    cmpq            %rcx, %r10
+    cmovaq          %rcx, %r10
+    incq            %rax
+    cmpq            %rcx, %rax
+    cmovaq          %rcx, %rax
+    movzwl          %r8w, %r11d
+    addl            $128, %r11d
+    shrl            $8, %r11d
+    addq            %r9, %r8
+    vpinsrd         $1, (%rsi,%r10,4), %xmm0, %xmm0
+    vpinsrd         $1, (%rsi,%rax,4), %xmm1, %xmm1
+    vpinsrd         $2, %r11d, %xmm2, %xmm2
+
+    /* Pixel 2 */
+    movq            %r8, %rax
+    shrq            $16, %rax
+    movq            %rax, %r10
+    cmpq            %rcx, %r10
+    cmovaq          %rcx, %r10
+    incq            %rax
+    cmpq            %rcx, %rax
+    cmovaq          %rcx, %rax
+    movzwl          %r8w, %r11d
+    addl            $128, %r11d
+    shrl            $8, %r11d
+    addq            %r9, %r8
+    vmovd           (%rsi,%r10,4), %xmm3
+    vmovd           (%rsi,%rax,4), %xmm4
+    vmovd           %r11d, %xmm5
+
+    /* Pixel 3 */
+    movq            %r8, %rax
+    shrq            $16, %rax
+    movq            %rax, %r10
+    cmpq            %rcx, %r10
+    cmovaq          %rcx, %r10
+    incq            %rax
+    cmpq            %rcx, %rax
+    cmovaq          %rcx, %rax
+    movzwl          %r8w, %r11d
+    addl            $128, %r11d
+    shrl            $8, %r11d
+    addq            %r9, %r8
+    vpinsrd         $1, (%rsi,%r10,4), %xmm3, %xmm3
+    vpinsrd         $1, (%rsi,%rax,4), %xmm4, %xmm4
+    vpinsrd         $2, %r11d, %xmm5, %xmm5
+
+    /* Expand 4 pairs of RGBA8 pixels to u16x16 and interpolate. */
+    vpmovzxbw       %xmm0, %xmm0
+    vpmovzxbw       %xmm3, %xmm3
+    vinserti128     $1, %xmm3, %ymm0, %ymm0 /* s0 */
+
+    vpmovzxbw       %xmm1, %xmm1
+    vpmovzxbw       %xmm4, %xmm4
+    vinserti128     $1, %xmm4, %ymm1, %ymm1 /* s1 */
+
+    vinserti128     $1, %xmm5, %ymm2, %ymm2
+    vpshufb         %ymm9, %ymm2, %ymm2     /* w in [0, 256] */
+    vpsubw          %ymm2, %ymm7, %ymm3     /* inv = 256 - w */
+
+    vpmullw         %ymm3, %ymm0, %ymm0
+    vpmullw         %ymm2, %ymm1, %ymm1
+    vpaddw          %ymm1, %ymm0, %ymm0
+    vpaddw          %ymm8, %ymm0, %ymm0
+    vpsrlw          $8, %ymm0, %ymm0
+
+    vextracti128    $1, %ymm0, %xmm1
+    vpackuswb       %xmm1, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rdi
+    subq            $4, %rdx
+    cmpq            $4, %rdx
+    jae             .Lbil_loop4
+
+.Lbil_tail1:
+    testq           %rdx, %rdx
+    jz              .Lbil_done
+
+    .p2align 4
+.Lbil_tloop:
+    movq            %r8, %rax
+    shrq            $16, %rax
+    movq            %rax, %r10
+    cmpq            %rcx, %r10
+    cmovaq          %rcx, %r10
+    incq            %rax
+    cmpq            %rcx, %rax
+    cmovaq          %rcx, %rax
+    movzwl          %r8w, %r11d
+    addl            $128, %r11d
+    shrl            $8, %r11d
+    addq            %r9, %r8
+
+    vmovd           (%rsi,%r10,4), %xmm0
+    vmovd           (%rsi,%rax,4), %xmm1
+    vpmovzxbw       %xmm0, %xmm0
+    vpmovzxbw       %xmm1, %xmm1
+    vmovd           %r11d, %xmm2
+    vpshufb         %xmm9, %xmm2, %xmm2
+    vpsubw          %xmm2, %xmm7, %xmm3
+
+    vpmullw         %xmm3, %xmm0, %xmm0
+    vpmullw         %xmm2, %xmm1, %xmm1
+    vpaddw          %xmm1, %xmm0, %xmm0
+    vpaddw          %xmm8, %xmm0, %xmm0
+    vpsrlw          $8, %xmm0, %xmm0
+
+    vpackuswb       %xmm0, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rdi
+    decq            %rdx
+    jnz             .Lbil_tloop
+
+.Lbil_done:
+    vzeroupper
+.Lbil_ret:
+    ret
+    .size kn_rgba_bilinear_row_avx2, .-kn_rgba_bilinear_row_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:
@@ -3658,6 +4071,10 @@ kn_rgba_swizzle_bgra_avx2:
 .Lswz_bgra:
     .byte 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15
     .byte 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15
+    .p2align 5
+.Lbil_wshuf:
+    .byte 0, 1, 0, 1, 0, 1, 0, 1, 8, 9, 8, 9, 8, 9, 8, 9
+    .byte 0, 1, 0, 1, 0, 1, 0, 1, 8, 9, 8, 9, 8, 9, 8, 9
 
 #endif
 

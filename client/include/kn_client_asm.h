@@ -206,6 +206,29 @@ extern "C" {
  *   dst[0] = src[2], dst[1] = src[1], dst[2] = src[0], dst[3] = src[3].
  * Handles arbitrary pixel_count, unaligned pointers, and exact in-place
  * aliasing (dst_rgba == src_rgba or distinct buffers).
+ *
+ * kn_rgba_fill_u32* fills pixel_count RGBA8 pixels with the 32-bit value
+ * rgba_u32 (little-endian memory order R, G, B, A). Handles arbitrary
+ * pixel_count and unaligned pointers with exact byte bounds.
+ *
+ * kn_rgba_unpremul* performs exact round-half-up RGBA8 unpremultiply matching
+ * client/src/html/engine/svg.c svg_unpremultiply():
+ *   a = src[i*4 + 3]
+ *   if a == 0 || a == 255: copy src[i*4..i*4+3] verbatim
+ *   else: dst[c] = min(255, (src[c] * 255 + (a >> 1)) / a), dst[3] = a
+ * Handles arbitrary pixel_count, unaligned pointers, and exact in-place
+ * aliasing (dst_rgba == src_rgba or distinct buffers). 0-LSB exact parity
+ * across scalar, x86_64 AVX2/FMA, and WASM SIMD128.
+ *
+ * kn_rgba_bilinear_row* resamples one horizontal RGBA8 row of src_width pixels
+ * into dst_width pixels using 16.16 fixed-point coordinates (u_start_q16,
+ * u_step_q16) with edge clamping and exact integer weight math:
+ *   i0 = min(u >> 16, src_width - 1)
+ *   i1 = min((u >> 16) + 1, src_width - 1)
+ *   w  = ((u & 0xffff) + 128) >> 8   (in [0, 256])
+ *   dst[c] = (s0[c] * (256 - w) + s1[c] * w + 128) >> 8
+ * No-op when dst_width == 0 or src_width == 0. Non-overlapping dst/src.
+ * 0-LSB exact parity across scalar, x86_64 AVX2, and WASM SIMD128.
  */
 
 enum {
@@ -387,6 +410,21 @@ void kn_rgba_swizzle_bgra_scalar(uint8_t *dst_rgba,
                                  const uint8_t *src_rgba,
                                  size_t pixel_count);
 
+void kn_rgba_fill_u32_scalar(uint8_t *dst_rgba,
+                             uint32_t rgba_u32,
+                             size_t pixel_count);
+
+void kn_rgba_unpremul_scalar(uint8_t *dst_rgba,
+                             const uint8_t *src_rgba,
+                             size_t pixel_count);
+
+void kn_rgba_bilinear_row_scalar(uint8_t *dst_rgba,
+                                 const uint8_t *src_rgba,
+                                 size_t dst_width,
+                                 size_t src_width,
+                                 uint32_t u_start_q16,
+                                 uint32_t u_step_q16);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -559,6 +597,21 @@ void kn_rgba_blend_over(uint8_t *dst_rgba,
 void kn_rgba_swizzle_bgra(uint8_t *dst_rgba,
                           const uint8_t *src_rgba,
                           size_t pixel_count);
+
+void kn_rgba_fill_u32(uint8_t *dst_rgba,
+                      uint32_t rgba_u32,
+                      size_t pixel_count);
+
+void kn_rgba_unpremul(uint8_t *dst_rgba,
+                      const uint8_t *src_rgba,
+                      size_t pixel_count);
+
+void kn_rgba_bilinear_row(uint8_t *dst_rgba,
+                          const uint8_t *src_rgba,
+                          size_t dst_width,
+                          size_t src_width,
+                          uint32_t u_start_q16,
+                          uint32_t u_step_q16);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -736,6 +789,21 @@ void kn_rgba_blend_over_avx2(uint8_t *dst_rgba,
 void kn_rgba_swizzle_bgra_avx2(uint8_t *dst_rgba,
                                const uint8_t *src_rgba,
                                size_t pixel_count);
+
+void kn_rgba_fill_u32_avx2(uint8_t *dst_rgba,
+                           uint32_t rgba_u32,
+                           size_t pixel_count);
+
+void kn_rgba_unpremul_avx2(uint8_t *dst_rgba,
+                           const uint8_t *src_rgba,
+                           size_t pixel_count);
+
+void kn_rgba_bilinear_row_avx2(uint8_t *dst_rgba,
+                               const uint8_t *src_rgba,
+                               size_t dst_width,
+                               size_t src_width,
+                               uint32_t u_start_q16,
+                               uint32_t u_step_q16);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -911,6 +979,21 @@ void kn_rgba_blend_over_wasm_simd(uint8_t *dst_rgba,
 void kn_rgba_swizzle_bgra_wasm_simd(uint8_t *dst_rgba,
                                     const uint8_t *src_rgba,
                                     size_t pixel_count);
+
+void kn_rgba_fill_u32_wasm_simd(uint8_t *dst_rgba,
+                                uint32_t rgba_u32,
+                                size_t pixel_count);
+
+void kn_rgba_unpremul_wasm_simd(uint8_t *dst_rgba,
+                                const uint8_t *src_rgba,
+                                size_t pixel_count);
+
+void kn_rgba_bilinear_row_wasm_simd(uint8_t *dst_rgba,
+                                    const uint8_t *src_rgba,
+                                    size_t dst_width,
+                                    size_t src_width,
+                                    uint32_t u_start_q16,
+                                    uint32_t u_step_q16);
 #endif
 
 #ifdef __cplusplus

@@ -4210,6 +4210,412 @@ static void bench_w16_swizzle_bgra(void) {
     }
 }
 
+static int test_rgba_fill_u32(int *out_errors, int *out_max_lsb) {
+    static const uint32_t patterns[] = {
+        0x00000000u, 0xffffffffu, 0x11223344u, 0xdeadbeefu, 0x00ff8040u
+    };
+    const uint8_t sent[4] = {0xa5u, 0x5au, 0x3cu, 0xc3u};
+    int errors = 0;
+    int max_lsb = 0;
+
+    for (size_t pi = 0; pi < sizeof(patterns) / sizeof(patterns[0]); pi++) {
+        const uint32_t pat = patterns[pi];
+        for (size_t n = 0; n <= 33; n++) {
+            for (int off = 0; off <= 1; off++) {
+                const size_t bytes = n * 4u;
+                const size_t alloc = bytes + 12u;
+                uint8_t *raw_ref = (uint8_t *)malloc(alloc);
+                uint8_t *raw_got = (uint8_t *)malloc(alloc);
+                if (!raw_ref || !raw_got) {
+                    free(raw_ref); free(raw_got);
+                    errors++;
+                    continue;
+                }
+                const size_t base = (size_t)off;
+                uint8_t *dref = raw_ref + base + 4u;
+                uint8_t *dgot = raw_got + base + 4u;
+
+                memcpy(raw_ref + base, sent, 4u);
+                memcpy(raw_ref + base + 4u + bytes, sent, 4u);
+                memcpy(raw_got + base, sent, 4u);
+                memcpy(raw_got + base + 4u + bytes, sent, 4u);
+                if (bytes > 0u) {
+                    memset(dref, 0x55, bytes);
+                    memset(dgot, 0xaa, bytes);
+                }
+
+                kn_rgba_fill_u32_scalar(dref, pat, n);
+                kn_rgba_fill_u32(dgot, pat, n);
+
+                for (size_t i = 0; i < bytes; i++) {
+                    const int d = abs((int)dgot[i] - (int)dref[i]);
+                    if (d > max_lsb) max_lsb = d;
+                    if (d != 0) {
+                        if (errors < 8) {
+                            fprintf(stderr, "FAIL rgba_fill_u32 pat=0x%08x n=%zu off=%d idx=%zu ref=%u got=%u\n",
+                                    pat, n, off, i, dref[i], dgot[i]);
+                        }
+                        errors++;
+                    }
+                }
+                if (memcmp(raw_ref + base, sent, 4u) != 0 ||
+                    memcmp(raw_ref + base + 4u + bytes, sent, 4u) != 0 ||
+                    memcmp(raw_got + base, sent, 4u) != 0 ||
+                    memcmp(raw_got + base + 4u + bytes, sent, 4u) != 0) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL rgba_fill_u32 sentinel pat=0x%08x n=%zu off=%d\n", pat, n, off);
+                    }
+                    errors++;
+                }
+                free(raw_ref); free(raw_got);
+            }
+        }
+    }
+
+    printf("rgba_fill_u32:    backend=%s max_lsb_err=%d parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_lsb, errors);
+    *out_errors += errors;
+    *out_max_lsb = max_lsb;
+    return errors == 0 ? 0 : 1;
+}
+
+static void svg_unpremultiply_ref(uint8_t *px, size_t pixels) {
+    for (size_t i = 0; i < pixels; i++, px += 4u) {
+        const unsigned a = px[3];
+        if (!a || a == 255u) continue;
+        for (int c = 0; c < 3; c++) {
+            const unsigned v = ((unsigned)px[c] * 255u + a / 2u) / a;
+            px[c] = (uint8_t)(v > 255u ? 255u : v);
+        }
+    }
+}
+
+static int test_rgba_unpremul(int *out_errors, int *out_max_lsb) {
+    int errors = 0;
+    int max_lsb = 0;
+    const uint8_t sent[4] = {0xa5u, 0x5au, 0x3cu, 0xc3u};
+
+    /* Exhaustive 65,536 (c, a) sweep matching svg_unpremultiply() exactly, incl. a==0 and a==255. */
+    {
+        const size_t n = 65536u;
+        uint8_t *src = (uint8_t *)malloc(n * 4u);
+        uint8_t *dsvg = (uint8_t *)malloc(n * 4u);
+        uint8_t *dref = (uint8_t *)malloc(n * 4u);
+        uint8_t *dgot = (uint8_t *)malloc(n * 4u);
+        uint8_t *dali = (uint8_t *)malloc(n * 4u);
+        if (!src || !dsvg || !dref || !dgot || !dali) {
+            free(src); free(dsvg); free(dref); free(dgot); free(dali);
+            *out_errors += 1;
+            return 1;
+        }
+        for (size_t i = 0; i < n; i++) {
+            const uint8_t c = (uint8_t)(i & 255u);
+            const uint8_t a = (uint8_t)((i >> 8) & 255u);
+            src[i * 4u + 0] = c;
+            src[i * 4u + 1] = (uint8_t)(255u - c);
+            src[i * 4u + 2] = (uint8_t)((c * 3u + a) & 255u);
+            src[i * 4u + 3] = a;
+        }
+        memcpy(dsvg, src, n * 4u);
+        memcpy(dali, src, n * 4u);
+        svg_unpremultiply_ref(dsvg, n);
+        kn_rgba_unpremul_scalar(dref, src, n);
+        kn_rgba_unpremul(dgot, src, n);
+        kn_rgba_unpremul(dali, dali, n);
+
+        for (size_t i = 0; i < n * 4u; i++) {
+            const int d1 = abs((int)dgot[i] - (int)dref[i]);
+            const int d2 = abs((int)dgot[i] - (int)dsvg[i]);
+            const int d3 = abs((int)dali[i] - (int)dsvg[i]);
+            if (d1 > max_lsb) max_lsb = d1;
+            if (d2 > max_lsb) max_lsb = d2;
+            if (d3 > max_lsb) max_lsb = d3;
+            if (d1 != 0 || d2 != 0 || d3 != 0) {
+                if (errors < 8) {
+                    const size_t px = i >> 2;
+                    fprintf(stderr, "FAIL rgba_unpremul sweep px=%zu ch=%zu src=(%u,%u,%u,%u) svg=%u ref=%u got=%u ali=%u\n",
+                            px, i & 3u,
+                            src[px * 4u + 0], src[px * 4u + 1], src[px * 4u + 2], src[px * 4u + 3],
+                            dsvg[i], dref[i], dgot[i], dali[i]);
+                }
+                errors++;
+            }
+        }
+        free(src); free(dsvg); free(dref); free(dgot); free(dali);
+    }
+
+    /* Lengths 0..33, unaligned +1 offsets, sentinels, and dst == src aliasing. */
+    for (size_t n = 0; n <= 33; n++) {
+        for (int off = 0; off <= 1; off++) {
+            const size_t bytes = n * 4u;
+            const size_t alloc = bytes + 12u;
+            uint8_t *raw_src  = (uint8_t *)malloc(alloc);
+            uint8_t *raw_dref = (uint8_t *)malloc(alloc);
+            uint8_t *raw_dgot = (uint8_t *)malloc(alloc);
+            uint8_t *raw_agot = (uint8_t *)malloc(alloc);
+            if (!raw_src || !raw_dref || !raw_dgot || !raw_agot) {
+                free(raw_src); free(raw_dref); free(raw_dgot); free(raw_agot);
+                errors++;
+                continue;
+            }
+            const size_t base = (size_t)off;
+            uint8_t *src  = raw_src + base + 4u;
+            uint8_t *dref = raw_dref + base + 4u;
+            uint8_t *dgot = raw_dgot + base + 4u;
+            uint8_t *agot = raw_agot + base + 4u;
+
+            memcpy(raw_dgot + base, sent, 4u);
+            memcpy(raw_dgot + base + 4u + bytes, sent, 4u);
+            memcpy(raw_agot + base, sent, 4u);
+            memcpy(raw_agot + base + 4u + bytes, sent, 4u);
+
+            for (size_t i = 0; i < n; i++) {
+                const uint8_t a = (i == 0u) ? 0u : (i == 1u) ? 1u : (i == 2u) ? 255u : (uint8_t)(rng_u32() & 255u);
+                src[i * 4u + 0] = (uint8_t)(rng_u32() & 255u);
+                src[i * 4u + 1] = (uint8_t)(rng_u32() & 255u);
+                src[i * 4u + 2] = (uint8_t)(rng_u32() & 255u);
+                src[i * 4u + 3] = a;
+            }
+            if (bytes > 0u) {
+                memcpy(agot, src, bytes);
+                memset(dref, 0x33, bytes);
+                memset(dgot, 0xcc, bytes);
+            }
+
+            kn_rgba_unpremul_scalar(dref, src, n);
+            kn_rgba_unpremul(dgot, src, n);
+            kn_rgba_unpremul(agot, agot, n);
+
+            for (size_t i = 0; i < bytes; i++) {
+                const int d1 = abs((int)dgot[i] - (int)dref[i]);
+                const int d2 = abs((int)agot[i] - (int)dref[i]);
+                if (d1 > max_lsb) max_lsb = d1;
+                if (d2 > max_lsb) max_lsb = d2;
+                if (d1 != 0 || d2 != 0) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL rgba_unpremul n=%zu off=%d idx=%zu d1=%d d2=%d\n",
+                                n, off, i, d1, d2);
+                    }
+                    errors++;
+                }
+            }
+            if (memcmp(raw_dgot + base, sent, 4u) != 0 ||
+                memcmp(raw_dgot + base + 4u + bytes, sent, 4u) != 0 ||
+                memcmp(raw_agot + base, sent, 4u) != 0 ||
+                memcmp(raw_agot + base + 4u + bytes, sent, 4u) != 0) {
+                if (errors < 8) fprintf(stderr, "FAIL rgba_unpremul sentinel n=%zu off=%d\n", n, off);
+                errors++;
+            }
+            free(raw_src); free(raw_dref); free(raw_dgot); free(raw_agot);
+        }
+    }
+
+    printf("rgba_unpremul:    backend=%s max_lsb_err=%d parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_lsb, errors);
+    *out_errors += errors;
+    *out_max_lsb = max_lsb;
+    return errors == 0 ? 0 : 1;
+}
+
+static int test_rgba_bilinear_row(int *out_errors, int *out_max_lsb) {
+    static const size_t src_widths[] = {0u, 1u, 2u, 3u, 4u, 7u, 17u, 64u};
+    static const uint32_t starts[] = {0u, 0x00000080u, 0x00008000u, 0x0000ffffu, 0x00038000u, 0x00500000u};
+    static const uint32_t steps[] = {0u, 0x00004000u, 0x00008000u, 0x00010000u, 0x00015555u, 0x00028000u};
+    const uint8_t sent[4] = {0xa5u, 0x5au, 0x3cu, 0xc3u};
+    int errors = 0;
+    int max_lsb = 0;
+
+    for (size_t si = 0; si < sizeof(src_widths) / sizeof(src_widths[0]); si++) {
+        const size_t sw = src_widths[si];
+        const size_t sbytes = sw * 4u;
+        uint8_t *raw_src = (uint8_t *)malloc(sbytes + 12u);
+        if (!raw_src) { errors++; continue; }
+        for (size_t i = 0; i < sbytes; i++) {
+            raw_src[i] = (uint8_t)(rng_u32() & 255u);
+        }
+        /* Ensure extreme 0/255 values appear at endpoints to stress overflow. */
+        if (sw >= 2u) {
+            raw_src[0] = 0u; raw_src[1] = 255u; raw_src[2] = 0u; raw_src[3] = 255u;
+            raw_src[4] = 255u; raw_src[5] = 0u; raw_src[6] = 255u; raw_src[7] = 0u;
+        }
+
+        for (size_t n = 0; n <= 33; n++) {
+            const uint32_t u0 = starts[(si + n) % (sizeof(starts) / sizeof(starts[0]))];
+            const uint32_t du = steps[(si * 3u + n) % (sizeof(steps) / sizeof(steps[0]))];
+            for (int off = 0; off <= 1; off++) {
+                const size_t dbytes = n * 4u;
+                const size_t dalloc = dbytes + 12u;
+                uint8_t *raw_dref = (uint8_t *)malloc(dalloc);
+                uint8_t *raw_dgot = (uint8_t *)malloc(dalloc);
+                uint8_t *raw_so = (uint8_t *)malloc(sbytes + 12u);
+                if (!raw_dref || !raw_dgot || !raw_so) {
+                    free(raw_dref); free(raw_dgot); free(raw_so);
+                    errors++;
+                    continue;
+                }
+                const size_t base = (size_t)off;
+                uint8_t *src = raw_so + base + 4u;
+                uint8_t *dref = raw_dref + base + 4u;
+                uint8_t *dgot = raw_dgot + base + 4u;
+
+                memcpy(raw_so + base, sent, 4u);
+                memcpy(raw_so + base + 4u + sbytes, sent, 4u);
+                if (sbytes > 0u) memcpy(src, raw_src, sbytes);
+
+                memcpy(raw_dref + base, sent, 4u);
+                memcpy(raw_dref + base + 4u + dbytes, sent, 4u);
+                memcpy(raw_dgot + base, sent, 4u);
+                memcpy(raw_dgot + base + 4u + dbytes, sent, 4u);
+                if (dbytes > 0u) {
+                    memset(dref, 0x44, dbytes);
+                    memset(dgot, 0xbb, dbytes);
+                }
+
+                kn_rgba_bilinear_row_scalar(dref, src, n, sw, u0, du);
+                kn_rgba_bilinear_row(dgot, src, n, sw, u0, du);
+
+                if (sw == 0u) {
+                    for (size_t i = 0; i < dbytes; i++) {
+                        if (dref[i] != 0x44u || dgot[i] != 0xbbu) {
+                            if (errors < 8) {
+                                fprintf(stderr, "FAIL rgba_bilinear_row sw=0 modified dst dw=%zu off=%d idx=%zu ref=%u got=%u\n",
+                                        n, off, i, dref[i], dgot[i]);
+                            }
+                            errors++;
+                        }
+                    }
+                } else {
+                    for (size_t i = 0; i < dbytes; i++) {
+                        const int d = abs((int)dgot[i] - (int)dref[i]);
+                        if (d > max_lsb) max_lsb = d;
+                        if (d != 0) {
+                            if (errors < 8) {
+                                fprintf(stderr, "FAIL rgba_bilinear_row sw=%zu dw=%zu u0=0x%x du=0x%x off=%d idx=%zu ref=%u got=%u\n",
+                                        sw, n, u0, du, off, i, dref[i], dgot[i]);
+                            }
+                            errors++;
+                        }
+                    }
+                }
+                if (memcmp(raw_dgot + base, sent, 4u) != 0 ||
+                    memcmp(raw_dgot + base + 4u + dbytes, sent, 4u) != 0 ||
+                    memcmp(raw_dref + base, sent, 4u) != 0 ||
+                    memcmp(raw_dref + base + 4u + dbytes, sent, 4u) != 0) {
+                    if (errors < 8) fprintf(stderr, "FAIL rgba_bilinear_row sentinel sw=%zu dw=%zu off=%d\n", sw, n, off);
+                    errors++;
+                }
+                free(raw_dref); free(raw_dgot); free(raw_so);
+            }
+        }
+        free(raw_src);
+    }
+
+    /* Dedicated exact rounding test: w=0, w=128, w=256 on (0,255) and (255,0). */
+    {
+        const uint8_t src[8] = {0u, 255u, 100u, 200u, 255u, 0u, 101u, 199u};
+        uint8_t dref[20], dgot[20];
+        kn_rgba_bilinear_row_scalar(dref, src, 5u, 2u, 0x00000000u, 0x00008000u);
+        kn_rgba_bilinear_row(dgot, src, 5u, 2u, 0x00000000u, 0x00008000u);
+        for (size_t i = 0; i < 20u; i++) {
+            const int d = abs((int)dgot[i] - (int)dref[i]);
+            if (d > max_lsb) max_lsb = d;
+            if (d != 0) errors++;
+        }
+    }
+
+    printf("rgba_bilinear_row: backend=%s max_lsb_err=%d parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_lsb, errors);
+    *out_errors += errors;
+    *out_max_lsb = max_lsb;
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_w17_rgba_u8(void) {
+    static const size_t sizes[] = {1024u, 16384u, 65536u};
+    static const int iters[] = {20000, 2000, 500};
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        const size_t npx = sizes[s];
+        const int it = iters[s];
+        const size_t kib = (npx * 4u) / 1024u;
+        uint8_t *src = (uint8_t *)malloc(npx * 4u);
+        uint8_t *dst = (uint8_t *)malloc(npx * 4u);
+        if (!src || !dst) {
+            free(src); free(dst);
+            continue;
+        }
+        for (size_t i = 0; i < npx * 4u; i++) {
+            src[i] = (uint8_t)(rng_u32() & 255u);
+        }
+
+        volatile uint32_t sink = 0;
+        for (int i = 0; i < 10; i++) {
+            kn_rgba_fill_u32_scalar(dst, 0x11223344u, npx);
+            kn_rgba_fill_u32(dst, 0x11223344u, npx);
+        }
+        double t0 = now_ns();
+        for (int i = 0; i < it; i++) {
+            kn_rgba_fill_u32_scalar(dst, 0x11223344u ^ (uint32_t)i, npx);
+            sink += dst[i & 255];
+        }
+        double t1 = now_ns();
+        for (int i = 0; i < it; i++) {
+            kn_rgba_fill_u32(dst, 0x11223344u ^ (uint32_t)i, npx);
+            sink += dst[i & 255];
+        }
+        double t2 = now_ns();
+        printf("bench rgba_fill_u32     %5zu px (%3zu KiB): scalar=%.3f ns/px simd=%.3f ns/px speedup=%.2fx sink=%u\n",
+               npx, kib,
+               (t1 - t0) / ((double)it * (double)npx),
+               (t2 - t1) / ((double)it * (double)npx),
+               (t1 - t0) / (t2 - t1), (unsigned)sink);
+
+        for (int i = 0; i < 10; i++) {
+            kn_rgba_unpremul_scalar(dst, src, npx);
+            kn_rgba_unpremul(dst, src, npx);
+        }
+        t0 = now_ns();
+        for (int i = 0; i < it; i++) {
+            kn_rgba_unpremul_scalar(dst, src, npx);
+            sink += dst[i & 255];
+        }
+        t1 = now_ns();
+        for (int i = 0; i < it; i++) {
+            kn_rgba_unpremul(dst, src, npx);
+            sink += dst[i & 255];
+        }
+        t2 = now_ns();
+        printf("bench rgba_unpremul     %5zu px (%3zu KiB): scalar=%.3f ns/px simd=%.3f ns/px speedup=%.2fx sink=%u\n",
+               npx, kib,
+               (t1 - t0) / ((double)it * (double)npx),
+               (t2 - t1) / ((double)it * (double)npx),
+               (t1 - t0) / (t2 - t1), (unsigned)sink);
+
+        const uint32_t du = 0x0000c000u; /* 0.75x step across source */
+        for (int i = 0; i < 10; i++) {
+            kn_rgba_bilinear_row_scalar(dst, src, npx, npx, 0x00004000u, du);
+            kn_rgba_bilinear_row(dst, src, npx, npx, 0x00004000u, du);
+        }
+        t0 = now_ns();
+        for (int i = 0; i < it; i++) {
+            kn_rgba_bilinear_row_scalar(dst, src, npx, npx, 0x00004000u, du);
+            sink += dst[i & 255];
+        }
+        t1 = now_ns();
+        for (int i = 0; i < it; i++) {
+            kn_rgba_bilinear_row(dst, src, npx, npx, 0x00004000u, du);
+            sink += dst[i & 255];
+        }
+        t2 = now_ns();
+        printf("bench rgba_bilinear_row %5zu px (%3zu KiB): scalar=%.3f ns/px simd=%.3f ns/px speedup=%.2fx sink=%u\n",
+               npx, kib,
+               (t1 - t0) / ((double)it * (double)npx),
+               (t2 - t1) / ((double)it * (double)npx),
+               (t1 - t0) / (t2 - t1), (unsigned)sink);
+
+        free(src); free(dst);
+    }
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -4237,6 +4643,9 @@ int main(void) {
     float sph4_rel = 0.0f;
     int over_lsb = 0;
     int swz_lsb = 0;
+    int fill_lsb = 0;
+    int unpm_lsb = 0;
+    int bil_lsb = 0;
     test_frustum_cull(&errors);
     test_frustum_cull_sphere(&errors);
     test_xform_vec4(&errors, &max_err);
@@ -4264,6 +4673,9 @@ int main(void) {
     test_ray_sphere4(&errors, &sph4_rel);
     test_rgba_blend_over(&errors, &over_lsb);
     test_rgba_swizzle_bgra(&errors, &swz_lsb);
+    test_rgba_fill_u32(&errors, &fill_lsb);
+    test_rgba_unpremul(&errors, &unpm_lsb);
+    test_rgba_bilinear_row(&errors, &bil_lsb);
     bench_kernels();
     bench_bvh_ray_slab4();
     bench_bvh_ray_tri4();
@@ -4281,14 +4693,15 @@ int main(void) {
     bench_w14_rt2();
     bench_w15_sphere_over();
     bench_w16_swizzle_bgra();
+    bench_w17_rgba_u8();
 
     if (errors != 0) {
         fprintf(stderr, "kn_client_asm_test FAILED with %d errors\n", errors);
         return 1;
     }
-    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g vec3_cross_err=%g mat4_t4_err=0 mat4_trs_err=%g aabb_merge_err=0 vec4_dot_rel=%g vec3_sa_rel=%g ray_sph4_rel=%g rgba_over_lsb=%d rgba_swz_lsb=%d)\n",
+    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g vec3_cross_err=%g mat4_t4_err=0 mat4_trs_err=%g aabb_merge_err=0 vec4_dot_rel=%g vec3_sa_rel=%g ray_sph4_rel=%g rgba_over_lsb=%d rgba_swz_lsb=%d rgba_fill_lsb=%d rgba_unpm_lsb=%d rgba_bil_lsb=%d)\n",
            max_err, aabb_err, slab_err, tri4_err, mat34_err, skin_err, vfx_err, gltf_err,
-           pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err, vcross_err, trs_err, vdot_rel, vsa_rel, sph4_rel, over_lsb, swz_lsb);
+           pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err, vcross_err, trs_err, vdot_rel, vsa_rel, sph4_rel, over_lsb, swz_lsb, fill_lsb, unpm_lsb, bil_lsb);
     return 0;
 }
 

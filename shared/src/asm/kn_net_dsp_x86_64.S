@@ -170,6 +170,10 @@
     .byte 0x5B
 .Lkn_tl_c20:
     .byte 0x20
+.Lkn_tu_c60:
+    .byte 0x60
+.Lkn_tu_c7b:
+    .byte 0x7B
 
 .text
 
@@ -2108,6 +2112,218 @@ kn_ascii_tolower_avx2:
 .Ltl_ret:
     ret
 .size kn_ascii_tolower_avx2, .-kn_ascii_tolower_avx2
+
+/*
+ * void kn_ascii_toupper_avx2(
+ *     char *dst,               %rdi
+ *     const char *src,         %rsi
+ *     size_t len)              %rdx
+ *
+ * Uppercases ASCII bytes 'a'..'z' (0x61..0x7A) to 'A'..'Z' (0x41..0x5A);
+ * copies all other bytes 0x00..0xFF unchanged.
+ * 32B/iter AVX2 vpcmpgtb range test + vpsubb 0x20, 16B XMM step, byte tail.
+ * Safe in-place (dst == src) and for unaligned pointers.
+ */
+.p2align 4
+.globl kn_ascii_toupper_avx2
+.type kn_ascii_toupper_avx2, @function
+kn_ascii_toupper_avx2:
+    testq %rdx, %rdx
+    jz    .Ltu_ret
+    testq %rdi, %rdi
+    jz    .Ltu_ret
+    testq %rsi, %rsi
+    jz    .Ltu_ret
+
+    cmpq $32, %rdx
+    jb   .Ltu_check16
+
+    vpbroadcastb .Lkn_tu_c60(%rip), %ymm1
+    vpbroadcastb .Lkn_tu_c7b(%rip), %ymm2
+    vpbroadcastb .Lkn_tl_c20(%rip), %ymm3
+
+.p2align 4
+.Ltu_loop32:
+    vmovdqu  (%rsi), %ymm0
+    vpcmpgtb %ymm1, %ymm0, %ymm4
+    vpcmpgtb %ymm0, %ymm2, %ymm5
+    vpand    %ymm5, %ymm4, %ymm4
+    vpand    %ymm3, %ymm4, %ymm4
+    vpsubb   %ymm4, %ymm0, %ymm0
+    vmovdqu  %ymm0, (%rdi)
+    addq     $32, %rsi
+    addq     $32, %rdi
+    subq     $32, %rdx
+    cmpq     $32, %rdx
+    jae      .Ltu_loop32
+
+    cmpq $16, %rdx
+    jb   .Ltu_vzero
+
+    vmovdqu  (%rsi), %xmm0
+    vpcmpgtb %xmm1, %xmm0, %xmm4
+    vpcmpgtb %xmm0, %xmm2, %xmm5
+    vpand    %xmm5, %xmm4, %xmm4
+    vpand    %xmm3, %xmm4, %xmm4
+    vpsubb   %xmm4, %xmm0, %xmm0
+    vmovdqu  %xmm0, (%rdi)
+    addq     $16, %rsi
+    addq     $16, %rdi
+    subq     $16, %rdx
+
+.Ltu_vzero:
+    vzeroupper
+    testq %rdx, %rdx
+    jz    .Ltu_ret
+    jmp   .Ltu_tail
+
+.Ltu_check16:
+    cmpq $16, %rdx
+    jb   .Ltu_tail
+
+    vpbroadcastb .Lkn_tu_c60(%rip), %xmm1
+    vpbroadcastb .Lkn_tu_c7b(%rip), %xmm2
+    vpbroadcastb .Lkn_tl_c20(%rip), %xmm3
+
+    vmovdqu  (%rsi), %xmm0
+    vpcmpgtb %xmm1, %xmm0, %xmm4
+    vpcmpgtb %xmm0, %xmm2, %xmm5
+    vpand    %xmm5, %xmm4, %xmm4
+    vpand    %xmm3, %xmm4, %xmm4
+    vpsubb   %xmm4, %xmm0, %xmm0
+    vmovdqu  %xmm0, (%rdi)
+    addq     $16, %rsi
+    addq     $16, %rdi
+    subq     $16, %rdx
+    jz       .Ltu_ret
+
+.p2align 4
+.Ltu_tail:
+    movzbl (%rsi), %eax
+    leal   -'a'(%rax), %ecx
+    cmpb   $26, %cl
+    jae    .Ltu_store
+    subl   $0x20, %eax
+.Ltu_store:
+    movb   %al, (%rdi)
+    incq   %rsi
+    incq   %rdi
+    decq   %rdx
+    jnz    .Ltu_tail
+
+.Ltu_ret:
+    ret
+.size kn_ascii_toupper_avx2, .-kn_ascii_toupper_avx2
+
+/*
+ * size_t kn_memchr2_avx2(
+ *     const void *s,           %rdi
+ *     size_t len,              %rsi
+ *     uint8_t a,               %edx (%dl)
+ *     uint8_t b)               %ecx (%cl)
+ *
+ * Scans s[0..len-1] for the first occurrence of byte a or byte b.
+ * 32B/iter AVX2 vpcmpeqb + vpmovmskb loop, 16B XMM step, byte tail.
+ * Returns index in [0, len), or len if not found (0 if s == NULL or len == 0).
+ */
+.p2align 4
+.globl kn_memchr2_avx2
+.type kn_memchr2_avx2, @function
+kn_memchr2_avx2:
+    testq %rsi, %rsi
+    jz    .Lmc2_ret_zero
+    testq %rdi, %rdi
+    jz    .Lmc2_ret_zero
+
+    xorl %r8d, %r8d
+
+    cmpq $32, %rsi
+    jb   .Lmc2_check16
+
+    vmovd        %edx, %xmm1
+    vpbroadcastb %xmm1, %ymm1
+    vmovd        %ecx, %xmm2
+    vpbroadcastb %xmm2, %ymm2
+
+.p2align 4
+.Lmc2_loop32:
+    vmovdqu   (%rdi, %r8), %ymm0
+    vpcmpeqb  %ymm1, %ymm0, %ymm3
+    vpcmpeqb  %ymm2, %ymm0, %ymm4
+    vpor      %ymm4, %ymm3, %ymm3
+    vpmovmskb %ymm3, %eax
+    testl     %eax, %eax
+    jnz       .Lmc2_found_vzero
+    addq      $32, %r8
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Lmc2_loop32
+
+    cmpq $16, %rsi
+    jb   .Lmc2_vzero
+
+    vmovdqu   (%rdi, %r8), %xmm0
+    vpcmpeqb  %xmm1, %xmm0, %xmm3
+    vpcmpeqb  %xmm2, %xmm0, %xmm4
+    vpor      %xmm4, %xmm3, %xmm3
+    vpmovmskb %xmm3, %eax
+    testl     %eax, %eax
+    jnz       .Lmc2_found_vzero
+    addq      $16, %r8
+    subq      $16, %rsi
+
+.Lmc2_vzero:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lmc2_ret_cur
+    jmp   .Lmc2_tail
+
+.Lmc2_check16:
+    cmpq $16, %rsi
+    jb   .Lmc2_tail
+
+    vmovd        %edx, %xmm1
+    vpbroadcastb %xmm1, %xmm1
+    vmovd        %ecx, %xmm2
+    vpbroadcastb %xmm2, %xmm2
+
+    vmovdqu   (%rdi, %r8), %xmm0
+    vpcmpeqb  %xmm1, %xmm0, %xmm3
+    vpcmpeqb  %xmm2, %xmm0, %xmm4
+    vpor      %xmm4, %xmm3, %xmm3
+    vpmovmskb %xmm3, %eax
+    testl     %eax, %eax
+    jnz       .Lmc2_found_xmm
+    addq      $16, %r8
+    subq      $16, %rsi
+    jz        .Lmc2_ret_cur
+
+.p2align 4
+.Lmc2_tail:
+    movzbl (%rdi, %r8), %eax
+    cmpb   %dl, %al
+    je     .Lmc2_ret_cur
+    cmpb   %cl, %al
+    je     .Lmc2_ret_cur
+    incq   %r8
+    decq   %rsi
+    jnz    .Lmc2_tail
+
+.Lmc2_ret_cur:
+    movq %r8, %rax
+    ret
+
+.Lmc2_found_vzero:
+    vzeroupper
+.Lmc2_found_xmm:
+    bsfl %eax, %eax
+    addq %r8, %rax
+    ret
+
+.Lmc2_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_memchr2_avx2, .-kn_memchr2_avx2
 
 #endif /* __x86_64__ */
 
