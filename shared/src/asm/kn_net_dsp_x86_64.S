@@ -42,6 +42,12 @@
 .Lkn_utf8_c02:
     .byte 0x02
 
+.p2align 4
+.Lkn_hex_lut:
+    .ascii "0123456789abcdef"
+.Lkn_hex_0f:
+    .byte 0x0F
+
 .text
 
 /*
@@ -655,6 +661,100 @@ kn_utf8_valid_avx2:
     xorl %eax, %eax
     ret
 .size kn_utf8_valid_avx2, .-kn_utf8_valid_avx2
+
+/*
+ * void kn_hex_encode_avx2(
+ *     char *out,               %rdi
+ *     const uint8_t *in,       %rsi
+ *     size_t len)              %rdx
+ *
+ * Lowercase hexadecimal encoder writing 2 * len ASCII bytes (no NUL byte).
+ * 32-byte/iter AVX2 path using vpshufb + vpunpck{l,h}bw + vperm2i128,
+ * 16-byte SSE/XMM step, and scalar LUT tail. Safe for unaligned pointers.
+ */
+.p2align 4
+.globl kn_hex_encode_avx2
+.type kn_hex_encode_avx2, @function
+kn_hex_encode_avx2:
+    testq %rdx, %rdx
+    jz    .Lhex_ret
+    testq %rdi, %rdi
+    jz    .Lhex_ret
+    testq %rsi, %rsi
+    jz    .Lhex_ret
+
+    cmpq $16, %rdx
+    jb   .Lhex_tail
+
+    vbroadcasti128 .Lkn_hex_lut(%rip), %ymm4
+    vpbroadcastb   .Lkn_hex_0f(%rip), %ymm5
+
+    cmpq $32, %rdx
+    jb   .Lhex_step16
+
+.p2align 4
+.Lhex_loop32:
+    vmovdqu     (%rsi), %ymm0
+    vpsrlw      $4, %ymm0, %ymm1
+    vpand       %ymm5, %ymm1, %ymm1
+    vpand       %ymm5, %ymm0, %ymm2
+    vpshufb     %ymm1, %ymm4, %ymm1
+    vpshufb     %ymm2, %ymm4, %ymm2
+    vpunpcklbw  %ymm2, %ymm1, %ymm3
+    vpunpckhbw  %ymm2, %ymm1, %ymm1
+    vperm2i128  $0x20, %ymm1, %ymm3, %ymm0
+    vperm2i128  $0x31, %ymm1, %ymm3, %ymm1
+    vmovdqu     %ymm0,  0(%rdi)
+    vmovdqu     %ymm1, 32(%rdi)
+    addq        $32, %rsi
+    addq        $64, %rdi
+    subq        $32, %rdx
+    cmpq        $32, %rdx
+    jae         .Lhex_loop32
+
+    cmpq $16, %rdx
+    jb   .Lhex_vzero
+
+.Lhex_step16:
+    vmovdqu    (%rsi), %xmm0
+    vpsrlw     $4, %xmm0, %xmm1
+    vpand      %xmm5, %xmm1, %xmm1
+    vpand      %xmm5, %xmm0, %xmm2
+    vpshufb    %xmm1, %xmm4, %xmm1
+    vpshufb    %xmm2, %xmm4, %xmm2
+    vpunpcklbw %xmm2, %xmm1, %xmm3
+    vpunpckhbw %xmm2, %xmm1, %xmm1
+    vmovdqu    %xmm3,  0(%rdi)
+    vmovdqu    %xmm1, 16(%rdi)
+    addq       $16, %rsi
+    addq       $32, %rdi
+    subq       $16, %rdx
+
+.Lhex_vzero:
+    vzeroupper
+    testq %rdx, %rdx
+    jz    .Lhex_ret
+
+.Lhex_tail:
+    leaq .Lkn_hex_lut(%rip), %r8
+.p2align 4
+.Lhex_loop1:
+    movzbl (%rsi), %eax
+    movl   %eax, %ecx
+    shrl   $4, %eax
+    andl   $0x0f, %ecx
+    movzbl (%r8, %rax), %eax
+    movzbl (%r8, %rcx), %ecx
+    movb   %al, 0(%rdi)
+    movb   %cl, 1(%rdi)
+    incq   %rsi
+    addq   $2, %rdi
+    decq   %rdx
+    jnz    .Lhex_loop1
+
+.Lhex_ret:
+    ret
+.size kn_hex_encode_avx2, .-kn_hex_encode_avx2
 
 #endif /* __x86_64__ */
 

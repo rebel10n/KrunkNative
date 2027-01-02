@@ -42,8 +42,7 @@ static void v3_sub(const float a[3], const float b[3], float out[3]) {
     for (int i = 0; i < 3; i++) out[i] = a[i] - b[i];
 }
 static void v3_normalize(float v[3]) {
-    const float l = sqrtf(v3_dot(v, v));
-    if (l > 0.0f) for (int i = 0; i < 3; i++) v[i] /= l;
+    kn_vec3_normalize_batch(v, v, 1u);
 }
 static float f_min(const float a, const float b) { return a < b ? a : b; }
 static float f_max(const float a, const float b) { return a > b ? a : b; }
@@ -533,8 +532,7 @@ static void world_aabb(const float l2w[12], const float lmin[3], const float lma
     float out[24];
     kn_mat34_xform_pts4(out, l2w, corners);
     kn_mat34_xform_pts4(out + 12, l2w, corners + 12);
-    aabb_reset(wmin, wmax);
-    for (int c = 0; c < 8; c++) aabb_add_point(wmin, wmax, out + c * 3);
+    kn_aabb_bounds_pts(wmin, wmax, out, 3u * sizeof(float), 8u);
 }
 
 // ---- per-mesh memory (MeshState)

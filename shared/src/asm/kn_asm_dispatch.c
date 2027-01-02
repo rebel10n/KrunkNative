@@ -430,6 +430,17 @@ int kn_utf8_valid_scalar(const uint8_t *s, size_t len) {
     return 1;
 }
 
+void kn_hex_encode_scalar(char *out, const uint8_t *in, size_t len) {
+    if (!out || !in || len == 0) {
+        return;
+    }
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        out[2 * i] = hex[in[i] >> 4];
+        out[2 * i + 1] = hex[in[i] & 15u];
+    }
+}
+
 uint32_t kn_aabb_overlap4_scalar(
     const float qmin[3],
     const float qmax[3],
@@ -1106,6 +1117,33 @@ int kn_utf8_valid_wasm_simd128(const uint8_t *s, size_t len) {
     return !wasm_v128_any_true(err);
 }
 
+void kn_hex_encode_wasm_simd128(char *out, const uint8_t *in, size_t len) {
+    if (!out || !in || len == 0) {
+        return;
+    }
+    const v128_t lut = wasm_u8x16_make(
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f');
+    const v128_t mask = wasm_i8x16_splat(0x0F);
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const v128_t v = wasm_v128_load(in + i);
+        const v128_t hi = wasm_i8x16_swizzle(lut, wasm_v128_and(wasm_u16x8_shr(v, 4), mask));
+        const v128_t lo = wasm_i8x16_swizzle(lut, wasm_v128_and(v, mask));
+        const v128_t out_lo = wasm_i8x16_shuffle(hi, lo,
+            0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+        const v128_t out_hi = wasm_i8x16_shuffle(hi, lo,
+            8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+        wasm_v128_store(out + i * 2, out_lo);
+        wasm_v128_store(out + i * 2 + 16, out_hi);
+    }
+    static const char hex[] = "0123456789abcdef";
+    for (; i < len; i++) {
+        out[2 * i] = hex[in[i] >> 4];
+        out[2 * i + 1] = hex[in[i] & 15u];
+    }
+}
+
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
     const float qmax[3],
@@ -1420,6 +1458,7 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_ws_unmask_avx2
 #pragma weak kn_ws_mask_copy_avx2
 #pragma weak kn_utf8_valid_avx2
+#pragma weak kn_hex_encode_avx2
 #pragma weak kn_aabb_overlap4_avx2
 #pragma weak kn_vec3_dist_sq4_avx2
 #pragma weak kn_vel_integrate_batch_avx2
@@ -1570,6 +1609,19 @@ int kn_asm_utf8_valid(const uint8_t *s, size_t len) {
     return kn_utf8_valid_wasm_simd128(s, len);
 #endif
     return kn_utf8_valid_scalar(s, len);
+}
+
+void kn_asm_hex_encode(char *out, const uint8_t *in, size_t len) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_hex_encode_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        kn_hex_encode_avx2(out, in, len);
+        return;
+    }
+#elif defined(__wasm_simd128__)
+    kn_hex_encode_wasm_simd128(out, in, len);
+    return;
+#endif
+    kn_hex_encode_scalar(out, in, len);
 }
 
 uint32_t kn_asm_aabb_overlap4(

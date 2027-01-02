@@ -1791,6 +1791,85 @@ static int test_utf8_valid(uint32_t *out_mismatches) {
     return mismatches != 0 ? 1 : 0;
 }
 
+static int test_hex_encode(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    int printed = 0;
+    const size_t cap = 65536 + 64;
+    uint8_t *in = (uint8_t *)malloc(cap);
+    char *ref = (char *)malloc(cap * 2 + 4);
+    char *got = (char *)malloc(cap * 2 + 4);
+    if (!in || !ref || !got) {
+        free(in);
+        free(ref);
+        free(got);
+        return 1;
+    }
+    for (size_t i = 0; i < cap; i++) {
+        in[i] = (uint8_t)(rng_next() & 0xffu);
+    }
+
+    /* NULL and zero-length guards. */
+    got[0] = (char)0xCC;
+    kn_asm_hex_encode(NULL, in, 16);
+    kn_asm_hex_encode(got, NULL, 16);
+    kn_asm_hex_encode(got, in, 0);
+    if ((uint8_t)got[0] != 0xCCu) {
+        mismatches++;
+    }
+
+    /* Exhaustive lengths 0..129 with unaligned +1 offsets and sentinels. */
+    for (size_t len = 0; len <= 129; len++) {
+        for (size_t soff = 0; soff < 4; soff++) {
+            size_t doff = ((len + soff) & 3u) + 1u;
+            size_t out_n = len * 2;
+            memset(ref + doff - 1, 0xCC, out_n + 2);
+            memset(got + doff - 1, 0xCC, out_n + 2);
+            kn_hex_encode_scalar(ref + doff, in + soff, len);
+            kn_asm_hex_encode(got + doff, in + soff, len);
+            if ((uint8_t)got[doff - 1] != 0xCCu || (uint8_t)got[doff + out_n] != 0xCCu ||
+                memcmp(ref + doff, got + doff, out_n) != 0) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL hex_encode len=%zu soff=%zu doff=%zu\n", len, soff, doff);
+                    printed++;
+                }
+                mismatches++;
+            }
+        }
+    }
+
+    /* Full 0x00..0xFF byte sweep at unaligned +1 input/output offsets. */
+    for (int b = 0; b < 256; b++) {
+        in[1 + b] = (uint8_t)b;
+    }
+    memset(ref, 0xAA, 514);
+    memset(got, 0xAA, 514);
+    kn_hex_encode_scalar(ref + 1, in + 1, 256);
+    kn_asm_hex_encode(got + 1, in + 1, 256);
+    if ((uint8_t)got[0] != 0xAAu || (uint8_t)got[513] != 0xAAu || memcmp(ref + 1, got + 1, 512) != 0) {
+        if (printed < 8) {
+            fprintf(stderr, "FAIL hex_encode 0x00..0xFF sweep\n");
+            printed++;
+        }
+        mismatches++;
+    }
+
+    /* 64 KiB parity with sentinels. */
+    ref[0] = got[0] = (char)0x5A;
+    ref[65536 * 2 + 1] = got[65536 * 2 + 1] = (char)0xA5;
+    kn_hex_encode_scalar(ref + 1, in, 65536);
+    kn_asm_hex_encode(got + 1, in, 65536);
+    if ((uint8_t)got[0] != 0x5Au || (uint8_t)got[65536 * 2 + 1] != 0xA5u ||
+        memcmp(ref + 1, got + 1, 65536 * 2) != 0) {
+        mismatches++;
+    }
+
+    free(in);
+    free(ref);
+    free(got);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -2455,6 +2534,40 @@ static void bench_all(void) {
         free(ubuf_ascii);
         free(ubuf_mixed);
     }
+
+    /* 19. hex_encode (4 KiB and 64 KiB) */
+    {
+        const size_t hsizes[2] = {4096, 65536};
+        const int hiters[2] = {50000, 5000};
+        uint8_t *hin = (uint8_t *)malloc(65536);
+        char *hout = (char *)malloc(65536 * 2);
+        if (hin && hout) {
+            for (size_t i = 0; i < 65536; i++) {
+                hin[i] = (uint8_t)(rng_next() & 0xffu);
+            }
+            for (int s = 0; s < 2; s++) {
+                size_t sz = hsizes[s];
+                int iters = hiters[s];
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_hex_encode_scalar(hout, hin, sz);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)(uint8_t)hout[0];
+
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_asm_hex_encode(hout, hin, sz);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)(uint8_t)hout[0];
+                printf("BENCH hex_encode_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, (double)sz / t_scalar, t_asm, (double)sz / t_asm, t_scalar / t_asm);
+            }
+        }
+        free(hin);
+        free(hout);
+    }
 }
 
 int main(void) {
@@ -2485,6 +2598,10 @@ int main(void) {
     uint32_t utf8_mm = 0;
     int rc_utf8 = test_utf8_valid(&utf8_mm);
     printf("PARITY utf8_valid: mismatches=%u  status=%s\n", utf8_mm, rc_utf8 == 0 ? "PASS" : "FAIL");
+
+    uint32_t hex_mm = 0;
+    int rc_hex = test_hex_encode(&hex_mm);
+    printf("PARITY hex_encode: mismatches=%u  status=%s\n", hex_mm, rc_hex == 0 ? "PASS" : "FAIL");
 
     uint32_t aabb_mm = 0;
     int rc_aabb = test_aabb_overlap4(&aabb_mm);
@@ -2605,7 +2722,7 @@ int main(void) {
     printf("PARITY map_spatial_ray_obb4: mismatches=%u  status=%s\n",
            ms_obb_mm, rc_ms_obb == 0 ? "PASS" : "FAIL");
 
-    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_aabb || rc_dist || rc_vel ||
+    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_aabb || rc_dist || rc_vel ||
         rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp ||
         rc_obb || rc_sw || rc_slerp || rc_ms_obb) {
         return 1;

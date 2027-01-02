@@ -64,6 +64,25 @@ static void test_encodings(void) {
     CHECK(raw[1] == 0xff && raw[2] == 0xa0);
     CHECK(kn_hex_decode("0g", 2, raw, sizeof raw) < 0);
     CHECK(kn_hex_decode("abc", 3, raw, sizeof raw) < 0);
+    {
+        uint8_t all[256];
+        char hx[513];
+        char ref[513];
+        static const char digits[] = "0123456789abcdef";
+        for (int i = 0; i < 256; i++) {
+            all[i] = (uint8_t)i;
+            ref[2 * i] = digits[i >> 4];
+            ref[2 * i + 1] = digits[i & 15];
+        }
+        ref[512] = 0;
+        CHECK_EQ_INT(kn_hex_encode(NULL, 0, hx, 1), 0);
+        CHECK(hx[0] == 0);
+        CHECK(kn_hex_encode(all, 1, hx, 2) < 0);
+        CHECK(kn_hex_encode(all, 1, hx, 0) < 0);
+        CHECK_EQ_INT(kn_hex_encode(all, 256, hx, sizeof hx), 512);
+        CHECK_EQ_STR(hx, ref);
+        CHECK(hx[512] == 0);
+    }
     char acc[29];
     CHECK(kn_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==", acc) == 0);
     CHECK_EQ_STR(acc, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");

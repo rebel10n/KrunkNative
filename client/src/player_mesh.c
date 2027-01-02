@@ -23,9 +23,54 @@
 #include <ruleset.h> // game_constants_of: the flavor's constants (Krunker Strike crouch lean)
 #include <vfx.h>
 #include <player_pose_render.h> // v10.0.3 player.pose on the model
+#include <kn_client_asm.h>
 #include "viewer/viewer_store.h" // game.store.skins: weapon / melee skins
 #include <math.h>
 #include <stdio.h>
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+extern void kn_vec3_normalize_batch(float *out_xyz,
+                                    const float *in_xyz,
+                                    size_t count) __attribute__((weak));
+extern void kn_vec3_cross_batch(float *out_xyz,
+                                const float *a_xyz,
+                                const float *b_xyz,
+                                size_t count) __attribute__((weak));
+#endif
+
+static void pm_vec3_normalize(float v[3]) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+    if (kn_vec3_normalize_batch != NULL) {
+        kn_vec3_normalize_batch(v, v, 1u);
+        return;
+    }
+#elif defined(__EMSCRIPTEN__)
+    kn_vec3_normalize_batch(v, v, 1u);
+    return;
+#endif
+    const float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (l > 0.0f) {
+        const float inv = 1.0f / l;
+        v[0] *= inv;
+        v[1] *= inv;
+        v[2] *= inv;
+    }
+}
+
+static void pm_vec3_cross(const float a[3], const float b[3], float out[3]) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+    if (kn_vec3_cross_batch != NULL) {
+        kn_vec3_cross_batch(out, a, b, 1u);
+        return;
+    }
+#elif defined(__EMSCRIPTEN__)
+    kn_vec3_cross_batch(out, a, b, 1u);
+    return;
+#endif
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
 
 // geos.js getColor(colr): THREE.Color(colr) with its HSL saturation raised 1.5 times (clamped). Every
 // genColorCube / genCube segment colours its vertices with it (v3.1.1 did the same), so the player's
@@ -717,12 +762,15 @@ static void player_arm_reach(PlayerArmMesh *arm, const vec3 rest, const vec3 tar
     const float la = sqrtf(ax * ax + ay * ay + az * az), lb = sqrtf(bx * bx + by * by + bz * bz);
     float m[3][3] = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
     if (la > 1e-4f && lb > 1e-4f) {
-        float kx = ay * bz - az * by, ky = az * bx - ax * bz, kz = ax * by - ay * bx;
-        const float sn = sqrtf(kx * kx + ky * ky + kz * kz) / (la * lb), cs = (ax * bx + ay * by + az * bz) / (la * lb);
+        const float va[3] = {ax, ay, az};
+        const float vb[3] = {bx, by, bz};
+        float kv[3];
+        pm_vec3_cross(va, vb, kv);
+        const float sn = sqrtf(kv[0] * kv[0] + kv[1] * kv[1] + kv[2] * kv[2]) / (la * lb);
+        const float cs = (ax * bx + ay * by + az * bz) / (la * lb);
         if (sn > 1e-5f) {
-            const float kl = sqrtf(kx * kx + ky * ky + kz * kz);
-            kx /= kl, ky /= kl, kz /= kl;
-            player_mat3_axis_rotation(m, kx, ky, kz, sn, cs);
+            pm_vec3_normalize(kv);
+            player_mat3_axis_rotation(m, kv[0], kv[1], kv[2], sn, cs);
         }
     }
     if (pole && la > 1e-4f && lb > 1e-4f) {
@@ -1311,10 +1359,20 @@ static void player_generate_wrist(PlayerArms *arms, const ViewerSkin *wrist, con
     const vec3 z = {down.x - origin.x, down.y - origin.y, down.z - origin.z};
 
     // Z = the forearm's down axis, Y = world up made orthogonal to Z (v10 (0, 1, 0) in the group), X = Y x Z
-    vec3 y = {-z.y * z.x, 1.0f - z.y * z.y, -z.y * z.z}; // (0, 1, 0) minus its part along Z
-    const float y_len = sqrtf(y.x * y.x + y.y * y.y + y.z * y.z);
-    y = y_len > 1e-6f ? (vec3) {y.x / y_len, y.y / y_len, y.z / y_len} : (vec3) {0.0f, 0.0f, 1.0f};
-    const vec3 x = {y.y * z.z - y.z * z.y, y.z * z.x - y.x * z.z, y.x * z.y - y.y * z.x};
+    float yv[3] = {-z.y * z.x, 1.0f - z.y * z.y, -z.y * z.z}; // (0, 1, 0) minus its part along Z
+    const float y_len2 = yv[0] * yv[0] + yv[1] * yv[1] + yv[2] * yv[2];
+    if (y_len2 > 1e-12f) {
+        pm_vec3_normalize(yv);
+    } else {
+        yv[0] = 0.0f;
+        yv[1] = 0.0f;
+        yv[2] = 1.0f;
+    }
+    const vec3 y = {yv[0], yv[1], yv[2]};
+    const float zv[3] = {z.x, z.y, z.z};
+    float xv[3];
+    pm_vec3_cross(yv, zv, xv);
+    const vec3 x = {xv[0], xv[1], xv[2]};
 
     MeshTransform *holder = &arms->wrist_holder;
     holder->parent = group;

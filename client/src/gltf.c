@@ -44,6 +44,18 @@ extern void kn_mat4_mul_batch(float *out,
                               const float *b,
                               size_t count,
                               int broadcast_a) __attribute__((weak));
+
+extern void kn_vec3_cross_batch(float *out_xyz,
+                                const float *a_xyz,
+                                const float *b_xyz,
+                                size_t count) __attribute__((weak));
+
+extern void kn_vec3_normalize_batch(float *out_xyz,
+                                    const float *in_xyz,
+                                    size_t count) __attribute__((weak));
+
+extern void kn_mat4_transpose4(float out[64],
+                               const float in[64]) __attribute__((weak));
 #endif
 
 #define GLTF_MAX_JOINT_INFLUENCES 4
@@ -564,6 +576,106 @@ static void bind_normal_attribute(const unsigned int vbo) {
     glEnableVertexAttribArray(3);
 }
 
+// Batched area-weighted vertex normals matching geometry_compute_normals().
+static void gltf_compute_normals_batch(const vertex *vertices, const size_t vertex_count,
+                                       const unsigned int *indices, const size_t index_count,
+                                       float *out) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+    if (kn_vec3_cross_batch == NULL || kn_vec3_normalize_batch == NULL) {
+        geometry_compute_normals(vertices, vertex_count, indices, index_count, out);
+        return;
+    }
+#endif
+    memset(out, 0, vertex_count * 3 * sizeof(float));
+    enum { CHUNK = 64 };
+    float e1[CHUNK * 3], e2[CHUNK * 3], fn[CHUNK * 3];
+    unsigned int tri_idx[CHUNK * 3];
+    size_t n = 0;
+    for (size_t t = 0; t + 2 < index_count; t += 3) {
+        const unsigned int a = indices[t], b = indices[t + 1], c = indices[t + 2];
+        if (a >= vertex_count || b >= vertex_count || c >= vertex_count) continue;
+        const vec3 pa = vertices[a].position, pb = vertices[b].position, pc = vertices[c].position;
+        e1[n * 3 + 0] = pb.x - pa.x; e1[n * 3 + 1] = pb.y - pa.y; e1[n * 3 + 2] = pb.z - pa.z;
+        e2[n * 3 + 0] = pc.x - pa.x; e2[n * 3 + 1] = pc.y - pa.y; e2[n * 3 + 2] = pc.z - pa.z;
+        tri_idx[n * 3 + 0] = a; tri_idx[n * 3 + 1] = b; tri_idx[n * 3 + 2] = c;
+        n++;
+        if (n == CHUNK) {
+            kn_vec3_cross_batch(fn, e1, e2, n);
+            for (size_t i = 0; i < n; i++) {
+                const float nx = fn[i * 3 + 0], ny = fn[i * 3 + 1], nz = fn[i * 3 + 2];
+                for (int k = 0; k < 3; k++) {
+                    const unsigned int vi = tri_idx[i * 3 + k];
+                    out[vi * 3 + 0] += nx;
+                    out[vi * 3 + 1] += ny;
+                    out[vi * 3 + 2] += nz;
+                }
+            }
+            n = 0;
+        }
+    }
+    if (n > 0) {
+        kn_vec3_cross_batch(fn, e1, e2, n);
+        for (size_t i = 0; i < n; i++) {
+            const float nx = fn[i * 3 + 0], ny = fn[i * 3 + 1], nz = fn[i * 3 + 2];
+            for (int k = 0; k < 3; k++) {
+                const unsigned int vi = tri_idx[i * 3 + k];
+                out[vi * 3 + 0] += nx;
+                out[vi * 3 + 1] += ny;
+                out[vi * 3 + 2] += nz;
+            }
+        }
+    }
+    if (vertex_count > 0) {
+        kn_vec3_normalize_batch(out, out, vertex_count);
+    }
+}
+
+static void load_inverse_bind_matrices(GltfModel *model, const cgltf_data *data) {
+    for (size_t s = 0; s < data->skins_count; s++) {
+        const cgltf_skin *skin = &data->skins[s];
+        float *m = calloc(skin->joints_count ? skin->joints_count * 16 : 1, sizeof(float));
+        model->inverse_bind[s] = m;
+        if (!m) continue;
+        size_t j = 0;
+        for (; j + 4 <= skin->joints_count; j += 4) {
+            int ok_mask = 0;
+            for (size_t k = 0; k < 4; k++) {
+                if (skin->inverse_bind_matrices &&
+                    cgltf_accessor_read_float(skin->inverse_bind_matrices, j + k, &m[(j + k) * 16], 16)) {
+                    ok_mask |= (1 << (int) k);
+                } else {
+                    m4_identity(&m[(j + k) * 16]);
+                }
+            }
+            if (ok_mask != 0) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+                if (kn_mat4_transpose4 != NULL) {
+                    kn_mat4_transpose4(&m[j * 16], &m[j * 16]);
+                } else {
+                    for (size_t k = 0; k < 4; k++) {
+                        float cm[16];
+                        memcpy(cm, &m[(j + k) * 16], sizeof(cm));
+                        for (int r = 0; r < 4; r++)
+                            for (int c = 0; c < 4; c++) m[(j + k) * 16 + r * 4 + c] = cm[c * 4 + r];
+                    }
+                }
+#else
+                kn_mat4_transpose4(&m[j * 16], &m[j * 16]);
+#endif
+            }
+        }
+        for (; j < skin->joints_count; j++) {
+            float cm[16];
+            if (!skin->inverse_bind_matrices || !cgltf_accessor_read_float(skin->inverse_bind_matrices, j, cm, 16)) {
+                m4_identity(&m[j * 16]);
+                continue;
+            }
+            for (int r = 0; r < 4; r++)
+                for (int c = 0; c < 4; c++) m[j * 16 + r * 4 + c] = cm[c * 4 + r];
+        }
+    }
+}
+
 static int load_primitive(GltfModel *model, const cgltf_node *node, const cgltf_primitive *prim, GltfPrimitive *out) {
     const cgltf_data *data = model->data;
     memset(out, 0, sizeof(*out));
@@ -622,7 +734,7 @@ static int load_primitive(GltfModel *model, const cgltf_node *node, const cgltf_
         if (normal && normal->count >= count) {
             for (size_t i = 0; i < count; i++) cgltf_accessor_read_float(normal, i, &normals[i * 3], 3);
         } else {
-            geometry_compute_normals(vertices, count, indices, index_count, normals);
+            gltf_compute_normals_batch(vertices, count, indices, index_count, normals);
         }
         glGenBuffers(1, &out->normal_vbo);
         glBindBuffer(GL_ARRAY_BUFFER, out->normal_vbo);
@@ -829,21 +941,7 @@ GltfModel *gltf_model_load(const char *path) {
     model->in_scene = calloc(data->nodes_count ? data->nodes_count : 1, 1);
     model->inverse_bind = calloc(data->skins_count ? data->skins_count : 1, sizeof(float *));
     load_materials(model);
-
-    for (size_t s = 0; s < data->skins_count; s++) {
-        const cgltf_skin *skin = &data->skins[s];
-        float *m = calloc(skin->joints_count ? skin->joints_count * 16 : 1, sizeof(float));
-        model->inverse_bind[s] = m;
-        for (size_t j = 0; m && j < skin->joints_count; j++) {
-            float cm[16];
-            if (!skin->inverse_bind_matrices || !cgltf_accessor_read_float(skin->inverse_bind_matrices, j, cm, 16)) {
-                m4_identity(&m[j * 16]);
-                continue;
-            }
-            for (int r = 0; r < 4; r++)
-                for (int c = 0; c < 4; c++) m[j * 16 + r * 4 + c] = cm[c * 4 + r];
-        }
-    }
+    load_inverse_bind_matrices(model, data);
 
     size_t capacity = 0;
     for (size_t n = 0; n < data->nodes_count; n++) {
@@ -909,21 +1007,7 @@ GltfModel *gltf_model_load_memory(const char *cache_key, const uint8_t *bytes, c
     model->in_scene = calloc(data->nodes_count ? data->nodes_count : 1, 1);
     model->inverse_bind = calloc(data->skins_count ? data->skins_count : 1, sizeof(float *));
     load_materials(model);
-
-    for (size_t s = 0; s < data->skins_count; s++) {
-        const cgltf_skin *skin = &data->skins[s];
-        float *m = calloc(skin->joints_count ? skin->joints_count * 16 : 1, sizeof(float));
-        model->inverse_bind[s] = m;
-        for (size_t j = 0; m && j < skin->joints_count; j++) {
-            float cm[16];
-            if (!skin->inverse_bind_matrices || !cgltf_accessor_read_float(skin->inverse_bind_matrices, j, cm, 16)) {
-                m4_identity(&m[j * 16]);
-                continue;
-            }
-            for (int r = 0; r < 4; r++)
-                for (int c = 0; c < 4; c++) m[j * 16 + r * 4 + c] = cm[c * 4 + r];
-        }
-    }
+    load_inverse_bind_matrices(model, data);
 
     size_t capacity = 0;
     for (size_t n = 0; n < data->nodes_count; n++) {
@@ -1240,8 +1324,32 @@ static void dynamic_upload(GltfInstance *instance, GltfDynamicPrimitive *d, cons
         float joint_stack[128 * 16];
         float *joint = skin->joints_count <= 128 ? joint_stack : malloc(skin->joints_count * 16 * sizeof(float));
         if (joint && inverse_bind) {
-            for (size_t j = 0; j < skin->joints_count; j++)
-                m4_mul(node_root_matrix(instance, (int) cgltf_node_index(instance->model->data, skin->joints[j])), &inverse_bind[j * 16], &joint[j * 16]);
+            float root_stack[128 * 16];
+            float *roots = skin->joints_count <= 128 ? root_stack : malloc(skin->joints_count * 16 * sizeof(float));
+            if (roots) {
+                for (size_t j = 0; j < skin->joints_count; j++) {
+                    memcpy(&roots[j * 16],
+                           node_root_matrix(instance, (int) cgltf_node_index(instance->model->data, skin->joints[j])),
+                           16 * sizeof(float));
+                }
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+                if (kn_mat4_mul_batch != NULL) {
+                    kn_mat4_mul_batch(joint, roots, inverse_bind, skin->joints_count, 0);
+                } else {
+                    for (size_t j = 0; j < skin->joints_count; j++)
+                        m4_mul(&roots[j * 16], &inverse_bind[j * 16], &joint[j * 16]);
+                }
+#elif defined(__EMSCRIPTEN__)
+                kn_mat4_mul_batch(joint, roots, inverse_bind, skin->joints_count, 0);
+#else
+                for (size_t j = 0; j < skin->joints_count; j++)
+                    m4_mul(&roots[j * 16], &inverse_bind[j * 16], &joint[j * 16]);
+#endif
+                if (roots != root_stack) free(roots);
+            } else {
+                for (size_t j = 0; j < skin->joints_count; j++)
+                    m4_mul(node_root_matrix(instance, (int) cgltf_node_index(instance->model->data, skin->joints[j])), &inverse_bind[j * 16], &joint[j * 16]);
+            }
             const int skin_normals = prim->base_normals && d->normal_scratch && d->normal_vbo;
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
             if (kn_gltf_skin_verts != NULL) {

@@ -136,6 +136,15 @@ extern "C" {
  *   broadcast_a != 0: out[i] = a[0] * b[i] (parent * local[i])
  * Handles arbitrary count, unaligned pointers, and aliasing (out == a or
  * out == b).
+ *
+ * kn_vec3_cross_batch* computes count tightly packed float[3] cross products:
+ *   out = a x b = (a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x)
+ * Handles arbitrary count, unaligned pointers, and aliasing (out == a,
+ * out == b, or out == a == b).
+ *
+ * kn_mat4_transpose4* transposes 4 contiguous 4x4 float matrices (64 floats):
+ *   out[m*16 + c*4 + r] = in[m*16 + r*4 + c] for m = 0..3, r = 0..3, c = 0..3.
+ * Handles unaligned pointers and aliasing (out == in or overlapping ranges).
  */
 
 enum {
@@ -268,6 +277,14 @@ void kn_mat4_mul_batch_scalar(float *out,
                               size_t count,
                               int broadcast_a);
 
+void kn_vec3_cross_batch_scalar(float *out_xyz,
+                                const float *a_xyz,
+                                const float *b_xyz,
+                                size_t count);
+
+void kn_mat4_transpose4_scalar(float out[64],
+                               const float in[64]);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -391,6 +408,14 @@ void kn_mat4_mul_batch(float *out,
                        const float *b,
                        size_t count,
                        int broadcast_a);
+
+void kn_vec3_cross_batch(float *out_xyz,
+                         const float *a_xyz,
+                         const float *b_xyz,
+                         size_t count);
+
+void kn_mat4_transpose4(float out[64],
+                        const float in[64]);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -519,6 +544,14 @@ void kn_mat4_mul_batch_avx2(float *out,
                             const float *b,
                             size_t count,
                             int broadcast_a);
+
+void kn_vec3_cross_batch_avx2(float *out_xyz,
+                              const float *a_xyz,
+                              const float *b_xyz,
+                              size_t count);
+
+void kn_mat4_transpose4_avx2(float out[64],
+                             const float in[64]);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -645,6 +678,14 @@ void kn_mat4_mul_batch_wasm_simd(float *out,
                                  const float *b,
                                  size_t count,
                                  int broadcast_a);
+
+void kn_vec3_cross_batch_wasm_simd(float *out_xyz,
+                                   const float *a_xyz,
+                                   const float *b_xyz,
+                                   size_t count);
+
+void kn_mat4_transpose4_wasm_simd(float out[64],
+                                  const float in[64]);
 #endif
 
 #ifdef __cplusplus

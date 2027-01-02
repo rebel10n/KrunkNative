@@ -15,6 +15,13 @@
 #include <crypt.h>
 #endif
 
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+/* Targets that link kn_shared override this weak ref with the SIMD/AVX2 encoder;
+ * standalone knsvc consumers use the inline lowercase nibble loop below. */
+extern void kn_asm_hex_encode(char *out, const uint8_t *in, size_t len);
+#pragma weak kn_asm_hex_encode
+#endif
+
 #define PW_SALT_LEN 16
 #define PW_KEY_LEN 32
 #define PW_MIN_ITER 10000u
@@ -279,8 +286,15 @@ int kn_pbkdf2_sha256(const char *password, size_t pwlen, const uint8_t *salt, si
 /* ------------------------------------------------------------------ encodings */
 
 int kn_hex_encode(const void *in, size_t len, char *out, size_t cap) {
+    if (cap == 0 || len > (cap - 1) / 2) return -1;
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+    if (kn_asm_hex_encode && len > 0) {
+        kn_asm_hex_encode(out, (const uint8_t *)in, len);
+        out[len * 2] = 0;
+        return (int)(len * 2);
+    }
+#endif
     static const char hex[] = "0123456789abcdef";
-    if (cap < len * 2 + 1) return -1;
     const uint8_t *p = in;
     for (size_t i = 0; i < len; i++) {
         out[2 * i] = hex[p[i] >> 4];

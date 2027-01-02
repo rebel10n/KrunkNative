@@ -2428,6 +2428,225 @@ kn_mat4_mul_batch_avx2:
     ret
     .size kn_mat4_mul_batch_avx2, .-kn_mat4_mul_batch_avx2
 
+
+/*
+ * void kn_vec3_cross_batch_avx2(
+ *     float *out_xyz,        // %rdi
+ *     const float *a_xyz,    // %rsi
+ *     const float *b_xyz,    // %rdx
+ *     size_t count)          // %rcx
+ *
+ * Computes count tightly packed float[3] cross products (out = a x b).
+ * Processes 8 vectors (96 bytes = 3 exact YMM loads per input) per iteration
+ * using self-inverse AoS3 <-> SoA3 permutations.
+ * Handles unaligned pointers, arbitrary count, and exact aliasing
+ * (out == a, out == b, or out == a == b).
+ */
+    .globl kn_vec3_cross_batch_avx2
+    .type  kn_vec3_cross_batch_avx2, @function
+    .p2align 4
+kn_vec3_cross_batch_avx2:
+    testq   %rcx, %rcx
+    jz      .Lvc_ret
+
+    cmpq    $8, %rcx
+    jb      .Lvc_tail
+
+    .p2align 4
+.Lvc_loop8:
+    /* Load 8 A vectors and convert AoS3 -> SoA3 into ymm13(ax), ymm14(ay), ymm15(az). */
+    vmovups 0(%rsi),  %ymm0
+    vmovups 32(%rsi), %ymm1
+    vmovups 64(%rsi), %ymm2
+
+    vperm2f128  $0x30, %ymm1, %ymm0, %ymm3  /* [x0 y0 z0 x1 | x4 y4 z4 x5] */
+    vperm2f128  $0x21, %ymm2, %ymm0, %ymm4  /* [y1 z1 x2 y2 | y5 z5 x6 y6] */
+    vperm2f128  $0x30, %ymm2, %ymm1, %ymm5  /* [z2 x3 y3 z3 | z6 x7 y7 z7] */
+
+    vblendps    $0x44, %ymm4, %ymm3, %ymm13
+    vblendps    $0x22, %ymm5, %ymm13, %ymm13
+    vpermilps   $0x6C, %ymm13, %ymm13       /* ax */
+
+    vblendps    $0x22, %ymm3, %ymm4, %ymm14
+    vblendps    $0x44, %ymm5, %ymm14, %ymm14
+    vpermilps   $0xB1, %ymm14, %ymm14       /* ay */
+
+    vblendps    $0x22, %ymm4, %ymm5, %ymm15
+    vblendps    $0x44, %ymm3, %ymm15, %ymm15
+    vpermilps   $0xC6, %ymm15, %ymm15       /* az */
+
+    /* Load 8 B vectors and convert AoS3 -> SoA3 into ymm6(bx), ymm7(by), ymm8(bz). */
+    vmovups 0(%rdx),  %ymm0
+    vmovups 32(%rdx), %ymm1
+    vmovups 64(%rdx), %ymm2
+
+    vperm2f128  $0x30, %ymm1, %ymm0, %ymm3
+    vperm2f128  $0x21, %ymm2, %ymm0, %ymm4
+    vperm2f128  $0x30, %ymm2, %ymm1, %ymm5
+
+    vblendps    $0x44, %ymm4, %ymm3, %ymm6
+    vblendps    $0x22, %ymm5, %ymm6, %ymm6
+    vpermilps   $0x6C, %ymm6, %ymm6         /* bx */
+
+    vblendps    $0x22, %ymm3, %ymm4, %ymm7
+    vblendps    $0x44, %ymm5, %ymm7, %ymm7
+    vpermilps   $0xB1, %ymm7, %ymm7         /* by */
+
+    vblendps    $0x22, %ymm4, %ymm5, %ymm8
+    vblendps    $0x44, %ymm3, %ymm8, %ymm8
+    vpermilps   $0xC6, %ymm8, %ymm8         /* bz */
+
+    /* cx = ay*bz - az*by, cy = az*bx - ax*bz, cz = ax*by - ay*bx. */
+    vmulps      %ymm15, %ymm7, %ymm0
+    vfmsub231ps %ymm14, %ymm8, %ymm0        /* cx */
+
+    vmulps      %ymm13, %ymm8, %ymm1
+    vfmsub231ps %ymm15, %ymm6, %ymm1        /* cy */
+
+    vmulps      %ymm14, %ymm6, %ymm2
+    vfmsub231ps %ymm13, %ymm7, %ymm2        /* cz */
+
+    /* SoA3 -> AoS3 using the same self-inverse permutations. */
+    vpermilps   $0x6C, %ymm0, %ymm0
+    vpermilps   $0xB1, %ymm1, %ymm1
+    vpermilps   $0xC6, %ymm2, %ymm2
+
+    vblendps    $0x22, %ymm1, %ymm0, %ymm3
+    vblendps    $0x44, %ymm2, %ymm3, %ymm3
+
+    vblendps    $0x22, %ymm2, %ymm1, %ymm4
+    vblendps    $0x44, %ymm0, %ymm4, %ymm4
+
+    vblendps    $0x22, %ymm0, %ymm2, %ymm5
+    vblendps    $0x44, %ymm1, %ymm5, %ymm5
+
+    vperm2f128  $0x20, %ymm4, %ymm3, %ymm0
+    vperm2f128  $0x30, %ymm3, %ymm5, %ymm1
+    vperm2f128  $0x31, %ymm5, %ymm4, %ymm2
+
+    vmovups %ymm0, 0(%rdi)
+    vmovups %ymm1, 32(%rdi)
+    vmovups %ymm2, 64(%rdi)
+
+    addq    $96, %rsi
+    addq    $96, %rdx
+    addq    $96, %rdi
+    subq    $8, %rcx
+    cmpq    $8, %rcx
+    jae     .Lvc_loop8
+
+.Lvc_tail:
+    testq   %rcx, %rcx
+    jz      .Lvc_done
+
+    .p2align 4
+.Lvc_tloop:
+    vmovsd      0(%rsi), %xmm0
+    vinsertps   $0x20, 8(%rsi), %xmm0, %xmm0 /* [ax, ay, az, 0] */
+    vmovsd      0(%rdx), %xmm1
+    vinsertps   $0x20, 8(%rdx), %xmm1, %xmm1 /* [bx, by, bz, 0] */
+
+    vpermilps   $0xC9, %xmm0, %xmm2          /* a.yzx */
+    vpermilps   $0xD2, %xmm1, %xmm3          /* b.zxy */
+    vpermilps   $0xD2, %xmm0, %xmm4          /* a.zxy */
+    vpermilps   $0xC9, %xmm1, %xmm5          /* b.yzx */
+
+    vmulps      %xmm5, %xmm4, %xmm0          /* a.zxy * b.yzx */
+    vfmsub231ps %xmm3, %xmm2, %xmm0          /* a.yzx * b.zxy - a.zxy * b.yzx */
+
+    vmovsd      %xmm0, 0(%rdi)
+    vextractps  $2, %xmm0, 8(%rdi)
+
+    addq    $12, %rsi
+    addq    $12, %rdx
+    addq    $12, %rdi
+    decq    %rcx
+    jnz     .Lvc_tloop
+
+.Lvc_done:
+    vzeroupper
+.Lvc_ret:
+    ret
+    .size kn_vec3_cross_batch_avx2, .-kn_vec3_cross_batch_avx2
+
+
+/*
+ * void kn_mat4_transpose4_avx2(
+ *     float out[64],      // %rdi
+ *     const float in[64]) // %rsi
+ *
+ * Transposes 4 contiguous 4x4 float matrices simultaneously (two pairs in
+ * 256-bit YMM lanes). Loads all 4 matrices into registers before storing so
+ * out == in and arbitrary overlap within the 64-float span are safe.
+ */
+    .globl kn_mat4_transpose4_avx2
+    .type  kn_mat4_transpose4_avx2, @function
+    .p2align 4
+kn_mat4_transpose4_avx2:
+    /* Load pair 0: matrices 0 (lo 128) and 1 (hi 128). */
+    vmovups     0(%rsi), %xmm0
+    vinsertf128 $1, 64(%rsi), %ymm0, %ymm0
+    vmovups     16(%rsi), %xmm1
+    vinsertf128 $1, 80(%rsi), %ymm1, %ymm1
+    vmovups     32(%rsi), %xmm2
+    vinsertf128 $1, 96(%rsi), %ymm2, %ymm2
+    vmovups     48(%rsi), %xmm3
+    vinsertf128 $1, 112(%rsi), %ymm3, %ymm3
+
+    /* Load pair 1: matrices 2 (lo 128) and 3 (hi 128). */
+    vmovups     128(%rsi), %xmm8
+    vinsertf128 $1, 192(%rsi), %ymm8, %ymm8
+    vmovups     144(%rsi), %xmm9
+    vinsertf128 $1, 208(%rsi), %ymm9, %ymm9
+    vmovups     160(%rsi), %xmm10
+    vinsertf128 $1, 224(%rsi), %ymm10, %ymm10
+    vmovups     176(%rsi), %xmm11
+    vinsertf128 $1, 240(%rsi), %ymm11, %ymm11
+
+    /* Transpose pair 0 in place into ymm0..ymm3. */
+    vunpcklps   %ymm1, %ymm0, %ymm4
+    vunpckhps   %ymm1, %ymm0, %ymm5
+    vunpcklps   %ymm3, %ymm2, %ymm6
+    vunpckhps   %ymm3, %ymm2, %ymm7
+    vshufps     $0x44, %ymm6, %ymm4, %ymm0
+    vshufps     $0xEE, %ymm6, %ymm4, %ymm1
+    vshufps     $0x44, %ymm7, %ymm5, %ymm2
+    vshufps     $0xEE, %ymm7, %ymm5, %ymm3
+
+    /* Transpose pair 1 in place into ymm8..ymm11. */
+    vunpcklps   %ymm9, %ymm8, %ymm4
+    vunpckhps   %ymm9, %ymm8, %ymm5
+    vunpcklps   %ymm11, %ymm10, %ymm6
+    vunpckhps   %ymm11, %ymm10, %ymm7
+    vshufps     $0x44, %ymm6, %ymm4, %ymm8
+    vshufps     $0xEE, %ymm6, %ymm4, %ymm9
+    vshufps     $0x44, %ymm7, %ymm5, %ymm10
+    vshufps     $0xEE, %ymm7, %ymm5, %ymm11
+
+    /* Store pair 0. */
+    vmovups       %xmm0, 0(%rdi)
+    vextractf128  $1, %ymm0, 64(%rdi)
+    vmovups       %xmm1, 16(%rdi)
+    vextractf128  $1, %ymm1, 80(%rdi)
+    vmovups       %xmm2, 32(%rdi)
+    vextractf128  $1, %ymm2, 96(%rdi)
+    vmovups       %xmm3, 48(%rdi)
+    vextractf128  $1, %ymm3, 112(%rdi)
+
+    /* Store pair 1. */
+    vmovups       %xmm8, 128(%rdi)
+    vextractf128  $1, %ymm8, 192(%rdi)
+    vmovups       %xmm9, 144(%rdi)
+    vextractf128  $1, %ymm9, 208(%rdi)
+    vmovups       %xmm10, 160(%rdi)
+    vextractf128  $1, %ymm10, 224(%rdi)
+    vmovups       %xmm11, 176(%rdi)
+    vextractf128  $1, %ymm11, 240(%rdi)
+
+    vzeroupper
+    ret
+    .size kn_mat4_transpose4_avx2, .-kn_mat4_transpose4_avx2
+
 #endif
 
 .section .note.GNU-stack,"",@progbits
