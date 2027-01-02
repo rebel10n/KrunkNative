@@ -272,6 +272,21 @@ extern "C" {
  * row_next == row_curr) and dst_rgba == row_curr. Pairs with kn_rgba_blur_h3*
  * for separable Gaussian/Bloom/UI blur. 0-LSB exact parity across scalar,
  * x86_64 AVX2, and WASM SIMD128.
+ *
+ * kn_rgba_add_sat* performs saturating RGBA8 additive blend for bloom, VFX,
+ * and lightmap compositing:
+ *   dst[c] = min(255, a[c] + b[c])
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == a_rgba or
+ * dst_rgba == b_rgba) and unaligned pointers. 0-LSB exact parity across
+ * scalar, x86_64 AVX2, and WASM SIMD128.
+ *
+ * kn_rgba_lerp_u8* performs per-pixel RGBA8 linear interpolation for
+ * t in [0, 255] using exact div255 rounding:
+ *   x = a[c] * (255 - t) + b[c] * t
+ *   dst[c] = (x + 128 + ((x + 128) >> 8)) >> 8
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == a_rgba or
+ * dst_rgba == b_rgba) and unaligned pointers. 0-LSB exact parity across
+ * scalar, x86_64 AVX2, and WASM SIMD128.
  */
 
 enum {
@@ -492,6 +507,17 @@ void kn_rgba_blur_v3_scalar(uint8_t *dst_rgba,
                             const uint8_t *row_next,
                             size_t width);
 
+void kn_rgba_add_sat_scalar(uint8_t *dst_rgba,
+                            const uint8_t *a_rgba,
+                            const uint8_t *b_rgba,
+                            size_t pixel_count);
+
+void kn_rgba_lerp_u8_scalar(uint8_t *dst_rgba,
+                            const uint8_t *a_rgba,
+                            const uint8_t *b_rgba,
+                            uint8_t t,
+                            size_t pixel_count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -703,6 +729,17 @@ void kn_rgba_blur_v3(uint8_t *dst_rgba,
                      const uint8_t *row_curr,
                      const uint8_t *row_next,
                      size_t width);
+
+void kn_rgba_add_sat(uint8_t *dst_rgba,
+                     const uint8_t *a_rgba,
+                     const uint8_t *b_rgba,
+                     size_t pixel_count);
+
+void kn_rgba_lerp_u8(uint8_t *dst_rgba,
+                     const uint8_t *a_rgba,
+                     const uint8_t *b_rgba,
+                     uint8_t t,
+                     size_t pixel_count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -919,6 +956,17 @@ void kn_rgba_blur_v3_avx2(uint8_t *dst_rgba,
                           const uint8_t *row_curr,
                           const uint8_t *row_next,
                           size_t width);
+
+void kn_rgba_add_sat_avx2(uint8_t *dst_rgba,
+                          const uint8_t *a_rgba,
+                          const uint8_t *b_rgba,
+                          size_t pixel_count);
+
+void kn_rgba_lerp_u8_avx2(uint8_t *dst_rgba,
+                          const uint8_t *a_rgba,
+                          const uint8_t *b_rgba,
+                          uint8_t t,
+                          size_t pixel_count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -1133,6 +1181,17 @@ void kn_rgba_blur_v3_wasm_simd(uint8_t *dst_rgba,
                                const uint8_t *row_curr,
                                const uint8_t *row_next,
                                size_t width);
+
+void kn_rgba_add_sat_wasm_simd(uint8_t *dst_rgba,
+                               const uint8_t *a_rgba,
+                               const uint8_t *b_rgba,
+                               size_t pixel_count);
+
+void kn_rgba_lerp_u8_wasm_simd(uint8_t *dst_rgba,
+                               const uint8_t *a_rgba,
+                               const uint8_t *b_rgba,
+                               uint8_t t,
+                               size_t pixel_count);
 #endif
 
 #ifdef __cplusplus

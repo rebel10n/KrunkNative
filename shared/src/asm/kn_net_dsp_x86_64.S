@@ -2662,6 +2662,284 @@ kn_memcmp_eq_avx2:
     ret
 .size kn_memcmp_eq_avx2, .-kn_memcmp_eq_avx2
 
+/*
+ * size_t kn_byte_count_avx2(
+ *     const void *s,           %rdi
+ *     size_t len,              %rsi
+ *     uint8_t needle)          %edx (%dl)
+ *
+ * Counts occurrences of byte needle in s[0..len-1].
+ * 32B/iter AVX2 vpcmpeqb + vpmovmskb + popcnt loop, 16B XMM step, byte tail.
+ * Returns 0 when s == NULL or len == 0.
+ */
+.p2align 4
+.globl kn_byte_count_avx2
+.type kn_byte_count_avx2, @function
+kn_byte_count_avx2:
+    xorl %r8d, %r8d
+    testq %rsi, %rsi
+    jz    .Lbc_ret
+    testq %rdi, %rdi
+    jz    .Lbc_ret
+
+    cmpq $32, %rsi
+    jb   .Lbc_check16
+
+    vmovd        %edx, %xmm1
+    vpbroadcastb %xmm1, %ymm1
+
+.p2align 4
+.Lbc_loop32:
+    vpcmpeqb  (%rdi), %ymm1, %ymm0
+    vpmovmskb %ymm0, %eax
+    popcntl   %eax, %eax
+    addq      %rax, %r8
+    addq      $32, %rdi
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Lbc_loop32
+
+    cmpq $16, %rsi
+    jb   .Lbc_vzero
+
+    vpcmpeqb  (%rdi), %xmm1, %xmm0
+    vpmovmskb %xmm0, %eax
+    popcntl   %eax, %eax
+    addq      %rax, %r8
+    addq      $16, %rdi
+    subq      $16, %rsi
+
+.Lbc_vzero:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lbc_ret
+    jmp   .Lbc_tail
+
+.Lbc_check16:
+    cmpq $16, %rsi
+    jb   .Lbc_tail
+
+    vmovd        %edx, %xmm1
+    vpbroadcastb %xmm1, %xmm1
+
+    vpcmpeqb  (%rdi), %xmm1, %xmm0
+    vpmovmskb %xmm0, %eax
+    popcntl   %eax, %eax
+    addq      %rax, %r8
+    addq      $16, %rdi
+    subq      $16, %rsi
+    jz        .Lbc_ret
+
+.p2align 4
+.Lbc_tail:
+    cmpb   %dl, (%rdi)
+    sete   %al
+    movzbl %al, %eax
+    addq   %rax, %r8
+    incq   %rdi
+    decq   %rsi
+    jnz    .Lbc_tail
+
+.Lbc_ret:
+    movq %r8, %rax
+    ret
+.size kn_byte_count_avx2, .-kn_byte_count_avx2
+
+/*
+ * size_t kn_memchr_not_avx2(
+ *     const void *s,           %rdi
+ *     size_t len,              %rsi
+ *     uint8_t needle)          %edx (%dl)
+ *
+ * Scans s[0..len-1] for the first byte != needle.
+ * 32B/iter AVX2 vpcmpeqb + vpmovmskb loop, 16B XMM step, byte tail.
+ * Returns index in [0, len), or len if all bytes equal needle (0 on NULL/len=0).
+ */
+.p2align 4
+.globl kn_memchr_not_avx2
+.type kn_memchr_not_avx2, @function
+kn_memchr_not_avx2:
+    testq %rsi, %rsi
+    jz    .Lmcn_ret_zero
+    testq %rdi, %rdi
+    jz    .Lmcn_ret_zero
+
+    xorl %r8d, %r8d
+
+    cmpq $32, %rsi
+    jb   .Lmcn_check16
+
+    vmovd        %edx, %xmm1
+    vpbroadcastb %xmm1, %ymm1
+
+.p2align 4
+.Lmcn_loop32:
+    vpcmpeqb  (%rdi, %r8), %ymm1, %ymm0
+    vpmovmskb %ymm0, %eax
+    cmpl      $-1, %eax
+    jne       .Lmcn_found_vzero
+    addq      $32, %r8
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Lmcn_loop32
+
+    cmpq $16, %rsi
+    jb   .Lmcn_vzero
+
+    vpcmpeqb  (%rdi, %r8), %xmm1, %xmm0
+    vpmovmskb %xmm0, %eax
+    cmpl      $0xFFFF, %eax
+    jne       .Lmcn_found_vzero
+    addq      $16, %r8
+    subq      $16, %rsi
+
+.Lmcn_vzero:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lmcn_ret_cur
+    jmp   .Lmcn_tail
+
+.Lmcn_check16:
+    cmpq $16, %rsi
+    jb   .Lmcn_tail
+
+    vmovd        %edx, %xmm1
+    vpbroadcastb %xmm1, %xmm1
+
+    vpcmpeqb  (%rdi, %r8), %xmm1, %xmm0
+    vpmovmskb %xmm0, %eax
+    cmpl      $0xFFFF, %eax
+    jne       .Lmcn_found_xmm
+    addq      $16, %r8
+    subq      $16, %rsi
+    jz        .Lmcn_ret_cur
+
+.p2align 4
+.Lmcn_tail:
+    cmpb %dl, (%rdi, %r8)
+    jne  .Lmcn_ret_cur
+    incq %r8
+    decq %rsi
+    jnz  .Lmcn_tail
+
+.Lmcn_ret_cur:
+    movq %r8, %rax
+    ret
+
+.Lmcn_found_vzero:
+    vzeroupper
+.Lmcn_found_xmm:
+    notl %eax
+    bsfl %eax, %eax
+    addq %r8, %rax
+    ret
+
+.Lmcn_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_memchr_not_avx2, .-kn_memchr_not_avx2
+
+/*
+ * void kn_xor_key_stream_avx2(
+ *     uint8_t *out,            %rdi
+ *     const uint8_t *a,        %rsi
+ *     const uint8_t *b,        %rdx
+ *     size_t len)              %rcx
+ *
+ * Computes out[i] = a[i] ^ b[i] for i in [0, len).
+ * 32B/iter AVX2 vpxor loop, 16B XMM step, 8B GPR loop, 1B tail.
+ * Alias-safe for out == a, out == b, a == b, and out == a == b.
+ */
+.p2align 4
+.globl kn_xor_key_stream_avx2
+.type kn_xor_key_stream_avx2, @function
+kn_xor_key_stream_avx2:
+    testq %rcx, %rcx
+    jz    .Lxks_ret
+    testq %rdi, %rdi
+    jz    .Lxks_ret
+    testq %rsi, %rsi
+    jz    .Lxks_ret
+    testq %rdx, %rdx
+    jz    .Lxks_ret
+
+    cmpq $32, %rcx
+    jb   .Lxks_check16
+
+.p2align 4
+.Lxks_loop32:
+    vmovdqu (%rsi), %ymm0
+    vpxor   (%rdx), %ymm0, %ymm0
+    vmovdqu %ymm0, (%rdi)
+    addq    $32, %rdi
+    addq    $32, %rsi
+    addq    $32, %rdx
+    subq    $32, %rcx
+    cmpq    $32, %rcx
+    jae     .Lxks_loop32
+
+    cmpq $16, %rcx
+    jb   .Lxks_vzero
+
+    vmovdqu (%rsi), %xmm0
+    vpxor   (%rdx), %xmm0, %xmm0
+    vmovdqu %xmm0, (%rdi)
+    addq    $16, %rdi
+    addq    $16, %rsi
+    addq    $16, %rdx
+    subq    $16, %rcx
+
+.Lxks_vzero:
+    vzeroupper
+    jmp .Lxks_tail8
+
+.Lxks_check16:
+    cmpq $16, %rcx
+    jb   .Lxks_tail8
+
+    vmovdqu (%rsi), %xmm0
+    vpxor   (%rdx), %xmm0, %xmm0
+    vmovdqu %xmm0, (%rdi)
+    addq    $16, %rdi
+    addq    $16, %rsi
+    addq    $16, %rdx
+    subq    $16, %rcx
+
+.Lxks_tail8:
+    cmpq $8, %rcx
+    jb   .Lxks_tail1
+
+.p2align 4
+.Lxks_loop8:
+    movq (%rsi), %r8
+    xorq (%rdx), %r8
+    movq %r8, (%rdi)
+    addq $8, %rdi
+    addq $8, %rsi
+    addq $8, %rdx
+    subq $8, %rcx
+    cmpq $8, %rcx
+    jae  .Lxks_loop8
+
+.Lxks_tail1:
+    testq %rcx, %rcx
+    jz    .Lxks_ret
+
+.p2align 4
+.Lxks_loop1:
+    movzbl (%rsi), %r8d
+    xorb   (%rdx), %r8b
+    movb   %r8b, (%rdi)
+    incq   %rdi
+    incq   %rsi
+    incq   %rdx
+    decq   %rcx
+    jnz    .Lxks_loop1
+
+.Lxks_ret:
+    ret
+.size kn_xor_key_stream_avx2, .-kn_xor_key_stream_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits

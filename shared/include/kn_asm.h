@@ -455,6 +455,30 @@ int kn_asm_ascii_eq_ci(const char *a, const char *b, size_t len);
 int kn_memcmp_eq_scalar(const void *a, const void *b, size_t len);
 int kn_asm_memcmp_eq(const void *a, const void *b, size_t len);
 
+/*
+ * Count occurrences of byte needle in s[0..len-1].
+ * Returns 0 when len == 0 or s == NULL.
+ */
+size_t kn_byte_count_scalar(const void *s, size_t len, uint8_t needle);
+size_t kn_asm_byte_count(const void *s, size_t len, uint8_t needle);
+
+/*
+ * Scan s[0..len-1] for the first byte != needle.
+ * Returns the byte index in [0, len) of the first mismatch, or len if all
+ * bytes equal needle. Returns 0 when len == 0 or s == NULL.
+ */
+size_t kn_memchr_not_scalar(const void *s, size_t len, uint8_t needle);
+size_t kn_asm_memchr_not(const void *s, size_t len, uint8_t needle);
+
+/*
+ * Arbitrary-length buffer XOR: out[i] = a[i] ^ b[i] for i in [0, len).
+ * No-op when len == 0 or when out, a, or b is NULL.
+ * Safe when out == a, out == b, a == b, or out == a == b.
+ * Partial overlapping ranges are not supported.
+ */
+void kn_xor_key_stream_scalar(uint8_t *out, const uint8_t *a, const uint8_t *b, size_t len);
+void kn_asm_xor_key_stream(uint8_t *out, const uint8_t *a, const uint8_t *b, size_t len);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -512,6 +536,9 @@ size_t kn_memchr2_avx2(const void *s, size_t len, uint8_t a, uint8_t b);
 size_t kn_memchr1_avx2(const void *s, size_t len, uint8_t a);
 int kn_ascii_eq_ci_avx2(const char *a, const char *b, size_t len);
 int kn_memcmp_eq_avx2(const void *a, const void *b, size_t len);
+size_t kn_byte_count_avx2(const void *s, size_t len, uint8_t needle);
+size_t kn_memchr_not_avx2(const void *s, size_t len, uint8_t needle);
+void kn_xor_key_stream_avx2(uint8_t *out, const uint8_t *a, const uint8_t *b, size_t len);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -618,6 +645,9 @@ size_t kn_memchr2_wasm_simd128(const void *s, size_t len, uint8_t a, uint8_t b);
 size_t kn_memchr1_wasm_simd128(const void *s, size_t len, uint8_t a);
 int kn_ascii_eq_ci_wasm_simd128(const char *a, const char *b, size_t len);
 int kn_memcmp_eq_wasm_simd128(const void *a, const void *b, size_t len);
+size_t kn_byte_count_wasm_simd128(const void *s, size_t len, uint8_t needle);
+size_t kn_memchr_not_wasm_simd128(const void *s, size_t len, uint8_t needle);
+void kn_xor_key_stream_wasm_simd128(uint8_t *out, const uint8_t *a, const uint8_t *b, size_t len);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
