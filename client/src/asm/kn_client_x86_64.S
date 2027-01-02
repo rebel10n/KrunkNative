@@ -6413,6 +6413,160 @@ kn_vec3_sub_batch_avx2:
     ret
     .size kn_vec3_sub_batch_avx2, .-kn_vec3_sub_batch_avx2
 
+
+/*
+ * void kn_rgba_channel_min_rgb_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     size_t pixel_count)      // %rdx
+ *
+ * Computes per-pixel m = min(R, G, B) and writes {m, m, m, A} while keeping
+ * the alpha byte untouched. Reuses .Lcmrgb_rot1/.Lcmrgb_rot2 in-lane RGB
+ * rotations (vpshufb) and two unsigned byte min ops (vpminub). Processes
+ * 8 px (32 B) per YMM iteration, 4 px (16 B) XMM tail, and 1 px (4 B) scalar
+ * tail. Zero stack usage; safe in-place dst == src; zero over-read; 0-LSB
+ * exact parity across scalar, x86_64 AVX2, and WASM SIMD128.
+ */
+    .globl kn_rgba_channel_min_rgb_avx2
+    .type  kn_rgba_channel_min_rgb_avx2, @function
+    .p2align 4
+kn_rgba_channel_min_rgb_avx2:
+    testq           %rdx, %rdx
+    jz              .Lcminrgb_ret
+
+    vmovdqa         .Lcmrgb_rot1(%rip), %ymm4
+    vmovdqa         .Lcmrgb_rot2(%rip), %ymm5
+
+    cmpq            $8, %rdx
+    jb              .Lcminrgb_tail4
+
+    .p2align 4
+.Lcminrgb_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vpshufb         %ymm4, %ymm0, %ymm1     /* [G, B, R, A] */
+    vpshufb         %ymm5, %ymm0, %ymm2     /* [B, R, G, A] */
+    vpminub         %ymm1, %ymm0, %ymm0
+    vpminub         %ymm2, %ymm0, %ymm0     /* [m, m, m, A] */
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rsi
+    addq            $32, %rdi
+    subq            $8, %rdx
+    cmpq            $8, %rdx
+    jae             .Lcminrgb_loop8
+
+.Lcminrgb_tail4:
+    cmpq            $4, %rdx
+    jb              .Lcminrgb_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vpshufb         %xmm4, %xmm0, %xmm1
+    vpshufb         %xmm5, %xmm0, %xmm2
+    vpminub         %xmm1, %xmm0, %xmm0
+    vpminub         %xmm2, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rsi
+    addq            $16, %rdi
+    subq            $4, %rdx
+
+.Lcminrgb_tail1:
+    testq           %rdx, %rdx
+    jz              .Lcminrgb_done
+
+    .p2align 4
+.Lcminrgb_tloop:
+    vmovd           0(%rsi), %xmm0
+    vpshufb         %xmm4, %xmm0, %xmm1
+    vpshufb         %xmm5, %xmm0, %xmm2
+    vpminub         %xmm1, %xmm0, %xmm0
+    vpminub         %xmm2, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rsi
+    addq            $4, %rdi
+    decq            %rdx
+    jnz             .Lcminrgb_tloop
+
+.Lcminrgb_done:
+    vzeroupper
+.Lcminrgb_ret:
+    ret
+    .size kn_rgba_channel_min_rgb_avx2, .-kn_rgba_channel_min_rgb_avx2
+
+
+/*
+ * void kn_rgba_sub_sat_avx2(
+ *     uint8_t *dst_rgba,     // %rdi
+ *     const uint8_t *a_rgba, // %rsi
+ *     const uint8_t *b_rgba, // %rdx
+ *     size_t pixel_count)    // %rcx
+ *
+ * Computes saturating unsigned byte difference dst[i] = max(0, a[i] - b[i])
+ * using vpsubusb. Processes 8 px (32 B) per YMM iteration, 4 px (16 B) XMM
+ * tail, and 1 px (4 B) scalar tail. Zero stack usage; safe aliasing
+ * dst == a, dst == b, or a == b; zero over-read; 0-LSB exact parity across
+ * scalar, x86_64 AVX2, and WASM SIMD128.
+ */
+    .globl kn_rgba_sub_sat_avx2
+    .type  kn_rgba_sub_sat_avx2, @function
+    .p2align 4
+kn_rgba_sub_sat_avx2:
+    testq           %rcx, %rcx
+    jz              .Lsub_ret
+
+    cmpq            $8, %rcx
+    jb              .Lsub_tail4
+
+    .p2align 4
+.Lsub_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vpsubusb        0(%rdx), %ymm0, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    addq            $32, %rdx
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lsub_loop8
+
+.Lsub_tail4:
+    cmpq            $4, %rcx
+    jb              .Lsub_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vpsubusb        0(%rdx), %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    addq            $16, %rdx
+    subq            $4, %rcx
+
+.Lsub_tail1:
+    testq           %rcx, %rcx
+    jz              .Lsub_done
+
+    .p2align 4
+.Lsub_tloop:
+    vmovd           0(%rsi), %xmm0
+    vmovd           0(%rdx), %xmm1
+    vpsubusb        %xmm1, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    addq            $4, %rdx
+    decq            %rcx
+    jnz             .Lsub_tloop
+
+.Lsub_done:
+    vzeroupper
+.Lsub_ret:
+    ret
+    .size kn_rgba_sub_sat_avx2, .-kn_rgba_sub_sat_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:

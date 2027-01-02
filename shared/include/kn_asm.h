@@ -540,6 +540,22 @@ int kn_asm_ascii_all_printable(const char *s, size_t len);
 size_t kn_u32_eq_count_scalar(const uint32_t *data, size_t count, uint32_t needle);
 size_t kn_asm_u32_eq_count(const uint32_t *data, size_t count, uint32_t needle);
 
+/*
+ * Return 1 if len > 0, s != NULL, and every byte in s[0..len-1] is an ASCII
+ * letter ('A'..'Z' or 'a'..'z'); return 0 otherwise.
+ */
+int kn_ascii_all_alpha_scalar(const char *s, size_t len);
+int kn_asm_ascii_all_alpha(const char *s, size_t len);
+
+/*
+ * Copy src[0..len-1] to dst[0..len-1], replacing every byte equal to from with
+ * to. No-op when len == 0 or when dst or src is NULL.
+ * Safe when dst == src (in-place). Partial overlaps where
+ * src < dst < src + len are not supported.
+ */
+void kn_byte_replace_scalar(uint8_t *dst, const uint8_t *src, size_t len, uint8_t from, uint8_t to);
+void kn_asm_byte_replace(uint8_t *dst, const uint8_t *src, size_t len, uint8_t from, uint8_t to);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -608,6 +624,8 @@ int kn_ascii_all_hex_avx2(const char *s, size_t len);
 int kn_u32_minmax_avx2(const uint32_t *data, size_t count, uint32_t *out_min, uint32_t *out_max);
 int kn_ascii_all_printable_avx2(const char *s, size_t len);
 size_t kn_u32_eq_count_avx2(const uint32_t *data, size_t count, uint32_t needle);
+int kn_ascii_all_alpha_avx2(const char *s, size_t len);
+void kn_byte_replace_avx2(uint8_t *dst, const uint8_t *src, size_t len, uint8_t from, uint8_t to);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -725,6 +743,8 @@ int kn_ascii_all_hex_wasm_simd128(const char *s, size_t len);
 int kn_u32_minmax_wasm_simd128(const uint32_t *data, size_t count, uint32_t *out_min, uint32_t *out_max);
 int kn_ascii_all_printable_wasm_simd128(const char *s, size_t len);
 size_t kn_u32_eq_count_wasm_simd128(const uint32_t *data, size_t count, uint32_t needle);
+int kn_ascii_all_alpha_wasm_simd128(const char *s, size_t len);
+void kn_byte_replace_wasm_simd128(uint8_t *dst, const uint8_t *src, size_t len, uint8_t from, uint8_t to);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],

@@ -186,6 +186,8 @@
     .byte 0xA0
 .Lkn_prn_lim:
     .byte 0xDE
+.Lkn_alpha_lim:
+    .byte 0x99
 
 .text
 
@@ -3767,6 +3769,180 @@ kn_u32_eq_count_avx2:
 .Lu32eq_ret:
     ret
 .size kn_u32_eq_count_avx2, .-kn_u32_eq_count_avx2
+
+/*
+ * int kn_ascii_all_alpha_avx2(
+ *     const char *s,           %rdi
+ *     size_t len)              %rsi
+ *
+ * Returns 1 if len > 0, s != NULL, and every byte in s[0..len-1] is an ASCII
+ * letter ('A'..'Z' or 'a'..'z'), else 0.
+ * Case-fold via (c | 0x20) maps 'A'..'Z' onto 'a'..'z' with zero false
+ * positives. Biased unsigned range check:
+ *   (int8_t)((c | 0x20) - 0xE1) > (int8_t)0x99 (-103)
+ * identifies non-alpha bytes.
+ * 32B/iter AVX2 loop with early exit, 16B XMM step, byte tail. Zero stack.
+ */
+.p2align 4
+.globl kn_ascii_all_alpha_avx2
+.type kn_ascii_all_alpha_avx2, @function
+kn_ascii_all_alpha_avx2:
+    testq %rsi, %rsi
+    jz    .Laalp_ret_zero
+    testq %rdi, %rdi
+    jz    .Laalp_ret_zero
+
+    cmpq $32, %rsi
+    jb   .Laalp_check16
+
+    vpbroadcastb .Lkn_tl_c20(%rip), %ymm1
+    vpbroadcastb .Lkn_hex_bias(%rip), %ymm2
+    vpbroadcastb .Lkn_alpha_lim(%rip), %ymm3
+
+.p2align 4
+.Laalp_loop32:
+    vmovdqu   (%rdi), %ymm0
+    vpor      %ymm1, %ymm0, %ymm0
+    vpsubb    %ymm2, %ymm0, %ymm0
+    vpcmpgtb  %ymm3, %ymm0, %ymm0
+    vpmovmskb %ymm0, %eax
+    testl     %eax, %eax
+    jnz       .Laalp_ret_zero_vzero
+    addq      $32, %rdi
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Laalp_loop32
+
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Laalp_ret_one
+
+.Laalp_check16:
+    cmpq $16, %rsi
+    jb   .Laalp_tail
+
+    vpbroadcastb .Lkn_tl_c20(%rip), %xmm1
+    vpbroadcastb .Lkn_hex_bias(%rip), %xmm2
+    vpbroadcastb .Lkn_alpha_lim(%rip), %xmm3
+    vmovdqu      (%rdi), %xmm0
+    vpor         %xmm1, %xmm0, %xmm0
+    vpsubb       %xmm2, %xmm0, %xmm0
+    vpcmpgtb     %xmm3, %xmm0, %xmm0
+    vpmovmskb    %xmm0, %eax
+    testl        %eax, %eax
+    jnz          .Laalp_ret_zero
+    addq         $16, %rdi
+    subq         $16, %rsi
+    jz           .Laalp_ret_one
+
+.p2align 4
+.Laalp_tail:
+    movzbl (%rdi), %eax
+    orl    $0x20, %eax
+    subl   $0x61, %eax
+    cmpl   $25, %eax
+    ja     .Laalp_ret_zero
+    incq   %rdi
+    decq   %rsi
+    jnz    .Laalp_tail
+
+.Laalp_ret_one:
+    movl $1, %eax
+    ret
+
+.Laalp_ret_zero_vzero:
+    vzeroupper
+.Laalp_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_ascii_all_alpha_avx2, .-kn_ascii_all_alpha_avx2
+
+/*
+ * void kn_byte_replace_avx2(
+ *     uint8_t *dst,            %rdi
+ *     const uint8_t *src,      %rsi
+ *     size_t len,              %rdx
+ *     uint8_t from,            %ecx
+ *     uint8_t to)              %r8d
+ *
+ * Copies src[0..len-1] to dst[0..len-1], replacing every byte equal to from
+ * with to. Safe when dst == src (in-place). Zero stack usage.
+ * 32B/iter AVX2 vpcmpeqb + vpblendvb loop, 16B XMM step, byte tail.
+ */
+.p2align 4
+.globl kn_byte_replace_avx2
+.type kn_byte_replace_avx2, @function
+kn_byte_replace_avx2:
+    testq %rdx, %rdx
+    jz    .Lbrep_ret
+    testq %rdi, %rdi
+    jz    .Lbrep_ret
+    testq %rsi, %rsi
+    jz    .Lbrep_ret
+
+    movzbl %cl, %ecx
+    movzbl %r8b, %r8d
+
+    cmpq $32, %rdx
+    jb   .Lbrep_check16
+
+    vmovd        %ecx, %xmm1
+    vpbroadcastb %xmm1, %ymm1
+    vmovd        %r8d, %xmm2
+    vpbroadcastb %xmm2, %ymm2
+
+.p2align 4
+.Lbrep_loop32:
+    vmovdqu   (%rsi), %ymm3
+    vpcmpeqb  %ymm1, %ymm3, %ymm0
+    vpblendvb %ymm0, %ymm2, %ymm3, %ymm3
+    vmovdqu   %ymm3, (%rdi)
+    addq      $32, %rsi
+    addq      $32, %rdi
+    subq      $32, %rdx
+    cmpq      $32, %rdx
+    jae       .Lbrep_loop32
+
+    vzeroupper
+    cmpq $16, %rdx
+    jae  .Lbrep_step16
+    testq %rdx, %rdx
+    jz    .Lbrep_ret
+    jmp   .Lbrep_tail
+
+.Lbrep_check16:
+    cmpq $16, %rdx
+    jb   .Lbrep_tail
+
+    vmovd        %ecx, %xmm1
+    vpbroadcastb %xmm1, %xmm1
+    vmovd        %r8d, %xmm2
+    vpbroadcastb %xmm2, %xmm2
+
+.Lbrep_step16:
+    vmovdqu   (%rsi), %xmm3
+    vpcmpeqb  %xmm1, %xmm3, %xmm0
+    vpblendvb %xmm0, %xmm2, %xmm3, %xmm3
+    vmovdqu   %xmm3, (%rdi)
+    addq      $16, %rsi
+    addq      $16, %rdi
+    subq      $16, %rdx
+    jz        .Lbrep_ret
+
+.p2align 4
+.Lbrep_tail:
+    movzbl (%rsi), %eax
+    cmpl   %ecx, %eax
+    cmovel %r8d, %eax
+    movb   %al, (%rdi)
+    incq   %rsi
+    incq   %rdi
+    decq   %rdx
+    jnz    .Lbrep_tail
+
+.Lbrep_ret:
+    ret
+.size kn_byte_replace_avx2, .-kn_byte_replace_avx2
 
 #endif /* __x86_64__ */
 

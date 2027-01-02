@@ -389,6 +389,18 @@ extern "C" {
  * No-op when count == 0. Handles unaligned pointers, NaN/Inf/subnormals/
  * -0.0/+0.0/overflow, and aliasing (out == a, out == b, or a == b). Bit-exact
  * IEEE-754 parity across scalar, x86_64 AVX2, and WASM SIMD128.
+ *
+ * kn_rgba_channel_min_rgb* computes per-pixel m = min(R, G, B) and writes
+ * {m, m, m, A} (preserving alpha untouched) for pixel_count RGBA8 pixels.
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
+ * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
+ * WASM SIMD128.
+ *
+ * kn_rgba_sub_sat* performs saturating RGBA8 difference:
+ *   dst[c] = (a[c] > b[c]) ? (a[c] - b[c]) : 0
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == a_rgba,
+ * dst_rgba == b_rgba, or a_rgba == b_rgba) and unaligned pointers. 0-LSB
+ * exact parity across scalar, x86_64 AVX2, and WASM SIMD128.
  */
 
 enum {
@@ -687,6 +699,15 @@ void kn_vec3_sub_batch_scalar(float *out,
                               const float *b,
                               size_t count);
 
+void kn_rgba_channel_min_rgb_scalar(uint8_t *dst_rgba,
+                                    const uint8_t *src_rgba,
+                                    size_t pixel_count);
+
+void kn_rgba_sub_sat_scalar(uint8_t *dst_rgba,
+                            const uint8_t *a_rgba,
+                            const uint8_t *b_rgba,
+                            size_t pixel_count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -976,6 +997,15 @@ void kn_vec3_sub_batch(float *out,
                        const float *a,
                        const float *b,
                        size_t count);
+
+void kn_rgba_channel_min_rgb(uint8_t *dst_rgba,
+                             const uint8_t *src_rgba,
+                             size_t pixel_count);
+
+void kn_rgba_sub_sat(uint8_t *dst_rgba,
+                     const uint8_t *a_rgba,
+                     const uint8_t *b_rgba,
+                     size_t pixel_count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -1270,6 +1300,15 @@ void kn_vec3_sub_batch_avx2(float *out,
                             const float *a,
                             const float *b,
                             size_t count);
+
+void kn_rgba_channel_min_rgb_avx2(uint8_t *dst_rgba,
+                                  const uint8_t *src_rgba,
+                                  size_t pixel_count);
+
+void kn_rgba_sub_sat_avx2(uint8_t *dst_rgba,
+                          const uint8_t *a_rgba,
+                          const uint8_t *b_rgba,
+                          size_t pixel_count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -1562,6 +1601,15 @@ void kn_vec3_sub_batch_wasm_simd(float *out,
                                  const float *a,
                                  const float *b,
                                  size_t count);
+
+void kn_rgba_channel_min_rgb_wasm_simd(uint8_t *dst_rgba,
+                                       const uint8_t *src_rgba,
+                                       size_t pixel_count);
+
+void kn_rgba_sub_sat_wasm_simd(uint8_t *dst_rgba,
+                               const uint8_t *a_rgba,
+                               const uint8_t *b_rgba,
+                               size_t pixel_count);
 #endif
 
 #ifdef __cplusplus
