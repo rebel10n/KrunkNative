@@ -665,6 +665,16 @@ size_t kn_json_escape_scan_scalar(const char *s, size_t len) {
     return len;
 }
 
+void kn_ascii_tolower_scalar(char *dst, const char *src, size_t len) {
+    if (!dst || !src || len == 0) {
+        return;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        dst[i] = (char)((c >= 'A' && c <= 'Z') ? (c + 0x20u) : c);
+    }
+}
+
 uint32_t kn_aabb_overlap4_scalar(
     const float qmin[3],
     const float qmax[3],
@@ -1624,6 +1634,26 @@ size_t kn_json_escape_scan_wasm_simd128(const char *s, size_t len) {
     return len;
 }
 
+void kn_ascii_tolower_wasm_simd128(char *dst, const char *src, size_t len) {
+    if (!dst || !src || len == 0) {
+        return;
+    }
+    const v128_t c40 = wasm_i8x16_splat(0x40);
+    const v128_t c5b = wasm_i8x16_splat(0x5B);
+    const v128_t c20 = wasm_i8x16_splat(0x20);
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const v128_t v = wasm_v128_load(src + i);
+        const v128_t is_upper = wasm_v128_and(wasm_i8x16_gt(v, c40), wasm_i8x16_gt(c5b, v));
+        const v128_t add = wasm_v128_and(is_upper, c20);
+        wasm_v128_store(dst + i, wasm_i8x16_add(v, add));
+    }
+    for (; i < len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        dst[i] = (char)((c >= 'A' && c <= 'Z') ? (c + 0x20u) : c);
+    }
+}
+
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
     const float qmax[3],
@@ -1944,6 +1974,7 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_base64_decode_avx2
 #pragma weak kn_base64url_decode_avx2
 #pragma weak kn_json_escape_scan_avx2
+#pragma weak kn_ascii_tolower_avx2
 #pragma weak kn_aabb_overlap4_avx2
 #pragma weak kn_vec3_dist_sq4_avx2
 #pragma weak kn_vel_integrate_batch_avx2
@@ -2164,6 +2195,19 @@ size_t kn_asm_json_escape_scan(const char *s, size_t len) {
     return kn_json_escape_scan_wasm_simd128(s, len);
 #endif
     return kn_json_escape_scan_scalar(s, len);
+}
+
+void kn_asm_ascii_tolower(char *dst, const char *src, size_t len) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_ascii_tolower_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        kn_ascii_tolower_avx2(dst, src, len);
+        return;
+    }
+#elif defined(__wasm_simd128__)
+    kn_ascii_tolower_wasm_simd128(dst, src, len);
+    return;
+#endif
+    kn_ascii_tolower_scalar(dst, src, len);
 }
 
 uint32_t kn_asm_aabb_overlap4(

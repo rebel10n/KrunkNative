@@ -1473,6 +1473,7 @@ static void bot_slot_assignments(const Game *game, const GameBots *bots, const i
 }
 
 void game_bots_on_init(Game *game) {
+    bot_objective_reset();
     GameBots *bots = game ? game->bots : NULL;
     if (!bots) return;
     // Apply any queued between-match slow rating update (EMA alpha = 0.05, max step <= 0.05).
@@ -1508,7 +1509,6 @@ void game_bots_on_init(Game *game) {
         }
     }
     bot_squad_reset(bots);
-    bot_objective_reset();
     bots->quota_timer = 1000.0f; // let the round's humans spawn first
     bots->quota_stack = 0.0f;
 }

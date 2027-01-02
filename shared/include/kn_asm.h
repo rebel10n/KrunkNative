@@ -402,6 +402,16 @@ int kn_asm_base64url_decode(uint8_t *out, const char *in, size_t len);
 size_t kn_json_escape_scan_scalar(const char *s, size_t len);
 size_t kn_asm_json_escape_scan(const char *s, size_t len);
 
+/*
+ * Lowercase ASCII bytes 'A'..'Z' (0x41..0x5A) to 'a'..'z' (0x61..0x7A);
+ * all other bytes 0x00..0xFF are copied unchanged.
+ * No-op when len == 0 or when dst or src is NULL.
+ * Safe when dst == src (in-place). Partial overlaps where
+ * src < dst < src + len are not supported.
+ */
+void kn_ascii_tolower_scalar(char *dst, const char *src, size_t len);
+void kn_asm_ascii_tolower(char *dst, const char *src, size_t len);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -453,6 +463,7 @@ void kn_base64_encode_avx2(char *out, const uint8_t *in, size_t len);
 int kn_base64_decode_avx2(uint8_t *out, const char *in, size_t len);
 int kn_base64url_decode_avx2(uint8_t *out, const char *in, size_t len);
 size_t kn_json_escape_scan_avx2(const char *s, size_t len);
+void kn_ascii_tolower_avx2(char *dst, const char *src, size_t len);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -553,6 +564,7 @@ void kn_base64_encode_wasm_simd128(char *out, const uint8_t *in, size_t len);
 int kn_base64_decode_wasm_simd128(uint8_t *out, const char *in, size_t len);
 int kn_base64url_decode_wasm_simd128(uint8_t *out, const char *in, size_t len);
 size_t kn_json_escape_scan_wasm_simd128(const char *s, size_t len);
+void kn_ascii_tolower_wasm_simd128(char *dst, const char *src, size_t len);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],

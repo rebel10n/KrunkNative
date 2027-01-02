@@ -2529,6 +2529,144 @@ static int test_json_escape_scan(uint32_t *out_mismatches) {
     return mismatches != 0 ? 1 : 0;
 }
 
+static int test_ascii_tolower(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    int printed = 0;
+    const size_t cap = 65536 + 64;
+    char *src = (char *)malloc(cap);
+    char *ref = (char *)malloc(cap);
+    char *got = (char *)malloc(cap);
+    char *inp = (char *)malloc(cap);
+    if (!src || !ref || !got || !inp) {
+        free(src); free(ref); free(got); free(inp);
+        return 1;
+    }
+
+    /* NULL and zero-length guards. */
+    memset(got, 0xA5, 32);
+    kn_ascii_tolower_scalar(NULL, src, 16);
+    kn_asm_ascii_tolower(NULL, src, 16);
+    kn_ascii_tolower_scalar(got, NULL, 16);
+    kn_asm_ascii_tolower(got, NULL, 16);
+    kn_ascii_tolower_scalar(got, src, 0);
+    kn_asm_ascii_tolower(got, src, 0);
+    for (size_t i = 0; i < 32; i++) {
+        if ((unsigned char)got[i] != 0xA5u) mismatches++;
+    }
+
+    /* Exhaustive 0x00..0xFF sweep (256 bytes, including boundary chars '@','A','Z','['). */
+    for (size_t off = 0; off < 4; off++) {
+        for (size_t i = 0; i < 256; i++) {
+            src[off + 1 + i] = (char)(uint8_t)i;
+            inp[off + 1 + i] = (char)(uint8_t)i;
+        }
+        ref[off] = (char)0x5Au;
+        ref[off + 1 + 256] = (char)0xC3u;
+        got[off] = (char)0x5Au;
+        got[off + 1 + 256] = (char)0xC3u;
+        inp[off] = (char)0x5Au;
+        inp[off + 1 + 256] = (char)0xC3u;
+
+        kn_ascii_tolower_scalar(ref + off + 1, src + off + 1, 256);
+        kn_asm_ascii_tolower(got + off + 1, src + off + 1, 256);
+        kn_asm_ascii_tolower(inp + off + 1, inp + off + 1, 256);
+
+        if ((unsigned char)ref[off] != 0x5Au || (unsigned char)ref[off + 1 + 256] != 0xC3u ||
+            (unsigned char)got[off] != 0x5Au || (unsigned char)got[off + 1 + 256] != 0xC3u ||
+            (unsigned char)inp[off] != 0x5Au || (unsigned char)inp[off + 1 + 256] != 0xC3u) {
+            if (printed < 8) {
+                fprintf(stderr, "FAIL ascii_tolower sweep sentinel off=%zu\n", off);
+                printed++;
+            }
+            mismatches++;
+        }
+        for (size_t i = 0; i < 256; i++) {
+            unsigned char exp = (i >= 'A' && i <= 'Z') ? (unsigned char)(i + 0x20u) : (unsigned char)i;
+            unsigned char r = (unsigned char)ref[off + 1 + i];
+            unsigned char g = (unsigned char)got[off + 1 + i];
+            unsigned char p = (unsigned char)inp[off + 1 + i];
+            if (r != exp || g != exp || p != exp) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL ascii_tolower sweep off=%zu byte=0x%02zx exp=0x%02x r=0x%02x g=0x%02x p=0x%02x\n",
+                            off, i, exp, r, g, p);
+                    printed++;
+                }
+                mismatches++;
+            }
+        }
+    }
+
+    /* Lengths 0..131, unaligned +1 offsets, sentinels, and in-place aliasing. */
+    for (size_t len = 0; len <= 131; len++) {
+        for (size_t off = 0; off < 4; off++) {
+            for (size_t i = 0; i < len; i++) {
+                uint8_t c = (uint8_t)((i * 37u + len * 13u + off * 7u) & 0xFFu);
+                src[off + 1 + i] = (char)c;
+                inp[off + 1 + i] = (char)c;
+            }
+            ref[off] = (char)0x5Au;
+            ref[off + 1 + len] = (char)0xA5u;
+            got[off] = (char)0x5Au;
+            got[off + 1 + len] = (char)0xA5u;
+            inp[off] = (char)0x5Au;
+            inp[off + 1 + len] = (char)0xA5u;
+
+            kn_ascii_tolower_scalar(ref + off + 1, src + off + 1, len);
+            kn_asm_ascii_tolower(got + off + 1, src + off + 1, len);
+            kn_asm_ascii_tolower(inp + off + 1, inp + off + 1, len);
+
+            if ((unsigned char)ref[off] != 0x5Au || (unsigned char)ref[off + 1 + len] != 0xA5u ||
+                (unsigned char)got[off] != 0x5Au || (unsigned char)got[off + 1 + len] != 0xA5u ||
+                (unsigned char)inp[off] != 0x5Au || (unsigned char)inp[off + 1 + len] != 0xA5u) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL ascii_tolower sentinel len=%zu off=%zu\n", len, off);
+                    printed++;
+                }
+                mismatches++;
+            }
+            if (len > 0 &&
+                (memcmp(ref + off + 1, got + off + 1, len) != 0 ||
+                 memcmp(ref + off + 1, inp + off + 1, len) != 0)) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL ascii_tolower mismatch len=%zu off=%zu\n", len, off);
+                    printed++;
+                }
+                mismatches++;
+            }
+        }
+    }
+
+    /* 64 KiB mixed ASCII + high bytes (out-of-place and in-place). */
+    for (size_t i = 0; i < 65536; i++) {
+        uint8_t c = (uint8_t)((i * 29u + 17u) & 0xFFu);
+        src[1 + i] = (char)c;
+        inp[1 + i] = (char)c;
+    }
+    ref[0] = got[0] = inp[0] = (char)0x5Au;
+    ref[65537] = got[65537] = inp[65537] = (char)0xC3u;
+    kn_ascii_tolower_scalar(ref + 1, src + 1, 65536);
+    kn_asm_ascii_tolower(got + 1, src + 1, 65536);
+    kn_asm_ascii_tolower(inp + 1, inp + 1, 65536);
+    if ((unsigned char)ref[0] != 0x5Au || (unsigned char)ref[65537] != 0xC3u ||
+        (unsigned char)got[0] != 0x5Au || (unsigned char)got[65537] != 0xC3u ||
+        (unsigned char)inp[0] != 0x5Au || (unsigned char)inp[65537] != 0xC3u ||
+        memcmp(ref + 1, got + 1, 65536) != 0 ||
+        memcmp(ref + 1, inp + 1, 65536) != 0) {
+        if (printed < 8) {
+            fprintf(stderr, "FAIL ascii_tolower 64K\n");
+            printed++;
+        }
+        mismatches++;
+    }
+
+    free(src);
+    free(ref);
+    free(got);
+    free(inp);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -3411,6 +3549,40 @@ static void bench_all(void) {
         }
         free(jbuf);
     }
+
+    /* 25. ascii_tolower (4 KiB and 64 KiB mixed bytes) */
+    {
+        const size_t tsizes[2] = {4096, 65536};
+        const int titems[2] = {100000, 10000};
+        char *tsrc = (char *)malloc(65536);
+        char *tdst = (char *)malloc(65536);
+        if (tsrc && tdst) {
+            for (size_t i = 0; i < 65536; i++) {
+                tsrc[i] = (char)(uint8_t)((i * 29u + 17u) & 0xFFu);
+            }
+            for (int s = 0; s < 2; s++) {
+                size_t sz = tsizes[s];
+                int iters = titems[s];
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_ascii_tolower_scalar(tdst, tsrc, sz);
+                    g_sink_u32 ^= (uint8_t)tdst[(size_t)i & (sz - 1u)];
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_asm_ascii_tolower(tdst, tsrc, sz);
+                    g_sink_u32 ^= (uint8_t)tdst[(size_t)i & (sz - 1u)];
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                printf("BENCH ascii_tolower_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, (double)sz / t_scalar, t_asm, (double)sz / t_asm, t_scalar / t_asm);
+            }
+        }
+        free(tsrc);
+        free(tdst);
+    }
 }
 
 int main(void) {
@@ -3465,6 +3637,10 @@ int main(void) {
     uint32_t jes_mm = 0;
     int rc_jes = test_json_escape_scan(&jes_mm);
     printf("PARITY json_escape_scan: mismatches=%u  status=%s\n", jes_mm, rc_jes == 0 ? "PASS" : "FAIL");
+
+    uint32_t tl_mm = 0;
+    int rc_tl = test_ascii_tolower(&tl_mm);
+    printf("PARITY ascii_tolower: mismatches=%u  status=%s\n", tl_mm, rc_tl == 0 ? "PASS" : "FAIL");
 
     uint32_t aabb_mm = 0;
     int rc_aabb = test_aabb_overlap4(&aabb_mm);
@@ -3585,7 +3761,7 @@ int main(void) {
     printf("PARITY map_spatial_ray_obb4: mismatches=%u  status=%s\n",
            ms_obb_mm, rc_ms_obb == 0 ? "PASS" : "FAIL");
 
-    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_hdec || rc_b64 || rc_b64d || rc_b64ud || rc_jes || rc_aabb || rc_dist || rc_vel ||
+    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_hdec || rc_b64 || rc_b64d || rc_b64ud || rc_jes || rc_tl || rc_aabb || rc_dist || rc_vel ||
         rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp ||
         rc_obb || rc_sw || rc_slerp || rc_ms_obb) {
         return 1;

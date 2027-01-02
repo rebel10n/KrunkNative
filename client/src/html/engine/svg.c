@@ -4,9 +4,21 @@
 #include "svg.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+/* Weak link keeps standalone html_svg_test/html_image_test/html_video_test linking cleanly without kn_client_simd.c. */
+extern void kn_rgba_blend_over(uint8_t *dst_rgba,
+                               const uint8_t *src_rgba,
+                               size_t pixel_count) __attribute__((weak));
+#elif defined(__EMSCRIPTEN__)
+extern void kn_rgba_blend_over(uint8_t *dst_rgba,
+                               const uint8_t *src_rgba,
+                               size_t pixel_count);
+#endif
 
 /* nanosvg (client/lib/nanosvg, unmodified upstream 239e102, zlib licence):
  * the implementation is compiled into this translation unit only. */
@@ -965,6 +977,17 @@ static unsigned char svg_mul8(const unsigned v, const unsigned a) { return (unsi
 
 /* dst (premultiplied) = src over dst; src straight or premultiplied */
 static void svg_over(unsigned char *dst, const unsigned char *src, const size_t pixels, const int premul) {
+    if (!premul) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+        if (kn_rgba_blend_over != NULL) {
+            kn_rgba_blend_over(dst, src, pixels);
+            return;
+        }
+#elif defined(__EMSCRIPTEN__)
+        kn_rgba_blend_over(dst, src, pixels);
+        return;
+#endif
+    }
     for (size_t i = 0; i < pixels; i++, dst += 4, src += 4) {
         const unsigned sa = src[3];
         if (!sa) continue;

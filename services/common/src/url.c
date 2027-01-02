@@ -6,6 +6,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+/* Targets that link kn_shared override this weak ref with the AVX2 kernel;
+ * standalone knsvc consumers use the inline tolower loop below. */
+extern void kn_asm_ascii_tolower(char *dst, const char *src, size_t len);
+#pragma weak kn_asm_ascii_tolower
+#endif
+
 static int hexv(int c) {
     if (c >= '0' && c <= '9') return c - '0';
     c = tolower(c);
@@ -62,7 +69,15 @@ int kn_url_parse(const char *url, kn_url *out) {
     memset(out, 0, sizeof *out);
     const char *sep = strstr(url, "://");
     if (!sep || sep == url || (size_t)(sep - url) >= sizeof out->scheme) return -1;
-    for (size_t i = 0; i < (size_t)(sep - url); i++) out->scheme[i] = (char)tolower((unsigned char)url[i]);
+    size_t slen = (size_t)(sep - url);
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+    if (kn_asm_ascii_tolower) {
+        kn_asm_ascii_tolower(out->scheme, url, slen);
+    } else
+#endif
+    {
+        for (size_t i = 0; i < slen; i++) out->scheme[i] = (char)tolower((unsigned char)url[i]);
+    }
     const char *h = sep + 3;
     const char *path = h + strcspn(h, "/?#");
     const char *at = memchr(h, '@', (size_t)(path - h));

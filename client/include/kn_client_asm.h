@@ -200,6 +200,12 @@ extern "C" {
  *     dst[3] = sa + (dst[3] * inv + 127) / 255
  * Handles arbitrary pixel_count, unaligned pointers, and exact in-place
  * aliasing (dst_rgba == src_rgba or distinct buffers).
+ *
+ * kn_rgba_swizzle_bgra* swaps red and blue channels (RGBA <-> BGRA) for count
+ * 4-byte pixels while preserving G and A:
+ *   dst[0] = src[2], dst[1] = src[1], dst[2] = src[0], dst[3] = src[3].
+ * Handles arbitrary pixel_count, unaligned pointers, and exact in-place
+ * aliasing (dst_rgba == src_rgba or distinct buffers).
  */
 
 enum {
@@ -377,6 +383,10 @@ void kn_rgba_blend_over_scalar(uint8_t *dst_rgba,
                                const uint8_t *src_rgba,
                                size_t pixel_count);
 
+void kn_rgba_swizzle_bgra_scalar(uint8_t *dst_rgba,
+                                 const uint8_t *src_rgba,
+                                 size_t pixel_count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -545,6 +555,10 @@ uint32_t kn_ray_sphere4(const float orig[3],
 void kn_rgba_blend_over(uint8_t *dst_rgba,
                         const uint8_t *src_rgba,
                         size_t pixel_count);
+
+void kn_rgba_swizzle_bgra(uint8_t *dst_rgba,
+                          const uint8_t *src_rgba,
+                          size_t pixel_count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -718,6 +732,10 @@ uint32_t kn_ray_sphere4_avx2(const float orig[3],
 void kn_rgba_blend_over_avx2(uint8_t *dst_rgba,
                              const uint8_t *src_rgba,
                              size_t pixel_count);
+
+void kn_rgba_swizzle_bgra_avx2(uint8_t *dst_rgba,
+                               const uint8_t *src_rgba,
+                               size_t pixel_count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -889,6 +907,10 @@ uint32_t kn_ray_sphere4_wasm_simd(const float orig[3],
 void kn_rgba_blend_over_wasm_simd(uint8_t *dst_rgba,
                                   const uint8_t *src_rgba,
                                   size_t pixel_count);
+
+void kn_rgba_swizzle_bgra_wasm_simd(uint8_t *dst_rgba,
+                                    const uint8_t *src_rgba,
+                                    size_t pixel_count);
 #endif
 
 #ifdef __cplusplus

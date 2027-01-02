@@ -3573,6 +3573,75 @@ kn_rgba_blend_over_avx2:
     ret
     .size kn_rgba_blend_over_avx2, .-kn_rgba_blend_over_avx2
 
+
+/*
+ * void kn_rgba_swizzle_bgra_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     size_t pixel_count)      // %rdx
+ *
+ * Swaps R and B channels (RGBA <-> BGRA) for pixel_count 4-byte pixels while
+ * preserving G and A. Processes 8 pixels (32 bytes) per YMM iteration via
+ * vpshufb, then a 4-pixel XMM step, then 1-pixel tail.
+ * Zero stack usage; zero over-read; safe for dst == src and unaligned pointers.
+ */
+    .globl kn_rgba_swizzle_bgra_avx2
+    .type  kn_rgba_swizzle_bgra_avx2, @function
+    .p2align 4
+kn_rgba_swizzle_bgra_avx2:
+    testq           %rdx, %rdx
+    jz              .Lswz_ret
+
+    vmovdqa         .Lswz_bgra(%rip), %ymm1
+
+    cmpq            $8, %rdx
+    jb              .Lswz_tail4
+
+    .p2align 4
+.Lswz_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vpshufb         %ymm1, %ymm0, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rsi
+    addq            $32, %rdi
+    subq            $8, %rdx
+    cmpq            $8, %rdx
+    jae             .Lswz_loop8
+
+.Lswz_tail4:
+    cmpq            $4, %rdx
+    jb              .Lswz_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vpshufb         %xmm1, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rsi
+    addq            $16, %rdi
+    subq            $4, %rdx
+
+.Lswz_tail1:
+    testq           %rdx, %rdx
+    jz              .Lswz_done
+
+    .p2align 4
+.Lswz_tloop:
+    vmovd           0(%rsi), %xmm0
+    vpshufb         %xmm1, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rsi
+    addq            $4, %rdi
+    decq            %rdx
+    jnz             .Lswz_tloop
+
+.Lswz_done:
+    vzeroupper
+.Lswz_ret:
+    ret
+    .size kn_rgba_swizzle_bgra_avx2, .-kn_rgba_swizzle_bgra_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:
@@ -3585,6 +3654,10 @@ kn_rgba_blend_over_avx2:
 .Lover_amask:
     .word 0x0000, 0x0000, 0x0000, 0xffff, 0x0000, 0x0000, 0x0000, 0xffff
     .word 0x0000, 0x0000, 0x0000, 0xffff, 0x0000, 0x0000, 0x0000, 0xffff
+    .p2align 5
+.Lswz_bgra:
+    .byte 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15
+    .byte 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15
 
 #endif
 

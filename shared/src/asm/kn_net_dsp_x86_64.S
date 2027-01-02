@@ -163,6 +163,14 @@
 .Lkn_jes_c1f:
     .byte 0x1F
 
+.p2align 4
+.Lkn_tl_c40:
+    .byte 0x40
+.Lkn_tl_c5b:
+    .byte 0x5B
+.Lkn_tl_c20:
+    .byte 0x20
+
 .text
 
 /*
@@ -1998,6 +2006,108 @@ kn_json_escape_scan_avx2:
     xorl %eax, %eax
     ret
 .size kn_json_escape_scan_avx2, .-kn_json_escape_scan_avx2
+
+/*
+ * void kn_ascii_tolower_avx2(
+ *     char *dst,               %rdi
+ *     const char *src,         %rsi
+ *     size_t len)              %rdx
+ *
+ * Lowercases ASCII bytes 'A'..'Z' (0x41..0x5A) to 'a'..'z' (0x61..0x7A);
+ * copies all other bytes 0x00..0xFF unchanged.
+ * 32B/iter AVX2 vpcmpgtb range test + vpaddb 0x20, 16B XMM step, byte tail.
+ * Safe in-place (dst == src) and for unaligned pointers.
+ */
+.p2align 4
+.globl kn_ascii_tolower_avx2
+.type kn_ascii_tolower_avx2, @function
+kn_ascii_tolower_avx2:
+    testq %rdx, %rdx
+    jz    .Ltl_ret
+    testq %rdi, %rdi
+    jz    .Ltl_ret
+    testq %rsi, %rsi
+    jz    .Ltl_ret
+
+    cmpq $32, %rdx
+    jb   .Ltl_check16
+
+    vpbroadcastb .Lkn_tl_c40(%rip), %ymm1
+    vpbroadcastb .Lkn_tl_c5b(%rip), %ymm2
+    vpbroadcastb .Lkn_tl_c20(%rip), %ymm3
+
+.p2align 4
+.Ltl_loop32:
+    vmovdqu  (%rsi), %ymm0
+    vpcmpgtb %ymm1, %ymm0, %ymm4
+    vpcmpgtb %ymm0, %ymm2, %ymm5
+    vpand    %ymm5, %ymm4, %ymm4
+    vpand    %ymm3, %ymm4, %ymm4
+    vpaddb   %ymm4, %ymm0, %ymm0
+    vmovdqu  %ymm0, (%rdi)
+    addq     $32, %rsi
+    addq     $32, %rdi
+    subq     $32, %rdx
+    cmpq     $32, %rdx
+    jae      .Ltl_loop32
+
+    cmpq $16, %rdx
+    jb   .Ltl_vzero
+
+    vmovdqu  (%rsi), %xmm0
+    vpcmpgtb %xmm1, %xmm0, %xmm4
+    vpcmpgtb %xmm0, %xmm2, %xmm5
+    vpand    %xmm5, %xmm4, %xmm4
+    vpand    %xmm3, %xmm4, %xmm4
+    vpaddb   %xmm4, %xmm0, %xmm0
+    vmovdqu  %xmm0, (%rdi)
+    addq     $16, %rsi
+    addq     $16, %rdi
+    subq     $16, %rdx
+
+.Ltl_vzero:
+    vzeroupper
+    testq %rdx, %rdx
+    jz    .Ltl_ret
+    jmp   .Ltl_tail
+
+.Ltl_check16:
+    cmpq $16, %rdx
+    jb   .Ltl_tail
+
+    vpbroadcastb .Lkn_tl_c40(%rip), %xmm1
+    vpbroadcastb .Lkn_tl_c5b(%rip), %xmm2
+    vpbroadcastb .Lkn_tl_c20(%rip), %xmm3
+
+    vmovdqu  (%rsi), %xmm0
+    vpcmpgtb %xmm1, %xmm0, %xmm4
+    vpcmpgtb %xmm0, %xmm2, %xmm5
+    vpand    %xmm5, %xmm4, %xmm4
+    vpand    %xmm3, %xmm4, %xmm4
+    vpaddb   %xmm4, %xmm0, %xmm0
+    vmovdqu  %xmm0, (%rdi)
+    addq     $16, %rsi
+    addq     $16, %rdi
+    subq     $16, %rdx
+    jz       .Ltl_ret
+
+.p2align 4
+.Ltl_tail:
+    movzbl (%rsi), %eax
+    leal   -'A'(%rax), %ecx
+    cmpb   $26, %cl
+    jae    .Ltl_store
+    addl   $0x20, %eax
+.Ltl_store:
+    movb   %al, (%rdi)
+    incq   %rsi
+    incq   %rdi
+    decq   %rdx
+    jnz    .Ltl_tail
+
+.Ltl_ret:
+    ret
+.size kn_ascii_tolower_avx2, .-kn_ascii_tolower_avx2
 
 #endif /* __x86_64__ */
 
