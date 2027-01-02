@@ -674,6 +674,34 @@ extern "C" {
  * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
  * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
  * WASM SIMD128.
+ *
+ * kn_rgba_blend_overlay_alpha* computes per-pixel Photoshop/CSS overlay blend
+ * o = overlay(src.rgb, dst.rgb) matching kn_rgba_overlay_u8* (branching on
+ * src[4*i + c] < 128) and blends onto destination RGB using src.a with exact
+ * div255 rounding while leaving destination alpha untouched:
+ *   sa = src[4*i + 3]
+ *   if src[4*i + c] < 128: o = div255(2 * src[4*i + c] * dst[4*i + c])
+ *   else:                  o = 255 - div255(2 * (255 - src[4*i + c]) * (255 - dst[4*i + c]))
+ *   dst[4*i + c] = div255(o * sa + dst[4*i + c] * (255 - sa))  for c in {0, 1, 2}
+ *   dst[4*i + 3] = dst[4*i + 3]
+ *   where div255(x) = ((x + 128) + ((x + 128) >> 8)) >> 8.
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
+ * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
+ * WASM SIMD128.
+ *
+ * kn_rgba_blend_hard_light_alpha* computes per-pixel Photoshop/CSS hard-light
+ * blend h = hard_light(src.rgb, dst.rgb) matching kn_rgba_hard_light_u8*
+ * (branching on dst[4*i + c] < 128) and blends onto destination RGB using
+ * src.a with exact div255 rounding while leaving destination alpha untouched:
+ *   sa = src[4*i + 3]
+ *   if dst[4*i + c] < 128: h = div255(2 * src[4*i + c] * dst[4*i + c])
+ *   else:                  h = 255 - div255(2 * (255 - src[4*i + c]) * (255 - dst[4*i + c]))
+ *   dst[4*i + c] = div255(h * sa + dst[4*i + c] * (255 - sa))  for c in {0, 1, 2}
+ *   dst[4*i + 3] = dst[4*i + 3]
+ *   where div255(x) = ((x + 128) + ((x + 128) >> 8)) >> 8.
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
+ * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
+ * WASM SIMD128.
  */
 
 enum {
@@ -1124,6 +1152,14 @@ void kn_rgba_blend_exclusion_alpha_scalar(uint8_t *dst_rgba,
                                           const uint8_t *src_rgba,
                                           size_t pixel_count);
 
+void kn_rgba_blend_overlay_alpha_scalar(uint8_t *dst_rgba,
+                                        const uint8_t *src_rgba,
+                                        size_t pixel_count);
+
+void kn_rgba_blend_hard_light_alpha_scalar(uint8_t *dst_rgba,
+                                           const uint8_t *src_rgba,
+                                           size_t pixel_count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -1565,6 +1601,14 @@ void kn_rgba_blend_difference_alpha(uint8_t *dst_rgba,
 void kn_rgba_blend_exclusion_alpha(uint8_t *dst_rgba,
                                    const uint8_t *src_rgba,
                                    size_t pixel_count);
+
+void kn_rgba_blend_overlay_alpha(uint8_t *dst_rgba,
+                                 const uint8_t *src_rgba,
+                                 size_t pixel_count);
+
+void kn_rgba_blend_hard_light_alpha(uint8_t *dst_rgba,
+                                    const uint8_t *src_rgba,
+                                    size_t pixel_count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -2011,6 +2055,14 @@ void kn_rgba_blend_difference_alpha_avx2(uint8_t *dst_rgba,
 void kn_rgba_blend_exclusion_alpha_avx2(uint8_t *dst_rgba,
                                         const uint8_t *src_rgba,
                                         size_t pixel_count);
+
+void kn_rgba_blend_overlay_alpha_avx2(uint8_t *dst_rgba,
+                                      const uint8_t *src_rgba,
+                                      size_t pixel_count);
+
+void kn_rgba_blend_hard_light_alpha_avx2(uint8_t *dst_rgba,
+                                         const uint8_t *src_rgba,
+                                         size_t pixel_count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -2455,6 +2507,14 @@ void kn_rgba_blend_difference_alpha_wasm_simd(uint8_t *dst_rgba,
 void kn_rgba_blend_exclusion_alpha_wasm_simd(uint8_t *dst_rgba,
                                              const uint8_t *src_rgba,
                                              size_t pixel_count);
+
+void kn_rgba_blend_overlay_alpha_wasm_simd(uint8_t *dst_rgba,
+                                           const uint8_t *src_rgba,
+                                           size_t pixel_count);
+
+void kn_rgba_blend_hard_light_alpha_wasm_simd(uint8_t *dst_rgba,
+                                              const uint8_t *src_rgba,
+                                              size_t pixel_count);
 #endif
 
 #ifdef __cplusplus

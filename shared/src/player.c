@@ -1059,16 +1059,84 @@ void player_do_map_collisions(Player *player, const Input *input, const float mo
     const int prev_in_object = player->in_object;
     int kept_in_object = 0;
 
-    int32_t cell_buf[512];
-    int32_t *cell_ids = NULL;
-    int cell_heap = 0;
     const MapSpatial *spatial = map_spatial_get(game->map);
-    const size_t cell_count = spatial ? map_spatial_cell_collect(spatial, cell[0], cell[1], cell[2], cell_buf, 512, &cell_ids, &cell_heap) : 0;
-    const size_t loop_count = spatial && cell_ids ? cell_count : game->map->object_count;
+    const MapCollBox *coll_a = NULL, *coll_b = NULL;
+    size_t coll_a_count = 0, coll_b_count = 0;
+    size_t coll_ai = 0, coll_bi = 0;
+    uint32_t sp_gen = 0;
+    if (spatial) {
+        sp_gen = spatial->generation;
+        map_spatial_cell_coll_slices(spatial, cell[0], cell[1], cell[2], &coll_a, &coll_a_count, &coll_b, &coll_b_count);
+    }
+    size_t fallback_ci = 0;
+    const size_t fallback_count = spatial ? 0 : game->map->object_count;
 
-    for (size_t ci = 0; ci < loop_count; ci++) {
-        const size_t i = spatial && cell_ids ? (size_t) cell_ids[ci] : ci;
-        if (i >= game->map->object_count) continue;
+    const float q_eps = 1e-3f;
+    float q_r = s + game_constants.collision_padding + q_eps;
+    float q_min_x = player->position.x - q_r;
+    float q_max_x = player->position.x + q_r;
+    float q_min_z = player->position.z - q_r;
+    float q_max_z = player->position.z + q_r;
+    float q_min_y = player->position.y - q_eps;
+    float q_max_y = player->position.y + pad_h + player->height + q_eps;
+    int recheck_state = 0;
+    int32_t last_obj_idx = -1;
+
+    for (;;) {
+        size_t i;
+        if (spatial) {
+            if (__builtin_expect(recheck_state, 0)) {
+                recheck_state = 0;
+                const float cur_s = player->scale + movement_pad_w(player);
+                const float cur_pad_h = movement_pad_h(player);
+                q_r = cur_s + game_constants.collision_padding + q_eps;
+                q_min_x = player->position.x - q_r;
+                q_max_x = player->position.x + q_r;
+                q_min_z = player->position.z - q_r;
+                q_max_z = player->position.z + q_r;
+                q_min_y = player->position.y - q_eps;
+                q_max_y = player->position.y + cur_pad_h + player->height + q_eps;
+                const MapSpatial *cur_sp = game->map->spatial;
+                if (__builtin_expect(!cur_sp || cur_sp != spatial || cur_sp->generation != sp_gen, 0)) {
+                    cur_sp = map_spatial_get(game->map);
+                    if (!cur_sp) break;
+                    spatial = cur_sp;
+                    sp_gen = spatial->generation;
+                    map_spatial_cell_coll_slices(spatial, cell[0], cell[1], cell[2], &coll_a, &coll_a_count, &coll_b, &coll_b_count);
+                    coll_ai = 0;
+                    coll_bi = 0;
+                    while (coll_ai < coll_a_count && coll_a[coll_ai].obj_index <= last_obj_idx) coll_ai++;
+                    while (coll_bi < coll_b_count && coll_b[coll_bi].obj_index <= last_obj_idx) coll_bi++;
+                }
+            }
+            const MapCollBox *cb;
+            if (coll_b_count == 0) {
+                if (coll_ai >= coll_a_count) break;
+                cb = &coll_a[coll_ai++];
+            } else if (coll_ai < coll_a_count) {
+                if (coll_bi < coll_b_count && coll_b[coll_bi].obj_index < coll_a[coll_ai].obj_index) {
+                    cb = &coll_b[coll_bi++];
+                } else {
+                    cb = &coll_a[coll_ai++];
+                }
+            } else if (coll_bi < coll_b_count) {
+                cb = &coll_b[coll_bi++];
+            } else {
+                break;
+            }
+            if (cb->max_x < q_min_x || cb->min_x > q_max_x ||
+                cb->max_z < q_min_z || cb->min_z > q_max_z ||
+                cb->max_y < q_min_y || cb->min_y > q_max_y) {
+                if (__builtin_expect(cb->obj_index + 1 == prev_in_object, 0) && player->in_object == prev_in_object) player->in_object = 0;
+                continue;
+            }
+            last_obj_idx = cb->obj_index;
+            i = (size_t) cb->obj_index;
+            if (i >= game->map->object_count) continue;
+        } else {
+            if (fallback_ci >= fallback_count) break;
+            i = fallback_ci++;
+        }
         const Object *object = game->map->objects[i];
         if (object->complex_coll) continue; // WP-B: cpx objects collide through their tris only (applyToQuad skips them)
         if (!object->active || object->collision_type == COLLISION_TYPE_NONE) {
@@ -1084,6 +1152,7 @@ void player_do_map_collisions(Player *player, const Input *input, const float mo
             if (player->in_object == (int) i + 1) player->in_object = 0; // left the onEnter trigger
             continue;
         }
+        recheck_state = 1;
         if (prev_in_object == (int) i + 1) kept_in_object = 1;
         world_player_colls_touch(player, (int) i); // WP-B: vA541 (saveColls)
         if (object->prefab == PREFAB_PERK_MACHINE) zombies_perk_machine_touch(game, player, (int) i); // WP-H gotFreeP
@@ -1462,7 +1531,6 @@ void player_do_map_collisions(Player *player, const Input *input, const float mo
             }
         }
     }
-    if (cell_heap) free(cell_ids);
     if (prev_in_object > 0 && !kept_in_object && player->in_object == prev_in_object) player->in_object = 0;
 
     world_player_colls_end(player);  // WP-B: onExitObject for the objects left this tick
@@ -2016,11 +2084,28 @@ static const Object *srm_colliding_ramp(const Player *player) {
     };
     const MapSpatial *spatial = map_spatial_get(map);
     if (spatial) {
-        MapSpatialCellIter it;
-        map_spatial_cell_iter(spatial, cell[0], cell[1], cell[2], &it);
-        int32_t idx;
-        while (map_spatial_cell_next(&it, &idx)) {
-            const Object *object = map->objects[idx];
+        const MapCollBox *coll_a = NULL, *coll_b = NULL;
+        size_t coll_a_count = 0, coll_b_count = 0;
+        map_spatial_cell_coll_slices(spatial, cell[0], cell[1], cell[2], &coll_a, &coll_a_count, &coll_b, &coll_b_count);
+        size_t ai = 0, bi = 0;
+        for (;;) {
+            const MapCollBox *cb;
+            if (coll_b_count == 0) {
+                if (ai >= coll_a_count) break;
+                cb = &coll_a[ai++];
+            } else if (ai < coll_a_count) {
+                if (bi < coll_b_count && coll_b[bi].obj_index < coll_a[ai].obj_index) {
+                    cb = &coll_b[bi++];
+                } else {
+                    cb = &coll_a[ai++];
+                }
+            } else if (bi < coll_b_count) {
+                cb = &coll_b[bi++];
+            } else {
+                break;
+            }
+            if (!(cb->flags & MAP_COLL_RAMP)) continue;
+            const Object *object = map->objects[cb->obj_index];
             if (!object->ramp || object->complex_coll || object->collision_type == COLLISION_TYPE_NONE) continue;
             MovementBox box;
             movement_box(object, &box);

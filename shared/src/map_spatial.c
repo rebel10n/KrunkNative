@@ -18,7 +18,9 @@ static inline uint32_t map_spatial_hash(const int32_t cx, const int32_t cy, cons
 static void map_spatial_clear_data(MapSpatial *sp) {
     free(sp->cells);
     free(sp->cell_items);
+    free(sp->cell_coll_boxes);
     free(sp->large_items);
+    free(sp->large_coll_boxes);
     free(sp->shootables);
     free(sp->pvp_zones);
     sp->cells = NULL;
@@ -26,8 +28,10 @@ static void map_spatial_clear_data(MapSpatial *sp) {
     sp->cell_mask = 0;
     sp->cell_used = 0;
     sp->cell_items = NULL;
+    sp->cell_coll_boxes = NULL;
     sp->cell_item_count = 0;
     sp->large_items = NULL;
+    sp->large_coll_boxes = NULL;
     sp->large_item_count = 0;
     sp->shootables = NULL;
     sp->shootable_count = 0;
@@ -103,6 +107,7 @@ typedef struct {
     int32_t min_cx, max_cx;
     int32_t min_cy, max_cy;
     int32_t min_cz, max_cz;
+    MapCollBox coll_box;
 } ObjCellSpan;
 
 static int map_spatial_object_span(const Object *object, ObjCellSpan *span) {
@@ -142,6 +147,16 @@ static int map_spatial_object_span(const Object *object, ObjCellSpan *span) {
     const float ez = bl + game_constants.player_scale + 0.1f;
     const float ey = half_h + game_constants.player_height + 0.1f;
     const float border = object->is_border ? game_constants.border_height : 0.0f;
+    const float abw = fabsf(bw);
+    const float abl = fabsf(bl);
+    span->coll_box.min_x = bx - abw;
+    span->coll_box.max_x = bx + abw;
+    span->coll_box.min_y = fminf(bottom, top);
+    span->coll_box.max_y = fmaxf(bottom, top) + border;
+    span->coll_box.min_z = bz - abl;
+    span->coll_box.max_z = bz + abl;
+    span->coll_box.obj_index = span->obj_index;
+    span->coll_box.flags = object->ramp ? MAP_COLL_RAMP : 0u;
     const float f_min_cx = floorf((bx - ex) / MAP_SPATIAL_QUAD_SIZE);
     const float f_max_cx = floorf((bx + ex) / MAP_SPATIAL_QUAD_SIZE);
     const float f_min_cy = floorf((centre_y - ey) / MAP_SPATIAL_QUAD_SIZE);
@@ -290,9 +305,14 @@ static int map_spatial_rebuild(Map *map, MapSpatial *sp) {
                 int32_t *grown = realloc(sp->large_items, next * sizeof(int32_t));
                 if (!grown) goto fail;
                 sp->large_items = grown;
+                MapCollBox *grown_boxes = realloc(sp->large_coll_boxes, next * sizeof(MapCollBox));
+                if (!grown_boxes) goto fail;
+                sp->large_coll_boxes = grown_boxes;
                 large_cap = next;
             }
-            sp->large_items[sp->large_item_count++] = (int32_t) i;
+            sp->large_items[sp->large_item_count] = (int32_t) i;
+            sp->large_coll_boxes[sp->large_item_count] = span.coll_box;
+            sp->large_item_count++;
             continue;
         }
 
@@ -319,7 +339,8 @@ static int map_spatial_rebuild(Map *map, MapSpatial *sp) {
 
     if (total_items) {
         sp->cell_items = malloc(total_items * sizeof(int32_t));
-        if (!sp->cell_items) goto fail;
+        sp->cell_coll_boxes = malloc(total_items * sizeof(MapCollBox));
+        if (!sp->cell_items || !sp->cell_coll_boxes) goto fail;
         sp->cell_item_count = total_items;
 
         // Pass 2 in ascending obj_index order guarantees strictly ascending indices per cell
@@ -329,7 +350,9 @@ static int map_spatial_rebuild(Map *map, MapSpatial *sp) {
                 for (int32_t cy = span->min_cy; cy <= span->max_cy; cy++) {
                     for (int32_t cz = span->min_cz; cz <= span->max_cz; cz++) {
                         MapSpatialCell *cell = map_spatial_find(sp, cx, cy, cz);
-                        sp->cell_items[cell->offset + cell->count++] = span->obj_index;
+                        const uint32_t slot = cell->offset + cell->count++;
+                        sp->cell_items[slot] = span->obj_index;
+                        sp->cell_coll_boxes[slot] = span->coll_box;
                     }
                 }
             }
@@ -337,6 +360,7 @@ static int map_spatial_rebuild(Map *map, MapSpatial *sp) {
     }
 
     free(spans);
+    sp->generation++;
     sp->dirty = 0;
     return 1;
 
@@ -368,6 +392,16 @@ void map_spatial_cell_iter(const MapSpatial *sp, const int32_t cx, const int32_t
     out->b = sp ? sp->large_items : NULL;
     out->b_idx = 0;
     out->b_count = sp ? sp->large_item_count : 0;
+}
+
+void map_spatial_cell_coll_slices(const MapSpatial *sp, const int32_t cx, const int32_t cy, const int32_t cz,
+                                  const MapCollBox **out_a, size_t *out_a_count,
+                                  const MapCollBox **out_b, size_t *out_b_count) {
+    const MapSpatialCell *cell = map_spatial_find(sp, cx, cy, cz);
+    *out_a = cell ? &sp->cell_coll_boxes[cell->offset] : NULL;
+    *out_a_count = cell ? cell->count : 0;
+    *out_b = sp ? sp->large_coll_boxes : NULL;
+    *out_b_count = sp ? sp->large_item_count : 0;
 }
 
 size_t map_spatial_cell_collect(const MapSpatial *sp, const int32_t cx, const int32_t cy, const int32_t cz,

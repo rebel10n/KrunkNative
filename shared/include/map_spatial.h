@@ -32,8 +32,19 @@ typedef struct {
     uint8_t rotated;
 } MapShootableBox;
 
+#define MAP_COLL_RAMP 0x01u
+
+typedef struct {
+    float min_x, max_x;
+    float min_y, max_y;
+    float min_z, max_z;
+    int32_t obj_index;
+    uint32_t flags;
+} MapCollBox;
+
 typedef struct MapSpatial_t {
     int dirty;
+    uint32_t generation;
 
     // 3D collision grid (MOVEMENT_QUAD_SIZE = 150.0f)
     MapSpatialCell *cells;
@@ -42,9 +53,11 @@ typedef struct MapSpatial_t {
     size_t cell_used;
 
     int32_t *cell_items;
+    MapCollBox *cell_coll_boxes;
     size_t cell_item_count;
 
     int32_t *large_items;
+    MapCollBox *large_coll_boxes;
     size_t large_item_count;
 
     // Compact contiguous shootable AABB cache (ascending object_index)
@@ -68,6 +81,10 @@ void map_spatial_free(Map *map);
 const MapSpatial *map_spatial_get(Map *map);
 
 void map_spatial_cell_iter(const MapSpatial *sp, int32_t cx, int32_t cy, int32_t cz, MapSpatialCellIter *out);
+
+void map_spatial_cell_coll_slices(const MapSpatial *sp, int32_t cx, int32_t cy, int32_t cz,
+                                  const MapCollBox **out_a, size_t *out_a_count,
+                                  const MapCollBox **out_b, size_t *out_b_count);
 
 // Copies merged ascending indices for (cx, cy, cz) into buf (or heap if total > buf_cap).
 // Returns total count; sets *out_ptr to buf or a malloc'd array (*out_heap = 1 if caller must free).
