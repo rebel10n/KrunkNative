@@ -287,6 +287,20 @@ extern "C" {
  * No-op when pixel_count == 0. Safe in-place (dst_rgba == a_rgba or
  * dst_rgba == b_rgba) and unaligned pointers. 0-LSB exact parity across
  * scalar, x86_64 AVX2, and WASM SIMD128.
+ *
+ * kn_rgba_mul_tint* performs per-pixel RGBA8 color-tint multiply using exact
+ * div255 rounding:
+ *   x = src[c] * tint[c]
+ *   dst[c] = (x + 128 + ((x + 128) >> 8)) >> 8
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
+ * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
+ * WASM SIMD128.
+ *
+ * kn_vec2_dot_batch* computes count 2-component float dot products:
+ *   out[i] = a[2*i] * b[2*i] + a[2*i + 1] * b[2*i + 1]
+ * No-op when count == 0. Handles unaligned pointers, NaN/Inf/-0.0, and
+ * aliasing (out == a or out == b). Exact parity across scalar, x86_64 AVX2,
+ * and WASM SIMD128.
  */
 
 enum {
@@ -518,6 +532,16 @@ void kn_rgba_lerp_u8_scalar(uint8_t *dst_rgba,
                             uint8_t t,
                             size_t pixel_count);
 
+void kn_rgba_mul_tint_scalar(uint8_t *dst_rgba,
+                             const uint8_t *src_rgba,
+                             const uint8_t tint[4],
+                             size_t pixel_count);
+
+void kn_vec2_dot_batch_scalar(float *out,
+                              const float *a,
+                              const float *b,
+                              size_t count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -740,6 +764,16 @@ void kn_rgba_lerp_u8(uint8_t *dst_rgba,
                      const uint8_t *b_rgba,
                      uint8_t t,
                      size_t pixel_count);
+
+void kn_rgba_mul_tint(uint8_t *dst_rgba,
+                      const uint8_t *src_rgba,
+                      const uint8_t tint[4],
+                      size_t pixel_count);
+
+void kn_vec2_dot_batch(float *out,
+                       const float *a,
+                       const float *b,
+                       size_t count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -967,6 +1001,16 @@ void kn_rgba_lerp_u8_avx2(uint8_t *dst_rgba,
                           const uint8_t *b_rgba,
                           uint8_t t,
                           size_t pixel_count);
+
+void kn_rgba_mul_tint_avx2(uint8_t *dst_rgba,
+                           const uint8_t *src_rgba,
+                           const uint8_t tint[4],
+                           size_t pixel_count);
+
+void kn_vec2_dot_batch_avx2(float *out,
+                            const float *a,
+                            const float *b,
+                            size_t count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -1192,6 +1236,16 @@ void kn_rgba_lerp_u8_wasm_simd(uint8_t *dst_rgba,
                                const uint8_t *b_rgba,
                                uint8_t t,
                                size_t pixel_count);
+
+void kn_rgba_mul_tint_wasm_simd(uint8_t *dst_rgba,
+                                const uint8_t *src_rgba,
+                                const uint8_t tint[4],
+                                size_t pixel_count);
+
+void kn_vec2_dot_batch_wasm_simd(float *out,
+                                 const float *a,
+                                 const float *b,
+                                 size_t count);
 #endif
 
 #ifdef __cplusplus
