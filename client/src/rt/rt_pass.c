@@ -539,7 +539,7 @@ static int sky_probe_blocked(const float origin[3], const float dir[3], float t_
         if (!rt_scene_trace(&g_rt.scene, o, dir, t_max, &hit) || hit.instance < 0) return 0;
         if (!(g_rt.scene.instances[hit.instance].flags & RT_INST_TRANSPARENT)) return 1;
         const float advance = hit.t + 0.05f;
-        for (int k = 0; k < 3; k++) o[k] += dir[k] * advance;
+        kn_vec3_scale_add_batch(o, o, dir, advance, 1u);
         t_max -= advance;
     }
     return 0;
@@ -995,21 +995,47 @@ static void prepass(const float view_projection[16], const float velocity_view_p
 
     int visible_count = 0;
     if (g_prepass_sort && g_prepass_sort_cap >= n_inst) {
+        enum { PREPASS_DOT_CHUNK = 64 };
+        float centers[PREPASS_DOT_CHUNK * 4];
+        float clip_ws[PREPASS_DOT_CHUNK];
+        int chunk_idx[PREPASS_DOT_CHUNK];
+        int chunk_n = 0;
         for (int i = 0; i < n_inst; i++) {
             const RtInstance *inst = &g_rt.scene.instances[i];
             const Mesh *mesh = inst->mesh;
             if (!mesh || !mesh->geometry || (inst->flags & (RT_INST_TRANSPARENT | RT_INST_SHADOW_ONLY))) continue;
             if (prepass_box_outside(planes, inst->aabb_min, inst->aabb_max)) continue;
-            const float cx = 0.5f * (inst->aabb_min[0] + inst->aabb_max[0]);
-            const float cy = 0.5f * (inst->aabb_min[1] + inst->aabb_max[1]);
-            const float cz = 0.5f * (inst->aabb_min[2] + inst->aabb_max[2]);
-            const float clip_w = view_projection[12] * cx + view_projection[13] * cy + view_projection[14] * cz + view_projection[15];
-            const uint64_t bucket = prepass_depth_bucket(clip_w);
-            const uint64_t vao = (uint64_t) (mesh->geometry->vao & 0xFFFFu);
-            g_prepass_sort[visible_count++] = (PrepassSortItem) {
-                .key = (bucket << 16) | vao,
-                .index = i,
-            };
+            float *c = centers + chunk_n * 4;
+            c[0] = 0.5f * (inst->aabb_min[0] + inst->aabb_max[0]);
+            c[1] = 0.5f * (inst->aabb_min[1] + inst->aabb_max[1]);
+            c[2] = 0.5f * (inst->aabb_min[2] + inst->aabb_max[2]);
+            c[3] = 1.0f;
+            chunk_idx[chunk_n++] = i;
+            if (chunk_n == PREPASS_DOT_CHUNK) {
+                kn_vec4_dot_batch(clip_ws, centers, &view_projection[12], (size_t) chunk_n, 1);
+                for (int k = 0; k < chunk_n; k++) {
+                    const int idx = chunk_idx[k];
+                    const uint64_t bucket = prepass_depth_bucket(clip_ws[k]);
+                    const uint64_t vao = (uint64_t) (g_rt.scene.instances[idx].mesh->geometry->vao & 0xFFFFu);
+                    g_prepass_sort[visible_count++] = (PrepassSortItem) {
+                        .key = (bucket << 16) | vao,
+                        .index = idx,
+                    };
+                }
+                chunk_n = 0;
+            }
+        }
+        if (chunk_n > 0) {
+            kn_vec4_dot_batch(clip_ws, centers, &view_projection[12], (size_t) chunk_n, 1);
+            for (int k = 0; k < chunk_n; k++) {
+                const int idx = chunk_idx[k];
+                const uint64_t bucket = prepass_depth_bucket(clip_ws[k]);
+                const uint64_t vao = (uint64_t) (g_rt.scene.instances[idx].mesh->geometry->vao & 0xFFFFu);
+                g_prepass_sort[visible_count++] = (PrepassSortItem) {
+                    .key = (bucket << 16) | vao,
+                    .index = idx,
+                };
+            }
         }
         if (visible_count > 1) qsort(g_prepass_sort, (size_t) visible_count, sizeof(PrepassSortItem), prepass_sort_cmp);
     }

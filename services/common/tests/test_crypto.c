@@ -116,6 +116,39 @@ static void test_encodings(void) {
             CHECK(b64[expect] == 0);
             int dlen = kn_base64_decode(b64, expect, dec, sizeof dec);
             CHECK(dlen == (int)n && memcmp(dec, all, n) == 0);
+            /* URL-safe unpadded decode path through crypto.c. */
+            int ulen = kn_base64_encode(all, n, b64, sizeof b64, 1, 0);
+            CHECK(ulen >= 0);
+            dlen = kn_base64_decode(b64, (size_t)ulen, dec, sizeof dec);
+            CHECK(dlen == (int)n && memcmp(dec, all, n) == 0);
+        }
+
+        /* base64_decode NULL/len=0, cap, invalid chars (with and without -/_), and 64 KiB roundtrip. */
+        CHECK_EQ_INT(kn_base64_decode(NULL, 0, NULL, 0), 0);
+        CHECK_EQ_INT(kn_base64_decode(NULL, 4, dec, sizeof dec), -1);
+        CHECK_EQ_INT(kn_base64_decode("AAAA", 4, NULL, 3), -1);
+        CHECK_EQ_INT(kn_base64_decode("AAAA", 4, dec, 2), -1);
+        CHECK_EQ_INT(kn_base64_decode("Zg==!", 5, dec, sizeof dec), -1);
+        CHECK_EQ_INT(kn_base64_decode("-_!_", 4, dec, sizeof dec), -1);
+        CHECK_EQ_INT(kn_base64_decode("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!", 33, dec, sizeof dec), -1);
+        {
+            const size_t big_n = 65536;
+            uint8_t *big_in = (uint8_t *)malloc(big_n);
+            char *big_b64 = (char *)malloc(((big_n + 2) / 3) * 4 + 4);
+            uint8_t *big_out = (uint8_t *)malloc(big_n + 2);
+            CHECK(big_in && big_b64 && big_out);
+            for (size_t i = 0; i < big_n; i++) big_in[i] = (uint8_t)((i * 37u + 13u) & 0xffu);
+            int blen = kn_base64_encode(big_in, big_n, big_b64 + 1, ((big_n + 2) / 3) * 4 + 2, 0, 1);
+            CHECK_EQ_INT(blen, (int)(((big_n + 2) / 3) * 4));
+            big_out[0] = 0x5Au;
+            big_out[big_n + 1] = 0xA5u;
+            CHECK_EQ_INT(kn_base64_decode(big_b64 + 1, (size_t)blen, big_out + 1, big_n), (int)big_n);
+            CHECK(big_out[0] == 0x5Au && big_out[big_n + 1] == 0xA5u);
+            CHECK(memcmp(big_in, big_out + 1, big_n) == 0);
+            /* Corrupt one byte inside the 64 KiB stream. */
+            big_b64[1 + 1000] = '@';
+            CHECK_EQ_INT(kn_base64_decode(big_b64 + 1, (size_t)blen, big_out + 1, big_n), -1);
+            free(big_in); free(big_b64); free(big_out);
         }
     }
     char acc[29];

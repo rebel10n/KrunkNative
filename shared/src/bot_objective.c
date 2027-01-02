@@ -688,6 +688,13 @@ static int obj_arrived(const Player *self, const BotObjective *o) {
     return obj_d2d(self->position, o->goal) < OBJ_ARRIVE_D && fabsf(self->position.y - o->goal.y) < 6.0f;
 }
 
+// Per-bot throttle timer for contested-zone and team-callout loops (reset on match init).
+static float s_aux_timer[GAME_BOTS_MAX];
+
+void bot_objective_reset(void) {
+    memset(s_aux_timer, 0, sizeof(s_aux_timer));
+}
+
 int bot_objective_update(Game *game, GameBot *bot, Player *self, const float dt) {
     BotObjective *o = &bot->objective;
     if (!game || !game->mode || !game->map || !game->bots || !self) return 0;
@@ -721,7 +728,6 @@ int bot_objective_update(Game *game, GameBot *bot, Player *self, const float dt)
         if (game_pickup_state(game, o->index, &k) && k.active && k.weapon == DEFUSE_BOMB_WEAPON) game_player_interact_v7(game, self, GAME_INTERACT_PICKUP, o->index, 0);
     }
     // Throttle contested-zone and team-callout loops to a 250 ms cadence per bot.
-    static float s_aux_timer[GAME_BOTS_MAX];
     const int bslot = (bot >= game->bots->list && bot < game->bots->list + GAME_BOTS_MAX)
         ? (int) (bot - game->bots->list) : -1;
     int run_aux = 1;

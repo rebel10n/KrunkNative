@@ -1508,6 +1508,7 @@ void game_bots_on_init(Game *game) {
         }
     }
     bot_squad_reset(bots);
+    bot_objective_reset();
     bots->quota_timer = 1000.0f; // let the round's humans spawn first
     bots->quota_stack = 0.0f;
 }

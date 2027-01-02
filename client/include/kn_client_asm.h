@@ -159,6 +159,18 @@ extern "C" {
  * (x < acc) ? x : acc and (x > acc) ? x : acc. When count == 0 (or all bounds
  * are NaN), writes out_min = {FLT_MAX, FLT_MAX, FLT_MAX} and
  * out_max = {-FLT_MAX, -FLT_MAX, -FLT_MAX}.
+ *
+ * kn_vec4_dot_batch* computes count 4-component float dot products:
+ *   broadcast_b == 0: out[i] = dot(a[i*4..i*4+3], b[i*4..i*4+3])
+ *   broadcast_b != 0: out[i] = dot(a[i*4..i*4+3], b[0..3])
+ * Handles arbitrary count, unaligned pointers, and aliasing (out == a or
+ * out == b).
+ *
+ * kn_vec3_scale_add_batch* computes count tightly packed float[3] fused
+ * scale-add operations:
+ *   out[i] = a[i] + s * b[i] for i = 0 .. count*3 - 1.
+ * Handles arbitrary count, unaligned pointers, and aliasing (out == a,
+ * out == b, or out == a == b).
  */
 
 enum {
@@ -311,6 +323,18 @@ void kn_aabb_merge_batch_scalar(float out_min[3],
                                 size_t stride_bytes,
                                 size_t count);
 
+void kn_vec4_dot_batch_scalar(float *out,
+                              const float *a,
+                              const float *b,
+                              size_t count,
+                              int broadcast_b);
+
+void kn_vec3_scale_add_batch_scalar(float *out_xyz,
+                                    const float *a_xyz,
+                                    const float *b_xyz,
+                                    float s,
+                                    size_t count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -454,6 +478,18 @@ void kn_aabb_merge_batch(float out_min[3],
                          const float *in_boxes,
                          size_t stride_bytes,
                          size_t count);
+
+void kn_vec4_dot_batch(float *out,
+                       const float *a,
+                       const float *b,
+                       size_t count,
+                       int broadcast_b);
+
+void kn_vec3_scale_add_batch(float *out_xyz,
+                             const float *a_xyz,
+                             const float *b_xyz,
+                             float s,
+                             size_t count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -602,6 +638,18 @@ void kn_aabb_merge_batch_avx2(float out_min[3],
                               const float *in_boxes,
                               size_t stride_bytes,
                               size_t count);
+
+void kn_vec4_dot_batch_avx2(float *out,
+                            const float *a,
+                            const float *b,
+                            size_t count,
+                            int broadcast_b);
+
+void kn_vec3_scale_add_batch_avx2(float *out_xyz,
+                                  const float *a_xyz,
+                                  const float *b_xyz,
+                                  float s,
+                                  size_t count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -748,6 +796,18 @@ void kn_aabb_merge_batch_wasm_simd(float out_min[3],
                                    const float *in_boxes,
                                    size_t stride_bytes,
                                    size_t count);
+
+void kn_vec4_dot_batch_wasm_simd(float *out,
+                                 const float *a,
+                                 const float *b,
+                                 size_t count,
+                                 int broadcast_b);
+
+void kn_vec3_scale_add_batch_wasm_simd(float *out_xyz,
+                                       const float *a_xyz,
+                                       const float *b_xyz,
+                                       float s,
+                                       size_t count);
 #endif
 
 #ifdef __cplusplus

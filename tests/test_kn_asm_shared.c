@@ -2062,6 +2062,191 @@ static int test_base64_encode(uint32_t *out_mismatches) {
     return mismatches != 0 ? 1 : 0;
 }
 
+static int test_base64_decode(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    int printed = 0;
+    const size_t max_bytes = 65536;
+    const size_t max_b64 = ((max_bytes + 2) / 3) * 4;
+    uint8_t *orig = (uint8_t *)malloc(max_bytes + 64);
+    char *b64 = (char *)malloc(max_b64 + 64);
+    uint8_t *ref = (uint8_t *)malloc(max_bytes + 64);
+    uint8_t *got = (uint8_t *)malloc(max_bytes + 64);
+    if (!orig || !b64 || !ref || !got) {
+        free(orig); free(b64); free(ref); free(got);
+        return 1;
+    }
+    for (size_t i = 0; i < max_bytes + 32; i++) {
+        orig[i] = (uint8_t)(rng_next() & 0xffu);
+    }
+
+    /* NULL and zero-length guards. */
+    got[0] = 0xCCu;
+    if (kn_asm_base64_decode(NULL, NULL, 0) != 0 || kn_base64_decode_scalar(NULL, NULL, 0) != 0) mismatches++;
+    if (kn_asm_base64_decode(got, NULL, 4) != -1 || kn_asm_base64_decode(NULL, "AAAA", 4) != -1) mismatches++;
+    if (got[0] != 0xCCu) mismatches++;
+
+    /* RFC 4648 section 10 vectors (padded and unpadded). */
+    static const char *rfc_in[] = {"", "f", "fo", "foo", "foob", "fooba", "foobar"};
+    static const char *rfc_pad[] = {"", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"};
+    static const char *rfc_unp[] = {"", "Zg", "Zm8", "Zm9v", "Zm9vYg", "Zm9vYmE", "Zm9vYmFy"};
+    for (size_t i = 0; i < sizeof(rfc_in) / sizeof(rfc_in[0]); i++) {
+        size_t en = strlen(rfc_in[i]);
+        size_t pn = strlen(rfc_pad[i]);
+        size_t un = strlen(rfc_unp[i]);
+        memset(got, 0xCC, en + 2);
+        int g1 = kn_asm_base64_decode(got + 1, rfc_pad[i], pn);
+        if (g1 != (int)en || got[0] != 0xCCu || got[1 + en] != 0xCCu || memcmp(got + 1, rfc_in[i], en) != 0) {
+            if (printed < 8) {
+                fprintf(stderr, "FAIL base64_decode RFC pad vec=%zu g=%d exp=%zu\n", i, g1, en);
+                printed++;
+            }
+            mismatches++;
+        }
+        memset(got, 0xCC, en + 2);
+        int g2 = kn_asm_base64_decode(got + 1, rfc_unp[i], un);
+        if (g2 != (int)en || got[0] != 0xCCu || got[1 + en] != 0xCCu || memcmp(got + 1, rfc_in[i], en) != 0) {
+            if (printed < 8) {
+                fprintf(stderr, "FAIL base64_decode RFC unpad vec=%zu g=%d exp=%zu\n", i, g2, en);
+                printed++;
+            }
+            mismatches++;
+        }
+    }
+
+    /* Invalid padding, mod-4 == 1, non-canonical trailing bits, URL-safe rejection. */
+    static const char *bad_vecs[] = {
+        "=", "==", "===", "====", "A===", "Z===", "AA=", "A=", "Zg=",
+        "Zg=x", "Z", "Zh", "Zi", "Zj", "Zm9", "Zm9=", "Zm==",
+        "A===", "AAAA=", "AAAA==", "AAAA===", "AAAAZ",
+        "-__-", "AA-A", "AA_A", "AA A", "AA\nA", "AAAA\n",
+        "AAAAAAAAAAAAAAAAZ", "AAAAAAAAAAAAAAAAZg=", "AAAAAAAAAAAAAAAAZg=x",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=AAA",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAZ==="
+    };
+    for (size_t i = 0; i < sizeof(bad_vecs) / sizeof(bad_vecs[0]); i++) {
+        size_t n = strlen(bad_vecs[i]);
+        int r = kn_base64_decode_scalar(ref + 1, bad_vecs[i], n);
+        int g = kn_asm_base64_decode(got + 1, bad_vecs[i], n);
+        if (r != -1 || g != -1) {
+            if (printed < 8) {
+                fprintf(stderr, "FAIL base64_decode bad vec=%zu '%s' r=%d g=%d\n", i, bad_vecs[i], r, g);
+                printed++;
+            }
+            mismatches++;
+        }
+    }
+
+    /* Exhaustive lengths 0..131 (padded and unpadded), unaligned +1 offsets, sentinels. */
+    for (size_t n = 0; n <= 131; n++) {
+        size_t plen = ((n + 2) / 3) * 4;
+        size_t ulen = plen;
+        for (size_t soff = 0; soff < 4; soff++) {
+            size_t doff = ((n + soff) & 3u) + 1u;
+            kn_base64_encode_scalar(b64 + soff, orig, n);
+            ulen = plen;
+            while (ulen > 0 && b64[soff + ulen - 1] == '=') ulen--;
+
+            /* Padded */
+            memset(ref + doff - 1, 0xCC, n + 2);
+            memset(got + doff - 1, 0xCC, n + 2);
+            int r = kn_base64_decode_scalar(ref + doff, b64 + soff, plen);
+            int g = kn_asm_base64_decode(got + doff, b64 + soff, plen);
+            if (r != (int)n || g != (int)n ||
+                got[doff - 1] != 0xCCu || got[doff + n] != 0xCCu ||
+                memcmp(ref + doff, got + doff, n) != 0 ||
+                memcmp(orig, got + doff, n) != 0) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL base64_decode pad n=%zu soff=%zu doff=%zu r=%d g=%d\n",
+                            n, soff, doff, r, g);
+                    printed++;
+                }
+                mismatches++;
+            }
+
+            /* Unpadded */
+            memset(ref + doff - 1, 0xCC, n + 2);
+            memset(got + doff - 1, 0xCC, n + 2);
+            r = kn_base64_decode_scalar(ref + doff, b64 + soff, ulen);
+            g = kn_asm_base64_decode(got + doff, b64 + soff, ulen);
+            if (r != (int)n || g != (int)n ||
+                got[doff - 1] != 0xCCu || got[doff + n] != 0xCCu ||
+                memcmp(ref + doff, got + doff, n) != 0 ||
+                memcmp(orig, got + doff, n) != 0) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL base64_decode unp n=%zu soff=%zu doff=%zu r=%d g=%d\n",
+                            n, soff, doff, r, g);
+                    printed++;
+                }
+                mismatches++;
+            }
+        }
+    }
+
+    /* Full 0x00..0xFF byte validity sweep across SIMD chunk sizes. */
+    const size_t test_lens[] = {4, 16, 20, 32, 36, 64, 68, 96, 128, 132};
+    for (size_t li = 0; li < sizeof(test_lens) / sizeof(test_lens[0]); li++) {
+        size_t slen = test_lens[li];
+        size_t out_n = (slen / 4) * 3;
+        memset(b64 + 1, 'A', slen);
+        for (int b = 0; b < 256; b++) {
+            int expect_ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+                            (b >= '0' && b <= '9') || b == '+' || b == '/';
+            size_t pos = ((size_t)b * 7u) % slen;
+            int exp = expect_ok ? (int)out_n : -1;
+            if (b == '=' && pos == slen - 1) {
+                /* "AAAA...AAA=" is valid padded base64 (canonical zero trailing bits). */
+                expect_ok = 1;
+                exp = (int)(out_n - 1);
+            }
+            b64[1 + pos] = (char)(uint8_t)b;
+            int r = kn_base64_decode_scalar(ref + 1, b64 + 1, slen);
+            int g = kn_asm_base64_decode(got + 1, b64 + 1, slen);
+            size_t cmp_n = (exp > 0) ? (size_t)exp : 0;
+            if (r != exp || g != exp || (expect_ok && memcmp(ref + 1, got + 1, cmp_n) != 0)) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL base64_decode char=0x%02x slen=%zu pos=%zu r=%d g=%d exp=%d\n",
+                            b, slen, pos, r, g, exp);
+                    printed++;
+                }
+                mismatches++;
+            }
+            b64[1 + pos] = 'A';
+        }
+    }
+
+    /* 64 KiB roundtrip (all mod-3 remainders) with unaligned offsets and sentinels. */
+    const size_t big_lens[3] = {65534, 65535, 65536};
+    for (size_t bi = 0; bi < 3; bi++) {
+        size_t n = big_lens[bi];
+        size_t plen = ((n + 2) / 3) * 4;
+        size_t ulen = plen;
+        kn_base64_encode_scalar(b64 + 1, orig + 1, n);
+        while (ulen > 0 && b64[1 + ulen - 1] == '=') ulen--;
+        for (int unp = 0; unp < 2; unp++) {
+            size_t slen = unp ? ulen : plen;
+            ref[0] = got[0] = 0x5Au;
+            ref[n + 1] = got[n + 1] = 0xA5u;
+            int r = kn_base64_decode_scalar(ref + 1, b64 + 1, slen);
+            int g = kn_asm_base64_decode(got + 1, b64 + 1, slen);
+            if (r != (int)n || g != (int)n ||
+                got[0] != 0x5Au || got[n + 1] != 0xA5u ||
+                memcmp(ref + 1, got + 1, n) != 0 ||
+                memcmp(orig + 1, got + 1, n) != 0) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL base64_decode 64KiB n=%zu unp=%d r=%d g=%d\n",
+                            n, unp, r, g);
+                    printed++;
+                }
+                mismatches++;
+            }
+        }
+    }
+
+    free(orig); free(b64); free(ref); free(got);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -2831,6 +3016,44 @@ static void bench_all(void) {
         }
         free(bin); free(bout);
     }
+
+    /* 22. base64_decode (4 KiB and 64 KiB decoded bytes) */
+    {
+        const size_t bsizes[2] = {4096, 65536};
+        const int biters[2] = {50000, 5000};
+        uint8_t *orig = (uint8_t *)malloc(65536);
+        char *b64 = (char *)malloc(((65536 + 2) / 3) * 4);
+        uint8_t *out = (uint8_t *)malloc(65536);
+        if (orig && b64 && out) {
+            for (size_t i = 0; i < 65536; i++) {
+                orig[i] = (uint8_t)(rng_next() & 0xffu);
+            }
+            for (int s = 0; s < 2; s++) {
+                size_t sz = bsizes[s];
+                size_t slen = ((sz + 2) / 3) * 4;
+                int iters = biters[s];
+                kn_asm_base64_encode(b64, orig, sz);
+                int acc = 0;
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_base64_decode_scalar(out, b64, slen);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc ^ out[0];
+
+                acc = 0;
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_asm_base64_decode(out, b64, slen);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc ^ out[0];
+                printf("BENCH base64_decode_%zu: scalar=%.2f ns/op (%.2f GB/s in)  asm=%.2f ns/op (%.2f GB/s in)  speedup=%.2fx\n",
+                       sz, t_scalar, (double)slen / t_scalar, t_asm, (double)slen / t_asm, t_scalar / t_asm);
+            }
+        }
+        free(orig); free(b64); free(out);
+    }
 }
 
 int main(void) {
@@ -2873,6 +3096,10 @@ int main(void) {
     uint32_t b64_mm = 0;
     int rc_b64 = test_base64_encode(&b64_mm);
     printf("PARITY base64_encode: mismatches=%u  status=%s\n", b64_mm, rc_b64 == 0 ? "PASS" : "FAIL");
+
+    uint32_t b64d_mm = 0;
+    int rc_b64d = test_base64_decode(&b64d_mm);
+    printf("PARITY base64_decode: mismatches=%u  status=%s\n", b64d_mm, rc_b64d == 0 ? "PASS" : "FAIL");
 
     uint32_t aabb_mm = 0;
     int rc_aabb = test_aabb_overlap4(&aabb_mm);
@@ -2993,7 +3220,7 @@ int main(void) {
     printf("PARITY map_spatial_ray_obb4: mismatches=%u  status=%s\n",
            ms_obb_mm, rc_ms_obb == 0 ? "PASS" : "FAIL");
 
-    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_hdec || rc_b64 || rc_aabb || rc_dist || rc_vel ||
+    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_hdec || rc_b64 || rc_b64d || rc_aabb || rc_dist || rc_vel ||
         rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp ||
         rc_obb || rc_sw || rc_slerp || rc_ms_obb) {
         return 1;

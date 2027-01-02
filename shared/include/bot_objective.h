@@ -23,6 +23,8 @@
 #include <shared.h>
 #include <bots.h>
 
+// Reset per-bot objective throttle timers between matches for deterministic runs.
+void bot_objective_reset(void);
 // Hunt: 1 = the bot has an objective goal this tick (bot->objective.goal / hold / arrived),
 // 0 = none (roam as usual). Decides every ~0.5 s (at once on a flag / tag change) and gives
 // up on a goal the nav grid cannot reach for a few seconds.

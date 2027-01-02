@@ -3244,6 +3244,369 @@ static void bench_w13_trs_aabb(void) {
     free(boxes);
 }
 
+static int test_vec4_dot_batch(int *out_errors, float *out_max_rel) {
+    int errors = 0;
+    float max_abs = 0.0f;
+    float max_rel = 0.0f;
+    const uint32_t SENT_U32 = 0xFEEDFACEu;
+    float sent;
+    memcpy(&sent, &SENT_U32, sizeof(sent));
+
+    static const size_t counts[] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 1027
+    };
+    const size_t ncounts = sizeof(counts) / sizeof(counts[0]);
+
+    for (int bcast = 0; bcast <= 1; bcast++) {
+        for (size_t ci = 0; ci < ncounts; ci++) {
+            const size_t n = counts[ci];
+            for (int off = 0; off <= 1; off++) {
+                const size_t na = n * 4u;
+                const size_t nb = (bcast ? 1u : (n ? n : 1u)) * 4u;
+                float *raw_a = (float *)malloc((na + 2u) * sizeof(float));
+                float *raw_b = (float *)malloc((nb + 2u) * sizeof(float));
+                float *raw_ref = (float *)malloc((n + 2u) * sizeof(float));
+                float *raw_got = (float *)malloc((n + 2u) * sizeof(float));
+                float *raw_oa = (float *)malloc((na + 2u) * sizeof(float));
+                float *raw_ob = (float *)malloc((nb + 2u) * sizeof(float));
+                if (!raw_a || !raw_b || !raw_ref || !raw_got || !raw_oa || !raw_ob) {
+                    free(raw_a); free(raw_b); free(raw_ref); free(raw_got);
+                    free(raw_oa); free(raw_ob);
+                    errors++;
+                    continue;
+                }
+                raw_a[0] = raw_a[1 + na] = sent;
+                raw_b[0] = raw_b[1 + nb] = sent;
+                raw_ref[0] = raw_ref[1 + n] = sent;
+                raw_got[0] = raw_got[1 + n] = sent;
+                raw_oa[0] = raw_oa[1 + na] = sent;
+                raw_ob[0] = raw_ob[1 + nb] = sent;
+                float *pa = raw_a + off;
+                float *pb = raw_b + off;
+                float *pref = raw_ref + off;
+                float *pgot = raw_got + off;
+                float *poa = raw_oa + off;
+                float *pob = raw_ob + off;
+
+                for (size_t i = 0; i < na; i++) {
+                    pa[i] = rng_f32(-50.0f, 50.0f);
+                    poa[i] = pa[i];
+                }
+                for (size_t i = 0; i < nb; i++) {
+                    pb[i] = rng_f32(-50.0f, 50.0f);
+                    pob[i] = pb[i];
+                }
+                if (n > 0) {
+                    pa[0] = 0.0f; pa[1] = -0.0f; pa[2] = 0.0f; pa[3] = 0.0f;
+                    poa[0] = 0.0f; poa[1] = -0.0f; poa[2] = 0.0f; poa[3] = 0.0f;
+                }
+                if (n == 19 && off == 0) {
+                    uint32_t nan_bits = 0x7fc00123u;
+                    memcpy(&pa[3u * 4u + 1], &nan_bits, sizeof(float));
+                    memcpy(&poa[3u * 4u + 1], &nan_bits, sizeof(float));
+                    pa[7u * 4u + 2] = INFINITY;
+                    poa[7u * 4u + 2] = INFINITY;
+                    pa[11u * 4u + 0] = -INFINITY;
+                    poa[11u * 4u + 0] = -INFINITY;
+                    if (!bcast) {
+                        pb[7u * 4u + 2] = 1.0f;
+                        pob[7u * 4u + 2] = 1.0f;
+                        pb[11u * 4u + 0] = 2.0f;
+                        pob[11u * 4u + 0] = 2.0f;
+                    } else {
+                        pb[0] = 2.0f; pb[1] = -1.5f; pb[2] = 1.0f; pb[3] = 0.5f;
+                        pob[0] = 2.0f; pob[1] = -1.5f; pob[2] = 1.0f; pob[3] = 0.5f;
+                    }
+                }
+
+                kn_vec4_dot_batch_scalar(pref, pa, pb, n, bcast);
+                kn_vec4_dot_batch(pgot, pa, pb, n, bcast);
+                kn_vec4_dot_batch(poa, poa, pb, n, bcast);
+                if (!bcast || n <= 1u) {
+                    kn_vec4_dot_batch(pob, pa, pob, n, bcast);
+                }
+
+                for (size_t i = 0; i < n; i++) {
+                    const int rn = isnan(pref[i]);
+                    const int gn = isnan(pgot[i]);
+                    if (rn || gn) {
+                        if (rn != gn || isnan(poa[i]) != rn || ((!bcast || n <= 1u) && isnan(pob[i]) != rn)) {
+                            if (errors < 8) {
+                                fprintf(stderr, "FAIL vec4_dot NaN bcast=%d n=%zu off=%d i=%zu ref=%g got=%g\n",
+                                        bcast, n, off, i, pref[i], pgot[i]);
+                            }
+                            errors++;
+                        }
+                        continue;
+                    }
+                    if (isinf(pref[i]) || isinf(pgot[i])) {
+                        if (pref[i] != pgot[i] || poa[i] != pref[i] || ((!bcast || n <= 1u) && pob[i] != pref[i])) {
+                            if (errors < 8) {
+                                fprintf(stderr, "FAIL vec4_dot Inf bcast=%d n=%zu off=%d i=%zu ref=%g got=%g\n",
+                                        bcast, n, off, i, pref[i], pgot[i]);
+                            }
+                            errors++;
+                        }
+                        continue;
+                    }
+                    const float *va = pa + i * 4u;
+                    const float *vb = bcast ? pb : (pb + i * 4u);
+                    const float tsum = fabsf(va[0] * vb[0]) + fabsf(va[1] * vb[1]) +
+                                       fabsf(va[2] * vb[2]) + fabsf(va[3] * vb[3]);
+                    const float err = fabsf(pgot[i] - pref[i]);
+                    const float rel = err / fmaxf(1.0f, tsum);
+                    if (err > max_abs) max_abs = err;
+                    if (rel > max_rel) max_rel = rel;
+                    if (rel > 1e-6f || pgot[i] != poa[i] || ((!bcast || n <= 1u) && pgot[i] != pob[i])) {
+                        if (errors < 8) {
+                            fprintf(stderr, "FAIL vec4_dot bcast=%d n=%zu off=%d i=%zu ref=%.9g got=%.9g rel=%g\n",
+                                    bcast, n, off, i, pref[i], pgot[i], rel);
+                        }
+                        errors++;
+                    }
+                }
+                if (off == 1) {
+                    if (memcmp(&raw_got[0], &sent, 4) != 0 || memcmp(&raw_got[1 + n], &sent, 4) != 0 ||
+                        memcmp(&raw_oa[0], &sent, 4) != 0 || memcmp(&raw_oa[1 + na], &sent, 4) != 0 ||
+                        ((!bcast || n <= 1u) && (memcmp(&raw_ob[0], &sent, 4) != 0 || memcmp(&raw_ob[1 + nb], &sent, 4) != 0))) {
+                        if (errors < 8) fprintf(stderr, "FAIL vec4_dot sentinel bcast=%d n=%zu\n", bcast, n);
+                        errors++;
+                    }
+                }
+
+                free(raw_a); free(raw_b); free(raw_ref); free(raw_got);
+                free(raw_oa); free(raw_ob);
+            }
+        }
+    }
+
+    printf("vec4_dot_batch:   backend=%s max_abs_err=%g max_rel_err=%g parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_abs, max_rel, errors);
+    *out_errors += errors;
+    *out_max_rel = max_rel;
+    return errors == 0 ? 0 : 1;
+}
+
+static int test_vec3_scale_add_batch(int *out_errors, float *out_max_rel) {
+    int errors = 0;
+    float max_abs = 0.0f;
+    float max_rel = 0.0f;
+    const uint32_t SENT_U32 = 0xFEEDFACEu;
+    float sent;
+    memcpy(&sent, &SENT_U32, sizeof(sent));
+
+    static const size_t counts[] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 1027
+    };
+    static const float scales[] = {0.0f, 1.0f, -2.5f, 0.33333334f};
+    const size_t ncounts = sizeof(counts) / sizeof(counts[0]);
+    const size_t nscales = sizeof(scales) / sizeof(scales[0]);
+
+    for (size_t si = 0; si < nscales; si++) {
+        const float s = scales[si];
+        for (size_t ci = 0; ci < ncounts; ci++) {
+            const size_t n = counts[ci];
+            const size_t nf = n * 3u;
+            for (int off = 0; off <= 1; off++) {
+                float *raw_a = (float *)malloc((nf + 2u) * sizeof(float));
+                float *raw_b = (float *)malloc((nf + 2u) * sizeof(float));
+                float *raw_ref = (float *)malloc((nf + 2u) * sizeof(float));
+                float *raw_got = (float *)malloc((nf + 2u) * sizeof(float));
+                float *raw_oa = (float *)malloc((nf + 2u) * sizeof(float));
+                float *raw_ob = (float *)malloc((nf + 2u) * sizeof(float));
+                float *raw_aa = (float *)malloc((nf + 2u) * sizeof(float));
+                if (!raw_a || !raw_b || !raw_ref || !raw_got || !raw_oa || !raw_ob || !raw_aa) {
+                    free(raw_a); free(raw_b); free(raw_ref); free(raw_got);
+                    free(raw_oa); free(raw_ob); free(raw_aa);
+                    errors++;
+                    continue;
+                }
+                raw_a[0] = raw_a[1 + nf] = sent;
+                raw_b[0] = raw_b[1 + nf] = sent;
+                raw_ref[0] = raw_ref[1 + nf] = sent;
+                raw_got[0] = raw_got[1 + nf] = sent;
+                raw_oa[0] = raw_oa[1 + nf] = sent;
+                raw_ob[0] = raw_ob[1 + nf] = sent;
+                raw_aa[0] = raw_aa[1 + nf] = sent;
+                float *pa = raw_a + off;
+                float *pb = raw_b + off;
+                float *pref = raw_ref + off;
+                float *pgot = raw_got + off;
+                float *poa = raw_oa + off;
+                float *pob = raw_ob + off;
+                float *paa = raw_aa + off;
+
+                for (size_t i = 0; i < nf; i++) {
+                    pa[i] = rng_f32(-100.0f, 100.0f);
+                    pb[i] = rng_f32(-100.0f, 100.0f);
+                    poa[i] = pa[i];
+                    pob[i] = pb[i];
+                    paa[i] = pa[i];
+                }
+                if (n == 19 && off == 0) {
+                    uint32_t nan_bits = 0x7fc00123u;
+                    memcpy(&pa[5], &nan_bits, sizeof(float));
+                    memcpy(&poa[5], &nan_bits, sizeof(float));
+                    memcpy(&paa[5], &nan_bits, sizeof(float));
+                    pb[11] = INFINITY;
+                    pob[11] = INFINITY;
+                    pa[14] = -INFINITY;
+                    poa[14] = -INFINITY;
+                    paa[14] = -INFINITY;
+                    pa[17] = -0.0f;
+                    poa[17] = -0.0f;
+                    paa[17] = -0.0f;
+                    pb[17] = 0.0f;
+                    pob[17] = 0.0f;
+                }
+
+                kn_vec3_scale_add_batch_scalar(pref, pa, pb, s, n);
+                kn_vec3_scale_add_batch(pgot, pa, pb, s, n);
+                kn_vec3_scale_add_batch(poa, poa, pb, s, n);
+                kn_vec3_scale_add_batch(pob, pa, pob, s, n);
+                kn_vec3_scale_add_batch(paa, paa, paa, s, n);
+
+                for (size_t i = 0; i < nf; i++) {
+                    const int rn = isnan(pref[i]);
+                    const int gn = isnan(pgot[i]);
+                    if (rn || gn) {
+                        if (rn != gn || isnan(poa[i]) != rn || isnan(pob[i]) != rn) {
+                            if (errors < 8) {
+                                fprintf(stderr, "FAIL vec3_scale_add NaN s=%g n=%zu off=%d i=%zu\n", s, n, off, i);
+                            }
+                            errors++;
+                        }
+                    } else if (isinf(pref[i]) || isinf(pgot[i])) {
+                        if (pref[i] != pgot[i] || poa[i] != pref[i] || pob[i] != pref[i]) {
+                            if (errors < 8) {
+                                fprintf(stderr, "FAIL vec3_scale_add Inf s=%g n=%zu off=%d i=%zu\n", s, n, off, i);
+                            }
+                            errors++;
+                        }
+                    } else {
+                        const float tsum = fabsf(pa[i]) + fabsf(s * pb[i]);
+                        const float err = fabsf(pgot[i] - pref[i]);
+                        const float rel = err / fmaxf(1.0f, tsum);
+                        if (err > max_abs) max_abs = err;
+                        if (rel > max_rel) max_rel = rel;
+                        if (rel > 1e-6f || pgot[i] != poa[i] || pgot[i] != pob[i]) {
+                            if (errors < 8) {
+                                fprintf(stderr, "FAIL vec3_scale_add s=%g n=%zu off=%d i=%zu ref=%g got=%g rel=%g\n",
+                                        s, n, off, i, pref[i], pgot[i], rel);
+                            }
+                            errors++;
+                        }
+                    }
+                    const float ref_aa = pa[i] + s * pa[i];
+                    if (isnan(ref_aa)) {
+                        if (!isnan(paa[i])) {
+                            if (errors < 8) fprintf(stderr, "FAIL vec3_scale_add alias-aa NaN s=%g n=%zu i=%zu\n", s, n, i);
+                            errors++;
+                        }
+                    } else if (isinf(ref_aa)) {
+                        if (paa[i] != ref_aa) {
+                            if (errors < 8) fprintf(stderr, "FAIL vec3_scale_add alias-aa Inf s=%g n=%zu i=%zu\n", s, n, i);
+                            errors++;
+                        }
+                    } else {
+                        const float rel_aa = fabsf(paa[i] - ref_aa) / fmaxf(1.0f, fabsf(pa[i]) + fabsf(s * pa[i]));
+                        if (rel_aa > 1e-6f) {
+                            if (errors < 8) fprintf(stderr, "FAIL vec3_scale_add alias-aa s=%g n=%zu i=%zu rel=%g\n", s, n, i, rel_aa);
+                            errors++;
+                        }
+                    }
+                }
+                if (off == 1) {
+                    if (memcmp(&raw_got[0], &sent, 4) != 0 || memcmp(&raw_got[1 + nf], &sent, 4) != 0 ||
+                        memcmp(&raw_oa[0], &sent, 4) != 0 || memcmp(&raw_oa[1 + nf], &sent, 4) != 0 ||
+                        memcmp(&raw_ob[0], &sent, 4) != 0 || memcmp(&raw_ob[1 + nf], &sent, 4) != 0 ||
+                        memcmp(&raw_aa[0], &sent, 4) != 0 || memcmp(&raw_aa[1 + nf], &sent, 4) != 0) {
+                        if (errors < 8) fprintf(stderr, "FAIL vec3_scale_add sentinel s=%g n=%zu\n", s, n);
+                        errors++;
+                    }
+                }
+
+                free(raw_a); free(raw_b); free(raw_ref); free(raw_got);
+                free(raw_oa); free(raw_ob); free(raw_aa);
+            }
+        }
+    }
+
+    printf("vec3_scale_add:   backend=%s max_abs_err=%g max_rel_err=%g parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_abs, max_rel, errors);
+    *out_errors += errors;
+    *out_max_rel = max_rel;
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_w14_rt2(void) {
+    enum { NDOT = 4096, NVEC = 8192 };
+    float *a4 = (float *)malloc((size_t)NDOT * 4u * sizeof(float));
+    float *b4 = (float *)malloc((size_t)NDOT * 4u * sizeof(float));
+    float *o4 = (float *)malloc((size_t)NDOT * sizeof(float));
+    if (a4 && b4 && o4) {
+        for (size_t i = 0; i < (size_t)NDOT * 4u; i++) {
+            a4[i] = rng_f32(-10.0f, 10.0f);
+            b4[i] = rng_f32(-10.0f, 10.0f);
+        }
+        volatile float sink = 0.0f;
+        const int iters = 10000;
+        for (int bcast = 0; bcast <= 1; bcast++) {
+            for (int i = 0; i < 100; i++) {
+                kn_vec4_dot_batch_scalar(o4, a4, b4, NDOT, bcast);
+                kn_vec4_dot_batch(o4, a4, b4, NDOT, bcast);
+            }
+            double t0 = now_ns();
+            for (int i = 0; i < iters; i++) {
+                kn_vec4_dot_batch_scalar(o4, a4, b4, NDOT, bcast);
+                sink += o4[i & 15];
+            }
+            double t1 = now_ns();
+            for (int i = 0; i < iters; i++) {
+                kn_vec4_dot_batch(o4, a4, b4, NDOT, bcast);
+                sink += o4[i & 15];
+            }
+            double t2 = now_ns();
+            printf("bench vec4_dot_batch[%d]:  scalar=%.3f ns/dot simd=%.3f ns/dot speedup=%.2fx sink=%g\n",
+                   bcast, (t1 - t0) / ((double)iters * NDOT), (t2 - t1) / ((double)iters * NDOT),
+                   (t1 - t0) / (t2 - t1), (double)sink);
+        }
+    }
+    free(a4); free(b4); free(o4);
+
+    float *va = (float *)malloc((size_t)NVEC * 3u * sizeof(float));
+    float *vb = (float *)malloc((size_t)NVEC * 3u * sizeof(float));
+    float *vo = (float *)malloc((size_t)NVEC * 3u * sizeof(float));
+    if (va && vb && vo) {
+        for (size_t i = 0; i < (size_t)NVEC * 3u; i++) {
+            va[i] = rng_f32(-10.0f, 10.0f);
+            vb[i] = rng_f32(-10.0f, 10.0f);
+        }
+        volatile float sink = 0.0f;
+        const int iters = 5000;
+        const float s = 0.01666667f;
+        for (int i = 0; i < 100; i++) {
+            kn_vec3_scale_add_batch_scalar(vo, va, vb, s, NVEC);
+            kn_vec3_scale_add_batch(vo, va, vb, s, NVEC);
+        }
+        double t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            kn_vec3_scale_add_batch_scalar(vo, va, vb, s, NVEC);
+            sink += vo[i & 15];
+        }
+        double t1 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            kn_vec3_scale_add_batch(vo, va, vb, s, NVEC);
+            sink += vo[i & 15];
+        }
+        double t2 = now_ns();
+        printf("bench vec3_scale_add:     scalar=%.3f ns/vec simd=%.3f ns/vec speedup=%.2fx sink=%g\n",
+               (t1 - t0) / ((double)iters * NVEC), (t2 - t1) / ((double)iters * NVEC),
+               (t1 - t0) / (t2 - t1), (double)sink);
+    }
+    free(va); free(vb); free(vo);
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -3266,6 +3629,8 @@ int main(void) {
     float mmul_err = 0.0f;
     float vcross_err = 0.0f;
     float trs_err = 0.0f;
+    float vdot_rel = 0.0f;
+    float vsa_rel = 0.0f;
     test_frustum_cull(&errors);
     test_frustum_cull_sphere(&errors);
     test_xform_vec4(&errors, &max_err);
@@ -3288,6 +3653,8 @@ int main(void) {
     test_mat4_transpose4(&errors);
     test_mat4_trs_batch(&errors, &trs_err);
     test_aabb_merge_batch(&errors);
+    test_vec4_dot_batch(&errors, &vdot_rel);
+    test_vec3_scale_add_batch(&errors, &vsa_rel);
     bench_kernels();
     bench_bvh_ray_slab4();
     bench_bvh_ray_tri4();
@@ -3302,14 +3669,15 @@ int main(void) {
     bench_w11_geom();
     bench_w12_geom();
     bench_w13_trs_aabb();
+    bench_w14_rt2();
 
     if (errors != 0) {
         fprintf(stderr, "kn_client_asm_test FAILED with %d errors\n", errors);
         return 1;
     }
-    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g vec3_cross_err=%g mat4_t4_err=0 mat4_trs_err=%g aabb_merge_err=0)\n",
+    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g vec3_cross_err=%g mat4_t4_err=0 mat4_trs_err=%g aabb_merge_err=0 vec4_dot_rel=%g vec3_sa_rel=%g)\n",
            max_err, aabb_err, slab_err, tri4_err, mat34_err, skin_err, vfx_err, gltf_err,
-           pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err, vcross_err, trs_err);
+           pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err, vcross_err, trs_err, vdot_rel, vsa_rel);
     return 0;
 }
 

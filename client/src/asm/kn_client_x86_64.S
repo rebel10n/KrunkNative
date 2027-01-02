@@ -3073,6 +3073,265 @@ kn_aabb_merge_batch_avx2:
     ret
     .size kn_aabb_merge_batch_avx2, .-kn_aabb_merge_batch_avx2
 
+
+/*
+ * void kn_vec4_dot_batch_avx2(
+ *     float *out,         // %rdi (count floats)
+ *     const float *a,     // %rsi (count * 4 floats)
+ *     const float *b,     // %rdx (count * 4 floats, or 4 floats if broadcast_b)
+ *     size_t count,       // %rcx
+ *     int broadcast_b)    // %r8d
+ *
+ * Computes 8 4-component float dot products per YMM iteration with zero stack
+ * usage. Broadcast mode transposes AoS4 -> SoA4 and runs 1 vmulps + 3 FMA.
+ * General mode runs 4 vmulps + pure shuffle/add tree (no slow vhaddps).
+ * Loads all inputs of each batch before storing so out == a and out == b work.
+ */
+    .globl kn_vec4_dot_batch_avx2
+    .type  kn_vec4_dot_batch_avx2, @function
+    .p2align 4
+kn_vec4_dot_batch_avx2:
+    testq   %rcx, %rcx
+    jz      .Lvdot_ret
+
+    testl   %r8d, %r8d
+    jnz     .Lvdot_bcast
+
+    cmpq    $8, %rcx
+    jb      .Lvdot_tail
+
+    vmovdqu .Lvdot_perm(%rip), %ymm15
+
+    .p2align 4
+.Lvdot_loop8:
+    vmovups     0(%rsi),  %ymm0
+    vmovups     32(%rsi), %ymm1
+    vmovups     64(%rsi), %ymm2
+    vmovups     96(%rsi), %ymm3
+
+    vmulps      0(%rdx),  %ymm0, %ymm0      /* [v0 | v1] */
+    vmulps      32(%rdx), %ymm1, %ymm1      /* [v2 | v3] */
+    vmulps      64(%rdx), %ymm2, %ymm2      /* [v4 | v5] */
+    vmulps      96(%rdx), %ymm3, %ymm3      /* [v6 | v7] */
+
+    vshufps     $0x88, %ymm1, %ymm0, %ymm4  /* [x0 z0 x2 z2 | x1 z1 x3 z3] */
+    vshufps     $0xDD, %ymm1, %ymm0, %ymm5  /* [y0 w0 y2 w2 | y1 w1 y3 w3] */
+    vaddps      %ymm5, %ymm4, %ymm0         /* [x0+y0 z0+w0 x2+y2 z2+w2 | ...] */
+
+    vshufps     $0x88, %ymm3, %ymm2, %ymm6  /* [x4 z4 x6 z6 | x5 z5 x7 z7] */
+    vshufps     $0xDD, %ymm3, %ymm2, %ymm7  /* [y4 w4 y6 w6 | y5 w5 y7 w7] */
+    vaddps      %ymm7, %ymm6, %ymm2         /* [x4+y4 z4+w4 x6+y6 z6+w6 | ...] */
+
+    vshufps     $0x88, %ymm2, %ymm0, %ymm4  /* [xy0 xy2 xy4 xy6 | xy1 xy3 xy5 xy7] */
+    vshufps     $0xDD, %ymm2, %ymm0, %ymm5  /* [zw0 zw2 zw4 zw6 | zw1 zw3 zw5 zw7] */
+    vaddps      %ymm5, %ymm4, %ymm0         /* [d0 d2 d4 d6 | d1 d3 d5 d7] */
+
+    vpermd      %ymm0, %ymm15, %ymm0        /* [d0 d1 d2 d3 d4 d5 d6 d7] */
+    vmovups     %ymm0, 0(%rdi)
+
+    addq    $128, %rsi
+    addq    $128, %rdx
+    addq    $32,  %rdi
+    subq    $8,   %rcx
+    cmpq    $8,   %rcx
+    jae     .Lvdot_loop8
+
+.Lvdot_tail:
+    testq   %rcx, %rcx
+    jz      .Lvdot_done
+
+    .p2align 4
+.Lvdot_tloop:
+    vmovups     0(%rsi), %xmm0
+    vmulps      0(%rdx), %xmm0, %xmm0
+    vshufps     $0x4E, %xmm0, %xmm0, %xmm1  /* [z w x y] */
+    vaddps      %xmm1, %xmm0, %xmm0         /* [x+z y+w _ _] */
+    vshufps     $0x01, %xmm0, %xmm0, %xmm1  /* [y+w _ _ _] */
+    vaddss      %xmm1, %xmm0, %xmm0         /* [x+y+z+w] */
+    vmovss      %xmm0, 0(%rdi)
+
+    addq    $16, %rsi
+    addq    $16, %rdx
+    addq    $4,  %rdi
+    decq    %rcx
+    jnz     .Lvdot_tloop
+
+.Lvdot_done:
+    vzeroupper
+.Lvdot_ret:
+    ret
+
+.Lvdot_bcast:
+    vbroadcastss 0(%rdx),  %ymm12           /* bx */
+    vbroadcastss 4(%rdx),  %ymm13           /* by */
+    vbroadcastss 8(%rdx),  %ymm14           /* bz */
+    vbroadcastss 12(%rdx), %ymm15           /* bw */
+    vmovups      0(%rdx),  %xmm11           /* b for tail */
+
+    cmpq    $8, %rcx
+    jb      .Lvdot_btail
+
+    .p2align 4
+.Lvdot_bloop8:
+    vmovups     0(%rsi),  %xmm0
+    vinsertf128 $1, 64(%rsi),  %ymm0, %ymm0
+    vmovups     16(%rsi), %xmm1
+    vinsertf128 $1, 80(%rsi),  %ymm1, %ymm1
+    vmovups     32(%rsi), %xmm2
+    vinsertf128 $1, 96(%rsi),  %ymm2, %ymm2
+    vmovups     48(%rsi), %xmm3
+    vinsertf128 $1, 112(%rsi), %ymm3, %ymm3
+
+    vunpcklps   %ymm1, %ymm0, %ymm4
+    vunpckhps   %ymm1, %ymm0, %ymm5
+    vunpcklps   %ymm3, %ymm2, %ymm6
+    vunpckhps   %ymm3, %ymm2, %ymm7
+    vshufps     $0x44, %ymm6, %ymm4, %ymm0  /* x[0..7] */
+    vshufps     $0xEE, %ymm6, %ymm4, %ymm1  /* y[0..7] */
+    vshufps     $0x44, %ymm7, %ymm5, %ymm2  /* z[0..7] */
+    vshufps     $0xEE, %ymm7, %ymm5, %ymm3  /* w[0..7] */
+
+    vmulps      %ymm12, %ymm0, %ymm0
+    vfmadd231ps %ymm13, %ymm1, %ymm0
+    vfmadd231ps %ymm14, %ymm2, %ymm0
+    vfmadd231ps %ymm15, %ymm3, %ymm0
+    vmovups     %ymm0, 0(%rdi)
+
+    addq    $128, %rsi
+    addq    $32,  %rdi
+    subq    $8,   %rcx
+    cmpq    $8,   %rcx
+    jae     .Lvdot_bloop8
+
+.Lvdot_btail:
+    testq   %rcx, %rcx
+    jz      .Lvdot_done
+
+    .p2align 4
+.Lvdot_btloop:
+    vmovups     0(%rsi), %xmm0
+    vmulps      %xmm11, %xmm0, %xmm0
+    vshufps     $0x4E, %xmm0, %xmm0, %xmm1
+    vaddps      %xmm1, %xmm0, %xmm0
+    vshufps     $0x01, %xmm0, %xmm0, %xmm1
+    vaddss      %xmm1, %xmm0, %xmm0
+    vmovss      %xmm0, 0(%rdi)
+
+    addq    $16, %rsi
+    addq    $4,  %rdi
+    decq    %rcx
+    jnz     .Lvdot_btloop
+
+    vzeroupper
+    ret
+    .size kn_vec4_dot_batch_avx2, .-kn_vec4_dot_batch_avx2
+
+
+/*
+ * void kn_vec3_scale_add_batch_avx2(
+ *     float *out_xyz,      // %rdi (count * 3 floats)
+ *     const float *a_xyz,  // %rsi (count * 3 floats)
+ *     const float *b_xyz,  // %rdx (count * 3 floats)
+ *     float s,             // %xmm0
+ *     size_t count)        // %rcx
+ *
+ * Computes out[i] = a[i] + s * b[i] for i = 0 .. count*3 - 1 using fused
+ * AVX2+FMA. Unrolled 4x YMM (32 floats / 128 bytes per iter) with 8-float YMM,
+ * 4-float XMM, and scalar tails. Zero stack usage; safe for out == a,
+ * out == b, and out == a == b.
+ */
+    .globl kn_vec3_scale_add_batch_avx2
+    .type  kn_vec3_scale_add_batch_avx2, @function
+    .p2align 4
+kn_vec3_scale_add_batch_avx2:
+    leaq    (%rcx,%rcx,2), %rcx             /* count * 3 floats */
+    testq   %rcx, %rcx
+    jz      .Lvsa_ret
+
+    vbroadcastss %xmm0, %ymm0               /* s x 8 */
+
+    cmpq    $32, %rcx
+    jb      .Lvsa_loop8_chk
+
+    .p2align 4
+.Lvsa_loop32:
+    vmovups     0(%rsi),  %ymm1
+    vmovups     32(%rsi), %ymm2
+    vmovups     64(%rsi), %ymm3
+    vmovups     96(%rsi), %ymm4
+    vfmadd231ps 0(%rdx),  %ymm0, %ymm1
+    vfmadd231ps 32(%rdx), %ymm0, %ymm2
+    vfmadd231ps 64(%rdx), %ymm0, %ymm3
+    vfmadd231ps 96(%rdx), %ymm0, %ymm4
+    vmovups     %ymm1, 0(%rdi)
+    vmovups     %ymm2, 32(%rdi)
+    vmovups     %ymm3, 64(%rdi)
+    vmovups     %ymm4, 96(%rdi)
+
+    addq    $128, %rsi
+    addq    $128, %rdx
+    addq    $128, %rdi
+    subq    $32,  %rcx
+    cmpq    $32,  %rcx
+    jae     .Lvsa_loop32
+
+.Lvsa_loop8_chk:
+    cmpq    $8, %rcx
+    jb      .Lvsa_tail4
+
+    .p2align 4
+.Lvsa_loop8:
+    vmovups     0(%rsi), %ymm1
+    vfmadd231ps 0(%rdx), %ymm0, %ymm1
+    vmovups     %ymm1, 0(%rdi)
+
+    addq    $32, %rsi
+    addq    $32, %rdx
+    addq    $32, %rdi
+    subq    $8,  %rcx
+    cmpq    $8,  %rcx
+    jae     .Lvsa_loop8
+
+.Lvsa_tail4:
+    cmpq    $4, %rcx
+    jb      .Lvsa_tail1
+
+    vmovups     0(%rsi), %xmm1
+    vfmadd231ps 0(%rdx), %xmm0, %xmm1
+    vmovups     %xmm1, 0(%rdi)
+
+    addq    $16, %rsi
+    addq    $16, %rdx
+    addq    $16, %rdi
+    subq    $4,  %rcx
+
+.Lvsa_tail1:
+    testq   %rcx, %rcx
+    jz      .Lvsa_done
+
+    .p2align 4
+.Lvsa_tloop:
+    vmovss      0(%rsi), %xmm1
+    vfmadd231ss 0(%rdx), %xmm0, %xmm1
+    vmovss      %xmm1, 0(%rdi)
+
+    addq    $4, %rsi
+    addq    $4, %rdx
+    addq    $4, %rdi
+    decq    %rcx
+    jnz     .Lvsa_tloop
+
+.Lvsa_done:
+    vzeroupper
+.Lvsa_ret:
+    ret
+    .size kn_vec3_scale_add_batch_avx2, .-kn_vec3_scale_add_batch_avx2
+
+.section .rodata
+    .p2align 5
+.Lvdot_perm:
+    .long 0, 4, 1, 5, 2, 6, 3, 7
+
 #endif
 
 .section .note.GNU-stack,"",@progbits

@@ -487,9 +487,104 @@ void kn_base64_encode_scalar(char *out, const uint8_t *in, size_t len) {
         uint32_t v = ((uint32_t)in[i] << 16) | (i + 1 < len ? ((uint32_t)in[i + 1] << 8) : 0u);
         out[o++] = alpha[v >> 18];
         out[o++] = alpha[(v >> 12) & 63u];
-        out[o++] = (i + 1 < len) ? alpha[(v >> 6) & 63u] : '=';
+        if (i + 1 < len) out[o++] = alpha[(v >> 6) & 63u];
+        else out[o++] = '=';
         out[o++] = '=';
     }
+}
+
+static int kn_b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static int kn_b64_strip_pad(const char *in, size_t len, size_t *out_eff_len, size_t *out_nbytes) {
+    if (in[len - 1] == '=') {
+        if ((len & 3u) != 0) {
+            return -1;
+        }
+        len--;
+        if (in[len - 1] == '=') {
+            len--;
+            if (in[len - 1] == '=') {
+                return -1;
+            }
+        }
+    } else if ((len & 3u) == 1) {
+        return -1;
+    }
+    const size_t full = len >> 2;
+    const size_t rem = len & 3u;
+    if (full > (size_t)INT_MAX / 3u) {
+        return -1;
+    }
+    const size_t need = full * 3u + (rem ? rem - 1u : 0u);
+    if (need > (size_t)INT_MAX) {
+        return -1;
+    }
+    *out_eff_len = len;
+    *out_nbytes = need;
+    return 0;
+}
+
+static int kn_b64_decode_tail(uint8_t *out, const char *in, size_t len) {
+    size_t i = 0;
+    size_t o = 0;
+    for (; i + 3 < len; i += 4) {
+        int a = kn_b64_val((unsigned char)in[i]);
+        int b = kn_b64_val((unsigned char)in[i + 1]);
+        int c = kn_b64_val((unsigned char)in[i + 2]);
+        int d = kn_b64_val((unsigned char)in[i + 3]);
+        if ((a | b | c | d) < 0) {
+            return -1;
+        }
+        uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
+        out[o++] = (uint8_t)(v >> 16);
+        out[o++] = (uint8_t)(v >> 8);
+        out[o++] = (uint8_t)v;
+    }
+    size_t rem = len - i;
+    if (rem == 2) {
+        int a = kn_b64_val((unsigned char)in[i]);
+        int b = kn_b64_val((unsigned char)in[i + 1]);
+        if ((a | b) < 0 || (b & 0x0f) != 0) {
+            return -1;
+        }
+        out[o++] = (uint8_t)((a << 2) | (b >> 4));
+    } else if (rem == 3) {
+        int a = kn_b64_val((unsigned char)in[i]);
+        int b = kn_b64_val((unsigned char)in[i + 1]);
+        int c = kn_b64_val((unsigned char)in[i + 2]);
+        if ((a | b | c) < 0 || (c & 0x03) != 0) {
+            return -1;
+        }
+        uint32_t v = ((uint32_t)a << 12) | ((uint32_t)b << 6) | (uint32_t)c;
+        out[o++] = (uint8_t)(v >> 10);
+        out[o++] = (uint8_t)(v >> 2);
+    }
+    return (int)o;
+}
+
+int kn_base64_decode_scalar(uint8_t *out, const char *in, size_t len) {
+    if (len == 0) {
+        return 0;
+    }
+    if (!out || !in) {
+        return -1;
+    }
+    size_t eff_len = 0;
+    size_t nbytes = 0;
+    if (kn_b64_strip_pad(in, len, &eff_len, &nbytes) != 0) {
+        return -1;
+    }
+    if (kn_b64_decode_tail(out, in, eff_len) < 0) {
+        return -1;
+    }
+    return (int)nbytes;
 }
 
 uint32_t kn_aabb_overlap4_scalar(
@@ -1291,6 +1386,70 @@ void kn_base64_encode_wasm_simd128(char *out, const uint8_t *in, size_t len) {
     }
 }
 
+int kn_base64_decode_wasm_simd128(uint8_t *out, const char *in, size_t len) {
+    if (len == 0) {
+        return 0;
+    }
+    if (!out || !in) {
+        return -1;
+    }
+    size_t eff_len = 0;
+    size_t nbytes = 0;
+    if (kn_b64_strip_pad(in, len, &eff_len, &nbytes) != 0) {
+        return -1;
+    }
+    const v128_t lut_hi = wasm_u8x16_make(
+        0x00, 0x00, 0x03, 0x04, 0x08, 0x10, 0x20, 0x40,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
+    const v128_t lut_lo = wasm_u8x16_make(
+        0x54, 0x7C, 0x7C, 0x7C, 0x7C, 0x7C, 0x7C, 0x7C,
+        0x7C, 0x7C, 0x78, 0x29, 0x28, 0x28, 0x28, 0x2A);
+    const v128_t lut_off = wasm_i8x16_make(
+        0, 16, 19, 4, -65, -65, -71, -71,
+        0, 0, 0, 0, 0, 0, 0, 0);
+    const v128_t pack_shuf = wasm_u8x16_make(
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 0x80, 0x80, 0x80, 0x80);
+    const v128_t c0f = wasm_i8x16_splat(0x0F);
+    const v128_t c_slash = wasm_i8x16_splat('/');
+    const v128_t zero = wasm_i8x16_splat(0);
+    const v128_t m0 = wasm_u32x4_splat(0x0000003fu);
+    const v128_t m1 = wasm_u32x4_splat(0x00003f00u);
+    const v128_t m2 = wasm_u32x4_splat(0x003f0000u);
+
+    size_t i = 0;
+    size_t o = 0;
+    for (; i + 16 <= eff_len; i += 16, o += 12) {
+        const v128_t v = wasm_v128_load(in + i);
+        const v128_t hi = wasm_v128_and(wasm_u16x8_shr(v, 4), c0f);
+        const v128_t lo = wasm_v128_and(v, c0f);
+        const v128_t ok = wasm_v128_and(
+            wasm_i8x16_swizzle(lut_hi, hi),
+            wasm_i8x16_swizzle(lut_lo, lo));
+        if (wasm_v128_any_true(wasm_i8x16_eq(ok, zero))) {
+            return -1;
+        }
+        const v128_t eq_slash = wasm_i8x16_eq(v, c_slash);
+        const v128_t val = wasm_i8x16_add(
+            v, wasm_i8x16_swizzle(lut_off, wasm_i8x16_add(hi, eq_slash)));
+        const v128_t b0 = wasm_i32x4_shl(wasm_v128_and(val, m0), 18);
+        const v128_t b1 = wasm_i32x4_shl(wasm_v128_and(val, m1), 4);
+        const v128_t b2 = wasm_u32x4_shr(wasm_v128_and(val, m2), 10);
+        const v128_t b3 = wasm_u32x4_shr(val, 24);
+        const v128_t d = wasm_v128_or(wasm_v128_or(b0, b1), wasm_v128_or(b2, b3));
+        const v128_t packed = wasm_i8x16_swizzle(d, pack_shuf);
+        const uint64_t lo8 = (uint64_t)wasm_i64x2_extract_lane(packed, 0);
+        const uint32_t hi4 = (uint32_t)wasm_i32x4_extract_lane(packed, 2);
+        memcpy(out + o, &lo8, 8);
+        memcpy(out + o + 8, &hi4, 4);
+    }
+    if (i < eff_len) {
+        if (kn_b64_decode_tail(out + o, in + i, eff_len - i) < 0) {
+            return -1;
+        }
+    }
+    return (int)nbytes;
+}
+
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
     const float qmax[3],
@@ -1608,6 +1767,7 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_hex_encode_avx2
 #pragma weak kn_hex_decode_avx2
 #pragma weak kn_base64_encode_avx2
+#pragma weak kn_base64_decode_avx2
 #pragma weak kn_aabb_overlap4_avx2
 #pragma weak kn_vec3_dist_sq4_avx2
 #pragma weak kn_vel_integrate_batch_avx2
@@ -1795,6 +1955,17 @@ void kn_asm_base64_encode(char *out, const uint8_t *in, size_t len) {
     return;
 #endif
     kn_base64_encode_scalar(out, in, len);
+}
+
+int kn_asm_base64_decode(uint8_t *out, const char *in, size_t len) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_base64_decode_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_base64_decode_avx2(out, in, len);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_base64_decode_wasm_simd128(out, in, len);
+#endif
+    return kn_base64_decode_scalar(out, in, len);
 }
 
 uint32_t kn_asm_aabb_overlap4(

@@ -22,9 +22,11 @@
 extern void kn_asm_hex_encode(char *out, const uint8_t *in, size_t len);
 extern int kn_asm_hex_decode(uint8_t *out, const char *in, size_t len);
 extern void kn_asm_base64_encode(char *out, const uint8_t *in, size_t len);
+extern int kn_asm_base64_decode(uint8_t *out, const char *in, size_t len);
 #pragma weak kn_asm_hex_encode
 #pragma weak kn_asm_hex_decode
 #pragma weak kn_asm_base64_encode
+#pragma weak kn_asm_base64_decode
 #endif
 
 #define PW_SALT_LEN 16
@@ -396,10 +398,21 @@ static int b64val(char c) {
 }
 
 int kn_base64_decode(const char *in, size_t len, uint8_t *out, size_t cap) {
+    if (len && !in) return -1;
     while (len && in[len - 1] == '=') len--;
     if (len % 4 == 1) return -1;
     size_t need = len / 4 * 3 + (len % 4 ? len % 4 - 1 : 0);
-    if (cap < need) return -1;
+    if (cap < need || need > (size_t)INT_MAX) return -1;
+    if (len == 0) return 0;
+    if (!out) return -1;
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+    if (kn_asm_base64_decode) {
+        int rc = kn_asm_base64_decode(out, in, len);
+        if (rc >= 0) return rc;
+        /* kn_asm_base64_decode is strict RFC 4648; fall back only for URL-safe '-'/'_'. */
+        if (!memchr(in, '-', len) && !memchr(in, '_', len)) return -1;
+    }
+#endif
     size_t o = 0;
     uint32_t acc = 0;
     int bits = 0;
