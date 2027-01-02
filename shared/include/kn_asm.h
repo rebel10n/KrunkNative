@@ -640,6 +640,20 @@ int kn_asm_i32_minmax(const int32_t *data, size_t count, int32_t *out_min, int32
 uint32_t kn_i32_abs_max_scalar(const int32_t *data, size_t count);
 uint32_t kn_asm_i32_abs_max(const int32_t *data, size_t count);
 
+/*
+ * Wrapping 32-bit unsigned sum over count uint16_t elements.
+ * Returns 0 when count == 0 or data == NULL.
+ */
+uint32_t kn_u16_sum_u32_scalar(const uint16_t *data, size_t count);
+uint32_t kn_asm_u16_sum_u32(const uint16_t *data, size_t count);
+
+/*
+ * Count exact occurrences of needle in data[0..count-1].
+ * Returns 0 when count == 0 or data == NULL.
+ */
+size_t kn_u16_eq_count_scalar(const uint16_t *data, size_t count, uint16_t needle);
+size_t kn_asm_u16_eq_count(const uint16_t *data, size_t count, uint16_t needle);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -720,6 +734,8 @@ int kn_ascii_all_upper_avx2(const char *s, size_t len);
 int kn_ascii_all_lower_avx2(const char *s, size_t len);
 int kn_i32_minmax_avx2(const int32_t *data, size_t count, int32_t *out_min, int32_t *out_max);
 uint32_t kn_i32_abs_max_avx2(const int32_t *data, size_t count);
+uint32_t kn_u16_sum_u32_avx2(const uint16_t *data, size_t count);
+size_t kn_u16_eq_count_avx2(const uint16_t *data, size_t count, uint16_t needle);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -849,6 +865,8 @@ int kn_ascii_all_upper_wasm_simd128(const char *s, size_t len);
 int kn_ascii_all_lower_wasm_simd128(const char *s, size_t len);
 int kn_i32_minmax_wasm_simd128(const int32_t *data, size_t count, int32_t *out_min, int32_t *out_max);
 uint32_t kn_i32_abs_max_wasm_simd128(const int32_t *data, size_t count);
+uint32_t kn_u16_sum_u32_wasm_simd128(const uint16_t *data, size_t count);
+size_t kn_u16_eq_count_wasm_simd128(const uint16_t *data, size_t count, uint16_t needle);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],

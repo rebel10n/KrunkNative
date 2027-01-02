@@ -4969,6 +4969,206 @@ kn_i32_abs_max_avx2:
     ret
 .size kn_i32_abs_max_avx2, .-kn_i32_abs_max_avx2
 
+/*
+ * uint32_t kn_u16_sum_u32_avx2(
+ *     const uint16_t *data,    %rdi
+ *     size_t count)            %rsi
+ *
+ * Wrapping 32-bit unsigned sum over count uint16_t elements.
+ * Uses signed bias (u ^ 0x8000 = u - 32768 in [-32768, 32767]) so vpmaddwd
+ * with all-1s int16_t widens and pairwise-sums into exact int32_t without
+ * overflow, then adds (vec_count << 15) mod 2^32 after reduction.
+ * 32x uint16_t/iter unrolled AVX2 loop, 16x YMM step, 8x XMM step,
+ * scalar tail. Zero stack usage, zero rodata.
+ * Returns 0 when count == 0 or data == NULL.
+ */
+.p2align 4
+.globl kn_u16_sum_u32_avx2
+.type kn_u16_sum_u32_avx2, @function
+kn_u16_sum_u32_avx2:
+    xorl  %eax, %eax
+    testq %rsi, %rsi
+    jz    .Lu16s_ret
+    testq %rdi, %rdi
+    jz    .Lu16s_ret
+
+    cmpq $8, %rsi
+    jb   .Lu16s_tail
+
+    movq     %rsi, %rcx
+    vpcmpeqw %ymm5, %ymm5, %ymm5
+    vpsrlw   $15, %ymm5, %ymm5
+    vpsllw   $15, %ymm5, %ymm4
+
+    cmpq $16, %rsi
+    jb   .Lu16s_only8
+
+    vpxor %ymm0, %ymm0, %ymm0
+    vpxor %ymm1, %ymm1, %ymm1
+
+    cmpq $32, %rsi
+    jb   .Lu16s_check16
+
+.p2align 4
+.Lu16s_loop32:
+    vpxor    0(%rdi), %ymm4, %ymm2
+    vpxor   32(%rdi), %ymm4, %ymm3
+    vpmaddwd %ymm5, %ymm2, %ymm2
+    vpmaddwd %ymm5, %ymm3, %ymm3
+    vpaddd   %ymm2, %ymm0, %ymm0
+    vpaddd   %ymm3, %ymm1, %ymm1
+    addq     $64, %rdi
+    subq     $32, %rsi
+    cmpq     $32, %rsi
+    jae      .Lu16s_loop32
+
+    vpaddd %ymm1, %ymm0, %ymm0
+
+.Lu16s_check16:
+    cmpq $16, %rsi
+    jb   .Lu16s_check8_ymm
+    vpxor    (%rdi), %ymm4, %ymm2
+    vpmaddwd %ymm5, %ymm2, %ymm2
+    vpaddd   %ymm2, %ymm0, %ymm0
+    addq     $32, %rdi
+    subq     $16, %rsi
+
+.Lu16s_check8_ymm:
+    cmpq $8, %rsi
+    jb   .Lu16s_fold_ymm
+    vpxor        (%rdi), %xmm4, %xmm2
+    vpmaddwd     %xmm5, %xmm2, %xmm2
+    vextracti128 $1, %ymm0, %xmm1
+    vpaddd       %xmm1, %xmm0, %xmm0
+    vpaddd       %xmm2, %xmm0, %xmm0
+    addq         $16, %rdi
+    subq         $8, %rsi
+    jmp          .Lu16s_vzero
+
+.Lu16s_only8:
+    vpxor    (%rdi), %xmm4, %xmm0
+    vpmaddwd %xmm5, %xmm0, %xmm0
+    addq     $16, %rdi
+    subq     $8, %rsi
+    jmp      .Lu16s_vzero
+
+.Lu16s_fold_ymm:
+    vextracti128 $1, %ymm0, %xmm1
+    vpaddd       %xmm1, %xmm0, %xmm0
+
+.Lu16s_vzero:
+    vzeroupper
+    vpshufd $0xEE, %xmm0, %xmm1
+    vpaddd  %xmm1, %xmm0, %xmm0
+    vpshufd $0x55, %xmm0, %xmm1
+    vpaddd  %xmm1, %xmm0, %xmm0
+    vmovd   %xmm0, %eax
+
+    subl %esi, %ecx
+    shll $15, %ecx
+    addl %ecx, %eax
+
+    testq %rsi, %rsi
+    jz    .Lu16s_ret
+
+.p2align 4
+.Lu16s_tail:
+    movzwl (%rdi), %ecx
+    addl   %ecx, %eax
+    addq   $2, %rdi
+    decq   %rsi
+    jnz    .Lu16s_tail
+
+.Lu16s_ret:
+    ret
+.size kn_u16_sum_u32_avx2, .-kn_u16_sum_u32_avx2
+
+/*
+ * size_t kn_u16_eq_count_avx2(
+ *     const uint16_t *data,    %rdi
+ *     size_t count,            %rsi
+ *     uint16_t needle)         %edx
+ *
+ * Counts exact occurrences of needle in data[0..count-1].
+ * 16x uint16_t/iter AVX2 vpcmpeqw + vpmovmskb + popcntl (2 bits per matching
+ * lane, shifted right by 1 once after vector loops), 8x XMM step, scalar tail.
+ * Zero stack usage. Returns 0 when count == 0 or data == NULL.
+ */
+.p2align 4
+.globl kn_u16_eq_count_avx2
+.type kn_u16_eq_count_avx2, @function
+kn_u16_eq_count_avx2:
+    xorl  %eax, %eax
+    testq %rsi, %rsi
+    jz    .Lu16eq_ret
+    testq %rdi, %rdi
+    jz    .Lu16eq_ret
+
+    movzwl %dx, %edx
+    cmpq   $16, %rsi
+    jb     .Lu16eq_check8
+
+    vmovd        %edx, %xmm0
+    vpbroadcastw %xmm0, %ymm0
+
+.p2align 4
+.Lu16eq_loop16:
+    vpcmpeqw  (%rdi), %ymm0, %ymm1
+    vpmovmskb %ymm1, %ecx
+    popcntl   %ecx, %ecx
+    addq      %rcx, %rax
+    addq      $32, %rdi
+    subq      $16, %rsi
+    cmpq      $16, %rsi
+    jae       .Lu16eq_loop16
+
+    cmpq $8, %rsi
+    jb   .Lu16eq_vzero
+
+    vpcmpeqw  (%rdi), %xmm0, %xmm1
+    vpmovmskb %xmm1, %ecx
+    popcntl   %ecx, %ecx
+    addq      %rcx, %rax
+    addq      $16, %rdi
+    subq      $8, %rsi
+
+.Lu16eq_vzero:
+    vzeroupper
+    shrq  $1, %rax
+    testq %rsi, %rsi
+    jz    .Lu16eq_ret
+    jmp   .Lu16eq_tail
+
+.Lu16eq_check8:
+    cmpq $8, %rsi
+    jb   .Lu16eq_tail
+
+    vmovd        %edx, %xmm0
+    vpbroadcastw %xmm0, %xmm0
+    vpcmpeqw     (%rdi), %xmm0, %xmm1
+    vpmovmskb    %xmm1, %ecx
+    popcntl      %ecx, %ecx
+    shrl         $1, %ecx
+    movq         %rcx, %rax
+    addq         $16, %rdi
+    subq         $8, %rsi
+    jz           .Lu16eq_ret
+
+.p2align 4
+.Lu16eq_tail:
+    movzwl (%rdi), %ecx
+    cmpl   %edx, %ecx
+    sete   %r8b
+    movzbl %r8b, %r8d
+    addq   %r8, %rax
+    addq   $2, %rdi
+    decq   %rsi
+    jnz    .Lu16eq_tail
+
+.Lu16eq_ret:
+    ret
+.size kn_u16_eq_count_avx2, .-kn_u16_eq_count_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits
