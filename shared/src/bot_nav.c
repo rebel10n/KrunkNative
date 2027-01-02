@@ -110,6 +110,7 @@ struct BotNav_t {
     // A* scratch
     float *g;
     int32_t *parent;
+    uint8_t *parent_kind;
     uint32_t *stamp;
     uint32_t *closed_stamp;
     uint32_t generation;
@@ -173,6 +174,11 @@ static inline int nav_bucket_clamp(const float v, const float origin, const floa
     if (!(s > 0.0f)) return 0;
     if (s >= (float) limit) return limit - 1;
     return (int) s;
+}
+
+// Krunker maps are bounded well below float overflow/underflow, so sqrtf avoids hypotf PLT calls.
+static inline float nav_hypot2(const float dx, const float dz) {
+    return sqrtf(dx * dx + dz * dz);
 }
 
 static int nav_bucket_index(const BotNav *nav, const float x, const float z) {
@@ -345,7 +351,7 @@ static int nav_segment_clear(const BotNav *nav, const vec3 a, const vec3 b, cons
 // The segment at the body's width: the centre line and both shoulders (a player is a box
 // 2 * NAV_RADIUS wide; a zero-width line between two nodes clips corners it cannot pass).
 static int nav_body_clear(const BotNav *nav, const vec3 a, const vec3 b, const float lift) {
-    const float dx = b.x - a.x, dz = b.z - a.z, len = hypotf(dx, dz);
+    const float dx = b.x - a.x, dz = b.z - a.z, len = nav_hypot2(dx, dz);
     if (len < 1e-4f) return nav_segment_clear(nav, a, b, lift);
     const float ox = -dz / len * (NAV_RADIUS - 0.4f), oz = dx / len * (NAV_RADIUS - 0.4f);
     const vec3 a1 = {a.x + ox, a.y, a.z + oz}, b1 = {b.x + ox, b.y, b.z + oz};
@@ -371,6 +377,7 @@ void bot_nav_free(BotNav *nav) {
     free(nav->comp_nodes);
     free(nav->g);
     free(nav->parent);
+    free(nav->parent_kind);
     free(nav->stamp);
     free(nav->closed_stamp);
     free(nav->heap);
@@ -522,7 +529,7 @@ int bot_nav_ladder_away(const Game *game, const vec3 p, const float height, floa
         if (p.y > l->y_hi || p.y + height < l->y) continue;
         const float dx = p.x - l->x, dz = p.z - l->z;
         if (fabsf(dx) > l->reach || fabsf(dz) > l->reach) continue;
-        const float dist = hypotf(dx, dz);
+        const float dist = nav_hypot2(dx, dz);
         if (dist >= best) continue;
         best = dist;
         if (dist > 0.05f) *yaw = (float) -atan2((double) dx, (double) (-dz));
@@ -542,7 +549,7 @@ static int nav_sweep(const BotNav *nav, vec3 feet, vec3 dir, float reach, float 
 // surface) and the walk ends at b's height. Two nodes on a ramp are more than a step apart in
 // height (14 over 26 units on Kanji), which is still a walk and not a jump.
 static int nav_slope_walk(const BotNav *nav, const vec3 a, const vec3 b) {
-    const float len = hypotf(b.x - a.x, b.z - a.z);
+    const float len = nav_hypot2(b.x - a.x, b.z - a.z);
     const int steps = (int) ceilf(len) + 1;
     float y = a.y;
     for (int i = 1; i <= steps; i++) {
@@ -855,7 +862,7 @@ static BotNav *nav_build(const Map *map, const float border_h) {
                                 // the walk as a body walks it (the follower's own sweep): a step up past the
                                 // climb height or a wall top the line from knee to knee skims over is no
                                 // walk; a low obstacle in the way makes it a hop
-                                const float len = hypotf(pb.x - pa.x, pb.z - pa.z);
+                                const float len = nav_hypot2(pb.x - pa.x, pb.z - pa.z);
                                 float low_top = 0.0f, end_y = pa.y;
                                 const int sw = len > 0.01f ? nav_sweep(nav, pa, (vec3) {(pb.x - pa.x) / len, 0.0f, (pb.z - pa.z) / len}, len, NAV_STEP + 0.5f, &low_top, &end_y) : 0;
                                 if (sw >= 2 || fabsf(end_y - pb.y) > NAV_STEP) continue;
@@ -916,9 +923,9 @@ static BotNav *nav_build(const Map *map, const float border_h) {
         float best_base = NAV_CLIMB_BASE, best_top = NAV_CLIMB_TOP;
         for (int n = 0; n < nav->node_count; n++) {
             const NavNode *nd = &nav->nodes[n];
-            const float hb = hypotf(nd->x - sx, nd->z - sz);
+            const float hb = nav_hypot2(nd->x - sx, nd->z - sz);
             if (hb < best_base && fabsf(nd->y - base_y) <= NAV_STEP + 1.5f) { best_base = hb; base = n; }
-            const float ht = hypotf(nd->x - o->position.x, nd->z - o->position.z);
+            const float ht = nav_hypot2(nd->x - o->position.x, nd->z - o->position.z);
             if (ht < best_top && nd->y >= top_y - NAV_JUMP && nd->y <= top_y + 1.5f) { best_top = ht; top = n; }
         }
         if (base < 0 || top < 0 || base == top || nav->nodes[base].component == nav->nodes[top].component) continue;
@@ -957,6 +964,7 @@ static BotNav *nav_build(const Map *map, const float border_h) {
 
     nav->g = malloc((size_t) nav->node_count * sizeof(float));
     nav->parent = malloc((size_t) nav->node_count * sizeof(int32_t));
+    nav->parent_kind = malloc((size_t) nav->node_count * sizeof(uint8_t));
     nav->stamp = calloc((size_t) nav->node_count, sizeof(uint32_t));
     nav->closed_stamp = calloc((size_t) nav->node_count, sizeof(uint32_t));
     nav->heap_cap = nav->node_count < 1024 ? (nav->node_count > 0 ? nav->node_count : 16) : 1024;
@@ -965,7 +973,7 @@ static BotNav *nav_build(const Map *map, const float border_h) {
     nav->raw_cap = 4096;
     nav->raw = malloc((size_t) nav->raw_cap * sizeof(vec3));
     nav->raw_kind = malloc((size_t) nav->raw_cap * sizeof(uint8_t));
-    if (!nav->g || !nav->parent || !nav->stamp || !nav->closed_stamp || !nav->heap || !nav->heap_f || !nav->raw || !nav->raw_kind) goto fail;
+    if (!nav->g || !nav->parent || !nav->parent_kind || !nav->stamp || !nav->closed_stamp || !nav->heap || !nav->heap_f || !nav->raw || !nav->raw_kind) goto fail;
     return nav;
 
 fail:
@@ -1001,7 +1009,7 @@ int bot_nav_node_count(const BotNav *nav) { return nav ? nav->node_count : 0; }
 // ground within a step (a gap, a parapet or a wall between them fails).
 static int nav_walk_line(const BotNav *nav, const vec3 a, const vec3 b) {
     if (!nav_body_clear(nav, a, b, NAV_STEP + 0.5f) || !nav_body_clear(nav, a, b, NAV_HEIGHT - 2.0f)) return 0;
-    const float len = hypotf(b.x - a.x, b.z - a.z);
+    const float len = nav_hypot2(b.x - a.x, b.z - a.z);
     const int steps = (int) (len / 2.0f) + 1;
     for (int i = 1; i < steps; i++) {
         const float t = (float) i / (float) steps;
@@ -1029,7 +1037,7 @@ static int nav_nearest(const BotNav *nav, const vec3 p, const int search) {
                 for (int n = nav->cell_first[cell]; n < nav->cell_first[cell + 1]; n++) {
                     const NavNode *node = &nav->nodes[n];
                     const float dy = p.y - node->y; // > 0: the node is below the feet
-                    const float planar = hypotf(p.x - node->x, p.z - node->z);
+                    const float planar = nav_hypot2(p.x - node->x, p.z - node->z);
                     float score = planar;
                     if (fabsf(dy) <= NAV_STEP + 0.5f) score += 0.0f;
                     else if (dy > 0.0f && dy <= NAV_JUMP + NAV_STEP) score += dy * 2.0f; // a lip the grid skipped
@@ -1067,7 +1075,7 @@ static int nav_nearest_any(const BotNav *nav, const vec3 p, const int search) {
             const int cell = z * nav->w + x;
             for (int n = nav->cell_first[cell]; n < nav->cell_first[cell + 1]; n++) {
                 const NavNode *node = &nav->nodes[n];
-                const float score = hypotf(p.x - node->x, p.z - node->z) + fabsf(p.y - node->y) * 2.0f;
+                const float score = nav_hypot2(p.x - node->x, p.z - node->z) + fabsf(p.y - node->y) * 2.0f;
                 if (score < best_score) {
                     best_score = score;
                     best = n;
@@ -1136,7 +1144,7 @@ static int heap_pop(BotNav *nav, int *size) {
 
 // Walkable straight from a to b at about one height: every sample over a node within a step.
 static int nav_ground_line(const BotNav *nav, const vec3 a, const vec3 b) {
-    const float len = hypotf(b.x - a.x, b.z - a.z);
+    const float len = nav_hypot2(b.x - a.x, b.z - a.z);
     const int steps = (int) (len / (NAV_CELL * 0.5f)) + 1;
     for (int i = 1; i < steps; i++) {
         const float t = (float) i / (float) steps;
@@ -1176,6 +1184,7 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
     nav->stamp[start] = gen;
     nav->g[start] = 0.0f;
     nav->parent[start] = -1;
+    nav->parent_kind[start] = 0;
     if (!heap_push(nav, &size, start, 0.0f)) return 0;
     int found = 0;
     // positions: recomputing cells per node is a binary search; cache via the expansion cell
@@ -1185,7 +1194,7 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
         nav->closed_stamp[n] = gen;
         expanded++;
         const vec3 pn = nav_node_pos(nav, n);
-        const float h = hypotf(goal_pos.x - pn.x, goal_pos.z - pn.z) + fabsf(goal_pos.y - pn.y);
+        const float h = nav_hypot2(goal_pos.x - pn.x, goal_pos.z - pn.z) + fabsf(goal_pos.y - pn.y);
         if (h < closest_h) {
             closest_h = h;
             closest = n;
@@ -1208,8 +1217,9 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
             nav->stamp[m] = gen;
             nav->g[m] = cost;
             nav->parent[m] = n;
+            nav->parent_kind[m] = kind;
             const vec3 pm = {nav->nodes[m].x, nav->nodes[m].y, nav->nodes[m].z};
-            if (!heap_push(nav, &size, m, cost + hypotf(goal_pos.x - pm.x, goal_pos.z - pm.z))) break;
+            if (!heap_push(nav, &size, m, cost + nav_hypot2(goal_pos.x - pm.x, goal_pos.z - pm.z))) break;
             if (size >= max_heap) break;
         }
     }
@@ -1220,16 +1230,7 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
     int n = 0;
     for (int at = end; at >= 0 && n < nav->raw_cap; at = nav->parent[at]) {
         raw[n] = nav_node_pos(nav, at);
-        const int p = nav->parent[at];
-        raw_kind[n] = 0;
-        if (p >= 0) {
-            for (int d = 0; d < 8; d++) {
-                if (nav->nodes[p].link[d] == at) raw_kind[n] = nav->nodes[p].kind[d];
-            }
-            for (int c = 0; c < nav->nodes[p].climbs; c++) {
-                if (nav->nodes[p].climb[c] == at) raw_kind[n] = 1;
-            }
-        }
+        raw_kind[n] = nav->parent_kind[at];
         n++;
         if (at == start) break;
     }
@@ -1246,7 +1247,7 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
     // reached by a step, a jump up or a drop like any other link
     {
         const vec3 s0 = raw[0];
-        const float dy = s0.y - from.y, planar = hypotf(s0.x - from.x, s0.z - from.z);
+        const float dy = s0.y - from.y, planar = nav_hypot2(s0.x - from.x, s0.z - from.z);
         if (planar > NAV_CELL * 0.5f || fabsf(dy) > NAV_STEP) {
             out->points[0] = s0;
             out->kinds[0] = dy > NAV_STEP ? 1 : dy < -NAV_STEP ? 2 : 0;
@@ -1313,7 +1314,7 @@ void bot_nav_penalize(Game *game, const vec3 at, const float radius, const float
             const int cell = cz * nav->w + cx;
             for (int n = nav->cell_first[cell]; n < nav->cell_first[cell + 1]; n++) {
                 NavNode *node = &nav->nodes[n];
-                if (fabsf(node->y - at.y) > NAV_JUMP || hypotf(node->x - at.x, node->z - at.z) > radius) continue;
+                if (fabsf(node->y - at.y) > NAV_JUMP || nav_hypot2(node->x - at.x, node->z - at.z) > radius) continue;
                 node->penalty_until = until;
             }
         }
@@ -1768,5 +1769,5 @@ int bot_nav_on_grid(Game *game, const vec3 p) {
     BotNav *nav = bot_nav_for(game);
     if (!nav) return 0;
     const int n = nav_nearest(nav, p, 1);
-    return n >= 0 && fabsf(nav->nodes[n].y - p.y) <= NAV_STEP + 0.5f && hypotf(nav->nodes[n].x - p.x, nav->nodes[n].z - p.z) <= NAV_CELL;
+    return n >= 0 && fabsf(nav->nodes[n].y - p.y) <= NAV_STEP + 0.5f && nav_hypot2(nav->nodes[n].x - p.x, nav->nodes[n].z - p.z) <= NAV_CELL;
 }
