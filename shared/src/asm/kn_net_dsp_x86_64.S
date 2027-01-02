@@ -5387,6 +5387,226 @@ kn_byte_find_gt_avx2:
     ret
 .size kn_byte_find_gt_avx2, .-kn_byte_find_gt_avx2
 
+/*
+ * size_t kn_byte_find_lt_avx2(
+ *     const void *buf,         %rdi
+ *     size_t n,                %rsi
+ *     uint8_t threshold)       %edx
+ *
+ * Returns index of the first uint8_t strictly less than threshold in
+ * buf[0..n-1], or n if none is found (including n == 0, buf == NULL, or
+ * threshold == 0).
+ * Unsigned compare via XOR 0x80 + vpcmpgtb + vpmovmskb + bsfl.
+ * 32B/iter YMM loop, 16B XMM step, scalar tail. Zero stack usage, zero rodata.
+ */
+.p2align 4
+.globl kn_byte_find_lt_avx2
+.type kn_byte_find_lt_avx2, @function
+kn_byte_find_lt_avx2:
+    movq   %rsi, %rax
+    testq  %rsi, %rsi
+    jz     .Lbfl_ret_n
+    testq  %rdi, %rdi
+    jz     .Lbfl_ret_n
+
+    movzbl %dl, %edx
+    testl  %edx, %edx
+    jz     .Lbfl_ret_n
+
+    movq   %rdi, %r8
+    cmpq   $32, %rsi
+    jb     .Lbfl_check16
+
+    movl         $0x80808080, %ecx
+    vmovd        %ecx, %xmm2
+    vpbroadcastd %xmm2, %ymm2
+    movl         %edx, %ecx
+    xorl         $0x80, %ecx
+    vmovd        %ecx, %xmm1
+    vpbroadcastb %xmm1, %ymm1
+
+.p2align 4
+.Lbfl_loop32:
+    vpxor     (%rdi), %ymm2, %ymm0
+    vpcmpgtb  %ymm0, %ymm1, %ymm0
+    vpmovmskb %ymm0, %ecx
+    testl     %ecx, %ecx
+    jnz       .Lbfl_hit_ymm
+    addq      $32, %rdi
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Lbfl_loop32
+
+    cmpq $16, %rsi
+    jb   .Lbfl_vzero
+
+    vpxor     (%rdi), %xmm2, %xmm0
+    vpcmpgtb  %xmm0, %xmm1, %xmm0
+    vpmovmskb %xmm0, %ecx
+    testl     %ecx, %ecx
+    jnz       .Lbfl_hit_ymm
+    addq      $16, %rdi
+    subq      $16, %rsi
+
+.Lbfl_vzero:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lbfl_ret_n
+    jmp   .Lbfl_tail
+
+.Lbfl_hit_ymm:
+    bsfl %ecx, %eax
+    subq %r8, %rdi
+    addq %rdi, %rax
+    vzeroupper
+    ret
+
+.Lbfl_check16:
+    cmpq $16, %rsi
+    jb   .Lbfl_tail
+
+    movl         $0x80808080, %ecx
+    vmovd        %ecx, %xmm2
+    vpbroadcastd %xmm2, %xmm2
+    movl         %edx, %ecx
+    xorl         $0x80, %ecx
+    vmovd        %ecx, %xmm1
+    vpbroadcastb %xmm1, %xmm1
+    vpxor        (%rdi), %xmm2, %xmm0
+    vpcmpgtb     %xmm0, %xmm1, %xmm0
+    vpmovmskb    %xmm0, %ecx
+    testl        %ecx, %ecx
+    jnz          .Lbfl_hit_xmm
+    addq         $16, %rdi
+    subq         $16, %rsi
+    jz           .Lbfl_ret_n
+
+.p2align 4
+.Lbfl_tail:
+    movzbl (%rdi), %ecx
+    cmpl   %edx, %ecx
+    jb     .Lbfl_hit_tail
+    incq   %rdi
+    decq   %rsi
+    jnz    .Lbfl_tail
+
+.Lbfl_ret_n:
+    ret
+
+.Lbfl_hit_xmm:
+    bsfl %ecx, %eax
+    subq %r8, %rdi
+    addq %rdi, %rax
+    ret
+
+.Lbfl_hit_tail:
+    movq %rdi, %rax
+    subq %r8, %rax
+    ret
+.size kn_byte_find_lt_avx2, .-kn_byte_find_lt_avx2
+
+/*
+ * size_t kn_u32_find_eq_avx2(
+ *     const uint32_t *buf,     %rdi
+ *     size_t n,                %rsi
+ *     uint32_t needle)         %edx
+ *
+ * Returns index of the first uint32_t equal to needle in buf[0..n-1],
+ * or n if none is found (including n == 0 or buf == NULL).
+ * 8 u32/iter YMM loop via vpcmpeqd + vmovmskps + bsfl, 4 u32/iter XMM step,
+ * scalar tail. Zero stack usage, zero rodata.
+ */
+.p2align 4
+.globl kn_u32_find_eq_avx2
+.type kn_u32_find_eq_avx2, @function
+kn_u32_find_eq_avx2:
+    movq  %rsi, %rax
+    testq %rsi, %rsi
+    jz    .Lu32fe_ret_n
+    testq %rdi, %rdi
+    jz    .Lu32fe_ret_n
+
+    movq %rdi, %r8
+    cmpq $8, %rsi
+    jb   .Lu32fe_check4
+
+    vmovd        %edx, %xmm0
+    vpbroadcastd %xmm0, %ymm0
+
+.p2align 4
+.Lu32fe_loop8:
+    vpcmpeqd  (%rdi), %ymm0, %ymm1
+    vmovmskps %ymm1, %ecx
+    testl     %ecx, %ecx
+    jnz       .Lu32fe_hit_ymm
+    addq      $32, %rdi
+    subq      $8, %rsi
+    cmpq      $8, %rsi
+    jae       .Lu32fe_loop8
+
+    cmpq $4, %rsi
+    jb   .Lu32fe_vzero
+
+    vpcmpeqd  (%rdi), %xmm0, %xmm1
+    vmovmskps %xmm1, %ecx
+    testl     %ecx, %ecx
+    jnz       .Lu32fe_hit_ymm
+    addq      $16, %rdi
+    subq      $4, %rsi
+
+.Lu32fe_vzero:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lu32fe_ret_n
+    jmp   .Lu32fe_tail
+
+.Lu32fe_hit_ymm:
+    bsfl %ecx, %eax
+    subq %r8, %rdi
+    shrq $2, %rdi
+    addq %rdi, %rax
+    vzeroupper
+    ret
+
+.Lu32fe_check4:
+    cmpq $4, %rsi
+    jb   .Lu32fe_tail
+
+    vmovd     %edx, %xmm0
+    vpshufd   $0x00, %xmm0, %xmm0
+    vpcmpeqd  (%rdi), %xmm0, %xmm1
+    vmovmskps %xmm1, %ecx
+    testl     %ecx, %ecx
+    jnz       .Lu32fe_hit_xmm
+    addq      $16, %rdi
+    subq      $4, %rsi
+    jz        .Lu32fe_ret_n
+
+.p2align 4
+.Lu32fe_tail:
+    cmpl %edx, (%rdi)
+    je   .Lu32fe_hit_tail
+    addq $4, %rdi
+    decq %rsi
+    jnz  .Lu32fe_tail
+
+.Lu32fe_ret_n:
+    ret
+
+.Lu32fe_hit_xmm:
+    bsfl %ecx, %eax
+    subq %r8, %rdi
+    shrq $2, %rdi
+    addq %rdi, %rax
+    ret
+
+.Lu32fe_hit_tail:
+    movq %rdi, %rax
+    subq %r8, %rax
+    shrq $2, %rax
+    ret
+.size kn_u32_find_eq_avx2, .-kn_u32_find_eq_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits

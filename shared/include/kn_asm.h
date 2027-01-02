@@ -668,6 +668,21 @@ int32_t kn_asm_i16_sum_i32(const int16_t *data, size_t count);
 size_t kn_byte_find_gt_scalar(const void *buf, size_t n, uint8_t threshold);
 size_t kn_asm_byte_find_gt(const void *buf, size_t n, uint8_t threshold);
 
+/*
+ * Return the index of the first uint8_t in buf[0..n-1] strictly less than
+ * threshold, or n if none is found (including when n == 0, buf == NULL, or
+ * threshold == 0).
+ */
+size_t kn_byte_find_lt_scalar(const void *buf, size_t n, uint8_t threshold);
+size_t kn_asm_byte_find_lt(const void *buf, size_t n, uint8_t threshold);
+
+/*
+ * Return the index of the first uint32_t in buf[0..n-1] equal to needle,
+ * or n if none is found (including when n == 0 or buf == NULL).
+ */
+size_t kn_u32_find_eq_scalar(const uint32_t *buf, size_t n, uint32_t needle);
+size_t kn_asm_u32_find_eq(const uint32_t *buf, size_t n, uint32_t needle);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -752,6 +767,8 @@ uint32_t kn_u16_sum_u32_avx2(const uint16_t *data, size_t count);
 size_t kn_u16_eq_count_avx2(const uint16_t *data, size_t count, uint16_t needle);
 int32_t kn_i16_sum_i32_avx2(const int16_t *data, size_t count);
 size_t kn_byte_find_gt_avx2(const void *buf, size_t n, uint8_t threshold);
+size_t kn_byte_find_lt_avx2(const void *buf, size_t n, uint8_t threshold);
+size_t kn_u32_find_eq_avx2(const uint32_t *buf, size_t n, uint32_t needle);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -885,6 +902,8 @@ uint32_t kn_u16_sum_u32_wasm_simd128(const uint16_t *data, size_t count);
 size_t kn_u16_eq_count_wasm_simd128(const uint16_t *data, size_t count, uint16_t needle);
 int32_t kn_i16_sum_i32_wasm_simd128(const int16_t *data, size_t count);
 size_t kn_byte_find_gt_wasm_simd128(const void *buf, size_t n, uint8_t threshold);
+size_t kn_byte_find_lt_wasm_simd128(const void *buf, size_t n, uint8_t threshold);
+size_t kn_u32_find_eq_wasm_simd128(const uint32_t *buf, size_t n, uint32_t needle);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
