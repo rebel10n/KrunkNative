@@ -8020,6 +8020,174 @@ kn_rgba_invert_alpha_avx2:
     ret
     .size kn_rgba_invert_alpha_avx2, .-kn_rgba_invert_alpha_avx2
 
+
+/*
+ * void kn_rgba_copy_alpha_only_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     size_t pixel_count)      // %rdx
+ *
+ * Copies only the alpha byte from src into dst while preserving dst's existing
+ * R, G, B bytes using vpand/vpor with 0xFF000000 and 0x00FFFFFF masks.
+ * Processes 8 px (32 B) per YMM iteration, 4 px (16 B) XMM tail, and 1 px
+ * (4 B) scalar tail. Zero stack allocation; safe aliasing dst == src; zero
+ * over-read; 0-LSB exact parity with scalar.
+ */
+    .globl kn_rgba_copy_alpha_only_avx2
+    .type  kn_rgba_copy_alpha_only_avx2, @function
+    .p2align 4
+kn_rgba_copy_alpha_only_avx2:
+    testq           %rdx, %rdx
+    jz              .Lcao_ret
+
+    movl            $0xff000000, %eax
+    vmovd           %eax, %xmm2
+    vpbroadcastd    %xmm2, %ymm2            /* Alpha mask (0xFF000000) */
+    movl            $0x00ffffff, %eax
+    vmovd           %eax, %xmm3
+    vpbroadcastd    %xmm3, %ymm3            /* RGB mask (0x00FFFFFF) */
+
+    cmpq            $8, %rdx
+    jb              .Lcao_tail4
+
+    .p2align 4
+.Lcao_loop8:
+    vmovdqu         0(%rsi), %ymm0          /* src */
+    vmovdqu         0(%rdi), %ymm1          /* dst */
+    vpand           %ymm2, %ymm0, %ymm0     /* src A */
+    vpand           %ymm3, %ymm1, %ymm1     /* dst RGB */
+    vpor            %ymm1, %ymm0, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    subq            $8, %rdx
+    cmpq            $8, %rdx
+    jae             .Lcao_loop8
+
+.Lcao_tail4:
+    cmpq            $4, %rdx
+    jb              .Lcao_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vmovdqu         0(%rdi), %xmm1
+    vpand           %xmm2, %xmm0, %xmm0
+    vpand           %xmm3, %xmm1, %xmm1
+    vpor            %xmm1, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    subq            $4, %rdx
+
+.Lcao_tail1:
+    testq           %rdx, %rdx
+    jz              .Lcao_done
+
+    .p2align 4
+.Lcao_tloop:
+    vmovd           0(%rsi), %xmm0
+    vmovd           0(%rdi), %xmm1
+    vpand           %xmm2, %xmm0, %xmm0
+    vpand           %xmm3, %xmm1, %xmm1
+    vpor            %xmm1, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    decq            %rdx
+    jnz             .Lcao_tloop
+
+.Lcao_done:
+    vzeroupper
+.Lcao_ret:
+    ret
+    .size kn_rgba_copy_alpha_only_avx2, .-kn_rgba_copy_alpha_only_avx2
+
+
+/*
+ * void kn_rgba_fill_rgb_keep_alpha_avx2(
+ *     uint8_t *dst_rgba,   // %rdi
+ *     uint8_t r,           // %esi
+ *     uint8_t g,           // %edx
+ *     uint8_t b,           // %ecx
+ *     size_t pixel_count)  // %r8
+ *
+ * Sets every pixel's R, G, B bytes to constant (r, g, b) while preserving
+ * dst's existing alpha byte via vpand(0xFF000000) + vpor(rgb_packed).
+ * Processes 8 px (32 B) per YMM iteration, 4 px (16 B) XMM tail, and 1 px
+ * (4 B) scalar tail. Zero stack allocation; safe in-place; zero over-read;
+ * 0-LSB exact parity with scalar.
+ */
+    .globl kn_rgba_fill_rgb_keep_alpha_avx2
+    .type  kn_rgba_fill_rgb_keep_alpha_avx2, @function
+    .p2align 4
+kn_rgba_fill_rgb_keep_alpha_avx2:
+    testq           %r8, %r8
+    jz              .Lfrka_ret
+
+    movzbl          %sil, %eax              /* r */
+    movzbl          %dl, %r9d               /* g */
+    shll            $8, %r9d
+    orl             %r9d, %eax
+    movzbl          %cl, %r9d               /* b */
+    shll            $16, %r9d
+    orl             %r9d, %eax              /* rgb_packed = r | (g<<8) | (b<<16) */
+    vmovd           %eax, %xmm3
+    vpbroadcastd    %xmm3, %ymm3
+
+    movl            $0xff000000, %eax
+    vmovd           %eax, %xmm2
+    vpbroadcastd    %xmm2, %ymm2            /* Alpha mask (0xFF000000) */
+
+    cmpq            $8, %r8
+    jb              .Lfrka_tail4
+
+    .p2align 4
+.Lfrka_loop8:
+    vmovdqu         0(%rdi), %ymm0
+    vpand           %ymm2, %ymm0, %ymm0     /* dst A */
+    vpor            %ymm3, %ymm0, %ymm0     /* constant RGB | dst A */
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rdi
+    subq            $8, %r8
+    cmpq            $8, %r8
+    jae             .Lfrka_loop8
+
+.Lfrka_tail4:
+    cmpq            $4, %r8
+    jb              .Lfrka_tail1
+
+    vmovdqu         0(%rdi), %xmm0
+    vpand           %xmm2, %xmm0, %xmm0
+    vpor            %xmm3, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rdi
+    subq            $4, %r8
+
+.Lfrka_tail1:
+    testq           %r8, %r8
+    jz              .Lfrka_done
+
+    .p2align 4
+.Lfrka_tloop:
+    vmovd           0(%rdi), %xmm0
+    vpand           %xmm2, %xmm0, %xmm0
+    vpor            %xmm3, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rdi
+    decq            %r8
+    jnz             .Lfrka_tloop
+
+.Lfrka_done:
+    vzeroupper
+.Lfrka_ret:
+    ret
+    .size kn_rgba_fill_rgb_keep_alpha_avx2, .-kn_rgba_fill_rgb_keep_alpha_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:

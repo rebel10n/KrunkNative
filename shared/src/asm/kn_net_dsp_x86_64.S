@@ -4754,6 +4754,221 @@ kn_ascii_all_lower_avx2:
     ret
 .size kn_ascii_all_lower_avx2, .-kn_ascii_all_lower_avx2
 
+/*
+ * int kn_i32_minmax_avx2(
+ *     const int32_t *data,     %rdi
+ *     size_t count,            %rsi
+ *     int32_t *out_min,        %rdx
+ *     int32_t *out_max)        %rcx
+ *
+ * Single-pass signed 32-bit min/max across count elements.
+ * 8x int32_t/iter AVX2 vpminsd + vpmaxsd loop, 4x XMM step, horizontal
+ * reduction, scalar tail. Zero stack usage.
+ * Returns 1 if count > 0 and data != NULL, else 0 leaving outputs untouched.
+ * Handles NULL out_min/out_max and out_min == out_max.
+ */
+.p2align 4
+.globl kn_i32_minmax_avx2
+.type kn_i32_minmax_avx2, @function
+kn_i32_minmax_avx2:
+    testq %rsi, %rsi
+    jz    .Li32mm_ret_zero
+    testq %rdi, %rdi
+    jz    .Li32mm_ret_zero
+
+    cmpq $8, %rsi
+    jb   .Li32mm_check4
+
+    vmovdqu (%rdi), %ymm0
+    vmovdqa %ymm0, %ymm1
+    addq    $32, %rdi
+    subq    $8, %rsi
+    cmpq    $8, %rsi
+    jb      .Li32mm_fold_ymm
+
+.p2align 4
+.Li32mm_loop8:
+    vmovdqu (%rdi), %ymm2
+    vpminsd %ymm2, %ymm0, %ymm0
+    vpmaxsd %ymm2, %ymm1, %ymm1
+    addq    $32, %rdi
+    subq    $8, %rsi
+    cmpq    $8, %rsi
+    jae     .Li32mm_loop8
+
+.Li32mm_fold_ymm:
+    vextracti128 $1, %ymm0, %xmm2
+    vpminsd      %xmm2, %xmm0, %xmm0
+    vextracti128 $1, %ymm1, %xmm3
+    vpmaxsd      %xmm3, %xmm1, %xmm1
+    vzeroupper
+
+    cmpq $4, %rsi
+    jb   .Li32mm_reduce_xmm
+    vmovdqu (%rdi), %xmm2
+    vpminsd %xmm2, %xmm0, %xmm0
+    vpmaxsd %xmm2, %xmm1, %xmm1
+    addq    $16, %rdi
+    subq    $4, %rsi
+    jmp     .Li32mm_reduce_xmm
+
+.Li32mm_check4:
+    cmpq $4, %rsi
+    jb   .Li32mm_small
+    vmovdqu (%rdi), %xmm0
+    vmovdqa %xmm0, %xmm1
+    addq    $16, %rdi
+    subq    $4, %rsi
+
+.Li32mm_reduce_xmm:
+    vpshufd $0xEE, %xmm0, %xmm2
+    vpminsd %xmm2, %xmm0, %xmm0
+    vpshufd $0x55, %xmm0, %xmm2
+    vpminsd %xmm2, %xmm0, %xmm0
+    vmovd   %xmm0, %r8d
+
+    vpshufd $0xEE, %xmm1, %xmm3
+    vpmaxsd %xmm3, %xmm1, %xmm1
+    vpshufd $0x55, %xmm1, %xmm3
+    vpmaxsd %xmm3, %xmm1, %xmm1
+    vmovd   %xmm1, %r9d
+
+    testq %rsi, %rsi
+    jz    .Li32mm_store
+    jmp   .Li32mm_tail
+
+.Li32mm_small:
+    movl (%rdi), %r8d
+    movl %r8d, %r9d
+    addq $4, %rdi
+    decq %rsi
+    jz   .Li32mm_store
+
+.p2align 4
+.Li32mm_tail:
+    movl   (%rdi), %eax
+    cmpl   %r8d, %eax
+    cmovll %eax, %r8d
+    cmpl   %r9d, %eax
+    cmovgl %eax, %r9d
+    addq   $4, %rdi
+    decq   %rsi
+    jnz    .Li32mm_tail
+
+.Li32mm_store:
+    testq %rdx, %rdx
+    jz    .Li32mm_store_max
+    movl  %r8d, (%rdx)
+.Li32mm_store_max:
+    testq %rcx, %rcx
+    jz    .Li32mm_ret_one
+    movl  %r9d, (%rcx)
+.Li32mm_ret_one:
+    movl  $1, %eax
+    ret
+
+.Li32mm_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_i32_minmax_avx2, .-kn_i32_minmax_avx2
+
+/*
+ * uint32_t kn_i32_abs_max_avx2(
+ *     const int32_t *data,     %rdi
+ *     size_t count)            %rsi
+ *
+ * Computes max absolute value [0, 2147483648u] across count signed 32-bit
+ * elements as uint32_t. vpabsd maps INT32_MIN (-2147483648) to 0x80000000
+ * (2147483648u unsigned), and vpmaxud compares unsigned 32-bit lanes without
+ * signed overflow.
+ * 8x int32_t/iter AVX2 loop, 4x XMM step, horizontal reduction, scalar tail.
+ * Returns 0 when count == 0 or data == NULL. Zero stack usage.
+ */
+.p2align 4
+.globl kn_i32_abs_max_avx2
+.type kn_i32_abs_max_avx2, @function
+kn_i32_abs_max_avx2:
+    testq %rsi, %rsi
+    jz    .Li32am_ret_zero
+    testq %rdi, %rdi
+    jz    .Li32am_ret_zero
+
+    cmpq $8, %rsi
+    jb   .Li32am_check4
+
+    vmovdqu (%rdi), %ymm0
+    vpabsd  %ymm0, %ymm0
+    addq    $32, %rdi
+    subq    $8, %rsi
+    cmpq    $8, %rsi
+    jb      .Li32am_fold_ymm
+
+.p2align 4
+.Li32am_loop8:
+    vmovdqu (%rdi), %ymm1
+    vpabsd  %ymm1, %ymm1
+    vpmaxud %ymm1, %ymm0, %ymm0
+    addq    $32, %rdi
+    subq    $8, %rsi
+    cmpq    $8, %rsi
+    jae     .Li32am_loop8
+
+.Li32am_fold_ymm:
+    vextracti128 $1, %ymm0, %xmm1
+    vpmaxud      %xmm1, %xmm0, %xmm0
+    vzeroupper
+
+    cmpq $4, %rsi
+    jb   .Li32am_reduce_xmm
+    vmovdqu (%rdi), %xmm1
+    vpabsd  %xmm1, %xmm1
+    vpmaxud %xmm1, %xmm0, %xmm0
+    addq    $16, %rdi
+    subq    $4, %rsi
+    jmp     .Li32am_reduce_xmm
+
+.Li32am_check4:
+    cmpq $4, %rsi
+    jb   .Li32am_small
+    vmovdqu (%rdi), %xmm0
+    vpabsd  %xmm0, %xmm0
+    addq    $16, %rdi
+    subq    $4, %rsi
+
+.Li32am_reduce_xmm:
+    vpshufd $0xEE, %xmm0, %xmm1
+    vpmaxud %xmm1, %xmm0, %xmm0
+    vpshufd $0x55, %xmm0, %xmm1
+    vpmaxud %xmm1, %xmm0, %xmm0
+    vmovd   %xmm0, %eax
+    testq   %rsi, %rsi
+    jz      .Li32am_ret
+    jmp     .Li32am_tail
+
+.Li32am_small:
+    xorl %eax, %eax
+
+.p2align 4
+.Li32am_tail:
+    movl   (%rdi), %ecx
+    movl   %ecx, %edx
+    negl   %edx
+    testl  %ecx, %ecx
+    cmovsl %edx, %ecx
+    cmpl   %eax, %ecx
+    cmoval %ecx, %eax
+    addq   $4, %rdi
+    decq   %rsi
+    jnz    .Li32am_tail
+
+.Li32am_ret:
+    ret
+
+.Li32am_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_i32_abs_max_avx2, .-kn_i32_abs_max_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits
