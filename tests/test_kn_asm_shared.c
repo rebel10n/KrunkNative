@@ -6500,6 +6500,225 @@ static int test_u32_find_eq(uint32_t *out_mismatches) {
     return mismatches != 0 ? 1 : 0;
 }
 
+static int test_u32_find_ne(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    int printed = 0;
+    const size_t max_n = 65536; /* 256 KiB of uint32_t */
+    uint8_t *raw = (uint8_t *)malloc(max_n * 4u + 64u);
+    if (!raw) return 1;
+
+    /* NULL / n == 0 guards return n. */
+    if (kn_u32_find_ne_scalar(NULL, 0, 0u) != 0u ||
+        kn_asm_u32_find_ne(NULL, 0, 0u) != 0u ||
+        kn_u32_find_ne_scalar(NULL, 19, 0xFFFFFFFFu) != 19u ||
+        kn_asm_u32_find_ne(NULL, 19, 0xFFFFFFFFu) != 19u ||
+        kn_u32_find_ne_scalar((const uint32_t *)raw, 0, 0u) != 0u ||
+        kn_asm_u32_find_ne((const uint32_t *)raw, 0, 0u) != 0u ||
+        kn_u32_find_ne_scalar((const uint32_t *)raw, 0, 0xFFFFFFFFu) != 0u ||
+        kn_asm_u32_find_ne((const uint32_t *)raw, 0, 0xFFFFFFFFu) != 0u) {
+        mismatches++;
+    }
+
+    const uint32_t needles[5] = {0u, 0xFFFFFFFFu, 0x80000000u, 0x12345678u, 0xCAFEBABEu};
+
+    /* Exhaustive lengths 0..65 across byte offsets 0..3 (incl. +1 unaligned). */
+    for (size_t boff = 0; boff < 4; boff++) {
+        for (size_t n = 0; n <= 65; n++) {
+            uint8_t *base = raw + boff + 4;
+            for (size_t ni = 0; ni < 5; ni++) {
+                uint32_t needle = needles[ni];
+                uint32_t other = needle ^ 1u;
+                /* Sentinels != needle must never be read. */
+                memcpy(base - 4, &other, 4);
+                memcpy(base + n * 4u, &other, 4);
+                for (size_t i = 0; i < n; i++) {
+                    memcpy(base + i * 4u, &needle, 4);
+                }
+                size_t r0 = kn_u32_find_ne_scalar((const uint32_t *)base, n, needle);
+                size_t g0 = kn_asm_u32_find_ne((const uint32_t *)base, n, needle);
+                if (r0 != n || g0 != n) {
+                    if (printed < 8) {
+                        fprintf(stderr, "FAIL u32_find_ne all_eq n=%zu boff=%zu needle=%08x r=%zu g=%zu\n",
+                                n, boff, needle, r0, g0);
+                        printed++;
+                    }
+                    mismatches++;
+                }
+                /* Single mismatch at every position. */
+                for (size_t pos = 0; pos < n; pos++) {
+                    memcpy(base + pos * 4u, &other, 4);
+                    size_t r = kn_u32_find_ne_scalar((const uint32_t *)base, n, needle);
+                    size_t g = kn_asm_u32_find_ne((const uint32_t *)base, n, needle);
+                    if (r != pos || g != pos) {
+                        if (printed < 8) {
+                            fprintf(stderr, "FAIL u32_find_ne hit1 n=%zu boff=%zu needle=%08x pos=%zu r=%zu g=%zu\n",
+                                    n, boff, needle, pos, r, g);
+                            printed++;
+                        }
+                        mismatches++;
+                    }
+                    memcpy(base + pos * 4u, &needle, 4);
+                }
+                /* Single-byte mismatch in every byte lane must be detected. */
+                if (n > 0) {
+                    for (int lane = 0; lane < 4; lane++) {
+                        uint32_t bad = needle ^ (0x01u << (lane * 8));
+                        memcpy(base + (n - 1) * 4u, &bad, 4);
+                        if (kn_asm_u32_find_ne((const uint32_t *)base, n, needle) != n - 1) {
+                            mismatches++;
+                        }
+                    }
+                    memcpy(base + (n - 1) * 4u, &needle, 4);
+                }
+            }
+            /* Random data parity. */
+            for (size_t i = 0; i < n; i++) {
+                uint32_t v = (rng_next() & 7u) == 0u ? rng_next() : needles[0];
+                memcpy(base + i * 4u, &v, 4);
+            }
+            for (size_t ni = 0; ni < 5; ni++) {
+                uint32_t needle = needles[ni];
+                if (kn_u32_find_ne_scalar((const uint32_t *)base, n, needle) !=
+                    kn_asm_u32_find_ne((const uint32_t *)base, n, needle)) {
+                    mismatches++;
+                }
+            }
+        }
+    }
+
+    /* 256 KiB unaligned +1 scan tests with sentinels != needle. */
+    uint8_t *big = raw + 1 + 4;
+    for (size_t ni = 0; ni < 5; ni++) {
+        uint32_t needle = needles[ni];
+        uint32_t other = needle ^ 0x01010101u;
+        memcpy(big - 4, &other, 4);
+        memcpy(big + max_n * 4u, &other, 4);
+        for (size_t i = 0; i < max_n; i++) {
+            memcpy(big + i * 4u, &needle, 4);
+        }
+        if (kn_asm_u32_find_ne((const uint32_t *)big, max_n, needle) != max_n) mismatches++;
+        memcpy(big + (max_n - 1) * 4u, &other, 4);
+        if (kn_asm_u32_find_ne((const uint32_t *)big, max_n, needle) != max_n - 1) mismatches++;
+        memcpy(big + (max_n - 5) * 4u, &other, 4);
+        if (kn_asm_u32_find_ne((const uint32_t *)big, max_n, needle) != max_n - 5) mismatches++;
+        memcpy(big + (max_n / 2 + 3) * 4u, &other, 4);
+        if (kn_asm_u32_find_ne((const uint32_t *)big, max_n, needle) != max_n / 2 + 3) mismatches++;
+    }
+
+    free(raw);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
+static int test_u16_find_eq(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    int printed = 0;
+    const size_t max_n = 131072; /* 256 KiB of uint16_t */
+    uint8_t *raw = (uint8_t *)malloc(max_n * 2u + 64u);
+    if (!raw) return 1;
+
+    /* NULL / n == 0 guards return n. */
+    if (kn_u16_find_eq_scalar(NULL, 0, 0u) != 0u ||
+        kn_asm_u16_find_eq(NULL, 0, 0u) != 0u ||
+        kn_u16_find_eq_scalar(NULL, 19, 0xFFFFu) != 19u ||
+        kn_asm_u16_find_eq(NULL, 19, 0xFFFFu) != 19u ||
+        kn_u16_find_eq_scalar((const uint16_t *)raw, 0, 0u) != 0u ||
+        kn_asm_u16_find_eq((const uint16_t *)raw, 0, 0u) != 0u ||
+        kn_u16_find_eq_scalar((const uint16_t *)raw, 0, 0xFFFFu) != 0u ||
+        kn_asm_u16_find_eq((const uint16_t *)raw, 0, 0xFFFFu) != 0u) {
+        mismatches++;
+    }
+
+    const uint16_t needles[5] = {0u, 0xFFFFu, 0x8000u, 0x1234u, 0xBEEFu};
+
+    /* Exhaustive lengths 0..65 across byte offsets 0..3 (incl. +1 unaligned). */
+    for (size_t boff = 0; boff < 4; boff++) {
+        for (size_t n = 0; n <= 65; n++) {
+            uint8_t *base = raw + boff + 2;
+            for (size_t ni = 0; ni < 5; ni++) {
+                uint16_t needle = needles[ni];
+                uint16_t other = (uint16_t)(needle ^ 1u);
+                /* Sentinels == needle must never be read. */
+                memcpy(base - 2, &needle, 2);
+                memcpy(base + n * 2u, &needle, 2);
+                for (size_t i = 0; i < n; i++) {
+                    memcpy(base + i * 2u, &other, 2);
+                }
+                size_t r0 = kn_u16_find_eq_scalar((const uint16_t *)base, n, needle);
+                size_t g0 = kn_asm_u16_find_eq((const uint16_t *)base, n, needle);
+                if (r0 != n || g0 != n) {
+                    if (printed < 8) {
+                        fprintf(stderr, "FAIL u16_find_eq miss n=%zu boff=%zu needle=%04x r=%zu g=%zu\n",
+                                n, boff, needle, r0, g0);
+                        printed++;
+                    }
+                    mismatches++;
+                }
+                /* Single match at every position. */
+                for (size_t pos = 0; pos < n; pos++) {
+                    memcpy(base + pos * 2u, &needle, 2);
+                    size_t r = kn_u16_find_eq_scalar((const uint16_t *)base, n, needle);
+                    size_t g = kn_asm_u16_find_eq((const uint16_t *)base, n, needle);
+                    if (r != pos || g != pos) {
+                        if (printed < 8) {
+                            fprintf(stderr, "FAIL u16_find_eq hit1 n=%zu boff=%zu needle=%04x pos=%zu r=%zu g=%zu\n",
+                                    n, boff, needle, pos, r, g);
+                            printed++;
+                        }
+                        mismatches++;
+                    }
+                    memcpy(base + pos * 2u, &other, 2);
+                }
+                /* Single-byte mismatches in both byte lanes must not match. */
+                if (n > 0) {
+                    for (int lane = 0; lane < 2; lane++) {
+                        uint16_t bad = (uint16_t)(needle ^ (0x01u << (lane * 8)));
+                        memcpy(base + (n - 1) * 2u, &bad, 2);
+                        if (kn_asm_u16_find_eq((const uint16_t *)base, n, needle) != n) {
+                            mismatches++;
+                        }
+                    }
+                }
+            }
+            /* Random data parity. */
+            for (size_t i = 0; i < n; i++) {
+                uint16_t v = (rng_next() & 7u) == 0u ? needles[rng_next() % 5u] : (uint16_t)rng_next();
+                memcpy(base + i * 2u, &v, 2);
+            }
+            for (size_t ni = 0; ni < 5; ni++) {
+                uint16_t needle = needles[ni];
+                if (kn_u16_find_eq_scalar((const uint16_t *)base, n, needle) !=
+                    kn_asm_u16_find_eq((const uint16_t *)base, n, needle)) {
+                    mismatches++;
+                }
+            }
+        }
+    }
+
+    /* 256 KiB unaligned +1 scan tests with sentinels equal to needle. */
+    uint8_t *big = raw + 1 + 2;
+    for (size_t ni = 0; ni < 5; ni++) {
+        uint16_t needle = needles[ni];
+        uint16_t other = (uint16_t)(needle ^ 0x0101u);
+        memcpy(big - 2, &needle, 2);
+        memcpy(big + max_n * 2u, &needle, 2);
+        for (size_t i = 0; i < max_n; i++) {
+            memcpy(big + i * 2u, &other, 2);
+        }
+        if (kn_asm_u16_find_eq((const uint16_t *)big, max_n, needle) != max_n) mismatches++;
+        memcpy(big + (max_n - 1) * 2u, &needle, 2);
+        if (kn_asm_u16_find_eq((const uint16_t *)big, max_n, needle) != max_n - 1) mismatches++;
+        memcpy(big + (max_n - 9) * 2u, &needle, 2);
+        if (kn_asm_u16_find_eq((const uint16_t *)big, max_n, needle) != max_n - 9) mismatches++;
+        memcpy(big + (max_n / 2 + 5) * 2u, &needle, 2);
+        if (kn_asm_u16_find_eq((const uint16_t *)big, max_n, needle) != max_n / 2 + 5) mismatches++;
+    }
+
+    free(raw);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -8615,6 +8834,76 @@ static void bench_all(void) {
         }
         free(ubuf);
     }
+
+    /* 60. u32_find_ne (4 KiB, 64 KiB, 256 KiB full scan, needle=0xDEADBEEFu) */
+    {
+        const size_t usizes[3] = {4096, 65536, 262144};
+        const int uiters[3] = {100000, 10000, 2000};
+        uint32_t *ubuf = (uint32_t *)malloc(262144);
+        if (ubuf) {
+            for (size_t i = 0; i < 262144 / 4u; i++) {
+                ubuf[i] = 0xDEADBEEFu;
+            }
+            for (int s = 0; s < 3; s++) {
+                size_t sz = usizes[s];
+                size_t cnt = sz / 4u;
+                int iters = uiters[s];
+                uint32_t acc = 0;
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc ^= (uint32_t)kn_u32_find_ne_scalar(ubuf, cnt, 0xDEADBEEFu);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= acc;
+
+                acc = 0;
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc ^= (uint32_t)kn_asm_u32_find_ne(ubuf, cnt, 0xDEADBEEFu);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= acc;
+                printf("BENCH u32_find_ne_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, (double)sz / t_scalar, t_asm, (double)sz / t_asm, t_scalar / t_asm);
+            }
+        }
+        free(ubuf);
+    }
+
+    /* 61. u16_find_eq (4 KiB, 64 KiB, 256 KiB full scan, needle=0xBEEFu) */
+    {
+        const size_t usizes[3] = {4096, 65536, 262144};
+        const int uiters[3] = {100000, 10000, 2000};
+        uint16_t *hbuf = (uint16_t *)malloc(262144);
+        if (hbuf) {
+            for (size_t i = 0; i < 262144 / 2u; i++) {
+                hbuf[i] = (uint16_t)((i * 40503u) & 0x7FFFu);
+            }
+            for (int s = 0; s < 3; s++) {
+                size_t sz = usizes[s];
+                size_t cnt = sz / 2u;
+                int iters = uiters[s];
+                uint32_t acc = 0;
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc ^= (uint32_t)kn_u16_find_eq_scalar(hbuf, cnt, 0xBEEFu);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= acc;
+
+                acc = 0;
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc ^= (uint32_t)kn_asm_u16_find_eq(hbuf, cnt, 0xBEEFu);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= acc;
+                printf("BENCH u16_find_eq_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, (double)sz / t_scalar, t_asm, (double)sz / t_asm, t_scalar / t_asm);
+            }
+        }
+        free(hbuf);
+    }
 }
 
 int main(void) {
@@ -8810,6 +9099,14 @@ int main(void) {
     int rc_u32fe = test_u32_find_eq(&u32fe_mm);
     printf("PARITY u32_find_eq: mismatches=%u  status=%s\n", u32fe_mm, rc_u32fe == 0 ? "PASS" : "FAIL");
 
+    uint32_t u32fne_mm = 0;
+    int rc_u32fne = test_u32_find_ne(&u32fne_mm);
+    printf("PARITY u32_find_ne: mismatches=%u  status=%s\n", u32fne_mm, rc_u32fne == 0 ? "PASS" : "FAIL");
+
+    uint32_t u16fe_mm = 0;
+    int rc_u16fe = test_u16_find_eq(&u16fe_mm);
+    printf("PARITY u16_find_eq: mismatches=%u  status=%s\n", u16fe_mm, rc_u16fe == 0 ? "PASS" : "FAIL");
+
     uint32_t aabb_mm = 0;
     int rc_aabb = test_aabb_overlap4(&aabb_mm);
     printf("PARITY aabb_overlap4: mismatches=%u  status=%s\n", aabb_mm, rc_aabb == 0 ? "PASS" : "FAIL");
@@ -8931,7 +9228,7 @@ int main(void) {
 
     if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_hdec || rc_b64 || rc_b64d || rc_b64ud || rc_jes || rc_tl || rc_tu || rc_mc2 || rc_mc1 || rc_aec || rc_meq || rc_bc || rc_mcn || rc_xks || rc_bmm || rc_miz || rc_dig || rc_u32s || rc_ahex || rc_u32mm || rc_aprn || rc_u32eq || rc_aalp || rc_brep || rc_aaln || rc_atrm || rc_atrr || rc_u16mm || rc_i16mm || rc_i16am || rc_aupp || rc_alow || rc_i32mm || rc_i32am || rc_u16s || rc_u16eq || rc_aabb || rc_dist || rc_vel ||
         rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp ||
-        rc_obb || rc_sw || rc_slerp || rc_ms_obb || rc_i16s || rc_bfg || rc_bfl || rc_u32fe) {
+        rc_obb || rc_sw || rc_slerp || rc_ms_obb || rc_i16s || rc_bfg || rc_bfl || rc_u32fe || rc_u32fne || rc_u16fe) {
         return 1;
     }
 

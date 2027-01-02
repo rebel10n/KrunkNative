@@ -5607,6 +5607,214 @@ kn_u32_find_eq_avx2:
     ret
 .size kn_u32_find_eq_avx2, .-kn_u32_find_eq_avx2
 
+/*
+ * size_t kn_u32_find_ne_avx2(
+ *     const uint32_t *buf,     %rdi
+ *     size_t n,                %rsi
+ *     uint32_t needle)         %edx
+ *
+ * Returns index of the first uint32_t not equal to needle in buf[0..n-1],
+ * or n if all equal needle (including n == 0 or buf == NULL).
+ * 8 u32/iter YMM loop via vpcmpeqd + vmovmskps + xor $0xff + bsfl,
+ * 4 u32/iter XMM step (xor $0x0f), scalar tail. Zero stack usage, zero rodata.
+ */
+.p2align 4
+.globl kn_u32_find_ne_avx2
+.type kn_u32_find_ne_avx2, @function
+kn_u32_find_ne_avx2:
+    movq  %rsi, %rax
+    testq %rsi, %rsi
+    jz    .Lu32fne_ret_n
+    testq %rdi, %rdi
+    jz    .Lu32fne_ret_n
+
+    movq %rdi, %r8
+    cmpq $8, %rsi
+    jb   .Lu32fne_check4
+
+    vmovd        %edx, %xmm0
+    vpbroadcastd %xmm0, %ymm0
+
+.p2align 4
+.Lu32fne_loop8:
+    vpcmpeqd  (%rdi), %ymm0, %ymm1
+    vmovmskps %ymm1, %ecx
+    xorl      $0xff, %ecx
+    jnz       .Lu32fne_hit_ymm
+    addq      $32, %rdi
+    subq      $8, %rsi
+    cmpq      $8, %rsi
+    jae       .Lu32fne_loop8
+
+    cmpq $4, %rsi
+    jb   .Lu32fne_vzero
+
+    vpcmpeqd  (%rdi), %xmm0, %xmm1
+    vmovmskps %xmm1, %ecx
+    xorl      $0x0f, %ecx
+    jnz       .Lu32fne_hit_ymm
+    addq      $16, %rdi
+    subq      $4, %rsi
+
+.Lu32fne_vzero:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lu32fne_ret_n
+    jmp   .Lu32fne_tail
+
+.Lu32fne_hit_ymm:
+    bsfl %ecx, %eax
+    subq %r8, %rdi
+    shrq $2, %rdi
+    addq %rdi, %rax
+    vzeroupper
+    ret
+
+.Lu32fne_check4:
+    cmpq $4, %rsi
+    jb   .Lu32fne_tail
+
+    vmovd     %edx, %xmm0
+    vpshufd   $0x00, %xmm0, %xmm0
+    vpcmpeqd  (%rdi), %xmm0, %xmm1
+    vmovmskps %xmm1, %ecx
+    xorl      $0x0f, %ecx
+    jnz       .Lu32fne_hit_xmm
+    addq      $16, %rdi
+    subq      $4, %rsi
+    jz        .Lu32fne_ret_n
+
+.p2align 4
+.Lu32fne_tail:
+    cmpl %edx, (%rdi)
+    jne  .Lu32fne_hit_tail
+    addq $4, %rdi
+    decq %rsi
+    jnz  .Lu32fne_tail
+
+.Lu32fne_ret_n:
+    ret
+
+.Lu32fne_hit_xmm:
+    bsfl %ecx, %eax
+    subq %r8, %rdi
+    shrq $2, %rdi
+    addq %rdi, %rax
+    ret
+
+.Lu32fne_hit_tail:
+    movq %rdi, %rax
+    subq %r8, %rax
+    shrq $2, %rax
+    ret
+.size kn_u32_find_ne_avx2, .-kn_u32_find_ne_avx2
+
+/*
+ * size_t kn_u16_find_eq_avx2(
+ *     const uint16_t *buf,     %rdi
+ *     size_t n,                %rsi
+ *     uint16_t needle)         %edx
+ *
+ * Returns index of the first uint16_t equal to needle in buf[0..n-1],
+ * or n if none is found (including n == 0 or buf == NULL).
+ * 16 u16/iter YMM loop via vpcmpeqw + vpmovmskb + bsfl + shr $1,
+ * 8 u16/iter XMM step, scalar tail. Zero stack usage, zero rodata.
+ */
+.p2align 4
+.globl kn_u16_find_eq_avx2
+.type kn_u16_find_eq_avx2, @function
+kn_u16_find_eq_avx2:
+    movq   %rsi, %rax
+    testq  %rsi, %rsi
+    jz     .Lu16fe_ret_n
+    testq  %rdi, %rdi
+    jz     .Lu16fe_ret_n
+
+    movzwl %dx, %edx
+    movq   %rdi, %r8
+    cmpq   $16, %rsi
+    jb     .Lu16fe_check8
+
+    vmovd        %edx, %xmm0
+    vpbroadcastw %xmm0, %ymm0
+
+.p2align 4
+.Lu16fe_loop16:
+    vpcmpeqw  (%rdi), %ymm0, %ymm1
+    vpmovmskb %ymm1, %ecx
+    testl     %ecx, %ecx
+    jnz       .Lu16fe_hit_ymm
+    addq      $32, %rdi
+    subq      $16, %rsi
+    cmpq      $16, %rsi
+    jae       .Lu16fe_loop16
+
+    cmpq $8, %rsi
+    jb   .Lu16fe_vzero
+
+    vpcmpeqw  (%rdi), %xmm0, %xmm1
+    vpmovmskb %xmm1, %ecx
+    testl     %ecx, %ecx
+    jnz       .Lu16fe_hit_ymm
+    addq      $16, %rdi
+    subq      $8, %rsi
+
+.Lu16fe_vzero:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lu16fe_ret_n
+    jmp   .Lu16fe_tail
+
+.Lu16fe_hit_ymm:
+    bsfl %ecx, %eax
+    shrl $1, %eax
+    subq %r8, %rdi
+    shrq $1, %rdi
+    addq %rdi, %rax
+    vzeroupper
+    ret
+
+.Lu16fe_check8:
+    cmpq $8, %rsi
+    jb   .Lu16fe_tail
+
+    vmovd        %edx, %xmm0
+    vpbroadcastw %xmm0, %xmm0
+    vpcmpeqw     (%rdi), %xmm0, %xmm1
+    vpmovmskb    %xmm1, %ecx
+    testl        %ecx, %ecx
+    jnz          .Lu16fe_hit_xmm
+    addq         $16, %rdi
+    subq         $8, %rsi
+    jz           .Lu16fe_ret_n
+
+.p2align 4
+.Lu16fe_tail:
+    movzwl (%rdi), %ecx
+    cmpl   %edx, %ecx
+    je     .Lu16fe_hit_tail
+    addq   $2, %rdi
+    decq   %rsi
+    jnz    .Lu16fe_tail
+
+.Lu16fe_ret_n:
+    ret
+
+.Lu16fe_hit_xmm:
+    bsfl %ecx, %eax
+    shrl $1, %eax
+    subq %r8, %rdi
+    shrq $1, %rdi
+    addq %rdi, %rax
+    ret
+
+.Lu16fe_hit_tail:
+    movq %rdi, %rax
+    subq %r8, %rax
+    shrq $1, %rax
+    ret
+.size kn_u16_find_eq_avx2, .-kn_u16_find_eq_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits
