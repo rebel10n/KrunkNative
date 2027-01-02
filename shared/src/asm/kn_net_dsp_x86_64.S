@@ -7730,6 +7730,141 @@ kn_i16_find_ne_avx2:
     ret
 .size kn_i16_find_ne_avx2, .-kn_i16_find_ne_avx2
 
+/* size_t kn_byte_find_ne_avx2(const uint8_t *buf, size_t n, uint8_t val) */
+.globl kn_byte_find_ne_avx2
+.type kn_byte_find_ne_avx2, @function
+.p2align 4
+kn_byte_find_ne_avx2:
+    movq  %rsi, %rax
+    testq %rdi, %rdi
+    jz    .Lbfn_ret
+    testq %rsi, %rsi
+    jz    .Lbfn_ret
+
+    movq   %rdi, %r8
+    movq   %rsi, %r9
+    movzbl %dl, %ecx
+    vmovd  %ecx, %xmm0
+    vpbroadcastb %xmm0, %ymm0
+
+    cmpq  $32, %rsi
+    jb    .Lbfn_xmm_chk
+
+.p2align 4
+.Lbfn_ymm:
+    vmovdqu   (%rdi), %ymm1
+    vpcmpeqb  %ymm0, %ymm1, %ymm1
+    vpmovmskb %ymm1, %ecx
+    notl      %ecx
+    testl     %ecx, %ecx
+    jnz       .Lbfn_hit_vec
+    addq      $32, %rdi
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Lbfn_ymm
+
+.Lbfn_xmm_chk:
+    cmpq  $16, %rsi
+    jb    .Lbfn_vzu
+    vmovdqu   (%rdi), %xmm1
+    vpcmpeqb  %xmm0, %xmm1, %xmm1
+    vpmovmskb %xmm1, %ecx
+    xorl      $0xffff, %ecx
+    jnz       .Lbfn_hit_vec
+    addq      $16, %rdi
+    subq      $16, %rsi
+
+.Lbfn_vzu:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lbfn_miss
+
+.p2align 4
+.Lbfn_tail:
+    movb (%rdi), %cl
+    cmpb %dl, %cl
+    jne  .Lbfn_hit_tail
+    incq %rdi
+    decq %rsi
+    jnz  .Lbfn_tail
+
+.Lbfn_miss:
+    movq %r9, %rax
+.Lbfn_ret:
+    ret
+
+.Lbfn_hit_vec:
+    vzeroupper
+    bsfl %ecx, %eax
+    subq %r8, %rdi
+    addq %rdi, %rax
+    ret
+
+.Lbfn_hit_tail:
+    movq %rdi, %rax
+    subq %r8, %rax
+    ret
+.size kn_byte_find_ne_avx2, .-kn_byte_find_ne_avx2
+
+/* uint64_t kn_byte_sum_u64_avx2(const uint8_t *buf, size_t n) */
+.globl kn_byte_sum_u64_avx2
+.type kn_byte_sum_u64_avx2, @function
+.p2align 4
+kn_byte_sum_u64_avx2:
+    xorq  %rax, %rax
+    testq %rdi, %rdi
+    jz    .Lbsum_done
+    testq %rsi, %rsi
+    jz    .Lbsum_done
+
+    vpxor %ymm0, %ymm0, %ymm0
+    vpxor %ymm15, %ymm15, %ymm15
+
+    cmpq  $32, %rsi
+    jb    .Lbsum_xmm_chk
+
+.p2align 4
+.Lbsum_ymm:
+    vmovdqu (%rdi), %ymm1
+    vpsadbw %ymm15, %ymm1, %ymm1
+    vpaddq  %ymm1, %ymm0, %ymm0
+    addq    $32, %rdi
+    subq    $32, %rsi
+    cmpq    $32, %rsi
+    jae     .Lbsum_ymm
+
+.Lbsum_xmm_chk:
+    cmpq  $16, %rsi
+    jb    .Lbsum_red
+    vmovdqu (%rdi), %xmm1
+    vpsadbw %xmm15, %xmm1, %xmm1
+    vpaddq  %ymm1, %ymm0, %ymm0
+    addq    $16, %rdi
+    subq    $16, %rsi
+
+.Lbsum_red:
+    vextracti128 $1, %ymm0, %xmm1
+    vpaddq       %xmm1, %xmm0, %xmm0
+    vpshufd      $0xee, %xmm0, %xmm1
+    vpaddq       %xmm1, %xmm0, %xmm0
+    vmovq        %xmm0, %rax
+    vzeroupper
+
+    testq %rsi, %rsi
+    jz    .Lbsum_done
+
+.p2align 4
+.Lbsum_tail:
+    movzbl (%rdi), %ecx
+    addq   %rcx, %rax
+    incq   %rdi
+    decq   %rsi
+    jnz    .Lbsum_tail
+
+.Lbsum_done:
+    ret
+.size kn_byte_sum_u64_avx2, .-kn_byte_sum_u64_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits

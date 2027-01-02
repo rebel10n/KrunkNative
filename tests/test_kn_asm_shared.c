@@ -7928,6 +7928,94 @@ static int test_i16_find_ne(uint32_t *out_mismatches) {
     return mismatches != 0 ? 1 : 0;
 }
 
+static int test_byte_find_ne(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    const size_t max_n = 4096u;
+    uint8_t *raw = (uint8_t *)malloc(max_n + 64u);
+    if (!raw) {
+        *out_mismatches = 1;
+        return 1;
+    }
+    if (kn_asm_byte_find_ne(NULL, 0, 0) != 0u ||
+        kn_asm_byte_find_ne(NULL, 19, 0x5au) != 19u ||
+        kn_asm_byte_find_ne(raw, 0, 0) != 0u) {
+        mismatches++;
+    }
+    static const size_t lens[] = {1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 127, 257};
+    static const uint8_t vals[] = {0x00u, 0x5au, 0x80u, 0xffu};
+    for (size_t off = 0; off < 16u; off++) {
+        uint8_t *base = raw + off;
+        for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+            size_t n = lens[li];
+            for (size_t i = 0; i < n; i++) base[i] = 0x5au;
+            if (kn_asm_byte_find_ne(base, n, 0x5au) != n) mismatches++;
+            for (size_t pos = 0; pos < n; pos++) {
+                base[pos] = 0xa5u;
+                if (kn_byte_find_ne_scalar(base, n, 0x5au) != pos ||
+                    kn_asm_byte_find_ne(base, n, 0x5au) != pos) {
+                    mismatches++;
+                }
+                base[pos] = 0x5au;
+            }
+            for (size_t i = 0; i < n; i++) base[i] = (uint8_t)(rng_next() & 0xffu);
+            for (size_t vi = 0; vi < 4; vi++) {
+                uint8_t v = vals[vi];
+                if (kn_byte_find_ne_scalar(base, n, v) != kn_asm_byte_find_ne(base, n, v)) {
+                    mismatches++;
+                }
+            }
+        }
+    }
+    uint8_t *big = raw + 7;
+    for (size_t i = 0; i < max_n; i++) big[i] = 0xeeu;
+    if (kn_asm_byte_find_ne(big, max_n, 0xeeu) != max_n) mismatches++;
+    big[max_n - 1u] = 0x01u;
+    if (kn_asm_byte_find_ne(big, max_n, 0xeeu) != max_n - 1u) mismatches++;
+    big[999u] = 0x00u;
+    if (kn_asm_byte_find_ne(big, max_n, 0xeeu) != 999u) mismatches++;
+    free(raw);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
+static int test_byte_sum_u64(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    const size_t max_n = 4096u;
+    uint8_t *raw = (uint8_t *)malloc(max_n + 64u);
+    if (!raw) {
+        *out_mismatches = 1;
+        return 1;
+    }
+    if (kn_asm_byte_sum_u64(NULL, 0) != 0u ||
+        kn_asm_byte_sum_u64(NULL, 19) != 0u ||
+        kn_asm_byte_sum_u64(raw, 0) != 0u) {
+        mismatches++;
+    }
+    static const size_t lens[] = {1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 127, 257};
+    for (size_t off = 0; off < 16u; off++) {
+        uint8_t *base = raw + off;
+        for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+            size_t n = lens[li];
+            for (size_t i = 0; i < n; i++) base[i] = 255u;
+            uint64_t expected = (uint64_t)n * 255u;
+            if (kn_byte_sum_u64_scalar(base, n) != expected ||
+                kn_asm_byte_sum_u64(base, n) != expected) {
+                mismatches++;
+            }
+            for (size_t i = 0; i < n; i++) base[i] = (uint8_t)(rng_next() & 0xffu);
+            if (kn_byte_sum_u64_scalar(base, n) != kn_asm_byte_sum_u64(base, n)) {
+                mismatches++;
+            }
+        }
+    }
+    uint8_t *big = raw + 7;
+    for (size_t i = 0; i < max_n; i++) big[i] = (uint8_t)(i & 0xffu);
+    if (kn_byte_sum_u64_scalar(big, max_n) != kn_asm_byte_sum_u64(big, max_n)) mismatches++;
+    free(raw);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -10556,6 +10644,42 @@ static void bench_all(void) {
                     printf("BENCH i16_find_ne_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
                            sz, t_scalar, bytes / t_scalar, t_asm, bytes / t_asm, t_scalar / t_asm);
                 }
+                {
+                    uint8_t *u8buf = (uint8_t *)i32buf;
+                    for (size_t bi = 0; bi < sizeof(i32sizes) / sizeof(i32sizes[0]); bi++) {
+                        size_t sz = i32sizes[bi];
+                        int iters = (sz <= 1024) ? 200000 : (sz <= 16384) ? 20000 : 5000;
+                        for (size_t i = 0; i < sz; i++) u8buf[i] = 0x5au;
+                        u8buf[sz - 1u] = 0xa5u;
+                        uint32_t acc = 0;
+                        double t0 = now_ns();
+                        for (int i = 0; i < iters; i++) acc ^= (uint32_t)kn_byte_find_ne_scalar(u8buf, sz, 0x5au);
+                        double t_scalar = (now_ns() - t0) / (double)iters;
+                        t0 = now_ns();
+                        for (int i = 0; i < iters; i++) acc ^= (uint32_t)kn_asm_byte_find_ne(u8buf, sz, 0x5au);
+                        double t_asm = (now_ns() - t0) / (double)iters;
+                        g_sink_u32 ^= acc;
+                        double bytes = (double)sz;
+                        printf("BENCH byte_find_ne_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                               sz, t_scalar, bytes / t_scalar, t_asm, bytes / t_asm, t_scalar / t_asm);
+                    }
+                    for (size_t bi = 0; bi < sizeof(i32sizes) / sizeof(i32sizes[0]); bi++) {
+                        size_t sz = i32sizes[bi];
+                        int iters = (sz <= 1024) ? 200000 : (sz <= 16384) ? 20000 : 5000;
+                        for (size_t i = 0; i < sz; i++) u8buf[i] = (uint8_t)(i & 0xffu);
+                        uint64_t acc = 0;
+                        double t0 = now_ns();
+                        for (int i = 0; i < iters; i++) acc ^= kn_byte_sum_u64_scalar(u8buf, sz);
+                        double t_scalar = (now_ns() - t0) / (double)iters;
+                        t0 = now_ns();
+                        for (int i = 0; i < iters; i++) acc ^= kn_asm_byte_sum_u64(u8buf, sz);
+                        double t_asm = (now_ns() - t0) / (double)iters;
+                        g_sink_u32 ^= (uint32_t)(acc ^ (acc >> 32));
+                        double bytes = (double)sz;
+                        printf("BENCH byte_sum_u64_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                               sz, t_scalar, bytes / t_scalar, t_asm, bytes / t_asm, t_scalar / t_asm);
+                    }
+                }
             }
             free(i32buf);
         }
@@ -10866,6 +10990,14 @@ int main(void) {
     uint32_t i16fn_mm = 0;
     int rc_i16fn = test_i16_find_ne(&i16fn_mm);
     printf("PARITY i16_find_ne: mismatches=%u  status=%s\n", i16fn_mm, rc_i16fn == 0 ? "PASS" : "FAIL");
+
+    uint32_t bfn_mm = 0;
+    int rc_bfn = test_byte_find_ne(&bfn_mm);
+    printf("PARITY byte_find_ne: mismatches=%u  status=%s\n", bfn_mm, rc_bfn == 0 ? "PASS" : "FAIL");
+
+    uint32_t bsum_mm = 0;
+    int rc_bsum = test_byte_sum_u64(&bsum_mm);
+    printf("PARITY byte_sum_u64: mismatches=%u  status=%s\n", bsum_mm, rc_bsum == 0 ? "PASS" : "FAIL");
 
     uint32_t aabb_mm = 0;
     int rc_aabb = test_aabb_overlap4(&aabb_mm);
