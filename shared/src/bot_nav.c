@@ -21,6 +21,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 #define NAV_CELL 8.0f            // world units per cell (v7 cellSize 12: v3.1.1 doorways need finer)
 #define NAV_RADIUS 3.6f          // playerScale 2.45 + collPad 1.1: the grid's (conservative) body
@@ -126,6 +131,7 @@ struct BotNav_t {
     NavLadder *ladders;
     int ladder_count;
     int32_t *bucket_first;       // spatial hash: bw * bh + 1 offsets into bucket_boxes
+    int32_t *bucket_nonramp;     // end of non-ramp boxes within each bucket [bucket_first[k], bucket_nonramp[k])
     NavBucketBox *bucket_boxes;  // flat packed box bounds + flags for cache-local queries
     int bw, bh;
     float bx0, bz0;
@@ -194,8 +200,8 @@ static float nav_box_top(const NavBox *b, const float x, const float z) { return
 static inline int nav_bucket_clamp(const float v, const float origin, const float inv_bucket, const int limit) {
     const float s = (v - origin) * inv_bucket;
     if (!(s > 0.0f)) return 0;
-    if (s >= (float) limit) return limit - 1;
-    return (int) s;
+    const float maxf = (float) (limit - 1);
+    return (int) (s < maxf ? s : maxf);
 }
 
 // Krunker maps are bounded well below float overflow/underflow, so sqrtf avoids hypotf PLT calls.
@@ -360,7 +366,8 @@ static inline __attribute__((always_inline)) int nav_segment_bucket_hit_horiz(
     const NavSegRay *r) {
     const float inv_dx = r->inv_dx, inv_dz = r->inv_dz;
     for (; bb < bb_end; bb++) {
-        if (bb->y1 < miny || bb->y0 > maxy || bb->x1 < minx || bb->x0 > maxx || bb->z1 < minz || bb->z0 > maxz || bb->ramp) continue;
+        if (bb->y1 < miny || bb->y0 > maxy) continue;
+        if ((bb->x1 < minx) | (bb->x0 > maxx) | (bb->z1 < minz) | (bb->z0 > maxz)) continue;
         const float xa = (bb->x0 - ax) * inv_dx, xb = (bb->x1 - ax) * inv_dx;
         const float za = (bb->z0 - az) * inv_dz, zb = (bb->z1 - az) * inv_dz;
         const float t0 = nav_fmax(nav_fmin(xa, xb), nav_fmin(za, zb));
@@ -387,7 +394,8 @@ static inline __attribute__((always_inline)) int nav_segment_bucket_hit_3d(
     const NavSegRay *r) {
     const float inv_dx = r->inv_dx, inv_dy = r->inv_dy, inv_dz = r->inv_dz;
     for (; bb < bb_end; bb++) {
-        if (bb->y1 < miny || bb->y0 > maxy || bb->x1 < minx || bb->x0 > maxx || bb->z1 < minz || bb->z0 > maxz || bb->ramp) continue;
+        if (bb->y1 < miny || bb->y0 > maxy) continue;
+        if ((bb->x1 < minx) | (bb->x0 > maxx) | (bb->z1 < minz) | (bb->z0 > maxz)) continue;
         const float xa = (bb->x0 - ax) * inv_dx, xb = (bb->x1 - ax) * inv_dx;
         const float ya = (bb->y0 - ay) * inv_dy, yb = (bb->y1 - ay) * inv_dy;
         const float za = (bb->z0 - az) * inv_dz, zb = (bb->z1 - az) * inv_dz;
@@ -414,21 +422,22 @@ static inline __attribute__((always_inline)) int nav_segment_bucket_hit_gen(
     const float minz, const float maxz,
     const NavSegRay *r) {
     for (; bb < bb_end; bb++) {
-        if (bb->y1 < miny || bb->y0 > maxy || bb->x1 < minx || bb->x0 > maxx || bb->z1 < minz || bb->z0 > maxz || bb->ramp) continue;
+        if (bb->y1 < miny || bb->y0 > maxy) continue;
+        if ((bb->x1 < minx) | (bb->x0 > maxx) | (bb->z1 < minz) | (bb->z0 > maxz)) continue;
         if (nav_segment_hits_box_bb_gen(bb, boxes, ax, ay, az, r)) return 1;
     }
     return 0;
 }
 
-static inline __attribute__((always_inline)) int nav_segment_bucket_hit_k(
-    const int32_t *bf, const NavBucketBox *bucket_boxes, const NavBox *boxes,
+static __attribute__((noinline)) int nav_segment_bucket_hit_k(
+    const int32_t *bf, const int32_t *bnr, const NavBucketBox *bucket_boxes, const NavBox *boxes,
     const int k, const int horiz,
     const float ax, const float ay, const float az,
     const float minx, const float maxx,
     const float miny, const float maxy,
     const float minz, const float maxz,
     const NavSegRay *r) {
-    const int s = bf[k], e = bf[k + 1];
+    const int s = bf[k], e = bnr[k];
     if (s == e) return 0;
     if (horiz) {
         return nav_segment_bucket_hit_horiz(bucket_boxes + s, bucket_boxes + e, boxes, ax, az, minx, maxx, miny, maxy, minz, maxz, r);
@@ -437,7 +446,7 @@ static inline __attribute__((always_inline)) int nav_segment_bucket_hit_k(
 }
 
 static inline __attribute__((always_inline)) int nav_segment_dda_impl(
-    const int32_t *bf, const NavBucketBox *bucket_boxes, const NavBox *boxes,
+    const int32_t *bf, const int32_t *bnr, const NavBucketBox *bucket_boxes, const NavBox *boxes,
     const int bw, const float bx0, const float bz0,
     const int ix0, const int ix1, const int iz0, const int iz1,
     int gx, int gz, const int ex, const int ez, const int horiz,
@@ -456,18 +465,18 @@ static inline __attribute__((always_inline)) int nav_segment_dda_impl(
     const float tdelta_z = sz != 0 ? fabsf(NAV_BUCKET * r->inv_dz) : 1e30f;
     const int max_steps = abs(ex - gx) + abs(ez - gz) + 1;
     for (int step = 0; step < max_steps; step++) {
-        if (nav_segment_bucket_hit_k(bf, bucket_boxes, boxes, gz * bw + gx, horiz, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
+        if (nav_segment_bucket_hit_k(bf, bnr, bucket_boxes, boxes, gz * bw + gx, horiz, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
         if (gx == ex && gz == ez) break;
         const float diff = tmax_x - tmax_z;
         if (fabsf(diff) <= 1e-4f && sx != 0 && sz != 0) {
             // Corner graze: check the adjacent cell along X before stepping diagonally to Z.
             const int nx = gx + sx;
             if (nx >= ix0 && nx <= ix1) {
-                if (nav_segment_bucket_hit_k(bf, bucket_boxes, boxes, gz * bw + nx, horiz, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
+                if (nav_segment_bucket_hit_k(bf, bnr, bucket_boxes, boxes, gz * bw + nx, horiz, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
             }
             const int nz = gz + sz;
             if (nz >= iz0 && nz <= iz1) {
-                if (nav_segment_bucket_hit_k(bf, bucket_boxes, boxes, nz * bw + gx, horiz, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
+                if (nav_segment_bucket_hit_k(bf, bnr, bucket_boxes, boxes, nz * bw + gx, horiz, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
             }
             gx = nx;
             gz = nz;
@@ -500,6 +509,7 @@ static int nav_segment_clear_ray(const BotNav *nav, const float ax, const float 
     const int axis_par = r->parx | r->parz;
     const int horiz = r->pary;
     const int32_t *bf = nav->bucket_first;
+    const int32_t *bnr = nav->bucket_nonramp;
     const NavBucketBox *bucket_boxes = nav->bucket_boxes;
     const NavBox *boxes = nav->boxes;
 
@@ -507,7 +517,7 @@ static int nav_segment_clear_ray(const BotNav *nav, const float ax, const float 
     // avoid DDA setup overhead and zero-inv_d edge cases.
     if (ix0 == ix1 && iz0 == iz1) {
         const int k = iz0 * bw + ix0;
-        const int s = bf[k], e = bf[k + 1];
+        const int s = bf[k], e = bnr[k];
         if (s == e) return 1;
         if (axis_par) return !nav_segment_bucket_hit_gen(bucket_boxes + s, bucket_boxes + e, boxes, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r);
         if (horiz) return !nav_segment_bucket_hit_horiz(bucket_boxes + s, bucket_boxes + e, boxes, ax, az, minx, maxx, miny, maxy, minz, maxz, r);
@@ -519,7 +529,7 @@ static int nav_segment_clear_ray(const BotNav *nav, const float ax, const float 
                 const int row = gz * bw;
                 for (int gx = ix0; gx <= ix1; gx++) {
                     const int k = row + gx;
-                    const int s = bf[k], e = bf[k + 1];
+                    const int s = bf[k], e = bnr[k];
                     if (s != e && nav_segment_bucket_hit_gen(bucket_boxes + s, bucket_boxes + e, boxes, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
                 }
             }
@@ -528,7 +538,7 @@ static int nav_segment_clear_ray(const BotNav *nav, const float ax, const float 
                 const int row = gz * bw;
                 for (int gx = ix0; gx <= ix1; gx++) {
                     const int k = row + gx;
-                    const int s = bf[k], e = bf[k + 1];
+                    const int s = bf[k], e = bnr[k];
                     if (s != e && nav_segment_bucket_hit_horiz(bucket_boxes + s, bucket_boxes + e, boxes, ax, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
                 }
             }
@@ -537,7 +547,7 @@ static int nav_segment_clear_ray(const BotNav *nav, const float ax, const float 
                 const int row = gz * bw;
                 for (int gx = ix0; gx <= ix1; gx++) {
                     const int k = row + gx;
-                    const int s = bf[k], e = bf[k + 1];
+                    const int s = bf[k], e = bnr[k];
                     if (s != e && nav_segment_bucket_hit_3d(bucket_boxes + s, bucket_boxes + e, boxes, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
                 }
             }
@@ -550,10 +560,7 @@ static int nav_segment_clear_ray(const BotNav *nav, const float ax, const float 
     const int gz = nav_bucket_clamp(az, bz0, inv_bucket, bh);
     const int ex = nav_bucket_clamp(bx, bx0, inv_bucket, bw);
     const int ez = nav_bucket_clamp(bz, bz0, inv_bucket, bh);
-    if (horiz) {
-        return nav_segment_dda_impl(bf, bucket_boxes, boxes, bw, bx0, bz0, ix0, ix1, iz0, iz1, gx, gz, ex, ez, 1, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r);
-    }
-    return nav_segment_dda_impl(bf, bucket_boxes, boxes, bw, bx0, bz0, ix0, ix1, iz0, iz1, gx, gz, ex, ez, 0, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r);
+    return nav_segment_dda_impl(bf, bnr, bucket_boxes, boxes, bw, bx0, bz0, ix0, ix1, iz0, iz1, gx, gz, ex, ez, horiz, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r);
 }
 
 // The segment a -> b (feet points) at waist height crosses no wall.
@@ -592,6 +599,7 @@ void bot_nav_free(BotNav *nav) {
     free(nav->hazards);
     free(nav->ladders);
     free(nav->bucket_first);
+    free(nav->bucket_nonramp);
     free(nav->bucket_boxes);
     free(nav->comp_first);
     free(nav->comp_nodes);
@@ -695,10 +703,11 @@ int bot_nav_segment_hit(const Game *game, const vec3 a, const vec3 d, const int 
     for (int z = az; z <= bz; z++) {
         for (int x = ax; x <= bx; x++) {
             const int k = z * nav->bw + x;
-            for (int i = nav->bucket_first[k]; i < nav->bucket_first[k + 1]; i++) {
+            const int i_end = ramps ? nav->bucket_first[k + 1] : nav->bucket_nonramp[k];
+            for (int i = nav->bucket_first[k]; i < i_end; i++) {
                 const NavBucketBox *bb = &nav->bucket_boxes[i];
-                if (!ramps && bb->ramp) continue;
-                if (max_x < bb->x0 || min_x > bb->x1 || max_y < bb->y0 || min_y > bb->y1 || max_z < bb->z0 || min_z > bb->z1) continue;
+                if (max_y < bb->y0 || min_y > bb->y1) continue;
+                if ((max_x < bb->x0) | (min_x > bb->x1) | (max_z < bb->z0) | (min_z > bb->z1)) continue;
                 const NavBox *box = bb->cyl ? &nav->boxes[bb->box_idx] : NULL;
                 if (box && !nav_cyl_rect(box, min_x, max_x, min_z, max_z)) continue;
                 float t0 = 0.0f, t1 = 1.0f;
@@ -917,7 +926,8 @@ static BotNav *nav_build(const Map *map, const float border_h) {
     nav->bw = (int) ceilf((bx1 - bx0) * inv_bucket) + 3;
     nav->bh = (int) ceilf((bz1 - bz0) * inv_bucket) + 3;
     nav->bucket_first = calloc((size_t) nav->bw * nav->bh + 1, sizeof(int32_t));
-    if (!nav->bucket_first) goto fail;
+    nav->bucket_nonramp = calloc((size_t) nav->bw * nav->bh, sizeof(int32_t));
+    if (!nav->bucket_first || !nav->bucket_nonramp) goto fail;
     size_t items = 0;
     for (int pass = 0; pass < 2; pass++) {
         int32_t *fill = NULL;
@@ -955,6 +965,22 @@ static BotNav *nav_build(const Map *map, const float border_h) {
             }
         }
         free(fill);
+    }
+    // Partition each bucket so non-ramp boxes occupy [bucket_first[k], bucket_nonramp[k]).
+    for (int k = 0; k < nav->bw * nav->bh; k++) {
+        int s = nav->bucket_first[k], e = nav->bucket_first[k + 1];
+        int w = s;
+        for (int i = s; i < e; i++) {
+            if (!nav->bucket_boxes[i].ramp) {
+                if (i != w) {
+                    const NavBucketBox tmp = nav->bucket_boxes[w];
+                    nav->bucket_boxes[w] = nav->bucket_boxes[i];
+                    nav->bucket_boxes[i] = tmp;
+                }
+                w++;
+            }
+        }
+        nav->bucket_nonramp[k] = w;
     }
 
     // grid
@@ -1182,6 +1208,21 @@ static BotNav *nav_build(const Map *map, const float border_h) {
         climbed++;
     }
     if (climbed && !nav_components(nav, &components, &largest, &largest_size)) goto fail;
+    // Pack destination void_edge (bit 2) and trap-drop flag (bit 3) into nd->kind[d] so
+    // bot_nav_find_path skips loading nodes[m] on rejected already-open edges.
+    for (int n = 0; n < nav->node_count; n++) {
+        NavNode *nd = &nav->nodes[n];
+        const int n_comp = nd->component;
+        for (int d = 0; d < 8; d++) {
+            const int m = nd->link[d];
+            if (m < 0) continue;
+            const uint8_t k = nd->kind[d] & 3u;
+            uint8_t pk = k;
+            if (nav->nodes[m].void_edge) pk |= 4u;
+            if (k == 2 && nav->nodes[m].component != n_comp) pk |= 8u;
+            nd->kind[d] = pk;
+        }
+    }
     nav->largest_component = largest;
     nav->comp_count = components;
     if (components > 0) {
@@ -1465,6 +1506,7 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
         if (size > 0) {
             const int peek = nav_heap_node(heap[0]);
             __builtin_prefetch(&state[peek], 0, 3);
+            __builtin_prefetch(&nodes[peek], 0, 3);
         }
         if (state[n].gen == closed_gen) continue;
         state[n].gen = closed_gen;
@@ -1491,32 +1533,33 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
                 }
             }
         }
-        // Filter closed/missing neighbors first and prefetch surviving NavNodes in parallel (MLP).
+        // Filter closed/missing neighbors first and prefetch surviving unvisited NavNodes in parallel (MLP).
         int open_m[8];
         uint8_t open_d[8];
         int n_open = 0;
         for (int d = 0; d < 8; d++) {
             const int m = nd->link[d];
-            if (m < 0 || state[m].gen == closed_gen) continue;
-            __builtin_prefetch(&nodes[m], 0, 3);
+            if (m < 0) continue;
+            const uint32_t mgen = state[m].gen;
+            if (mgen == closed_gen) continue;
+            if (mgen != open_gen) __builtin_prefetch(&nodes[m], 0, 3);
             open_m[n_open] = m;
             open_d[n_open] = (uint8_t) d;
             n_open++;
         }
         const float gn = state[n].g;
-        const int n_comp = nd->component;
         int stop = 0;
         if (__builtin_expect(!has_penalty, 1)) {
             for (int k = 0; k < n_open; k++) {
                 const int m = open_m[k];
                 const int d = open_d[k];
+                const uint8_t pk = nd->kind[d];
+                const uint8_t kind = pk & 3u;
+                float cost = ((gn + k_step[d]) + k_kind_cost[kind]) + k_void_cost[(pk >> 2) & 1u];
+                if (__builtin_expect((pk & 8u) != 0, 0)) cost += NAV_TRAP_COST;
                 NavAStarState *sm = &state[m];
-                const uint32_t mgen = sm->gen;
+                if (sm->gen == open_gen && sm->g <= cost) continue;
                 const NavNode *nm = &nodes[m];
-                const uint8_t kind = nd->kind[d];
-                float cost = gn + k_step[d] + k_kind_cost[kind & 3u] + k_void_cost[nm->void_edge & 1u];
-                if (__builtin_expect(kind == 2 && nm->component != n_comp, 0)) cost += NAV_TRAP_COST;
-                if (mgen == open_gen && sm->g <= cost) continue;
                 sm->gen = open_gen;
                 sm->g = cost;
                 sm->parent = n;
@@ -1531,14 +1574,14 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
             for (int k = 0; k < n_open; k++) {
                 const int m = open_m[k];
                 const int d = open_d[k];
-                NavAStarState *sm = &state[m];
-                const uint32_t mgen = sm->gen;
+                const uint8_t pk = nd->kind[d];
+                const uint8_t kind = pk & 3u;
                 const NavNode *nm = &nodes[m];
-                const uint8_t kind = nd->kind[d];
-                float cost = gn + k_step[d] + k_kind_cost[kind & 3u] + k_void_cost[nm->void_edge & 1u] +
+                float cost = (((gn + k_step[d]) + k_kind_cost[kind]) + k_void_cost[(pk >> 2) & 1u]) +
                              (nm->penalty_until > now_ms ? NAV_BLOCK_COST : 0.0f);
-                if (__builtin_expect(kind == 2 && nm->component != n_comp, 0)) cost += NAV_TRAP_COST;
-                if (mgen == open_gen && sm->g <= cost) continue;
+                if (__builtin_expect((pk & 8u) != 0, 0)) cost += NAV_TRAP_COST;
+                NavAStarState *sm = &state[m];
+                if (sm->gen == open_gen && sm->g <= cost) continue;
                 sm->gen = open_gen;
                 sm->g = cost;
                 sm->parent = n;
@@ -1835,6 +1878,62 @@ static int nav_sweep_overflow(const BotNav *nav, const vec3 feet, const vec3 dir
     return result;
 }
 
+static inline int nav_aabb4_mask_ge_le(
+    const float *y1, const float *x0, const float *x1, const float *z0, const float *z1,
+    const float min_gy, const float x0f, const float x1f, const float z0f, const float z1f) {
+#if defined(__SSE2__)
+    const __m128 m0 = _mm_cmpge_ps(_mm_load_ps(y1), _mm_set1_ps(min_gy));
+    const __m128 m1 = _mm_cmpge_ps(_mm_load_ps(x1), _mm_set1_ps(x0f));
+    const __m128 m2 = _mm_cmple_ps(_mm_load_ps(x0), _mm_set1_ps(x1f));
+    const __m128 m3 = _mm_cmpge_ps(_mm_load_ps(z1), _mm_set1_ps(z0f));
+    const __m128 m4 = _mm_cmple_ps(_mm_load_ps(z0), _mm_set1_ps(z1f));
+    return _mm_movemask_ps(_mm_and_ps(_mm_and_ps(_mm_and_ps(m0, m1), _mm_and_ps(m2, m3)), m4));
+#elif defined(__wasm_simd128__)
+    const v128_t m0 = wasm_f32x4_ge(wasm_v128_load(y1), wasm_f32x4_splat(min_gy));
+    const v128_t m1 = wasm_f32x4_ge(wasm_v128_load(x1), wasm_f32x4_splat(x0f));
+    const v128_t m2 = wasm_f32x4_le(wasm_v128_load(x0), wasm_f32x4_splat(x1f));
+    const v128_t m3 = wasm_f32x4_ge(wasm_v128_load(z1), wasm_f32x4_splat(z0f));
+    const v128_t m4 = wasm_f32x4_le(wasm_v128_load(z0), wasm_f32x4_splat(z1f));
+    return wasm_i32x4_bitmask(wasm_v128_and(wasm_v128_and(wasm_v128_and(m0, m1), wasm_v128_and(m2, m3)), m4));
+#else
+    int mask = 0;
+    for (int i = 0; i < 4; i++) {
+        const int hit = (y1[i] >= min_gy) & (x1[i] >= x0f) & (x0[i] <= x1f) & (z1[i] >= z0f) & (z0[i] <= z1f);
+        mask |= hit << i;
+    }
+    return mask;
+#endif
+}
+
+static inline int nav_aabb4_mask_gt_lt(
+    const float *y0, const float *y1, const float *x0, const float *x1, const float *z0, const float *z1,
+    const float min_top, const float head, const float x0r, const float x1r, const float z0r, const float z1r) {
+#if defined(__SSE2__)
+    const __m128 m0 = _mm_cmpgt_ps(_mm_load_ps(y1), _mm_set1_ps(min_top));
+    const __m128 m1 = _mm_cmplt_ps(_mm_load_ps(y0), _mm_set1_ps(head));
+    const __m128 m2 = _mm_cmpgt_ps(_mm_load_ps(x1), _mm_set1_ps(x0r));
+    const __m128 m3 = _mm_cmplt_ps(_mm_load_ps(x0), _mm_set1_ps(x1r));
+    const __m128 m4 = _mm_cmpgt_ps(_mm_load_ps(z1), _mm_set1_ps(z0r));
+    const __m128 m5 = _mm_cmplt_ps(_mm_load_ps(z0), _mm_set1_ps(z1r));
+    return _mm_movemask_ps(_mm_and_ps(_mm_and_ps(_mm_and_ps(m0, m1), _mm_and_ps(m2, m3)), _mm_and_ps(m4, m5)));
+#elif defined(__wasm_simd128__)
+    const v128_t m0 = wasm_f32x4_gt(wasm_v128_load(y1), wasm_f32x4_splat(min_top));
+    const v128_t m1 = wasm_f32x4_lt(wasm_v128_load(y0), wasm_f32x4_splat(head));
+    const v128_t m2 = wasm_f32x4_gt(wasm_v128_load(x1), wasm_f32x4_splat(x0r));
+    const v128_t m3 = wasm_f32x4_lt(wasm_v128_load(x0), wasm_f32x4_splat(x1r));
+    const v128_t m4 = wasm_f32x4_gt(wasm_v128_load(z1), wasm_f32x4_splat(z0r));
+    const v128_t m5 = wasm_f32x4_lt(wasm_v128_load(z0), wasm_f32x4_splat(z1r));
+    return wasm_i32x4_bitmask(wasm_v128_and(wasm_v128_and(wasm_v128_and(m0, m1), wasm_v128_and(m2, m3)), wasm_v128_and(m4, m5)));
+#else
+    int mask = 0;
+    for (int i = 0; i < 4; i++) {
+        const int hit = (y1[i] > min_top) & (y0[i] < head) & (x1[i] > x0r) & (x0[i] < x1r) & (z1[i] > z0r) & (z0[i] < z1r);
+        mask |= hit << i;
+    }
+    return mask;
+#endif
+}
+
 static int nav_sweep(const BotNav *nav, const vec3 feet, const vec3 dir, const float reach, const float max_drop, float *low_top, float *end_y) {
     const int steps = (int) (reach / 2.0f) + 1;
     if (steps <= 0) {
@@ -1864,41 +1963,93 @@ static int nav_sweep(const BotNav *nav, const vec3 feet, const vec3 dir, const f
     const float y_hi_all = feet.y + (float) steps * (NAV_RAMP_SNAP + NAV_JUMP) + NAV_HEIGHT;
 
     enum { NAV_SWEEP_CAND_CAP = 64 };
-    NavBucketBox cands[NAV_SWEEP_CAND_CAP];
+    _Alignas(16) float cx0[NAV_SWEEP_CAND_CAP];
+    _Alignas(16) float cx1[NAV_SWEEP_CAND_CAP];
+    _Alignas(16) float cy0[NAV_SWEEP_CAND_CAP];
+    _Alignas(16) float cy1[NAV_SWEEP_CAND_CAP];
+    _Alignas(16) float cz0[NAV_SWEEP_CAND_CAP];
+    _Alignas(16) float cz1[NAV_SWEEP_CAND_CAP];
+    int32_t cidx[NAV_SWEEP_CAND_CAP];
+    uint8_t cramp[NAV_SWEEP_CAND_CAP];
+    uint8_t ccyl[NAV_SWEEP_CAND_CAP];
     int ncands = 0, any_ramp = 0, any_cyl = 0;
-    for (int bz = gz0; bz <= gz1; bz++) {
-        const int row = bz * bw;
-        for (int bx = gx0; bx <= gx1; bx++) {
-            const int k = row + bx;
-            const int end = bucket_first[k + 1];
-            for (int bi = bucket_first[k]; bi < end; bi++) {
-                const NavBucketBox *bb = &bucket_boxes[bi];
-                if (bb->x1 < sx0 || bb->x0 > sx1 || bb->z1 < sz0 || bb->z0 > sz1 || bb->y1 < y_lo_all || bb->y0 > y_hi_all) continue;
-                if (multi_bucket) {
+    if (!multi_bucket) {
+        const int k = gz0 * bw + gx0;
+        const int end = bucket_first[k + 1];
+        for (int bi = bucket_first[k]; bi < end; bi++) {
+            const NavBucketBox *bb = &bucket_boxes[bi];
+            if ((bb->x1 < sx0) | (bb->x0 > sx1) | (bb->z1 < sz0) | (bb->z0 > sz1) | (bb->y1 < y_lo_all) | (bb->y0 > y_hi_all)) continue;
+            if (ncands >= NAV_SWEEP_CAND_CAP) {
+                return nav_sweep_overflow(nav, feet, dir, reach, max_drop, steps, low_top, end_y);
+            }
+            cx0[ncands] = bb->x0;
+            cx1[ncands] = bb->x1;
+            cy0[ncands] = bb->y0;
+            cy1[ncands] = bb->y1;
+            cz0[ncands] = bb->z0;
+            cz1[ncands] = bb->z1;
+            cidx[ncands] = bb->box_idx;
+            cramp[ncands] = bb->ramp;
+            ccyl[ncands] = bb->cyl;
+            any_ramp |= bb->ramp;
+            any_cyl |= bb->cyl;
+            ncands++;
+        }
+    } else {
+        for (int bz = gz0; bz <= gz1; bz++) {
+            const int row = bz * bw;
+            for (int bx = gx0; bx <= gx1; bx++) {
+                const int k = row + bx;
+                const int end = bucket_first[k + 1];
+                for (int bi = bucket_first[k]; bi < end; bi++) {
+                    const NavBucketBox *bb = &bucket_boxes[bi];
+                    if ((bb->x1 < sx0) | (bb->x0 > sx1) | (bb->z1 < sz0) | (bb->z0 > sz1) | (bb->y1 < y_lo_all) | (bb->y0 > y_hi_all)) continue;
                     int dup = 0;
                     for (int di = 0; di < ncands; di++) {
-                        if (cands[di].box_idx == bb->box_idx) {
+                        if (cidx[di] == bb->box_idx) {
                             dup = 1;
                             break;
                         }
                     }
                     if (dup) continue;
+                    if (ncands >= NAV_SWEEP_CAND_CAP) {
+                        return nav_sweep_overflow(nav, feet, dir, reach, max_drop, steps, low_top, end_y);
+                    }
+                    cx0[ncands] = bb->x0;
+                    cx1[ncands] = bb->x1;
+                    cy0[ncands] = bb->y0;
+                    cy1[ncands] = bb->y1;
+                    cz0[ncands] = bb->z0;
+                    cz1[ncands] = bb->z1;
+                    cidx[ncands] = bb->box_idx;
+                    cramp[ncands] = bb->ramp;
+                    ccyl[ncands] = bb->cyl;
+                    any_ramp |= bb->ramp;
+                    any_cyl |= bb->cyl;
+                    ncands++;
                 }
-                if (ncands >= NAV_SWEEP_CAND_CAP) {
-                    return nav_sweep_overflow(nav, feet, dir, reach, max_drop, steps, low_top, end_y);
-                }
-                cands[ncands++] = *bb;
-                any_ramp |= bb->ramp;
-                any_cyl |= bb->cyl;
             }
         }
     }
 
     float y = feet.y, prev_y = feet.y;
     int result = 0;
+    if (ncands == 0) {
+        if (end_y) *end_y = y;
+        return 3;
+    }
 
     if (!any_ramp && !any_cyl) {
-        // Common fast path: axis-aligned boxes only, linear scan over compact stack slice.
+        // Pad trailing lanes up to a multiple of 4 with empty inverted bounds.
+        const int npad = (ncands + 3) & ~3;
+        for (int j = ncands; j < npad; j++) {
+            cx0[j] = 1e30f;
+            cx1[j] = -1e30f;
+            cy0[j] = 1e30f;
+            cy1[j] = -1e30f;
+            cz0[j] = 1e30f;
+            cz1[j] = -1e30f;
+        }
         for (int i = 1; i <= steps; i++) {
             const float t = MIN(reach, (float) i * 2.0f);
             const float x = feet.x + dir.x * t, z = feet.z + dir.z * t;
@@ -1911,21 +2062,25 @@ static int nav_sweep(const BotNav *nav, const vec3 feet, const vec3 dir, const f
             const float y_jump = y + NAV_JUMP;
             int foot_found = 0, jump_found = 0, wall_found = 0;
             float foot_best = -1e9f, jump_best = -1e9f;
-            for (int j = 0; j < ncands; j++) {
-                const NavBucketBox *c = &cands[j];
-                if (c->y1 < min_ground_y || c->x1 < x0f || c->x0 > x1f || c->z1 < z0f || c->z0 > z1f) continue;
-                const float top = c->y1;
-                if (top <= y_climb && top >= y_drop) {
-                    if (top > foot_best) {
-                        foot_best = top;
-                        foot_found = 1;
-                    }
-                } else if (!foot_found && top >= y && top <= y_head &&
-                           x >= c->x0 && x <= c->x1 && z >= c->z0 && z <= c->z1) {
-                    wall_found = 1;
-                    if (top <= y_jump && top > jump_best) {
-                        jump_best = top;
-                        jump_found = 1;
+            for (int j = 0; j < npad; j += 4) {
+                int mask = nav_aabb4_mask_ge_le(cy1 + j, cx0 + j, cx1 + j, cz0 + j, cz1 + j, min_ground_y, x0f, x1f, z0f, z1f);
+                while (mask) {
+                    const int bit = __builtin_ctz((unsigned) mask);
+                    mask &= mask - 1;
+                    const int idx = j + bit;
+                    const float top = cy1[idx];
+                    if (top <= y_climb && top >= y_drop) {
+                        if (top > foot_best) {
+                            foot_best = top;
+                            foot_found = 1;
+                        }
+                    } else if (!foot_found && top >= y && top <= y_head &&
+                               x >= cx0[idx] && x <= cx1[idx] && z >= cz0[idx] && z <= cz1[idx]) {
+                        wall_found = 1;
+                        if (top <= y_jump && top > jump_best) {
+                            jump_best = top;
+                            jump_found = 1;
+                        }
                     }
                 }
             }
@@ -1948,19 +2103,24 @@ static int nav_sweep(const BotNav *nav, const vec3 feet, const vec3 dir, const f
             const float y_jump_cur = y + NAV_JUMP;
             int blocked = 0;
             float block_top = -1e9f;
-            for (int j = 0; j < ncands; j++) {
-                const NavBucketBox *c = &cands[j];
-                if (c->y1 <= min_top || c->y0 >= head || c->x1 <= x0r || c->x0 >= x1r || c->z1 <= z0r || c->z0 >= z1r) continue;
-                if (c->y1 > y_jump_cur || c->y0 > knee) return 2;
-                blocked = 1;
-                if (c->y1 > block_top) block_top = c->y1;
+            for (int j = 0; j < npad; j += 4) {
+                int mask = nav_aabb4_mask_gt_lt(cy0 + j, cy1 + j, cx0 + j, cx1 + j, cz0 + j, cz1 + j, min_top, head, x0r, x1r, z0r, z1r);
+                while (mask) {
+                    const int bit = __builtin_ctz((unsigned) mask);
+                    mask &= mask - 1;
+                    const int idx = j + bit;
+                    const float top = cy1[idx];
+                    if (top > y_jump_cur || cy0[idx] > knee) return 2;
+                    blocked = 1;
+                    if (top > block_top) block_top = top;
+                }
             }
             if (blocked) {
                 const float top0_eps = block_top + 0.01f, top1 = block_top + NAV_HEIGHT;
-                for (int j = 0; j < ncands; j++) {
-                    const NavBucketBox *c = &cands[j];
-                    if (c->y1 <= top0_eps || c->y0 >= top1 || c->x1 <= x0r || c->x0 >= x1r || c->z1 <= z0r || c->z0 >= z1r) continue;
-                    return 2;
+                for (int j = 0; j < npad; j += 4) {
+                    if (nav_aabb4_mask_gt_lt(cy0 + j, cy1 + j, cx0 + j, cx1 + j, cz0 + j, cz1 + j, top0_eps, top1, x0r, x1r, z0r, z1r)) {
+                        return 2;
+                    }
                 }
                 if (low_top) *low_top = block_top;
                 result = 1;
@@ -1987,31 +2147,30 @@ static int nav_sweep(const BotNav *nav, const vec3 feet, const vec3 dir, const f
         int ramp_found = 0, foot_found = 0, jump_found = 0, wall_found = 0;
         float ramp_best = y, foot_best = -1e9f, jump_best = -1e9f;
         for (int j = 0; j < ncands; j++) {
-            const NavBucketBox *c = &cands[j];
-            if (c->y1 < min_ground_y || c->x1 < x0f || c->x0 > x1f || c->z1 < z0f || c->z0 > z1f) continue;
-            const int in_pt = (x >= c->x0 && x <= c->x1 && z >= c->z0 && z <= c->z1);
+            if ((cy1[j] < min_ground_y) | (cx1[j] < x0f) | (cx0[j] > x1f) | (cz1[j] < z0f) | (cz0[j] > z1f)) continue;
+            const int in_pt = (x >= cx0[j] && x <= cx1[j] && z >= cz0[j] && z <= cz1[j]);
             float pt_ramp_top = 0.0f;
             int have_pt_ramp = 0;
-            if (in_pt && c->ramp) {
-                const NavBox *box = &boxes[c->box_idx];
+            if (in_pt && cramp[j]) {
+                const NavBox *box = &boxes[cidx[j]];
                 pt_ramp_top = nav_ramp_y(box, x, z);
                 have_pt_ramp = 1;
-                if (pt_ramp_top > ramp_best + 0.01f && c->y0 < y_head && pt_ramp_top <= y_ramp_hi) {
+                if (pt_ramp_top > ramp_best + 0.01f && cy0[j] < y_head && pt_ramp_top <= y_ramp_hi) {
                     ramp_best = pt_ramp_top;
                     ramp_found = 1;
                 }
             }
             if (ramp_found) continue;
-            if (c->cyl && !nav_cyl_rect(&boxes[c->box_idx], x0f, x1f, z0f, z1f)) continue;
-            const float top = c->ramp
-                ? (have_pt_ramp ? pt_ramp_top : nav_ramp_y(&boxes[c->box_idx], CLAMP(x, c->x0, c->x1), CLAMP(z, c->z0, c->z1)))
-                : c->y1;
+            if (ccyl[j] && !nav_cyl_rect(&boxes[cidx[j]], x0f, x1f, z0f, z1f)) continue;
+            const float top = cramp[j]
+                ? (have_pt_ramp ? pt_ramp_top : nav_ramp_y(&boxes[cidx[j]], CLAMP(x, cx0[j], cx1[j]), CLAMP(z, cz0[j], cz1[j])))
+                : cy1[j];
             if (top <= y_climb && top >= y_drop && top > foot_best) {
                 foot_best = top;
                 foot_found = 1;
             }
-            if (!foot_found && in_pt && (!c->cyl || nav_cyl_rect(&boxes[c->box_idx], x, x, z, z))) {
-                const float ptop = c->ramp ? pt_ramp_top : c->y1;
+            if (!foot_found && in_pt && (!ccyl[j] || nav_cyl_rect(&boxes[cidx[j]], x, x, z, z))) {
+                const float ptop = cramp[j] ? pt_ramp_top : cy1[j];
                 if (ptop >= y && ptop <= y_head) {
                     wall_found = 1;
                     if (ptop <= y_jump && ptop > jump_best) {
@@ -2043,26 +2202,24 @@ static int nav_sweep(const BotNav *nav, const vec3 feet, const vec3 dir, const f
         int blocked = 0;
         float block_top = -1e9f;
         for (int j = 0; j < ncands; j++) {
-            const NavBucketBox *c = &cands[j];
-            if (c->y0 >= head || c->y1 <= min_top || c->x1 <= x0r || c->x0 >= x1r || c->z1 <= z0r || c->z0 >= z1r) continue;
-            if (c->cyl && !nav_cyl_rect(&boxes[c->box_idx], x0r, x1r, z0r, z1r)) continue;
+            if ((cy0[j] >= head) | (cy1[j] <= min_top) | (cx1[j] <= x0r) | (cx0[j] >= x1r) | (cz1[j] <= z0r) | (cz0[j] >= z1r)) continue;
+            if (ccyl[j] && !nav_cyl_rect(&boxes[cidx[j]], x0r, x1r, z0r, z1r)) continue;
             float top;
-            if (c->ramp) {
-                top = nav_ramp_y(&boxes[c->box_idx], CLAMP(x, c->x0, c->x1), CLAMP(z, c->z0, c->z1));
+            if (cramp[j]) {
+                top = nav_ramp_y(&boxes[cidx[j]], CLAMP(x, cx0[j], cx1[j]), CLAMP(z, cz0[j], cz1[j]));
                 if (top <= y_ramp_hi_cur || top <= min_top) continue;
             } else {
-                top = c->y1;
+                top = cy1[j];
             }
-            if (top > y_jump_cur || c->y0 > knee) return 2;
+            if (top > y_jump_cur || cy0[j] > knee) return 2;
             blocked = 1;
             if (top > block_top) block_top = top;
         }
         if (blocked) {
             const float top0_eps = block_top + 0.01f, top1 = block_top + NAV_HEIGHT;
             for (int j = 0; j < ncands; j++) {
-                const NavBucketBox *c = &cands[j];
-                if (c->y0 >= top1 || c->y1 <= top0_eps || c->x1 <= x0r || c->x0 >= x1r || c->z1 <= z0r || c->z0 >= z1r) continue;
-                if (c->cyl && !nav_cyl_rect(&boxes[c->box_idx], x0r, x1r, z0r, z1r)) continue;
+                if ((cy0[j] >= top1) | (cy1[j] <= top0_eps) | (cx1[j] <= x0r) | (cx0[j] >= x1r) | (cz1[j] <= z0r) | (cz0[j] >= z1r)) continue;
+                if (ccyl[j] && !nav_cyl_rect(&boxes[cidx[j]], x0r, x1r, z0r, z1r)) continue;
                 return 2;
             }
             if (low_top) *low_top = block_top;

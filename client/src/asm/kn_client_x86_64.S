@@ -8722,6 +8722,289 @@ kn_rgba_lerp_alpha_avx2:
     ret
     .size kn_rgba_lerp_alpha_avx2, .-kn_rgba_lerp_alpha_avx2
 
+
+/*
+ * void kn_rgba_blend_add_const_alpha_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     uint8_t alpha,           // %dl
+ *     size_t pixel_count)      // %rcx
+ *
+ * Adds constant-alpha-weighted source RGB onto destination RGB with unsigned
+ * 8-bit saturation while leaving destination alpha untouched:
+ *   x = src[4*i + c] * alpha + 128
+ *   dst[4*i + c] = min(255, dst[4*i + c] + ((x + (x >> 8)) >> 8))
+ *   dst[4*i + 3] = dst[4*i + 3]
+ * Max intermediate u16 value is 255*255 + 128 + 254 = 65407 <= 65535.
+ * Processes 8 px/iter (YMM), 4 px (XMM), and 1 px (4 B) tail. Zero stack
+ * allocation; safe aliasing dst == src; zero over-read; 0-LSB exact parity.
+ */
+    .globl kn_rgba_blend_add_const_alpha_avx2
+    .type  kn_rgba_blend_add_const_alpha_avx2, @function
+    .p2align 4
+kn_rgba_blend_add_const_alpha_avx2:
+    testq           %rcx, %rcx
+    jz              .Lbaca_ret
+
+    movzbl          %dl, %eax
+    vmovd           %eax, %xmm4
+    vpbroadcastw    %xmm4, %ymm4                /* alpha (u16x16) */
+
+    movl            $128, %eax
+    vmovd           %eax, %xmm5
+    vpbroadcastw    %xmm5, %ymm5                /* 128 (u16x16) */
+
+    movl            $0x00ffffff, %eax
+    vmovd           %eax, %xmm6
+    vpbroadcastd    %xmm6, %ymm6                /* RGB mask (zero alpha) */
+    vpxor           %ymm7, %ymm7, %ymm7         /* zero for unpack */
+
+    cmpq            $8, %rcx
+    jb              .Lbaca_tail4
+
+    .p2align 4
+.Lbaca_loop8:
+    vmovdqu         0(%rsi), %ymm0              /* src */
+    vmovdqu         0(%rdi), %ymm8              /* dst */
+
+    vpunpcklbw      %ymm7, %ymm0, %ymm1         /* src lo u16 */
+    vpmullw         %ymm4, %ymm1, %ymm1         /* src_lo * alpha */
+    vpaddw          %ymm5, %ymm1, %ymm1         /* + 128 */
+    vpsrlw          $8, %ymm1, %ymm3
+    vpaddw          %ymm3, %ymm1, %ymm1         /* x + (x >> 8) */
+    vpsrlw          $8, %ymm1, %ymm1            /* div255 lo */
+
+    vpunpckhbw      %ymm7, %ymm0, %ymm2         /* src hi u16 */
+    vpmullw         %ymm4, %ymm2, %ymm2         /* src_hi * alpha */
+    vpaddw          %ymm5, %ymm2, %ymm2         /* + 128 */
+    vpsrlw          $8, %ymm2, %ymm3
+    vpaddw          %ymm3, %ymm2, %ymm2         /* x + (x >> 8) */
+    vpsrlw          $8, %ymm2, %ymm2            /* div255 hi */
+
+    vpackuswb       %ymm2, %ymm1, %ymm1         /* scaled src u8 */
+    vpand           %ymm6, %ymm1, %ymm1         /* clear alpha -> +0 to dst.a */
+    vpaddusb        %ymm1, %ymm8, %ymm8         /* sat add onto dst.rgb */
+    vmovdqu         %ymm8, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lbaca_loop8
+
+.Lbaca_tail4:
+    cmpq            $4, %rcx
+    jb              .Lbaca_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vmovdqu         0(%rdi), %xmm8
+
+    vpunpcklbw      %xmm7, %xmm0, %xmm1
+    vpmullw         %xmm4, %xmm1, %xmm1
+    vpaddw          %xmm5, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm3
+    vpaddw          %xmm3, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+
+    vpunpckhbw      %xmm7, %xmm0, %xmm2
+    vpmullw         %xmm4, %xmm2, %xmm2
+    vpaddw          %xmm5, %xmm2, %xmm2
+    vpsrlw          $8, %xmm2, %xmm3
+    vpaddw          %xmm3, %xmm2, %xmm2
+    vpsrlw          $8, %xmm2, %xmm2
+
+    vpackuswb       %xmm2, %xmm1, %xmm1
+    vpand           %xmm6, %xmm1, %xmm1
+    vpaddusb        %xmm1, %xmm8, %xmm8
+    vmovdqu         %xmm8, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    subq            $4, %rcx
+
+.Lbaca_tail1:
+    testq           %rcx, %rcx
+    jz              .Lbaca_done
+
+    .p2align 4
+.Lbaca_tloop:
+    vmovd           0(%rsi), %xmm0
+    vmovd           0(%rdi), %xmm8
+    vpmovzxbw       %xmm0, %xmm1
+    vpmullw         %xmm4, %xmm1, %xmm1
+    vpaddw          %xmm5, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm3
+    vpaddw          %xmm3, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+    vpackuswb       %xmm1, %xmm1, %xmm1
+    vpand           %xmm6, %xmm1, %xmm1
+    vpaddusb        %xmm1, %xmm8, %xmm8
+    vmovd           %xmm8, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    decq            %rcx
+    jnz             .Lbaca_tloop
+
+.Lbaca_done:
+    vzeroupper
+.Lbaca_ret:
+    ret
+    .size kn_rgba_blend_add_const_alpha_avx2, .-kn_rgba_blend_add_const_alpha_avx2
+
+
+/*
+ * void kn_rgba_lerp_rgb_keep_alpha_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     uint8_t t,               // %dl
+ *     size_t pixel_count)      // %rcx
+ *
+ * Linearly interpolates source and destination RGB by constant t in [0, 255]
+ * using exact div255 rounding while leaving destination alpha untouched:
+ *   x = src[4*i + c] * t + dst[4*i + c] * (255 - t) + 128
+ *   dst[4*i + c] = (x + (x >> 8)) >> 8  for c in {0, 1, 2}
+ *   dst[4*i + 3] = dst[4*i + 3]
+ * Max intermediate u16 value is 255*255 + 128 + 254 = 65407 <= 65535.
+ * Processes 8 px/iter (YMM), 4 px (XMM), and 1 px (4 B) tail. Zero stack
+ * allocation; safe aliasing dst == src; zero over-read; 0-LSB exact parity.
+ */
+    .globl kn_rgba_lerp_rgb_keep_alpha_avx2
+    .type  kn_rgba_lerp_rgb_keep_alpha_avx2, @function
+    .p2align 4
+kn_rgba_lerp_rgb_keep_alpha_avx2:
+    testq           %rcx, %rcx
+    jz              .Llrka_ret
+
+    movzbl          %dl, %eax
+    vmovd           %eax, %xmm4
+    vpbroadcastw    %xmm4, %ymm4                /* t (u16x16) */
+
+    movl            $255, %r8d
+    subl            %eax, %r8d
+    vmovd           %r8d, %xmm11
+    vpbroadcastw    %xmm11, %ymm11              /* 255 - t (u16x16) */
+
+    movl            $128, %eax
+    vmovd           %eax, %xmm5
+    vpbroadcastw    %xmm5, %ymm5                /* 128 (u16x16) */
+
+    movl            $0x00ffffff, %eax
+    vmovd           %eax, %xmm6
+    vpbroadcastd    %xmm6, %ymm6                /* RGB mask */
+    vpxor           %ymm7, %ymm7, %ymm7         /* zero for unpack */
+
+    cmpq            $8, %rcx
+    jb              .Llrka_tail4
+
+    .p2align 4
+.Llrka_loop8:
+    vmovdqu         0(%rsi), %ymm0              /* src */
+    vmovdqu         0(%rdi), %ymm8              /* dst */
+
+    vpunpcklbw      %ymm7, %ymm0, %ymm1         /* src lo u16 */
+    vpunpcklbw      %ymm7, %ymm8, %ymm9         /* dst lo u16 */
+    vpmullw         %ymm4, %ymm1, %ymm1         /* src_lo * t */
+    vpmullw         %ymm11, %ymm9, %ymm9        /* dst_lo * (255 - t) */
+    vpaddw          %ymm9, %ymm1, %ymm1
+    vpaddw          %ymm5, %ymm1, %ymm1         /* + 128 */
+    vpsrlw          $8, %ymm1, %ymm3
+    vpaddw          %ymm3, %ymm1, %ymm1         /* x + (x >> 8) */
+    vpsrlw          $8, %ymm1, %ymm1            /* div255 lo */
+
+    vpunpckhbw      %ymm7, %ymm0, %ymm2         /* src hi u16 */
+    vpunpckhbw      %ymm7, %ymm8, %ymm10        /* dst hi u16 */
+    vpmullw         %ymm4, %ymm2, %ymm2         /* src_hi * t */
+    vpmullw         %ymm11, %ymm10, %ymm10      /* dst_hi * (255 - t) */
+    vpaddw          %ymm10, %ymm2, %ymm2
+    vpaddw          %ymm5, %ymm2, %ymm2         /* + 128 */
+    vpsrlw          $8, %ymm2, %ymm3
+    vpaddw          %ymm3, %ymm2, %ymm2         /* x + (x >> 8) */
+    vpsrlw          $8, %ymm2, %ymm2            /* div255 hi */
+
+    vpackuswb       %ymm2, %ymm1, %ymm1         /* blended u8 */
+    vpand           %ymm6, %ymm1, %ymm1         /* blended RGB */
+    vpandn          %ymm8, %ymm6, %ymm8         /* original dst A */
+    vpor            %ymm8, %ymm1, %ymm1
+    vmovdqu         %ymm1, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Llrka_loop8
+
+.Llrka_tail4:
+    cmpq            $4, %rcx
+    jb              .Llrka_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vmovdqu         0(%rdi), %xmm8
+
+    vpunpcklbw      %xmm7, %xmm0, %xmm1
+    vpunpcklbw      %xmm7, %xmm8, %xmm9
+    vpmullw         %xmm4, %xmm1, %xmm1
+    vpmullw         %xmm11, %xmm9, %xmm9
+    vpaddw          %xmm9, %xmm1, %xmm1
+    vpaddw          %xmm5, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm3
+    vpaddw          %xmm3, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+
+    vpunpckhbw      %xmm7, %xmm0, %xmm2
+    vpunpckhbw      %xmm7, %xmm8, %xmm10
+    vpmullw         %xmm4, %xmm2, %xmm2
+    vpmullw         %xmm11, %xmm10, %xmm10
+    vpaddw          %xmm10, %xmm2, %xmm2
+    vpaddw          %xmm5, %xmm2, %xmm2
+    vpsrlw          $8, %xmm2, %xmm3
+    vpaddw          %xmm3, %xmm2, %xmm2
+    vpsrlw          $8, %xmm2, %xmm2
+
+    vpackuswb       %xmm2, %xmm1, %xmm1
+    vpand           %xmm6, %xmm1, %xmm1
+    vpandn          %xmm8, %xmm6, %xmm8
+    vpor            %xmm8, %xmm1, %xmm1
+    vmovdqu         %xmm1, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    subq            $4, %rcx
+
+.Llrka_tail1:
+    testq           %rcx, %rcx
+    jz              .Llrka_done
+
+    .p2align 4
+.Llrka_tloop:
+    vmovd           0(%rsi), %xmm0
+    vmovd           0(%rdi), %xmm8
+    vpmovzxbw       %xmm0, %xmm1
+    vpmovzxbw       %xmm8, %xmm9
+    vpmullw         %xmm4, %xmm1, %xmm1
+    vpmullw         %xmm11, %xmm9, %xmm9
+    vpaddw          %xmm9, %xmm1, %xmm1
+    vpaddw          %xmm5, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm3
+    vpaddw          %xmm3, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+    vpackuswb       %xmm1, %xmm1, %xmm1
+    vpand           %xmm6, %xmm1, %xmm1
+    vpandn          %xmm8, %xmm6, %xmm8
+    vpor            %xmm8, %xmm1, %xmm1
+    vmovd           %xmm1, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    decq            %rcx
+    jnz             .Llrka_tloop
+
+.Llrka_done:
+    vzeroupper
+.Llrka_ret:
+    ret
+    .size kn_rgba_lerp_rgb_keep_alpha_avx2, .-kn_rgba_lerp_rgb_keep_alpha_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:
