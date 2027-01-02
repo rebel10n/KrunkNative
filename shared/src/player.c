@@ -29,6 +29,12 @@
 #include <kn_sdk_client.h>
 #endif
 
+// Promote to double like glibc hypotf to preserve 0-ULP rounding without a libm PLT call.
+static inline float kn_hypotf_inline(float a, float b) {
+    const double da = (double) a, db = (double) b;
+    return (float) sqrt(da * da + db * db);
+}
+
 // Krunker combat constants (v3.1.1 / v7.1.4 src/config.js), used by the spread update and
 // the hitscan/damage code below. Head / leg zones: shared/src/effects.c (player_hit_*).
 #define COMBAT_HEAD_SCALE 2.0f      // config.headScale: headshot band below the top of the hitbox
@@ -918,7 +924,7 @@ static int movement_collides(const Player *player, const Object *object, const M
     const vec3 p = player->position;
     if (object->collision_type == COLLISION_TYPE_CYLINDER) {
         if (!(p.y <= box->top && p.y + player->height >= box->bottom)) return 0;
-        return hypotf(p.x - box->x, p.z - box->z) <= box->w + s;
+        return kn_hypotf_inline(p.x - box->x, p.z - box->z) <= box->w + s;
     }
     if (box->rotated) {
         if (!(p.y <= box->top + movement_border(player, object) && p.y + movement_pad_h(player) + player->height >= box->bottom)) return 0;
@@ -1346,7 +1352,7 @@ void player_do_map_collisions(Player *player, const Input *input, const float mo
                         player->position.y = collision_height;
 
                         const float boost_velocity = object->ramp->boost * game_constants.booster_speed * delta;
-                        const float boost_direction = asinf(object->scale.y / hypotf(object->scale.y, object->scale.z));
+                        const float boost_direction = asinf(object->scale.y / kn_hypotf_inline(object->scale.y, object->scale.z));
 
                         player->velocity.x += boost_velocity * sinf(-ramp_direction + (float) M_PI * 0.5f) * cosf(boost_direction);
                         player->velocity.z += boost_velocity * cosf(-ramp_direction + (float) M_PI * 0.5f) * cosf(boost_direction);
@@ -1410,7 +1416,7 @@ void player_do_map_collisions(Player *player, const Input *input, const float mo
                     const float angle_delta = object->spin * delta * game_constants.disk_spin;
                     if (angle_delta != 0.0f) {
                         const float direction = atan2f(player->position.z - box.z, player->position.x - box.x) - angle_delta;
-                        const float distance = hypotf(player->position.x - box.x, player->position.z - box.z);
+                        const float distance = kn_hypotf_inline(player->position.x - box.x, player->position.z - box.z);
 
                         const float old_x = player->position.x;
                         const float old_z = player->position.z;
@@ -1573,7 +1579,7 @@ void player_jump(Player *player) {
     if (movement_knobs(player)->override_jump) player->velocity.y = up;
     else player->velocity.y += up;
 
-    const float vel = hypotf(player->velocity.x, player->velocity.z);
+    const float vel = kn_hypotf_inline(player->velocity.x, player->velocity.z);
     player->velocity.x -= jump_push * vel * sinf(player->direction.y);
     player->velocity.z -= jump_push * vel * cosf(player->direction.y);
     player_play_clip(player, NET_PLAYER_CLIP_JUMP); // `if (!recon) playClip(player, "Jump", 1)` (deob-10.0.3.js:195271; authority only)
@@ -2654,7 +2660,7 @@ void player_proc_input(Player *player, const Input *raw_input, const int recon, 
                 // v7 slides always follow the look direction (v3.1.1's "Non FPS Sliding" setting
                 // slidCont is gone); frSlid slides toward the held movement key, bkSlid backwards
                 // on the S keys (movDirs 4..6).
-                const float vel = hypotf(player->velocity.x, player->velocity.z);
+                const float vel = kn_hypotf_inline(player->velocity.x, player->velocity.z);
                 float yaw = player->direction.y;
                 const int v7_dir = movement_v10_dir(raw_input->move_dir); // input[4] as sent (deob-10.0.3.js:191663-191665)
                 const ClassConfig *class_config = movement_class(player);
@@ -2726,7 +2732,7 @@ void player_proc_input(Player *player, const Input *raw_input, const int recon, 
         // forward-left (turning left). v3.1.1: x0.73, pure strafe keys only.
         if (!contact && yaw_delta && player->game->config.air_strafe &&
             (((raw_input->move_dir == 2 || raw_input->move_dir == 1) && yaw_delta > 0.0f) || ((raw_input->move_dir == 6 || raw_input->move_dir == 7) && yaw_delta < 0.0f))) { // input[4] (deob-10.0.3.js:191736)
-            const float vel = hypotf(player->velocity.x, player->velocity.z);
+            const float vel = kn_hypotf_inline(player->velocity.x, player->velocity.z);
             const float dir = atan2f(-player->velocity.z, -player->velocity.x) + yaw_delta;
 
             player->velocity.x = vel * cosf(dir + (float) M_PI);
@@ -2836,7 +2842,7 @@ void player_proc_input(Player *player, const Input *raw_input, const int recon, 
         }
     }
 
-    const float delta_pos2D = hypotf(player->position.x - player->last_position.x, player->position.z - player->last_position.z);
+    const float delta_pos2D = kn_hypotf_inline(player->position.x - player->last_position.x, player->position.z - player->last_position.z);
     player->covered_distance += delta_pos2D;
 
     if (!recon && 1 /* TODO: check that teamOptions != prop */ && player->game->map->config.model != MODEL_TYPE_SPRITE) {
@@ -5337,7 +5343,7 @@ void player_update(Player *player, const float delta) {
             }
         } else if (player->on_ground) {
             // a server whose STATE carries no step value (before 1.4.5): the cycle from the distance covered
-            player_step(player, hypotf(player->last_position.x - player->position.x, player->last_position.z - player->position.z));
+            player_step(player, kn_hypotf_inline(player->last_position.x - player->position.x, player->last_position.z - player->position.z));
         }
         player->direction.y = player_lerp_angle(player->interp_dir_end.y, player->interp_dir_start.y, t);
         player->direction.x = player_lerp_angle(player->interp_dir_end.x, player->interp_dir_start.x, t);

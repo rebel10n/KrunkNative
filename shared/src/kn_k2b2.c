@@ -12,8 +12,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #include <pthread.h>
+#define KN_K2B2_HAS_PTHREAD 1
+#else
+#define KN_K2B2_HAS_PTHREAD 0
+#endif
+
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#define KN_K2B2_HAS_WASM_SIMD128 1
+#else
+#define KN_K2B2_HAS_WASM_SIMD128 0
 #endif
 
 #if defined(__x86_64__) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
@@ -112,7 +122,11 @@ static void k2b2_probe_cpu(void) {
 
 const char *kn_k2b2_backend_name(void) {
     k2b2_probe_cpu();
+#if KN_K2B2_HAS_WASM_SIMD128
+    return "wasm-simd128";
+#else
     return g_k2b2_use_avx2_bmi2 ? "x86_64-avx2-bmi2" : "scalar-c11";
+#endif
 }
 
 /* --------------------------------------------------------------------------
@@ -228,6 +242,18 @@ size_t kn_k2b2_match_len(const uint8_t *a, const uint8_t *b, size_t max_len) {
     k2b2_probe_cpu();
 #if KN_K2B2_HAS_X86_64_ASM
     if (g_k2b2_use_avx2_bmi2) return kn_k2b2_match_len_avx2(a, b, max_len);
+#elif KN_K2B2_HAS_WASM_SIMD128
+    size_t i = 0;
+    while (i + 16u <= max_len) {
+        v128_t va = wasm_v128_load(a + i);
+        v128_t vb = wasm_v128_load(b + i);
+        uint32_t eq = (uint32_t)wasm_i8x16_bitmask(wasm_i8x16_eq(va, vb));
+        uint32_t ne = (~eq) & 0xFFFFu;
+        if (ne != 0u) return i + (size_t)__builtin_ctz(ne);
+        i += 16u;
+    }
+    while (i < max_len && a[i] == b[i]) i++;
+    return i;
 #endif
     return kn_k2b2_match_len_scalar(a, b, max_len);
 }
@@ -236,6 +262,18 @@ size_t kn_k2b2_match_len_back(const uint8_t *a, const uint8_t *b, size_t max_bac
     k2b2_probe_cpu();
 #if KN_K2B2_HAS_X86_64_ASM
     if (g_k2b2_use_avx2_bmi2) return kn_k2b2_match_len_back_avx2(a, b, max_back);
+#elif KN_K2B2_HAS_WASM_SIMD128
+    size_t i = 0;
+    while (i + 16u <= max_back) {
+        v128_t va = wasm_v128_load(a - i - 16u);
+        v128_t vb = wasm_v128_load(b - i - 16u);
+        uint32_t eq = (uint32_t)wasm_i8x16_bitmask(wasm_i8x16_eq(va, vb));
+        uint32_t ne = (~eq) & 0xFFFFu;
+        if (ne != 0u) return i + (size_t)__builtin_clz(ne << 16);
+        i += 16u;
+    }
+    while (i < max_back && a[-(ptrdiff_t)i - 1] == b[-(ptrdiff_t)i - 1]) i++;
+    return i;
 #endif
     return kn_k2b2_match_len_back_scalar(a, b, max_back);
 }
@@ -734,7 +772,7 @@ typedef struct k2b2_lrm_par_ctx {
     size_t            end;
 } k2b2_lrm_par_ctx_t;
 
-#if !defined(_WIN32)
+#if KN_K2B2_HAS_PTHREAD
 static void *k2b2_lrm_worker(void *arg) {
     k2b2_lrm_par_ctx_t *c = (k2b2_lrm_par_ctx_t *)arg;
     k2b2_lrm_build_range(c->lrm, c->base, c->start, c->end);
@@ -746,7 +784,7 @@ static void k2b2_lrm_build_par(k2b2_lrm_index_t *lrm, const uint8_t *base, size_
     if (!lrm || !lrm->buckets || len < K2B2_LRM_LEN) return;
     size_t limit = len - K2B2_LRM_LEN;
     size_t steps = limit / K2B2_LRM_STEP + 1u;
-#if !defined(_WIN32)
+#if KN_K2B2_HAS_PTHREAD
     if (nthreads > 1 && steps >= 65536u) {
         if (nthreads > KN_K2B2_MAX_THREADS) nthreads = KN_K2B2_MAX_THREADS;
         k2b2_lrm_par_ctx_t jobs[KN_K2B2_MAX_THREADS];
@@ -1751,7 +1789,7 @@ typedef struct k2s2_job_ctx {
     kn_k2b2_options_t       opts;
     k2s2_blk_result_t      *results;
     uint32_t                next_blk;
-#if !defined(_WIN32)
+#if KN_K2B2_HAS_PTHREAD
     pthread_mutex_t         mu;
 #endif
 } k2s2_job_ctx_t;
@@ -1777,7 +1815,7 @@ static void k2s2_run_one_block(k2s2_job_ctx_t *ctx, uint32_t b) {
     );
 }
 
-#if !defined(_WIN32)
+#if KN_K2B2_HAS_PTHREAD
 static void *k2s2_enc_worker(void *arg) {
     k2s2_job_ctx_t *ctx = (k2s2_job_ctx_t *)arg;
     for (;;) {
@@ -1840,7 +1878,7 @@ int kn_k2b2_compress_buffer_stream(
     ctx.opts = opts;
     ctx.results = results;
 
-#if !defined(_WIN32)
+#if KN_K2B2_HAS_PTHREAD
     int nthreads = (opts.threads > 1 && num_blocks > 1) ? opts.threads : 1;
     if ((uint32_t)nthreads > num_blocks && num_blocks > 0) nthreads = (int)num_blocks;
     if (nthreads > 1) {
@@ -1916,12 +1954,12 @@ typedef struct k2s2_dec_ctx {
     uint32_t        num_blocks;
     uint32_t        next_blk;
     int             phase; /* 1 = tANS4 parse, 3 = CRC32 verify */
-#if !defined(_WIN32)
+#if KN_K2B2_HAS_PTHREAD
     pthread_mutex_t mu;
 #endif
 } k2s2_dec_ctx_t;
 
-#if !defined(_WIN32)
+#if KN_K2B2_HAS_PTHREAD
 static void *k2s2_dec_worker(void *arg) {
     k2s2_dec_ctx_t *ctx = (k2s2_dec_ctx_t *)arg;
     for (;;) {
@@ -2015,7 +2053,7 @@ int kn_k2b2_decompress_buffer_stream(
         /* Independent blocks: run Pass 1 + Pass 2 + Pass 3 per block in parallel! */
         ctx.phase = 4;
         ctx.next_blk = 0;
-#if !defined(_WIN32)
+#if KN_K2B2_HAS_PTHREAD
         if (nthreads > 1) {
             pthread_mutex_init(&ctx.mu, NULL);
             pthread_t th[KN_K2B2_MAX_THREADS];
@@ -2053,7 +2091,7 @@ int kn_k2b2_decompress_buffer_stream(
     /* Dependent cross-block long-range mode: parallel Pass 1, seq Pass 2, parallel Pass 3. */
     ctx.phase = 1;
     ctx.next_blk = 0;
-#if !defined(_WIN32)
+#if KN_K2B2_HAS_PTHREAD
     if (nthreads > 1) {
         pthread_mutex_init(&ctx.mu, NULL);
         pthread_t th[KN_K2B2_MAX_THREADS];
@@ -2087,7 +2125,7 @@ int kn_k2b2_decompress_buffer_stream(
     if (rc == KN_K2B2_OK && num_blocks > 0) {
         ctx.phase = 3;
         ctx.next_blk = 0;
-#if !defined(_WIN32)
+#if KN_K2B2_HAS_PTHREAD
         if (nthreads > 1) {
             pthread_mutex_init(&ctx.mu, NULL);
             pthread_t th[KN_K2B2_MAX_THREADS];

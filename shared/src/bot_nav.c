@@ -137,6 +137,7 @@ struct BotNav_t {
     NavBucketBox *bucket_boxes;  // flat packed box bounds + flags for cache-local queries
     int bw, bh;
     float bx0, bz0;
+    float max_bx_f, max_bz_f;
     int largest_component;
     int comp_count;
     int32_t *comp_first;         // comp_count + 1 offsets into comp_nodes
@@ -199,10 +200,9 @@ static int nav_cyl_rect(const NavBox *b, const float x0, const float x1, const f
 // The top a standing player meets inside the box at (x, z): the ramp surface or the top.
 static float nav_box_top(const NavBox *b, const float x, const float z) { return b->ramp ? nav_ramp_y(b, x, z) : b->y1; }
 
-static inline int nav_bucket_clamp(const float v, const float origin, const float inv_bucket, const int limit) {
+static inline int nav_bucket_clamp(const float v, const float origin, const float inv_bucket, const float maxf) {
     const float s = (v - origin) * inv_bucket;
     if (!(s > 0.0f)) return 0;
-    const float maxf = (float) (limit - 1);
     return (int) (s < maxf ? s : maxf);
 }
 
@@ -213,8 +213,8 @@ static inline float nav_hypot2(const float dx, const float dz) {
 
 static int nav_bucket_index(const BotNav *nav, const float x, const float z) {
     const float inv_bucket = 1.0f / NAV_BUCKET;
-    const int bx = nav_bucket_clamp(x, nav->bx0, inv_bucket, nav->bw);
-    const int bz = nav_bucket_clamp(z, nav->bz0, inv_bucket, nav->bh);
+    const int bx = nav_bucket_clamp(x, nav->bx0, inv_bucket, nav->max_bx_f);
+    const int bz = nav_bucket_clamp(z, nav->bz0, inv_bucket, nav->max_bz_f);
     return bz * nav->bw + bx;
 }
 
@@ -502,11 +502,12 @@ static int nav_segment_clear_ray(const BotNav *nav, const float ax, const float 
     const float miny = MIN(ay, by), maxy = MAX(ay, by);
     const float minz = MIN(az, bz), maxz = MAX(az, bz);
     const float bx0 = nav->bx0, bz0 = nav->bz0, inv_bucket = 1.0f / NAV_BUCKET;
-    const int bw = nav->bw, bh = nav->bh;
-    const int ix0 = nav_bucket_clamp(minx, bx0, inv_bucket, bw);
-    const int iz0 = nav_bucket_clamp(minz, bz0, inv_bucket, bh);
-    const int ix1 = nav_bucket_clamp(maxx, bx0, inv_bucket, bw);
-    const int iz1 = nav_bucket_clamp(maxz, bz0, inv_bucket, bh);
+    const int bw = nav->bw;
+    const float max_bx_f = nav->max_bx_f, max_bz_f = nav->max_bz_f;
+    const int ix0 = nav_bucket_clamp(minx, bx0, inv_bucket, max_bx_f);
+    const int iz0 = nav_bucket_clamp(minz, bz0, inv_bucket, max_bz_f);
+    const int ix1 = nav_bucket_clamp(maxx, bx0, inv_bucket, max_bx_f);
+    const int iz1 = nav_bucket_clamp(maxz, bz0, inv_bucket, max_bz_f);
 
     const int axis_par = r->parx | r->parz;
     const int horiz = r->pary;
@@ -558,10 +559,10 @@ static int nav_segment_clear_ray(const BotNav *nav, const float ax, const float 
     }
 
     // 2D Amanatides-Woo DDA across NAV_BUCKET cells for longer segments.
-    const int gx = nav_bucket_clamp(ax, bx0, inv_bucket, bw);
-    const int gz = nav_bucket_clamp(az, bz0, inv_bucket, bh);
-    const int ex = nav_bucket_clamp(bx, bx0, inv_bucket, bw);
-    const int ez = nav_bucket_clamp(bz, bz0, inv_bucket, bh);
+    const int gx = nav_bucket_clamp(ax, bx0, inv_bucket, max_bx_f);
+    const int gz = nav_bucket_clamp(az, bz0, inv_bucket, max_bz_f);
+    const int ex = nav_bucket_clamp(bx, bx0, inv_bucket, max_bx_f);
+    const int ez = nav_bucket_clamp(bz, bz0, inv_bucket, max_bz_f);
     return nav_segment_dda_impl(bf, bnr, bucket_boxes, boxes, bw, bx0, bz0, ix0, ix1, iz0, iz1, gx, gz, ex, ez, horiz, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r);
 }
 
@@ -928,6 +929,8 @@ static BotNav *nav_build(const Map *map, const float border_h) {
     nav->bz0 = bz0 - NAV_BUCKET;
     nav->bw = (int) ceilf((bx1 - bx0) * inv_bucket) + 3;
     nav->bh = (int) ceilf((bz1 - bz0) * inv_bucket) + 3;
+    nav->max_bx_f = (float) (nav->bw - 1);
+    nav->max_bz_f = (float) (nav->bh - 1);
     nav->bucket_first = calloc((size_t) nav->bw * nav->bh + 1, sizeof(int32_t));
     nav->bucket_nonramp = calloc((size_t) nav->bw * nav->bh, sizeof(int32_t));
     if (!nav->bucket_first || !nav->bucket_nonramp) goto fail;
@@ -1751,10 +1754,10 @@ static int nav_sweep_overflow(const BotNav *nav, const vec3 feet, const vec3 dir
         const float x = feet.x + dir.x * t, z = feet.z + dir.z * t;
         const float x0f = x - NAV_FOOT, x1f = x + NAV_FOOT;
         const float z0f = z - NAV_FOOT, z1f = z + NAV_FOOT;
-        const int fx0 = nav_bucket_clamp(x0f, bx0, inv_bucket, bw);
-        const int fz0 = nav_bucket_clamp(z0f, bz0, inv_bucket, bh);
-        const int fx1 = nav_bucket_clamp(x1f, bx0, inv_bucket, bw);
-        const int fz1 = nav_bucket_clamp(z1f, bz0, inv_bucket, bh);
+        const int fx0 = nav_bucket_clamp(x0f, bx0, inv_bucket, nav->max_bx_f);
+        const int fz0 = nav_bucket_clamp(z0f, bz0, inv_bucket, nav->max_bz_f);
+        const int fx1 = nav_bucket_clamp(x1f, bx0, inv_bucket, nav->max_bx_f);
+        const int fz1 = nav_bucket_clamp(z1f, bz0, inv_bucket, nav->max_bz_f);
         const float y_head = y + NAV_HEIGHT;
         const float y_ramp_hi = y + NAV_RAMP_SNAP;
         const float y_climb = y + NAV_CLIMB;
@@ -1819,10 +1822,10 @@ static int nav_sweep_overflow(const BotNav *nav, const vec3 feet, const vec3 dir
             return 3;
         }
         const float x0r = x - r, x1r = x + r, z0r = z - r, z1r = z + r;
-        const int rx0 = nav_bucket_clamp(x0r, bx0, inv_bucket, bw);
-        const int rz0 = nav_bucket_clamp(z0r, bz0, inv_bucket, bh);
-        const int rx1 = nav_bucket_clamp(x1r, bx0, inv_bucket, bw);
-        const int rz1 = nav_bucket_clamp(z1r, bz0, inv_bucket, bh);
+        const int rx0 = nav_bucket_clamp(x0r, bx0, inv_bucket, nav->max_bx_f);
+        const int rz0 = nav_bucket_clamp(z0r, bz0, inv_bucket, nav->max_bz_f);
+        const int rx1 = nav_bucket_clamp(x1r, bx0, inv_bucket, nav->max_bx_f);
+        const int rz1 = nav_bucket_clamp(z1r, bz0, inv_bucket, nav->max_bz_f);
         const float knee = y + NAV_CLIMB, head = y + NAV_HEIGHT;
         const float prev_knee = prev_y + NAV_CLIMB;
         const float min_top = MAX(knee, prev_knee);
@@ -1895,10 +1898,10 @@ static int nav_sweep(const BotNav *nav, const vec3 feet, const vec3 dir, const f
     const float ex = feet.x + dir.x * end_t, ez = feet.z + dir.z * end_t;
     const float sx0 = MIN(feet.x, ex) - r - 1e-4f, sx1 = MAX(feet.x, ex) + r + 1e-4f;
     const float sz0 = MIN(feet.z, ez) - r - 1e-4f, sz1 = MAX(feet.z, ez) + r + 1e-4f;
-    const int gx0 = nav_bucket_clamp(sx0, bx0, inv_bucket, bw);
-    const int gz0 = nav_bucket_clamp(sz0, bz0, inv_bucket, bh);
-    const int gx1 = nav_bucket_clamp(sx1, bx0, inv_bucket, bw);
-    const int gz1 = nav_bucket_clamp(sz1, bz0, inv_bucket, bh);
+    const int gx0 = nav_bucket_clamp(sx0, bx0, inv_bucket, nav->max_bx_f);
+    const int gz0 = nav_bucket_clamp(sz0, bz0, inv_bucket, nav->max_bz_f);
+    const int gx1 = nav_bucket_clamp(sx1, bx0, inv_bucket, nav->max_bx_f);
+    const int gz1 = nav_bucket_clamp(sz1, bz0, inv_bucket, nav->max_bz_f);
     const int multi_bucket = (gx0 != gx1) || (gz0 != gz1);
 
     const float y_lo_all = max_drop >= 0.0f ? feet.y - (float) steps * max_drop : -1e30f;

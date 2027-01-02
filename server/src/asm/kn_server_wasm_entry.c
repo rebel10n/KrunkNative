@@ -6,6 +6,7 @@
  * modes, rules). Zero stubs, mocks, or synthetic state.
  */
 #include <cJSON.h>
+#include <kn_k2b2.h>
 #include <knet.h>
 #include <modes.h>
 #include <server.h>
@@ -296,4 +297,29 @@ void kn_srv_shutdown(void) {
         cJSON_Delete(g_map_json);
         g_map_json = NULL;
     }
+}
+
+KN_EXPORT
+const char *kn_srv_k2b2_backend(void) {
+    return kn_k2b2_backend_name();
+}
+
+KN_EXPORT
+int kn_srv_k2b2_compress(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t *out_len) {
+    return kn_k2b2_compress(in, in_len, out, out_cap, out_len);
+}
+
+KN_EXPORT
+int kn_srv_k2b2_decompress(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t *out_len) {
+    return kn_k2b2_decompress(in, in_len, out, out_cap, out_len);
+}
+
+KN_EXPORT
+uint32_t kn_srv_k2b2_crc32(uint32_t init, const uint8_t *data, size_t len) {
+    return kn_k2b2_crc32(init, data, len);
+}
+
+KN_EXPORT
+size_t kn_srv_k2b2_match_len(const uint8_t *a, const uint8_t *b, size_t max_len) {
+    return kn_k2b2_match_len(a, b, max_len);
 }

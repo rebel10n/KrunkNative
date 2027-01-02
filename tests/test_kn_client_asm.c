@@ -15142,6 +15142,117 @@ static void bench_w46(void) {
     }
 }
 
+static int test_w47_blend_pair(const char *name,
+                               void (*fn_scalar)(uint8_t *, const uint8_t *, size_t),
+                               void (*fn_simd)(uint8_t *, const uint8_t *, size_t),
+                               int *out_max_lsb) {
+    int errors = 0, max_lsb = 0;
+    const size_t max_px = 33u;
+    const size_t guard = 16u;
+    const size_t buf_sz = guard * 2u + (max_px + 4u) * 4u;
+    uint8_t *sr = (uint8_t *)malloc(buf_sz), *dr = (uint8_t *)malloc(buf_sz);
+    uint8_t *dg = (uint8_t *)malloc(buf_sz), *ir = (uint8_t *)malloc(buf_sz), *ig = (uint8_t *)malloc(buf_sz);
+    if (!sr || !dr || !dg || !ir || !ig) {
+        free(sr); free(dr); free(dg); free(ir); free(ig);
+        return 1;
+    }
+    static const uint8_t alphas[6] = {0u, 1u, 127u, 128u, 254u, 255u};
+    for (size_t off = 0; off < 2u; off++) {
+        for (size_t n = 0; n <= max_px; n++) {
+            memset(dr, 0xA5, buf_sz);
+            memset(dg, 0xA5, buf_sz);
+            memset(ir, 0x5A, buf_sz);
+            memset(ig, 0x5A, buf_sz);
+            uint8_t *src = sr + guard + off, *dref = dr + guard + off, *dgot = dg + guard + off;
+            uint8_t *inpr = ir + guard + off, *inpg = ig + guard + off;
+            for (size_t i = 0; i < n; i++) {
+                src[i * 4u + 0u] = (uint8_t)((i * 37u + n * 11u) & 255u);
+                src[i * 4u + 1u] = (uint8_t)((i * 73u + 19u) & 255u);
+                src[i * 4u + 2u] = (uint8_t)(255u - ((i * 53u) & 255u));
+                src[i * 4u + 3u] = alphas[(i + n) % 6u];
+                dref[i * 4u + 0u] = dgot[i * 4u + 0u] = (uint8_t)((i * 29u + 7u) & 255u);
+                dref[i * 4u + 1u] = dgot[i * 4u + 1u] = (uint8_t)((i * 61u + 200u) & 255u);
+                dref[i * 4u + 2u] = dgot[i * 4u + 2u] = (uint8_t)((i * 17u) & 255u);
+                dref[i * 4u + 3u] = dgot[i * 4u + 3u] = (uint8_t)(0x3Cu ^ (uint8_t)(i * 13u));
+                memcpy(inpr + i * 4u, src + i * 4u, 4u);
+                memcpy(inpg + i * 4u, src + i * 4u, 4u);
+            }
+            fn_scalar(dref, src, n);
+            fn_simd(dgot, src, n);
+            fn_scalar(inpr, inpr, n);
+            fn_simd(inpg, inpg, n);
+            for (size_t k = 0; k < buf_sz; k++) {
+                int e1 = abs((int)dr[k] - (int)dg[k]);
+                int e2 = abs((int)ir[k] - (int)ig[k]);
+                if (e1 > max_lsb) max_lsb = e1;
+                if (e2 > max_lsb) max_lsb = e2;
+                if (e1 || e2) errors++;
+            }
+        }
+    }
+    /* Full 0x00..0xFF sweep across 6 alphas */
+    free(sr); free(dr); free(dg); free(ir); free(ig);
+    const size_t sn = 256u * 6u;
+    sr = (uint8_t *)malloc(sn * 4u);
+    dr = (uint8_t *)malloc(sn * 4u);
+    dg = (uint8_t *)malloc(sn * 4u);
+    if (!sr || !dr || !dg) { free(sr); free(dr); free(dg); return 1; }
+    for (size_t a = 0; a < 6u; a++) {
+        for (size_t v = 0; v < 256u; v++) {
+            size_t i = a * 256u + v;
+            sr[i * 4u + 0u] = (uint8_t)v;
+            sr[i * 4u + 1u] = (uint8_t)(255u - v);
+            sr[i * 4u + 2u] = (uint8_t)((v * 3u) & 255u);
+            sr[i * 4u + 3u] = alphas[a];
+            dr[i * 4u + 0u] = dg[i * 4u + 0u] = (uint8_t)(255u - v);
+            dr[i * 4u + 1u] = dg[i * 4u + 1u] = (uint8_t)v;
+            dr[i * 4u + 2u] = dg[i * 4u + 2u] = (uint8_t)((v * 7u + 5u) & 255u);
+            dr[i * 4u + 3u] = dg[i * 4u + 3u] = (uint8_t)(v ^ 0xA5u);
+        }
+    }
+    fn_scalar(dr, sr, sn);
+    fn_simd(dg, sr, sn);
+    for (size_t k = 0; k < sn * 4u; k++) {
+        int e = abs((int)dr[k] - (int)dg[k]);
+        if (e > max_lsb) max_lsb = e;
+        if (e) errors++;
+    }
+    free(sr); free(dr); free(dg);
+    *out_max_lsb = max_lsb;
+    if (errors) fprintf(stderr, "FAIL %s errors=%d max_lsb=%d\n", name, errors, max_lsb);
+    return errors;
+}
+
+static void bench_w47_pair(const char *name,
+                           void (*fn_scalar)(uint8_t *, const uint8_t *, size_t),
+                           void (*fn_simd)(uint8_t *, const uint8_t *, size_t)) {
+    static const size_t px_sizes[3] = {1024u, 16384u, 65536u};
+    static const int px_iters[3] = {4000, 300, 80};
+    for (size_t s = 0; s < 3u; s++) {
+        size_t npx = px_sizes[s], kib = (npx * 4u) / 1024u;
+        int it = px_iters[s];
+        uint8_t *src = (uint8_t *)malloc(npx * 4u), *dst = (uint8_t *)malloc(npx * 4u);
+        if (!src || !dst) { free(src); free(dst); continue; }
+        for (size_t i = 0; i < npx * 4u; i++) {
+            src[i] = (uint8_t)(rng_u32() & 255u);
+            dst[i] = (uint8_t)(rng_u32() & 255u);
+        }
+        volatile uint32_t sink = 0;
+        for (int i = 0; i < 8; i++) { fn_scalar(dst, src, npx); fn_simd(dst, src, npx); }
+        double t0 = now_ns();
+        for (int i = 0; i < it; i++) { fn_scalar(dst, src, npx); sink += dst[i & 255]; }
+        double t1 = now_ns();
+        for (int i = 0; i < it; i++) { fn_simd(dst, src, npx); sink += dst[i & 255]; }
+        double t2 = now_ns();
+        printf("bench %-30s %5zu px (%3zu KiB): scalar=%.3f ns/px simd=%.3f ns/px speedup=%.2fx sink=%u\n",
+               name, npx, kib,
+               (t1 - t0) / ((double)it * (double)npx),
+               (t2 - t1) / ((double)it * (double)npx),
+               (t1 - t0) / (t2 - t1), (unsigned)sink);
+        free(src); free(dst);
+    }
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -15363,11 +15474,17 @@ int main(void) {
     bench_w44();
     bench_w45();
     bench_w46();
+    int lba_lsb = 0, lda_lsb = 0;
+    errors += test_w47_blend_pair("rgba_blend_linear_burn_alpha", kn_rgba_blend_linear_burn_alpha_scalar, kn_rgba_blend_linear_burn_alpha, &lba_lsb);
+    errors += test_w47_blend_pair("rgba_blend_linear_dodge_alpha", kn_rgba_blend_linear_dodge_alpha_scalar, kn_rgba_blend_linear_dodge_alpha, &lda_lsb);
+    bench_w47_pair("rgba_blend_linear_burn_alpha", kn_rgba_blend_linear_burn_alpha_scalar, kn_rgba_blend_linear_burn_alpha);
+    bench_w47_pair("rgba_blend_linear_dodge_alpha", kn_rgba_blend_linear_dodge_alpha_scalar, kn_rgba_blend_linear_dodge_alpha);
 
     if (errors != 0) {
         fprintf(stderr, "kn_client_asm_test FAILED with %d errors\n", errors);
         return 1;
     }
+    printf("kn_client_asm_test W47_PASS (rgba_lba_lsb=%d rgba_lda_lsb=%d)\n", lba_lsb, lda_lsb);
     printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g vec3_cross_err=%g mat4_t4_err=0 mat4_trs_err=%g aabb_merge_err=0 vec4_dot_rel=%g vec3_sa_rel=%g ray_sph4_rel=%g rgba_over_lsb=%d rgba_swz_lsb=%d rgba_fill_lsb=%d rgba_unpm_lsb=%d rgba_bil_lsb=%d rgba_over_pm_lsb=%d rgba_blur3_lsb=%d rgba_luma_lsb=%d rgba_gamma_lsb=%d rgba_blurv3_lsb=%d rgba_addsat_lsb=%d rgba_lerpu8_lsb=%d rgba_mtint_lsb=%d vec2_dot_rel=%g rgba_ascale_lsb=%d vec2_lsq_rel=%g rgba_invrgb_lsb=%d vec2_norm_rel=%g rgba_talpha_lsb=%d vec2_lerp_rel=%g rgba_salpha_lsb=%d vec3_scale_rel=%g rgba_bbias_lsb=%d vec3_add_rel=%g rgba_cmrgb_lsb=%d vec3_sub_rel=%g rgba_cminrgb_lsb=%d rgba_subsat_lsb=%d rgba_absdiff_lsb=%d rgba_avgu8_lsb=%d rgba_bmax_lsb=%d rgba_bmin_lsb=%d rgba_mul8_lsb=%d rgba_scr8_lsb=%d rgba_ovl8_lsb=%d rgba_hlt8_lsb=%d rgba_excl8_lsb=%d rgba_clmp8_lsb=%d rgba_poca_lsb=%d rgba_perm_lsb=%d rgba_crka_lsb=%d rgba_inva_lsb=%d rgba_cao_lsb=%d rgba_frka_lsb=%d rgba_smask_lsb=%d rgba_pacon_lsb=%d rgba_baa_lsb=%d rgba_lerpa_lsb=%d rgba_baca_lsb=%d rgba_lrka_lsb=%d rgba_bsa_lsb=%d rgba_bsca_lsb=%d rgba_bma_lsb=%d rgba_bsra_lsb=%d rgba_bda_lsb=%d rgba_bla_lsb=%d rgba_bdfa_lsb=%d rgba_bea_lsb=%d rgba_boa_lsb=%d rgba_bha_lsb=%d rgba_bava_lsb=%d rgba_bna_lsb=%d)\n",
            max_err, aabb_err, slab_err, tri4_err, mat34_err, skin_err, vfx_err, gltf_err,
            pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err, vcross_err, trs_err, vdot_rel, vsa_rel, sph4_rel, over_lsb, swz_lsb, fill_lsb, unpm_lsb, bil_lsb, over_pm_lsb, blur3_lsb, luma_lsb, gamma_lsb, blurv3_lsb, addsat_lsb, lerpu8_lsb, mtint_lsb, v2dot_rel, ascale_lsb, v2lsq_rel, invrgb_lsb, v2norm_rel, talpha_lsb, v2lerp_rel, salpha_lsb, v3scale_rel, bbias_lsb, v3add_rel, cmrgb_lsb, v3sub_rel, cminrgb_lsb, subsat_lsb, absdiff_lsb, avgu8_lsb, bmax_lsb, bmin_lsb, mul8_lsb, scr8_lsb, ovl8_lsb, hlt8_lsb, excl8_lsb, clmp8_lsb, poca_lsb, perm_lsb, crka_lsb, inva_lsb, cao_lsb, frka_lsb, smask_lsb, pacon_lsb, baa_lsb, lerpa_lsb, baca_lsb, lrka_lsb, bsa_lsb, bsca_lsb, bma_lsb, bsra_lsb, bda_lsb, bla_lsb, bdfa_lsb, bea_lsb, boa_lsb, bha_lsb, bava_lsb, bna_lsb);
