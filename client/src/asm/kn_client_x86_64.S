@@ -6044,6 +6044,217 @@ kn_vec3_scale_batch_avx2:
     ret
     .size kn_vec3_scale_batch_avx2, .-kn_vec3_scale_batch_avx2
 
+
+/*
+ * void kn_rgba_brightness_bias_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     int delta,               // %edx (signed bias, clamped to [-255, 255])
+ *     size_t pixel_count)      // %rcx
+ *
+ * Adds signed bias delta to R, G, B bytes with unsigned saturation while
+ * preserving alpha verbatim by setting the alpha bias lane to 0.
+ * Uses vpaddusb for delta >= 0 and vpsubusb for delta < 0.
+ * Processes 8 px (32 B) per YMM iteration, 4 px (16 B) XMM tail, and 1 px
+ * (4 B) scalar tail. Zero stack usage; safe in-place dst == src; zero
+ * over-read; 0-LSB exact parity across scalar, x86_64 AVX2, and WASM SIMD128.
+ */
+    .globl kn_rgba_brightness_bias_avx2
+    .type  kn_rgba_brightness_bias_avx2, @function
+    .p2align 4
+kn_rgba_brightness_bias_avx2:
+    testq           %rcx, %rcx
+    jz              .Lrbb_ret
+
+    testl           %edx, %edx
+    js              .Lrbb_neg
+
+    cmpl            $255, %edx
+    jle             .Lrbb_pos_ok
+    movl            $255, %edx
+.Lrbb_pos_ok:
+    imull           $0x00010101, %edx, %eax /* 0x00_mag_mag_mag */
+    vmovd           %eax, %xmm1
+    vpbroadcastd    %xmm1, %ymm1
+
+    cmpq            $8, %rcx
+    jb              .Lrbb_pos_tail4
+
+    .p2align 4
+.Lrbb_pos_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vpaddusb        %ymm1, %ymm0, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rsi
+    addq            $32, %rdi
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lrbb_pos_loop8
+
+.Lrbb_pos_tail4:
+    cmpq            $4, %rcx
+    jb              .Lrbb_pos_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vpaddusb        %xmm1, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rsi
+    addq            $16, %rdi
+    subq            $4, %rcx
+
+.Lrbb_pos_tail1:
+    testq           %rcx, %rcx
+    jz              .Lrbb_done
+
+    .p2align 4
+.Lrbb_pos_tloop:
+    vmovd           0(%rsi), %xmm0
+    vpaddusb        %xmm1, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rsi
+    addq            $4, %rdi
+    decq            %rcx
+    jnz             .Lrbb_pos_tloop
+    jmp             .Lrbb_done
+
+.Lrbb_neg:
+    cmpl            $-255, %edx
+    jge             .Lrbb_neg_ok
+    movl            $-255, %edx
+.Lrbb_neg_ok:
+    negl            %edx
+    imull           $0x00010101, %edx, %eax /* 0x00_mag_mag_mag */
+    vmovd           %eax, %xmm1
+    vpbroadcastd    %xmm1, %ymm1
+
+    cmpq            $8, %rcx
+    jb              .Lrbb_neg_tail4
+
+    .p2align 4
+.Lrbb_neg_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vpsubusb        %ymm1, %ymm0, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rsi
+    addq            $32, %rdi
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lrbb_neg_loop8
+
+.Lrbb_neg_tail4:
+    cmpq            $4, %rcx
+    jb              .Lrbb_neg_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vpsubusb        %xmm1, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rsi
+    addq            $16, %rdi
+    subq            $4, %rcx
+
+.Lrbb_neg_tail1:
+    testq           %rcx, %rcx
+    jz              .Lrbb_done
+
+    .p2align 4
+.Lrbb_neg_tloop:
+    vmovd           0(%rsi), %xmm0
+    vpsubusb        %xmm1, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rsi
+    addq            $4, %rdi
+    decq            %rcx
+    jnz             .Lrbb_neg_tloop
+
+.Lrbb_done:
+    vzeroupper
+.Lrbb_ret:
+    ret
+    .size kn_rgba_brightness_bias_avx2, .-kn_rgba_brightness_bias_avx2
+
+
+/*
+ * void kn_vec3_add_batch_avx2(
+ *     float *out,         // %rdi (count * 3 floats)
+ *     const float *a,     // %rsi (count * 3 floats)
+ *     const float *b,     // %rdx (count * 3 floats)
+ *     size_t count)       // %rcx (number of 3D triples)
+ *
+ * Computes out[i] = a[i] + b[i] over 3 * count floats. Processes 8 floats
+ * (32 B) per YMM iteration, 4 floats (16 B) XMM tail, and 1 float (4 B)
+ * scalar tail. Zero stack usage; safe aliasing out == a, out == b, or
+ * a == b; bit-exact IEEE-754 parity including NaN, Inf, -0.0, +0.0,
+ * subnormals, and overflow.
+ */
+    .globl kn_vec3_add_batch_avx2
+    .type  kn_vec3_add_batch_avx2, @function
+    .p2align 4
+kn_vec3_add_batch_avx2:
+    testq           %rcx, %rcx
+    jz              .Lv3a_ret
+
+    leaq            (%rcx,%rcx,2), %rcx     /* n = count * 3 floats */
+
+    cmpq            $8, %rcx
+    jb              .Lv3a_tail4
+
+    .p2align 4
+.Lv3a_loop8:
+    vmovups         0(%rsi), %ymm0
+    vmovups         0(%rdx), %ymm1
+    vaddps          %ymm1, %ymm0, %ymm0     /* a + b */
+    vmovups         %ymm0, 0(%rdi)
+
+    addq            $32, %rsi
+    addq            $32, %rdx
+    addq            $32, %rdi
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lv3a_loop8
+
+.Lv3a_tail4:
+    cmpq            $4, %rcx
+    jb              .Lv3a_tail1
+
+    vmovups         0(%rsi), %xmm0
+    vmovups         0(%rdx), %xmm1
+    vaddps          %xmm1, %xmm0, %xmm0
+    vmovups         %xmm0, 0(%rdi)
+
+    addq            $16, %rsi
+    addq            $16, %rdx
+    addq            $16, %rdi
+    subq            $4, %rcx
+
+.Lv3a_tail1:
+    testq           %rcx, %rcx
+    jz              .Lv3a_done
+
+    .p2align 4
+.Lv3a_tloop:
+    vmovss          0(%rsi), %xmm0
+    vmovss          0(%rdx), %xmm1
+    vaddss          %xmm1, %xmm0, %xmm0
+    vmovss          %xmm0, 0(%rdi)
+
+    addq            $4, %rsi
+    addq            $4, %rdx
+    addq            $4, %rdi
+    decq            %rcx
+    jnz             .Lv3a_tloop
+
+.Lv3a_done:
+    vzeroupper
+.Lv3a_ret:
+    ret
+    .size kn_vec3_add_batch_avx2, .-kn_vec3_add_batch_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:

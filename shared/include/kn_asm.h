@@ -509,6 +509,23 @@ int kn_asm_ascii_all_digits(const char *s, size_t len);
 uint32_t kn_u32_sum_scalar(const uint32_t *data, size_t count);
 uint32_t kn_asm_u32_sum(const uint32_t *data, size_t count);
 
+/*
+ * Return 1 if len > 0, s != NULL, and every byte in s[0..len-1] is an ASCII
+ * hex digit ('0'..'9', 'a'..'f', 'A'..'F'); return 0 otherwise.
+ */
+int kn_ascii_all_hex_scalar(const char *s, size_t len);
+int kn_asm_ascii_all_hex(const char *s, size_t len);
+
+/*
+ * Compute both the minimum and maximum unsigned 32-bit values across
+ * data[0..count-1] in a single pass. If out_min is non-NULL, writes the
+ * minimum; if out_max is non-NULL, writes the maximum.
+ * Returns 1 if count > 0 and data != NULL, 0 otherwise (leaving outputs
+ * untouched). Safe when out_min == out_max.
+ */
+int kn_u32_minmax_scalar(const uint32_t *data, size_t count, uint32_t *out_min, uint32_t *out_max);
+int kn_asm_u32_minmax(const uint32_t *data, size_t count, uint32_t *out_min, uint32_t *out_max);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -573,6 +590,8 @@ int kn_byte_minmax_avx2(const void *s, size_t len, uint8_t *out_min, uint8_t *ou
 int kn_mem_is_zero_avx2(const void *s, size_t len);
 int kn_ascii_all_digits_avx2(const char *s, size_t len);
 uint32_t kn_u32_sum_avx2(const uint32_t *data, size_t count);
+int kn_ascii_all_hex_avx2(const char *s, size_t len);
+int kn_u32_minmax_avx2(const uint32_t *data, size_t count, uint32_t *out_min, uint32_t *out_max);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -686,6 +705,8 @@ int kn_byte_minmax_wasm_simd128(const void *s, size_t len, uint8_t *out_min, uin
 int kn_mem_is_zero_wasm_simd128(const void *s, size_t len);
 int kn_ascii_all_digits_wasm_simd128(const char *s, size_t len);
 uint32_t kn_u32_sum_wasm_simd128(const uint32_t *data, size_t count);
+int kn_ascii_all_hex_wasm_simd128(const char *s, size_t len);
+int kn_u32_minmax_wasm_simd128(const uint32_t *data, size_t count, uint32_t *out_min, uint32_t *out_max);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],

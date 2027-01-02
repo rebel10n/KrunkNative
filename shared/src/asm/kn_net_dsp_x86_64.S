@@ -178,6 +178,10 @@
     .byte 0xB0
 .Lkn_dig_lim:
     .byte 0x89
+.Lkn_hex_bias:
+    .byte 0xE1
+.Lkn_hex_lim:
+    .byte 0x85
 
 .text
 
@@ -3374,6 +3378,226 @@ kn_u32_sum_avx2:
     xorl %eax, %eax
     ret
 .size kn_u32_sum_avx2, .-kn_u32_sum_avx2
+
+/*
+ * int kn_ascii_all_hex_avx2(
+ *     const char *s,           %rdi
+ *     size_t len)              %rsi
+ *
+ * Returns 1 if len > 0, s != NULL, and every byte in s[0..len-1] is an ASCII
+ * hex digit ('0'..'9', 'a'..'f', 'A'..'F'), else 0.
+ * Case-fold via (c | 0x20) maps 'A'..'F' onto 'a'..'f' with zero false
+ * positives. Two biased unsigned range checks via vpsubb + vpcmpgtb:
+ *   not_dig   = (int8)(c - 0xB0) > (int8)0x89
+ *   not_alpha = (int8)((c | 0x20) - 0xE1) > (int8)0x85
+ *   invalid   = not_dig & not_alpha
+ * 32B/iter AVX2 loop with early exit, 16B XMM step, byte tail. Zero stack.
+ */
+.p2align 4
+.globl kn_ascii_all_hex_avx2
+.type kn_ascii_all_hex_avx2, @function
+kn_ascii_all_hex_avx2:
+    testq %rsi, %rsi
+    jz    .Lahex_ret_zero
+    testq %rdi, %rdi
+    jz    .Lahex_ret_zero
+
+    cmpq $32, %rsi
+    jb   .Lahex_check16
+
+    vpbroadcastb .Lkn_dig_bias(%rip), %ymm1
+    vpbroadcastb .Lkn_dig_lim(%rip), %ymm2
+    vpbroadcastb .Lkn_tl_c20(%rip), %ymm3
+    vpbroadcastb .Lkn_hex_bias(%rip), %ymm4
+    vpbroadcastb .Lkn_hex_lim(%rip), %ymm5
+
+.p2align 4
+.Lahex_loop32:
+    vmovdqu   (%rdi), %ymm0
+    vpsubb    %ymm1, %ymm0, %ymm6
+    vpcmpgtb  %ymm2, %ymm6, %ymm6
+    vpor      %ymm3, %ymm0, %ymm0
+    vpsubb    %ymm4, %ymm0, %ymm0
+    vpcmpgtb  %ymm5, %ymm0, %ymm0
+    vpand     %ymm6, %ymm0, %ymm0
+    vpmovmskb %ymm0, %eax
+    testl     %eax, %eax
+    jnz       .Lahex_ret_zero_vzero
+    addq      $32, %rdi
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Lahex_loop32
+
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lahex_ret_one
+
+.Lahex_check16:
+    cmpq $16, %rsi
+    jb   .Lahex_tail
+
+    vpbroadcastb .Lkn_dig_bias(%rip), %xmm1
+    vpbroadcastb .Lkn_dig_lim(%rip), %xmm2
+    vpbroadcastb .Lkn_tl_c20(%rip), %xmm3
+    vpbroadcastb .Lkn_hex_bias(%rip), %xmm4
+    vpbroadcastb .Lkn_hex_lim(%rip), %xmm5
+    vmovdqu      (%rdi), %xmm0
+    vpsubb       %xmm1, %xmm0, %xmm6
+    vpcmpgtb     %xmm2, %xmm6, %xmm6
+    vpor         %xmm3, %xmm0, %xmm0
+    vpsubb       %xmm4, %xmm0, %xmm0
+    vpcmpgtb     %xmm5, %xmm0, %xmm0
+    vpand        %xmm6, %xmm0, %xmm0
+    vpmovmskb    %xmm0, %eax
+    testl        %eax, %eax
+    jnz          .Lahex_ret_zero
+    addq         $16, %rdi
+    subq         $16, %rsi
+    jz           .Lahex_ret_one
+
+.p2align 4
+.Lahex_tail:
+    movzbl (%rdi), %eax
+    leal   -0x30(%rax), %ecx
+    cmpl   $9, %ecx
+    jbe    .Lahex_tail_ok
+    orl    $0x20, %eax
+    subl   $0x61, %eax
+    cmpl   $5, %eax
+    ja     .Lahex_ret_zero
+.Lahex_tail_ok:
+    incq   %rdi
+    decq   %rsi
+    jnz    .Lahex_tail
+
+.Lahex_ret_one:
+    movl $1, %eax
+    ret
+
+.Lahex_ret_zero_vzero:
+    vzeroupper
+.Lahex_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_ascii_all_hex_avx2, .-kn_ascii_all_hex_avx2
+
+/*
+ * int kn_u32_minmax_avx2(
+ *     const uint32_t *data,    %rdi
+ *     size_t count,            %rsi
+ *     uint32_t *out_min,       %rdx
+ *     uint32_t *out_max)       %rcx
+ *
+ * Single-pass unsigned 32-bit min/max across count elements.
+ * 8x uint32_t/iter AVX2 vpminud + vpmaxud loop, 4x XMM step, horizontal
+ * reduction, scalar tail. Zero stack usage.
+ * Returns 1 if count > 0 and data != NULL, else 0 leaving outputs untouched.
+ * Handles NULL out_min/out_max and out_min == out_max.
+ */
+.p2align 4
+.globl kn_u32_minmax_avx2
+.type kn_u32_minmax_avx2, @function
+kn_u32_minmax_avx2:
+    testq %rsi, %rsi
+    jz    .Lu32mm_ret_zero
+    testq %rdi, %rdi
+    jz    .Lu32mm_ret_zero
+
+    cmpq $8, %rsi
+    jb   .Lu32mm_check4
+
+    vmovdqu (%rdi), %ymm0
+    vmovdqa %ymm0, %ymm1
+    addq    $32, %rdi
+    subq    $8, %rsi
+    cmpq    $8, %rsi
+    jb      .Lu32mm_fold_ymm
+
+.p2align 4
+.Lu32mm_loop8:
+    vmovdqu (%rdi), %ymm2
+    vpminud %ymm2, %ymm0, %ymm0
+    vpmaxud %ymm2, %ymm1, %ymm1
+    addq    $32, %rdi
+    subq    $8, %rsi
+    cmpq    $8, %rsi
+    jae     .Lu32mm_loop8
+
+.Lu32mm_fold_ymm:
+    vextracti128 $1, %ymm0, %xmm2
+    vpminud      %xmm2, %xmm0, %xmm0
+    vextracti128 $1, %ymm1, %xmm3
+    vpmaxud      %xmm3, %xmm1, %xmm1
+    vzeroupper
+
+    cmpq $4, %rsi
+    jb   .Lu32mm_reduce_xmm
+    vmovdqu (%rdi), %xmm2
+    vpminud %xmm2, %xmm0, %xmm0
+    vpmaxud %xmm2, %xmm1, %xmm1
+    addq    $16, %rdi
+    subq    $4, %rsi
+    jmp     .Lu32mm_reduce_xmm
+
+.Lu32mm_check4:
+    cmpq $4, %rsi
+    jb   .Lu32mm_small
+    vmovdqu (%rdi), %xmm0
+    vmovdqa %xmm0, %xmm1
+    addq    $16, %rdi
+    subq    $4, %rsi
+
+.Lu32mm_reduce_xmm:
+    vpshufd $0xEE, %xmm0, %xmm2
+    vpminud %xmm2, %xmm0, %xmm0
+    vpshufd $0x55, %xmm0, %xmm2
+    vpminud %xmm2, %xmm0, %xmm0
+    vmovd   %xmm0, %r8d
+
+    vpshufd $0xEE, %xmm1, %xmm3
+    vpmaxud %xmm3, %xmm1, %xmm1
+    vpshufd $0x55, %xmm1, %xmm3
+    vpmaxud %xmm3, %xmm1, %xmm1
+    vmovd   %xmm1, %r9d
+
+    testq %rsi, %rsi
+    jz    .Lu32mm_store
+    jmp   .Lu32mm_tail
+
+.Lu32mm_small:
+    movl (%rdi), %r8d
+    movl %r8d, %r9d
+    addq $4, %rdi
+    decq %rsi
+    jz   .Lu32mm_store
+
+.p2align 4
+.Lu32mm_tail:
+    movl   (%rdi), %eax
+    cmpl   %r8d, %eax
+    cmovbl %eax, %r8d
+    cmpl   %r9d, %eax
+    cmoval %eax, %r9d
+    addq   $4, %rdi
+    decq   %rsi
+    jnz    .Lu32mm_tail
+
+.Lu32mm_store:
+    testq %rdx, %rdx
+    jz    .Lu32mm_store_max
+    movl  %r8d, (%rdx)
+.Lu32mm_store_max:
+    testq %rcx, %rcx
+    jz    .Lu32mm_ret_one
+    movl  %r9d, (%rcx)
+.Lu32mm_ret_one:
+    movl  $1, %eax
+    ret
+
+.Lu32mm_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_u32_minmax_avx2, .-kn_u32_minmax_avx2
 
 #endif /* __x86_64__ */
 

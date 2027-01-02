@@ -360,6 +360,22 @@ extern "C" {
  * No-op when count == 0. Handles unaligned pointers, NaN/Inf/subnormals/
  * -0.0/+0.0/overflow, and aliasing (out == v). Bit-exact IEEE-754 parity
  * across scalar, x86_64 AVX2, and WASM SIMD128.
+ *
+ * kn_rgba_brightness_bias* adds signed bias delta (clamped to [-255, 255]) to
+ * R, G, B bytes of pixel_count RGBA8 pixels with unsigned saturation while
+ * preserving alpha verbatim:
+ *   dst[4*i + c] = clamp_u8(src[4*i + c] + delta)  for c in {0, 1, 2}
+ *   dst[4*i + 3] = src[4*i + 3]
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
+ * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
+ * WASM SIMD128.
+ *
+ * kn_vec3_add_batch* adds count tightly packed 3D float vectors (3 * count
+ * floats):
+ *   out[i] = a[i] + b[i]
+ * No-op when count == 0. Handles unaligned pointers, NaN/Inf/subnormals/
+ * -0.0/+0.0/overflow, and aliasing (out == a, out == b, or a == b). Bit-exact
+ * IEEE-754 parity across scalar, x86_64 AVX2, and WASM SIMD128.
  */
 
 enum {
@@ -639,6 +655,16 @@ void kn_vec3_scale_batch_scalar(float *out,
                                 float s,
                                 size_t count);
 
+void kn_rgba_brightness_bias_scalar(uint8_t *dst_rgba,
+                                    const uint8_t *src_rgba,
+                                    int delta,
+                                    size_t pixel_count);
+
+void kn_vec3_add_batch_scalar(float *out,
+                              const float *a,
+                              const float *b,
+                              size_t count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -909,6 +935,16 @@ void kn_vec3_scale_batch(float *out,
                          const float *v,
                          float s,
                          size_t count);
+
+void kn_rgba_brightness_bias(uint8_t *dst_rgba,
+                             const uint8_t *src_rgba,
+                             int delta,
+                             size_t pixel_count);
+
+void kn_vec3_add_batch(float *out,
+                       const float *a,
+                       const float *b,
+                       size_t count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -1184,6 +1220,16 @@ void kn_vec3_scale_batch_avx2(float *out,
                               const float *v,
                               float s,
                               size_t count);
+
+void kn_rgba_brightness_bias_avx2(uint8_t *dst_rgba,
+                                  const uint8_t *src_rgba,
+                                  int delta,
+                                  size_t pixel_count);
+
+void kn_vec3_add_batch_avx2(float *out,
+                            const float *a,
+                            const float *b,
+                            size_t count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -1457,6 +1503,16 @@ void kn_vec3_scale_batch_wasm_simd(float *out,
                                    const float *v,
                                    float s,
                                    size_t count);
+
+void kn_rgba_brightness_bias_wasm_simd(uint8_t *dst_rgba,
+                                       const uint8_t *src_rgba,
+                                       int delta,
+                                       size_t pixel_count);
+
+void kn_vec3_add_batch_wasm_simd(float *out,
+                                 const float *a,
+                                 const float *b,
+                                 size_t count);
 #endif
 
 #ifdef __cplusplus
