@@ -107,13 +107,22 @@ static void ai_get_drs(const vec3 target, const vec3 self, const float y_off, do
     *yaw = -atan2(-p, u);
 }
 
+static inline double ai_fmod_tau(const double x, const double n) {
+    // Exact for x in [0, 2*n) by Sterbenz's lemma; avoids glibc fmod PLT on the common turn path.
+    if (x >= 0.0) {
+        if (x < n) return x;
+        if (x < n + n) return x - n;
+    }
+    return fmod(x, n);
+}
+
 // Turn xD / yD towards `goal` by at most `step` (AI.js update: (a - g + 2PI) % 2PI, then a %= 2PI).
 static void ai_turn(float *angle, const double goal, const double step) {
     const double n = AI_PI * 2.0;
-    const double r = fmod(*angle - goal + n, n);
+    const double r = ai_fmod_tau(*angle - goal + n, n);
     const double u = fmin(fmin(fabs(r - n), r), step);
     const double v = r - AI_PI >= 0.0 ? 1.0 : -1.0;
-    *angle = (float) fmod(*angle + v * u + n, n);
+    *angle = (float) ai_fmod_tau(*angle + v * u + n, n);
 }
 
 // ---------------------------------------------------------------- map data (buildAIData / addAI)
@@ -1832,118 +1841,141 @@ static void ai_collide_resolve_box(GameAI *ai, const Object *o, const float x, c
     }
 }
 
-static void ai_collide_map(Game *game, GameAI *ai, const float q, const float mlt) {
-    ai->on_ground = 0;
-    if (!game->map) return;
-    // Cache static collider indices per (map, objects, object_count) so AIs skip no_col/trigger/flag
-    // volumes instead of scanning all map objects every tick (00_burg: 1,250 of 1,627 are non-colliding).
-    static _Thread_local const Map *s_col_map;
-    static _Thread_local Object *const *s_col_objs;
-    static _Thread_local size_t s_col_obj_count;
-    static _Thread_local size_t *s_col_idx;
-    static _Thread_local size_t s_col_count;
-    static _Thread_local size_t s_col_cap;
-    const Map *map = game->map;
-    if (s_col_map != map || s_col_objs != map->objects || s_col_obj_count != map->object_count) {
-        s_col_map = map;
-        s_col_objs = map->objects;
-        s_col_obj_count = map->object_count;
-        s_col_count = 0;
-        if (map->object_count > s_col_cap) {
-            size_t *grown = realloc(s_col_idx, map->object_count * sizeof(size_t));
-            if (grown) {
-                s_col_idx = grown;
-                s_col_cap = map->object_count;
-            }
+typedef struct {
+    float minx, maxx;
+    float minz, maxz;
+    float miny, maxy;
+    uint32_t obj_index;
+    uint32_t _pad;
+} AiColAabb;
+
+typedef struct {
+    const Map *map;
+    Object *const *objs;
+    size_t obj_count;
+    size_t *idx;
+    AiColAabb *aabbs;
+    size_t idx_count;
+    size_t aabb_count;
+    size_t cap;
+    int tick_valid;
+} AiColCache;
+
+static _Thread_local AiColCache s_ai_col_cache;
+
+static void ai_col_cache_refresh(const Map *map) {
+    AiColCache *c = &s_ai_col_cache;
+    if (!map) {
+        c->aabb_count = 0;
+        c->tick_valid = 0;
+        return;
+    }
+    if (c->map != map || c->objs != map->objects || c->obj_count != map->object_count) {
+        c->map = map;
+        c->objs = map->objects;
+        c->obj_count = map->object_count;
+        c->idx_count = 0;
+        c->aabb_count = 0;
+        if (map->object_count > c->cap) {
+            size_t *grown_idx = realloc(c->idx, map->object_count * sizeof(size_t));
+            if (grown_idx) c->idx = grown_idx;
+            AiColAabb *grown_ab = realloc(c->aabbs, map->object_count * sizeof(AiColAabb));
+            if (grown_ab) c->aabbs = grown_ab;
+            if (grown_idx && grown_ab) c->cap = map->object_count;
         }
-        if (s_col_idx && s_col_cap >= map->object_count) {
+        if (c->idx && c->aabbs && c->cap >= map->object_count) {
             for (size_t i = 0; i < map->object_count; i++) {
                 const Object *o = map->objects[i];
                 if (!o || o->no_ai_col || o->trigger || o->flag || o->complex_coll) continue;
                 if (!o->redirection && o->collision_type == COLLISION_TYPE_NONE) continue;
                 if (o->trig && (o->trig->event_index == 3 || o->trig->event_index == TRIGGER_V7_EVENT_ON_EXIT_OBJECT)) continue;
-                s_col_idx[s_col_count++] = i;
+                c->idx[c->idx_count++] = i;
             }
         }
     }
-    const int use_cache = (s_col_idx && s_col_cap >= map->object_count);
-    const size_t loop_count = use_cache ? s_col_count : map->object_count;
+    c->aabb_count = 0;
+    if (c->idx && c->aabbs && c->cap >= map->object_count) {
+        for (size_t ci = 0; ci < c->idx_count; ci++) {
+            const size_t i = c->idx[ci];
+            const Object *o = map->objects[i];
+            if (!ai_object_collides(o)) continue;
+            const vec3 size = object_box_size(o);
+            const float w = size.x * 0.5f, h = size.y * 0.5f, l = size.z * 0.5f;
+            const float x = o->position.x, y = o->position.y + h, z = o->position.z;
+            AiColAabb *b = &c->aabbs[c->aabb_count++];
+            b->minx = x - w;
+            b->maxx = x + w;
+            b->minz = z - l;
+            b->maxz = z + l;
+            b->miny = y - h;
+            b->maxy = y + h;
+            b->obj_index = (uint32_t) i;
+            b->_pad = 0;
+        }
+        c->tick_valid = 1;
+    } else {
+        c->tick_valid = 0;
+    }
+}
+
+static void ai_collide_map(Game *game, GameAI *ai, const float q, const float mlt) {
+    ai->on_ground = 0;
+    if (!game->map) return;
+    const Map *map = game->map;
+    AiColCache *c = &s_ai_col_cache;
+    // Refresh once per game_ai_tick (and on map/object-list changes or dirty spatial state) so each
+    // AI streams contiguous 32B AABBs instead of chasing map->objects[] pointers every tick.
+    if (!c->tick_valid || c->map != map || c->objs != map->objects || c->obj_count != map->object_count ||
+        (map->spatial && map->spatial->dirty)) {
+        ai_col_cache_refresh(map);
+    }
     int ramp_set = 0;
     float ramp_top = 0.0f;
 
-    float qmin[3] = {
-        fminf(ai->position.x, ai->old.x) - ai->scale,
-        fminf(ai->position.y, ai->old.y),
-        fminf(ai->position.z, ai->old.z) - ai->scale,
-    };
-    float qmax[3] = {
-        fmaxf(ai->position.x, ai->old.x) + ai->scale,
-        fmaxf(ai->position.y, ai->old.y) + ai->height * 2.0f,
-        fmaxf(ai->position.z, ai->old.z) + ai->scale,
-    };
+    float qx0 = fminf(ai->position.x, ai->old.x) - ai->scale;
+    float qy0 = fminf(ai->position.y, ai->old.y);
+    float qz0 = fminf(ai->position.z, ai->old.z) - ai->scale;
+    float qx1 = fmaxf(ai->position.x, ai->old.x) + ai->scale;
+    float qy1 = fmaxf(ai->position.y, ai->old.y) + ai->height * 2.0f;
+    float qz1 = fmaxf(ai->position.z, ai->old.z) + ai->scale;
 
-    const Object *b_objs[4];
-    float b_x[4], b_y[4], b_z[4], b_w[4], b_h[4], b_l[4];
-    float b_minx[4], b_miny[4], b_minz[4], b_maxx[4], b_maxy[4], b_maxz[4];
-    int b_fill = 0;
-
-    for (size_t ci = 0; ci <= loop_count; ci++) {
-        if (ci < loop_count) {
-            const size_t i = use_cache ? s_col_idx[ci] : ci;
-            const Object *o = game->map->objects[i];
+    if (c->tick_valid) {
+        const AiColAabb *boxes = c->aabbs;
+        const size_t box_count = c->aabb_count;
+        for (size_t ci = 0; ci < box_count; ci++) {
+            const AiColAabb *b = &boxes[ci];
+            if (b->maxx <= qx0 || b->minx >= qx1 ||
+                b->maxz <= qz0 || b->minz >= qz1 ||
+                b->maxy < qy0 || b->miny > qy1) continue;
+            const Object *o = map->objects[b->obj_index];
             if (!ai_object_collides(o)) continue;
             // v7 boxes: centre x / y / z, half width / height / length
             const vec3 size = object_box_size(o);
             const float w = size.x * 0.5f, h = size.y * 0.5f, l = size.z * 0.5f;
             const float x = o->position.x, y = o->position.y + h, z = o->position.z;
-            b_objs[b_fill] = o;
-            b_x[b_fill] = x;
-            b_y[b_fill] = y;
-            b_z[b_fill] = z;
-            b_w[b_fill] = w;
-            b_h[b_fill] = h;
-            b_l[b_fill] = l;
-            b_minx[b_fill] = x - w;
-            b_maxx[b_fill] = x + w;
-            b_miny[b_fill] = y - h;
-            b_maxy[b_fill] = y + h;
-            b_minz[b_fill] = z - l;
-            b_maxz[b_fill] = z + l;
-            b_fill++;
-            if (b_fill < 4) continue;
-        }
-        if (b_fill == 0) break;
-
-        for (int k = b_fill; k < 4; k++) {
-            b_minx[k] = b_minx[0];
-            b_maxx[k] = b_maxx[0];
-            b_miny[k] = b_miny[0];
-            b_maxy[k] = b_maxy[0];
-            b_minz[k] = b_minz[0];
-            b_maxz[k] = b_maxz[0];
-        }
-        const uint32_t mask = kn_asm_aabb_overlap4(qmin, qmax, b_minx, b_miny, b_minz, b_maxx, b_maxy, b_maxz);
-        if (mask != 0) {
-            int pos_changed = 0;
-            for (int k = 0; k < b_fill; k++) {
-                /* If an earlier lane moved ai->position, re-test later lanes exactly. */
-                if (!(mask & (1u << k)) && !pos_changed) continue;
-                if (!ai_collides_acc(ai, b_x[k], b_y[k], b_z[k], b_w[k], b_h[k], b_l[k])) continue;
-                const vec3 before = ai->position;
-                ai_collide_resolve_box(ai, b_objs[k], b_x[k], b_y[k], b_z[k], b_w[k], b_h[k], b_l[k],
-                                       q, mlt, &ramp_set, &ramp_top);
-                if (ai->position.x != before.x || ai->position.y != before.y || ai->position.z != before.z) {
-                    pos_changed = 1;
-                    qmin[0] = fminf(ai->position.x, ai->old.x) - ai->scale;
-                    qmin[1] = fminf(ai->position.y, ai->old.y);
-                    qmin[2] = fminf(ai->position.z, ai->old.z) - ai->scale;
-                    qmax[0] = fmaxf(ai->position.x, ai->old.x) + ai->scale;
-                    qmax[1] = fmaxf(ai->position.y, ai->old.y) + ai->height * 2.0f;
-                    qmax[2] = fmaxf(ai->position.z, ai->old.z) + ai->scale;
-                }
+            if (!ai_collides_acc(ai, x, y, z, w, h, l)) continue;
+            const vec3 before = ai->position;
+            ai_collide_resolve_box(ai, o, x, y, z, w, h, l, q, mlt, &ramp_set, &ramp_top);
+            if (ai->position.x != before.x || ai->position.y != before.y || ai->position.z != before.z) {
+                qx0 = fminf(ai->position.x, ai->old.x) - ai->scale;
+                qy0 = fminf(ai->position.y, ai->old.y);
+                qz0 = fminf(ai->position.z, ai->old.z) - ai->scale;
+                qx1 = fmaxf(ai->position.x, ai->old.x) + ai->scale;
+                qy1 = fmaxf(ai->position.y, ai->old.y) + ai->height * 2.0f;
+                qz1 = fmaxf(ai->position.z, ai->old.z) + ai->scale;
             }
         }
-        b_fill = 0;
+        return;
+    }
+
+    for (size_t i = 0; i < map->object_count; i++) {
+        const Object *o = map->objects[i];
+        if (!ai_object_collides(o)) continue;
+        const vec3 size = object_box_size(o);
+        const float w = size.x * 0.5f, h = size.y * 0.5f, l = size.z * 0.5f;
+        const float x = o->position.x, y = o->position.y + h, z = o->position.z;
+        if (!ai_collides_acc(ai, x, y, z, w, h, l)) continue;
+        ai_collide_resolve_box(ai, o, x, y, z, w, h, l, q, mlt, &ramp_set, &ramp_top);
     }
 }
 
@@ -2394,18 +2426,26 @@ static void ai_update(Game *game, const int index, const float q) {
     }
 
     // avoidAiC: push away from every other AI in x / z
+    const float ai_scale = ai->scale;
+    float ai_px = ai->position.x, ai_pz = ai->position.z;
     for (int i = 0; i < list->count; i++) {
         const GameAI *other = &list->ais[i];
         if (other == ai || other->removed) continue;
-        const float dx = other->position.x - ai->position.x, dz = other->position.z - ai->position.z;
-        float d = sqrtf(dx * dx + dz * dz);
-        if (d < ai->scale + other->scale) {
-            d = ai->scale + other->scale - d;
-            const float dir = atan2f(ai->position.z - other->position.z, ai->position.x - other->position.x); // getDir
-            ai->position.x += d * cosf(dir);
-            ai->position.z += d * sinf(dir);
+        const float dx = other->position.x - ai_px, dz = other->position.z - ai_pz;
+        const float r = ai_scale + other->scale;
+        if (fabsf(dx) >= r || fabsf(dz) >= r) continue;
+        const float d2 = dx * dx + dz * dz;
+        if (!(d2 <= r * r * 1.000001f)) continue;
+        float d = sqrtf(d2);
+        if (d < r) {
+            d = r - d;
+            const float dir = atan2f(ai_pz - other->position.z, ai_px - other->position.x); // getDir
+            ai_px += d * cosf(dir);
+            ai_pz += d * sinf(dir);
         }
     }
+    ai->position.x = ai_px;
+    ai->position.z = ai_pz;
 
     ai_collide_map(game, ai, q, mlt);
 #ifdef SPAWNABLES_HAVE_AI_HOOKS
@@ -2464,9 +2504,11 @@ void game_ai_tick(Game *game, const float delta_ms) {
     }
     if (!list->count) return;
     ai_parts_tick(game); // v10.0.3: an AI whose solid pose waits for its model applies it now (deob-10.0.3.js:206420)
+    ai_col_cache_refresh(game->map);
     list->updating = 1;
     for (int i = list->count - 1; i >= 0; i--) ai_update(game, i, delta_ms); // AI.update walks the list backwards
     list->updating = 0;
+    s_ai_col_cache.tick_valid = 0;
     ai_compact(list);
     ai_log(game, delta_ms);
 

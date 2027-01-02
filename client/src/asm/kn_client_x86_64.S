@@ -5514,6 +5514,213 @@ kn_vec2_len_sq_batch_avx2:
     ret
     .size kn_vec2_len_sq_batch_avx2, .-kn_vec2_len_sq_batch_avx2
 
+
+/*
+ * void kn_rgba_invert_rgb_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     size_t pixel_count)      // %rdx
+ *
+ * XORs R, G, B bytes with 0xFF while preserving alpha bytes using a broadcast
+ * 0x00FFFFFF mask. Processes 8 px (32 B) per YMM iteration, 4 px (16 B) XMM
+ * tail, and 1 px (4 B) scalar tail. Zero stack usage; safe in-place dst==src;
+ * zero over-read; 0-LSB exact.
+ */
+    .globl kn_rgba_invert_rgb_avx2
+    .type  kn_rgba_invert_rgb_avx2, @function
+    .p2align 4
+kn_rgba_invert_rgb_avx2:
+    testq           %rdx, %rdx
+    jz              .Linv_ret
+
+    movl            $0x00ffffff, %eax
+    vmovd           %eax, %xmm4
+    vpbroadcastd    %xmm4, %ymm4
+
+    cmpq            $8, %rdx
+    jb              .Linv_tail4
+
+    .p2align 4
+.Linv_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vpxor           %ymm4, %ymm0, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rsi
+    addq            $32, %rdi
+    subq            $8, %rdx
+    cmpq            $8, %rdx
+    jae             .Linv_loop8
+
+.Linv_tail4:
+    cmpq            $4, %rdx
+    jb              .Linv_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vpxor           %xmm4, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rsi
+    addq            $16, %rdi
+    subq            $4, %rdx
+
+.Linv_tail1:
+    testq           %rdx, %rdx
+    jz              .Linv_done
+
+    .p2align 4
+.Linv_tloop:
+    vmovd           0(%rsi), %xmm0
+    vpxor           %xmm4, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rsi
+    addq            $4, %rdi
+    decq            %rdx
+    jnz             .Linv_tloop
+
+.Linv_done:
+    vzeroupper
+.Linv_ret:
+    ret
+    .size kn_rgba_invert_rgb_avx2, .-kn_rgba_invert_rgb_avx2
+
+
+/*
+ * void kn_vec2_norm_batch_avx2(
+ *     float *out,         // %rdi (count * 2 floats)
+ *     const float *v,     // %rsi (count * 2 floats)
+ *     size_t count)       // %rdx
+ *
+ * Normalizes 8 2D float vectors per YMM iteration:
+ *   len_sq = x*x + y*y
+ *   if (len_sq > 0.0f) inv = 1.0f / sqrt(len_sq), out = {x*inv, y*inv}
+ *   else out = {+0.0f, +0.0f}
+ * Computes 1 vsqrtps + 1 vdivps per 8 pairs by compacting len_sq via vshufps
+ * and expanding inv/mask via vunpcklps/vunpckhps (zero cross-lane shuffles).
+ * Handles 4-pair XMM tail and 1-pair scalar tail. Zero stack usage; zero libm;
+ * safe for out == v.
+ */
+    .globl kn_vec2_norm_batch_avx2
+    .type  kn_vec2_norm_batch_avx2, @function
+    .p2align 4
+kn_vec2_norm_batch_avx2:
+    testq           %rdx, %rdx
+    jz              .Lv2n_ret
+
+    vxorps          %ymm15, %ymm15, %ymm15      /* 0.0f */
+    movl            $0x3f800000, %eax           /* 1.0f */
+    vmovd           %eax, %xmm14
+    vbroadcastss    %xmm14, %ymm14
+
+    cmpq            $8, %rdx
+    jb              .Lv2n_tail4
+
+    .p2align 4
+.Lv2n_loop8:
+    vmovups         0(%rsi),  %ymm0             /* [x0,y0,x1,y1 | x2,y2,x3,y3] */
+    vmovups         32(%rsi), %ymm1             /* [x4,y4,x5,y5 | x6,y6,x7,y7] */
+    vmulps          %ymm0, %ymm0, %ymm2         /* squares 0..3 */
+    vmulps          %ymm1, %ymm1, %ymm3         /* squares 4..7 */
+
+    vshufps         $0x88, %ymm3, %ymm2, %ymm4  /* [x0^2,x1^2,x4^2,x5^2 | x2^2,x3^2,x6^2,x7^2] */
+    vshufps         $0xDD, %ymm3, %ymm2, %ymm5  /* [y0^2,y1^2,y4^2,y5^2 | y2^2,y3^2,y6^2,y7^2] */
+    vaddps          %ymm5, %ymm4, %ymm4         /* [lsq0,lsq1,lsq4,lsq5 | lsq2,lsq3,lsq6,lsq7] */
+
+    vcmpltps        %ymm4, %ymm15, %ymm5        /* mask: 0.0f < lsq (false for 0, -0, NaN) */
+    vsqrtps         %ymm4, %ymm4                /* len */
+    vblendvps       %ymm5, %ymm4, %ymm14, %ymm4 /* safe_len = (lsq > 0) ? len : 1.0f */
+    vdivps          %ymm4, %ymm14, %ymm4        /* inv = 1.0f / safe_len */
+
+    vunpcklps       %ymm4, %ymm4, %ymm6         /* [inv0,inv0,inv1,inv1 | inv2,inv2,inv3,inv3] */
+    vunpckhps       %ymm4, %ymm4, %ymm7         /* [inv4,inv4,inv5,inv5 | inv6,inv6,inv7,inv7] */
+    vunpcklps       %ymm5, %ymm5, %ymm8         /* [m0,m0,m1,m1 | m2,m2,m3,m3] */
+    vunpckhps       %ymm5, %ymm5, %ymm9         /* [m4,m4,m5,m5 | m6,m6,m7,m7] */
+
+    vmulps          %ymm6, %ymm0, %ymm0
+    vmulps          %ymm7, %ymm1, %ymm1
+    vandps          %ymm8, %ymm0, %ymm0
+    vandps          %ymm9, %ymm1, %ymm1
+
+    vmovups         %ymm0, 0(%rdi)
+    vmovups         %ymm1, 32(%rdi)
+
+    addq            $64, %rsi
+    addq            $64, %rdi
+    subq            $8, %rdx
+    cmpq            $8, %rdx
+    jae             .Lv2n_loop8
+
+.Lv2n_tail4:
+    cmpq            $4, %rdx
+    jb              .Lv2n_tail1
+
+    vmovups         0(%rsi),  %xmm0
+    vmovups         16(%rsi), %xmm1
+    vmulps          %xmm0, %xmm0, %xmm2
+    vmulps          %xmm1, %xmm1, %xmm3
+
+    vshufps         $0x88, %xmm3, %xmm2, %xmm4
+    vshufps         $0xDD, %xmm3, %xmm2, %xmm5
+    vaddps          %xmm5, %xmm4, %xmm4
+
+    vcmpltps        %xmm4, %xmm15, %xmm5
+    vsqrtps         %xmm4, %xmm4
+    vblendvps       %xmm5, %xmm4, %xmm14, %xmm4
+    vdivps          %xmm4, %xmm14, %xmm4
+
+    vunpcklps       %xmm4, %xmm4, %xmm6
+    vunpckhps       %xmm4, %xmm4, %xmm7
+    vunpcklps       %xmm5, %xmm5, %xmm8
+    vunpckhps       %xmm5, %xmm5, %xmm9
+
+    vmulps          %xmm6, %xmm0, %xmm0
+    vmulps          %xmm7, %xmm1, %xmm1
+    vandps          %xmm8, %xmm0, %xmm0
+    vandps          %xmm9, %xmm1, %xmm1
+
+    vmovups         %xmm0, 0(%rdi)
+    vmovups         %xmm1, 16(%rdi)
+
+    addq            $32, %rsi
+    addq            $32, %rdi
+    subq            $4, %rdx
+
+.Lv2n_tail1:
+    testq           %rdx, %rdx
+    jz              .Lv2n_done
+
+    .p2align 4
+.Lv2n_tloop:
+    vmovss          0(%rsi), %xmm0
+    vmovss          4(%rsi), %xmm1
+    vmulss          %xmm0, %xmm0, %xmm2
+    vmulss          %xmm1, %xmm1, %xmm3
+    vaddss          %xmm3, %xmm2, %xmm2
+    vcomiss         %xmm15, %xmm2
+    jbe             .Lv2n_tzero
+    vsqrtss         %xmm2, %xmm2, %xmm2
+    vdivss          %xmm2, %xmm14, %xmm2
+    vmulss          %xmm2, %xmm0, %xmm0
+    vmulss          %xmm2, %xmm1, %xmm1
+    vmovss          %xmm0, 0(%rdi)
+    vmovss          %xmm1, 4(%rdi)
+    jmp             .Lv2n_tnext
+.Lv2n_tzero:
+    vmovss          %xmm15, 0(%rdi)
+    vmovss          %xmm15, 4(%rdi)
+.Lv2n_tnext:
+    addq            $8, %rsi
+    addq            $8, %rdi
+    decq            %rdx
+    jnz             .Lv2n_tloop
+
+.Lv2n_done:
+    vzeroupper
+.Lv2n_ret:
+    ret
+    .size kn_vec2_norm_batch_avx2, .-kn_vec2_norm_batch_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:

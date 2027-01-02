@@ -866,16 +866,29 @@ static float movement_border(const Player *player, const Object *object) {
 // cell. applyToQuad registers an object in every config.quadSize cell its box reaches, inflated
 // by playerScale (config, not the class pad) + 0.1 sideways, playerHeight + 0.1 vertically and
 // borderH above a border (disableB or not).
+static inline int movement_cell_axis_in(const int c, const float lo, const float hi) {
+    // c >= floorf(lo / Q) && c <= floorf(hi / Q) <=> lo / Q < c + 1 && hi / Q >= c.
+    // Fast path avoids divss + floorf outside a conservative rounding band around cell edges.
+    if (c >= -100000 && c <= 100000) {
+        const float q_lo = (float) c * MOVEMENT_QUAD_SIZE;
+        const float q_hi = (float) (c + 1) * MOVEMENT_QUAD_SIZE;
+        const float m = 1e-4f * (float) ((c < 0 ? -c : c) + 1);
+        if (hi < q_lo - m || lo > q_hi + m) return 0;
+        if (hi >= q_lo + m && lo < q_hi - m) return 1;
+    }
+    return c >= (int) floorf(lo / MOVEMENT_QUAD_SIZE) && c <= (int) floorf(hi / MOVEMENT_QUAD_SIZE);
+}
+
 static int movement_in_cell(const int cell[3], const MovementBox *box, const Object *object) {
     const float half_h = (box->top - box->bottom) * 0.5f, centre_y = (box->top + box->bottom) * 0.5f;
     const float world_w = box->rotated ? fabsf(box->cos_y) * box->w + fabsf(box->sin_y) * box->l : box->w;
     const float world_l = box->rotated ? fabsf(box->sin_y) * box->w + fabsf(box->cos_y) * box->l : box->l;
     const float ex = world_w + game_constants.player_scale + 0.1f, ez = world_l + game_constants.player_scale + 0.1f;
+    if (!movement_cell_axis_in(cell[0], box->x - ex, box->x + ex) ||
+        !movement_cell_axis_in(cell[2], box->z - ez, box->z + ez)) return 0;
     const float ey = half_h + game_constants.player_height + 0.1f;
     const float border = object->is_border ? game_constants.border_height : 0.0f;
-    return cell[0] >= (int) floorf((box->x - ex) / MOVEMENT_QUAD_SIZE) && cell[0] <= (int) floorf((box->x + ex) / MOVEMENT_QUAD_SIZE) &&
-           cell[2] >= (int) floorf((box->z - ez) / MOVEMENT_QUAD_SIZE) && cell[2] <= (int) floorf((box->z + ez) / MOVEMENT_QUAD_SIZE) &&
-           cell[1] >= (int) floorf((centre_y - ey) / MOVEMENT_QUAD_SIZE) && cell[1] <= (int) floorf((centre_y + ey + border) / MOVEMENT_QUAD_SIZE);
+    return movement_cell_axis_in(cell[1], centre_y - ey, centre_y + ey + border);
 }
 
 // collidesE(obj, scale + hbS, collPad): an inclusive box test for every kind of object
@@ -1066,8 +1079,8 @@ void player_do_map_collisions(Player *player, const Input *input, const float mo
         movement_box(object, &box);
         const float top = box.top, bottom = box.bottom;
 
-        if (!movement_in_cell(cell, &box, object) ||
-            !movement_collides_padded(player, object, &box, game_constants.collision_padding)) {
+        if (!movement_collides_padded(player, object, &box, game_constants.collision_padding) ||
+            !movement_in_cell(cell, &box, object)) {
             if (player->in_object == (int) i + 1) player->in_object = 0; // left the onEnter trigger
             continue;
         }
@@ -2011,7 +2024,7 @@ static const Object *srm_colliding_ramp(const Player *player) {
             if (!object->ramp || object->complex_coll || object->collision_type == COLLISION_TYPE_NONE) continue;
             MovementBox box;
             movement_box(object, &box);
-            if (movement_in_cell(cell, &box, object) && movement_collides(player, object, &box)) return object;
+            if (movement_collides(player, object, &box) && movement_in_cell(cell, &box, object)) return object;
         }
         return NULL;
     }
@@ -2020,7 +2033,7 @@ static const Object *srm_colliding_ramp(const Player *player) {
         if (!object->ramp || object->complex_coll || object->collision_type == COLLISION_TYPE_NONE) continue;
         MovementBox box;
         movement_box(object, &box);
-        if (movement_in_cell(cell, &box, object) && movement_collides(player, object, &box)) return object;
+        if (movement_collides(player, object, &box) && movement_in_cell(cell, &box, object)) return object;
     }
     return NULL;
 }

@@ -992,6 +992,36 @@ void kn_vec2_len_sq_batch_scalar(float *out,
     }
 }
 
+void kn_rgba_invert_rgb_scalar(uint8_t *dst_rgba,
+                               const uint8_t *src_rgba,
+                               size_t pixel_count) {
+    for (size_t i = 0; i < pixel_count; i++) {
+        const size_t off = i * 4u;
+        dst_rgba[off + 0] = (uint8_t)(src_rgba[off + 0] ^ 0xffu);
+        dst_rgba[off + 1] = (uint8_t)(src_rgba[off + 1] ^ 0xffu);
+        dst_rgba[off + 2] = (uint8_t)(src_rgba[off + 2] ^ 0xffu);
+        dst_rgba[off + 3] = src_rgba[off + 3];
+    }
+}
+
+void kn_vec2_norm_batch_scalar(float *out,
+                               const float *v,
+                               size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        const float x = v[i * 2u + 0];
+        const float y = v[i * 2u + 1];
+        const float len_sq = x * x + y * y;
+        if (len_sq > 0.0f) {
+            const float inv = 1.0f / sqrtf(len_sq);
+            out[i * 2u + 0] = x * inv;
+            out[i * 2u + 1] = y * inv;
+        } else {
+            out[i * 2u + 0] = 0.0f;
+            out[i * 2u + 1] = 0.0f;
+        }
+    }
+}
+
 #if defined(__wasm_simd128__)
 
 uint32_t kn_frustum_cull_aabb4_wasm_simd(const float planes[24],
@@ -2877,6 +2907,56 @@ void kn_vec2_len_sq_batch_wasm_simd(float *out,
     }
 }
 
+void kn_rgba_invert_rgb_wasm_simd(uint8_t *dst_rgba,
+                                  const uint8_t *src_rgba,
+                                  size_t pixel_count) {
+    const v128_t mask = wasm_u32x4_splat(0x00ffffffu);
+    size_t i = 0;
+    for (; i + 4u <= pixel_count; i += 4u) {
+        const size_t off = i * 4u;
+        const v128_t v = wasm_v128_load(src_rgba + off);
+        wasm_v128_store(dst_rgba + off, wasm_v128_xor(v, mask));
+    }
+    if (i < pixel_count) {
+        const size_t off = i * 4u;
+        kn_rgba_invert_rgb_scalar(dst_rgba + off, src_rgba + off, pixel_count - i);
+    }
+}
+
+void kn_vec2_norm_batch_wasm_simd(float *out,
+                                  const float *v,
+                                  size_t count) {
+    const v128_t vzero = wasm_f32x4_splat(0.0f);
+    const v128_t vone = wasm_f32x4_splat(1.0f);
+    size_t i = 0;
+    for (; i + 4u <= count; i += 4u) {
+        const float *vp = v + i * 2u;
+        const v128_t v0 = wasm_v128_load(vp + 0);
+        const v128_t v1 = wasm_v128_load(vp + 4);
+        const v128_t p0 = wasm_f32x4_mul(v0, v0);
+        const v128_t p1 = wasm_f32x4_mul(v1, v1);
+        const v128_t x2 = wasm_i32x4_shuffle(p0, p1, 0, 2, 4, 6);
+        const v128_t y2 = wasm_i32x4_shuffle(p0, p1, 1, 3, 5, 7);
+        const v128_t lsq = wasm_f32x4_add(x2, y2);
+        const v128_t mask = wasm_f32x4_gt(lsq, vzero);
+        const v128_t len = wasm_f32x4_sqrt(lsq);
+        const v128_t safe_len = wasm_v128_bitselect(len, vone, mask);
+        const v128_t inv = wasm_f32x4_div(vone, safe_len);
+        const v128_t inv0 = wasm_i32x4_shuffle(inv, inv, 0, 0, 1, 1);
+        const v128_t inv1 = wasm_i32x4_shuffle(inv, inv, 2, 2, 3, 3);
+        const v128_t m0 = wasm_i32x4_shuffle(mask, mask, 0, 0, 1, 1);
+        const v128_t m1 = wasm_i32x4_shuffle(mask, mask, 2, 2, 3, 3);
+        const v128_t o0 = wasm_v128_and(wasm_f32x4_mul(v0, inv0), m0);
+        const v128_t o1 = wasm_v128_and(wasm_f32x4_mul(v1, inv1), m1);
+        float *op = out + i * 2u;
+        wasm_v128_store(op + 0, o0);
+        wasm_v128_store(op + 4, o1);
+    }
+    if (i < count) {
+        kn_vec2_norm_batch_scalar(out + i * 2u, v + i * 2u, count - i);
+    }
+}
+
 #endif /* __wasm_simd128__ */
 
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
@@ -3127,6 +3207,14 @@ extern void kn_vec2_len_sq_batch_avx2(float *out,
                                       const float *v,
                                       size_t count) __attribute__((weak));
 
+extern void kn_rgba_invert_rgb_avx2(uint8_t *dst_rgba,
+                                    const uint8_t *src_rgba,
+                                    size_t pixel_count) __attribute__((weak));
+
+extern void kn_vec2_norm_batch_avx2(float *out,
+                                    const float *v,
+                                    size_t count) __attribute__((weak));
+
 int kn_client_asm_has_avx2_fma(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -3300,6 +3388,14 @@ static int kn_client_asm_use_avx2_vec2_len_sq(void) {
     return kn_vec2_len_sq_batch_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
+static int kn_client_asm_use_avx2_rgba_invert_rgb(void) {
+    return kn_rgba_invert_rgb_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
+static int kn_client_asm_use_avx2_vec2_norm(void) {
+    return kn_vec2_norm_batch_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
 #else
 
 int kn_client_asm_has_avx2_fma(void) {
@@ -3335,7 +3431,9 @@ const char *kn_client_asm_backend_name(void) {
         kn_client_asm_use_avx2_rgba_mul_tint() &&
         kn_client_asm_use_avx2_vec2_dot() &&
         kn_client_asm_use_avx2_rgba_alpha_scale() &&
-        kn_client_asm_use_avx2_vec2_len_sq()) {
+        kn_client_asm_use_avx2_vec2_len_sq() &&
+        kn_client_asm_use_avx2_rgba_invert_rgb() &&
+        kn_client_asm_use_avx2_vec2_norm()) {
         return "x86_64-avx2-fma";
     }
     return "scalar-c11";
@@ -4080,5 +4178,37 @@ void kn_vec2_len_sq_batch(float *out,
     kn_vec2_len_sq_batch_wasm_simd(out, v, count);
 #else
     kn_vec2_len_sq_batch_scalar(out, v, count);
+#endif
+}
+
+void kn_rgba_invert_rgb(uint8_t *dst_rgba,
+                        const uint8_t *src_rgba,
+                        size_t pixel_count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_invert_rgb()) {
+        kn_rgba_invert_rgb_avx2(dst_rgba, src_rgba, pixel_count);
+        return;
+    }
+    kn_rgba_invert_rgb_scalar(dst_rgba, src_rgba, pixel_count);
+#elif defined(__wasm_simd128__)
+    kn_rgba_invert_rgb_wasm_simd(dst_rgba, src_rgba, pixel_count);
+#else
+    kn_rgba_invert_rgb_scalar(dst_rgba, src_rgba, pixel_count);
+#endif
+}
+
+void kn_vec2_norm_batch(float *out,
+                        const float *v,
+                        size_t count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_vec2_norm()) {
+        kn_vec2_norm_batch_avx2(out, v, count);
+        return;
+    }
+    kn_vec2_norm_batch_scalar(out, v, count);
+#elif defined(__wasm_simd128__)
+    kn_vec2_norm_batch_wasm_simd(out, v, count);
+#else
+    kn_vec2_norm_batch_scalar(out, v, count);
 #endif
 }
