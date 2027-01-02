@@ -849,6 +849,18 @@ extern "C" {
  * kn_rgba_blend_min_const_alpha* computes per-pixel min(src.rgb, dst.rgb) and
  * blends onto destination RGB using constant alpha with exact div255 rounding
  * while leaving destination alpha untouched.
+ *
+ * kn_vec4_scale_batch* scales count 4D float vectors (4 * count floats):
+ *   out[i] = in[i] * scale
+ * No-op when count == 0. Supports in-place (out == in) and unaligned pointers.
+ * 0-LSB exact parity across scalar, x86_64 AVX2, and WASM SIMD128.
+ *
+ * kn_vec4_lerp_batch* linearly interpolates count 4D float vectors (4 * count
+ * floats) using exact non-FMA arithmetic:
+ *   out[i] = a[i] + (b[i] - a[i]) * t
+ * No-op when count == 0. Supports aliasing (out == a, out == b, a == b) and
+ * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and WASM
+ * SIMD128.
  */
 
 enum {
@@ -1447,6 +1459,17 @@ void kn_rgba_blend_min_const_alpha_scalar(uint8_t *dst_rgba,
                                           uint8_t alpha,
                                           size_t pixel_count);
 
+void kn_vec4_scale_batch_scalar(float *out_xyzw,
+                                const float *in_xyzw,
+                                float scale,
+                                size_t count);
+
+void kn_vec4_lerp_batch_scalar(float *out_xyzw,
+                               const float *a_xyzw,
+                               const float *b_xyzw,
+                               float t,
+                               size_t count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -2036,6 +2059,17 @@ void kn_rgba_blend_min_const_alpha(uint8_t *dst_rgba,
                                    const uint8_t *src_rgba,
                                    uint8_t alpha,
                                    size_t pixel_count);
+
+void kn_vec4_scale_batch(float *out_xyzw,
+                         const float *in_xyzw,
+                         float scale,
+                         size_t count);
+
+void kn_vec4_lerp_batch(float *out_xyzw,
+                        const float *a_xyzw,
+                        const float *b_xyzw,
+                        float t,
+                        size_t count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -2630,6 +2664,17 @@ void kn_rgba_blend_min_const_alpha_avx2(uint8_t *dst_rgba,
                                         const uint8_t *src_rgba,
                                         uint8_t alpha,
                                         size_t pixel_count);
+
+void kn_vec4_scale_batch_avx2(float *out_xyzw,
+                              const float *in_xyzw,
+                              float scale,
+                              size_t count);
+
+void kn_vec4_lerp_batch_avx2(float *out_xyzw,
+                             const float *a_xyzw,
+                             const float *b_xyzw,
+                             float t,
+                             size_t count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -3222,6 +3267,17 @@ void kn_rgba_blend_min_const_alpha_wasm_simd(uint8_t *dst_rgba,
                                              const uint8_t *src_rgba,
                                              uint8_t alpha,
                                              size_t pixel_count);
+
+void kn_vec4_scale_batch_wasm_simd(float *out_xyzw,
+                                   const float *in_xyzw,
+                                   float scale,
+                                   size_t count);
+
+void kn_vec4_lerp_batch_wasm_simd(float *out_xyzw,
+                                  const float *a_xyzw,
+                                  const float *b_xyzw,
+                                  float t,
+                                  size_t count);
 #endif
 
 #ifdef __cplusplus

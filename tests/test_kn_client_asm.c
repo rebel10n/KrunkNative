@@ -15307,6 +15307,147 @@ static void bench_w51_pair(const char *name,
     free(src); free(dst);
 }
 
+static int test_w61_vec4_scale(void) {
+    static const uint8_t sent[4] = {0xa5u, 0x5au, 0x3cu, 0xc3u};
+    static const size_t sizes[] = {0u, 1u, 2u, 3u, 4u, 5u, 7u, 8u, 9u, 15u, 16u, 17u, 63u, 64u, 65u};
+    static const float scales[] = {0.0f, -1.0f, 0.5f, 2.75f, -0.125f};
+    int errors = 0;
+    for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+        const size_t n = sizes[si];
+        const size_t bytes = n * 4u * sizeof(float);
+        for (size_t off = 0; off < 16u; off += 4u) {
+            uint8_t *raw_in = (uint8_t *)malloc(bytes + 64u);
+            uint8_t *raw_ref = (uint8_t *)malloc(bytes + 64u);
+            uint8_t *raw_got = (uint8_t *)malloc(bytes + 64u);
+            uint8_t *raw_ip = (uint8_t *)malloc(bytes + 64u);
+            if (!raw_in || !raw_ref || !raw_got || !raw_ip) {
+                free(raw_in); free(raw_ref); free(raw_got); free(raw_ip);
+                return 1;
+            }
+            const size_t base = off;
+            memcpy(raw_ref + base, sent, 4u); memcpy(raw_ref + base + 4u + bytes, sent, 4u);
+            memcpy(raw_got + base, sent, 4u); memcpy(raw_got + base + 4u + bytes, sent, 4u);
+            memcpy(raw_ip + base, sent, 4u);  memcpy(raw_ip + base + 4u + bytes, sent, 4u);
+            float *in = (float *)(raw_in + base + 4u);
+            float *ref = (float *)(raw_ref + base + 4u);
+            float *got = (float *)(raw_got + base + 4u);
+            float *ip = (float *)(raw_ip + base + 4u);
+            for (size_t i = 0; i < n * 4u; i++) {
+                in[i] = ((float)((int)(i * 37u % 200u) - 100)) * 0.25f;
+            }
+            for (size_t ki = 0; ki < sizeof(scales) / sizeof(scales[0]); ki++) {
+                const float s = scales[ki];
+                if (bytes > 0) memcpy(ip, in, bytes);
+                kn_vec4_scale_batch_scalar(ref, in, s, n);
+                kn_vec4_scale_batch(got, in, s, n);
+                kn_vec4_scale_batch(ip, ip, s, n);
+                if (bytes > 0 && (memcmp(ref, got, bytes) != 0 || memcmp(ref, ip, bytes) != 0)) {
+                    errors++;
+                }
+                if (memcmp(raw_ref + base, sent, 4u) != 0 || memcmp(raw_ref + base + 4u + bytes, sent, 4u) != 0 ||
+                    memcmp(raw_got + base, sent, 4u) != 0 || memcmp(raw_got + base + 4u + bytes, sent, 4u) != 0 ||
+                    memcmp(raw_ip + base, sent, 4u) != 0  || memcmp(raw_ip + base + 4u + bytes, sent, 4u) != 0) {
+                    errors++;
+                }
+            }
+            free(raw_in); free(raw_ref); free(raw_got); free(raw_ip);
+        }
+    }
+    return errors;
+}
+
+static int test_w61_vec4_lerp(void) {
+    static const uint8_t sent[4] = {0xa5u, 0x5au, 0x3cu, 0xc3u};
+    static const size_t sizes[] = {0u, 1u, 2u, 3u, 4u, 5u, 7u, 8u, 9u, 15u, 16u, 17u, 63u, 64u, 65u};
+    static const float ts[] = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
+    int errors = 0;
+    for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+        const size_t n = sizes[si];
+        const size_t bytes = n * 4u * sizeof(float);
+        for (size_t off = 0; off < 16u; off += 4u) {
+            uint8_t *raw_a = (uint8_t *)malloc(bytes + 64u);
+            uint8_t *raw_b = (uint8_t *)malloc(bytes + 64u);
+            uint8_t *raw_ref = (uint8_t *)malloc(bytes + 64u);
+            uint8_t *raw_got = (uint8_t *)malloc(bytes + 64u);
+            uint8_t *raw_aa = (uint8_t *)malloc(bytes + 64u);
+            uint8_t *raw_ab = (uint8_t *)malloc(bytes + 64u);
+            if (!raw_a || !raw_b || !raw_ref || !raw_got || !raw_aa || !raw_ab) {
+                free(raw_a); free(raw_b); free(raw_ref); free(raw_got); free(raw_aa); free(raw_ab);
+                return 1;
+            }
+            const size_t base = off;
+            memcpy(raw_ref + base, sent, 4u); memcpy(raw_ref + base + 4u + bytes, sent, 4u);
+            memcpy(raw_got + base, sent, 4u); memcpy(raw_got + base + 4u + bytes, sent, 4u);
+            memcpy(raw_aa + base, sent, 4u);  memcpy(raw_aa + base + 4u + bytes, sent, 4u);
+            memcpy(raw_ab + base, sent, 4u);  memcpy(raw_ab + base + 4u + bytes, sent, 4u);
+            float *a = (float *)(raw_a + base + 4u);
+            float *b = (float *)(raw_b + base + 4u);
+            float *ref = (float *)(raw_ref + base + 4u);
+            float *got = (float *)(raw_got + base + 4u);
+            float *aa = (float *)(raw_aa + base + 4u);
+            float *ab = (float *)(raw_ab + base + 4u);
+            for (size_t i = 0; i < n * 4u; i++) {
+                a[i] = ((float)((int)(i * 29u % 200u) - 100)) * 0.125f;
+                b[i] = ((float)((int)(i * 53u % 200u) - 100)) * 0.25f;
+            }
+            for (size_t ti = 0; ti < sizeof(ts) / sizeof(ts[0]); ti++) {
+                const float t = ts[ti];
+                if (bytes > 0) { memcpy(aa, a, bytes); memcpy(ab, b, bytes); }
+                kn_vec4_lerp_batch_scalar(ref, a, b, t, n);
+                kn_vec4_lerp_batch(got, a, b, t, n);
+                kn_vec4_lerp_batch(aa, aa, b, t, n);
+                kn_vec4_lerp_batch(ab, a, ab, t, n);
+                if (bytes > 0 && (memcmp(ref, got, bytes) != 0 || memcmp(ref, aa, bytes) != 0 || memcmp(ref, ab, bytes) != 0)) {
+                    errors++;
+                }
+                if (memcmp(raw_ref + base, sent, 4u) != 0 || memcmp(raw_ref + base + 4u + bytes, sent, 4u) != 0 ||
+                    memcmp(raw_got + base, sent, 4u) != 0 || memcmp(raw_got + base + 4u + bytes, sent, 4u) != 0 ||
+                    memcmp(raw_aa + base, sent, 4u) != 0  || memcmp(raw_aa + base + 4u + bytes, sent, 4u) != 0 ||
+                    memcmp(raw_ab + base, sent, 4u) != 0  || memcmp(raw_ab + base + 4u + bytes, sent, 4u) != 0) {
+                    errors++;
+                }
+            }
+            free(raw_a); free(raw_b); free(raw_ref); free(raw_got); free(raw_aa); free(raw_ab);
+        }
+    }
+    return errors;
+}
+
+static void bench_w61(void) {
+    static const size_t sizes[3] = {256u, 4096u, 16384u};
+    float *a = (float *)malloc(16384u * 4u * sizeof(float));
+    float *b = (float *)malloc(16384u * 4u * sizeof(float));
+    float *out = (float *)malloc(16384u * 4u * sizeof(float));
+    if (!a || !b || !out) { free(a); free(b); free(out); return; }
+    for (size_t i = 0; i < 16384u * 4u; i++) { a[i] = (float)(i & 255u) * 0.25f; b[i] = (float)((i * 3u) & 255u) * 0.5f; }
+    for (size_t si = 0; si < 3; si++) {
+        const size_t n = sizes[si];
+        const int iters = (n <= 256u) ? 100000 : (n <= 4096u) ? 10000 : 2000;
+        double t0 = now_ns();
+        for (int it = 0; it < iters; it++) kn_vec4_scale_batch_scalar(out, a, 1.25f, n);
+        double ts = (now_ns() - t0) / ((double)iters * (double)n);
+        float sink = out[0] + out[n * 2u] + out[n * 4u - 1u];
+        t0 = now_ns();
+        for (int it = 0; it < iters; it++) kn_vec4_scale_batch(out, a, 1.25f, n);
+        double tv = (now_ns() - t0) / ((double)iters * (double)n);
+        sink += out[0] + out[n * 2u] + out[n * 4u - 1u];
+        printf("bench %-30s %5zu v4 (%3zu KiB): scalar=%.3f ns/v4 simd=%.3f ns/v4 speedup=%.2fx sink=%.1f\n",
+               "vec4_scale_batch", n, (n * 16u) >> 10, ts, tv, ts / tv, sink);
+
+        t0 = now_ns();
+        for (int it = 0; it < iters; it++) kn_vec4_lerp_batch_scalar(out, a, b, 0.375f, n);
+        ts = (now_ns() - t0) / ((double)iters * (double)n);
+        sink += out[0] + out[n * 2u] + out[n * 4u - 1u];
+        t0 = now_ns();
+        for (int it = 0; it < iters; it++) kn_vec4_lerp_batch(out, a, b, 0.375f, n);
+        tv = (now_ns() - t0) / ((double)iters * (double)n);
+        sink += out[0] + out[n * 2u] + out[n * 4u - 1u];
+        printf("bench %-30s %5zu v4 (%3zu KiB): scalar=%.3f ns/v4 simd=%.3f ns/v4 speedup=%.2fx sink=%.1f\n",
+               "vec4_lerp_batch", n, (n * 16u) >> 10, ts, tv, ts / tv, sink);
+    }
+    free(a); free(b); free(out);
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -15654,6 +15795,15 @@ int main(void) {
         return 1;
     }
     printf("kn_client_asm_test W60_PASS (rgba_mxca_lsb=%d rgba_mnca_lsb=%d)\n", mxca_lsb, mnca_lsb);
+    int v4s_err = test_w61_vec4_scale();
+    int v4l_err = test_w61_vec4_lerp();
+    errors += v4s_err + v4l_err;
+    bench_w61();
+    if (errors != 0) {
+        fprintf(stderr, "kn_client_asm_test FAILED W61 with %d errors (v4s=%d v4l=%d)\n", errors, v4s_err, v4l_err);
+        return 1;
+    }
+    printf("kn_client_asm_test W61_PASS (vec4_scale_lsb=0 vec4_lerp_lsb=0)\n");
     printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g vec3_cross_err=%g mat4_t4_err=0 mat4_trs_err=%g aabb_merge_err=0 vec4_dot_rel=%g vec3_sa_rel=%g ray_sph4_rel=%g rgba_over_lsb=%d rgba_swz_lsb=%d rgba_fill_lsb=%d rgba_unpm_lsb=%d rgba_bil_lsb=%d rgba_over_pm_lsb=%d rgba_blur3_lsb=%d rgba_luma_lsb=%d rgba_gamma_lsb=%d rgba_blurv3_lsb=%d rgba_addsat_lsb=%d rgba_lerpu8_lsb=%d rgba_mtint_lsb=%d vec2_dot_rel=%g rgba_ascale_lsb=%d vec2_lsq_rel=%g rgba_invrgb_lsb=%d vec2_norm_rel=%g rgba_talpha_lsb=%d vec2_lerp_rel=%g rgba_salpha_lsb=%d vec3_scale_rel=%g rgba_bbias_lsb=%d vec3_add_rel=%g rgba_cmrgb_lsb=%d vec3_sub_rel=%g rgba_cminrgb_lsb=%d rgba_subsat_lsb=%d rgba_absdiff_lsb=%d rgba_avgu8_lsb=%d rgba_bmax_lsb=%d rgba_bmin_lsb=%d rgba_mul8_lsb=%d rgba_scr8_lsb=%d rgba_ovl8_lsb=%d rgba_hlt8_lsb=%d rgba_excl8_lsb=%d rgba_clmp8_lsb=%d rgba_poca_lsb=%d rgba_perm_lsb=%d rgba_crka_lsb=%d rgba_inva_lsb=%d rgba_cao_lsb=%d rgba_frka_lsb=%d rgba_smask_lsb=%d rgba_pacon_lsb=%d rgba_baa_lsb=%d rgba_lerpa_lsb=%d rgba_baca_lsb=%d rgba_lrka_lsb=%d rgba_bsa_lsb=%d rgba_bsca_lsb=%d rgba_bma_lsb=%d rgba_bsra_lsb=%d rgba_bda_lsb=%d rgba_bla_lsb=%d rgba_bdfa_lsb=%d rgba_bea_lsb=%d rgba_boa_lsb=%d rgba_bha_lsb=%d rgba_bava_lsb=%d rgba_bna_lsb=%d)\n",
            max_err, aabb_err, slab_err, tri4_err, mat34_err, skin_err, vfx_err, gltf_err,
            pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err, vcross_err, trs_err, vdot_rel, vsa_rel, sph4_rel, over_lsb, swz_lsb, fill_lsb, unpm_lsb, bil_lsb, over_pm_lsb, blur3_lsb, luma_lsb, gamma_lsb, blurv3_lsb, addsat_lsb, lerpu8_lsb, mtint_lsb, v2dot_rel, ascale_lsb, v2lsq_rel, invrgb_lsb, v2norm_rel, talpha_lsb, v2lerp_rel, salpha_lsb, v3scale_rel, bbias_lsb, v3add_rel, cmrgb_lsb, v3sub_rel, cminrgb_lsb, subsat_lsb, absdiff_lsb, avgu8_lsb, bmax_lsb, bmin_lsb, mul8_lsb, scr8_lsb, ovl8_lsb, hlt8_lsb, excl8_lsb, clmp8_lsb, poca_lsb, perm_lsb, crka_lsb, inva_lsb, cao_lsb, frka_lsb, smask_lsb, pacon_lsb, baa_lsb, lerpa_lsb, baca_lsb, lrka_lsb, bsa_lsb, bsca_lsb, bma_lsb, bsra_lsb, bda_lsb, bla_lsb, bdfa_lsb, bea_lsb, boa_lsb, bha_lsb, bava_lsb, bna_lsb);

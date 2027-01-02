@@ -15705,6 +15705,96 @@ kn_rgba_blend_min_const_alpha_avx2:
     ret
     .size kn_rgba_blend_min_const_alpha_avx2, .-kn_rgba_blend_min_const_alpha_avx2
 
+/*
+ * void kn_vec4_scale_batch_avx2(float *out_xyzw, const float *in_xyzw,
+ *                               float scale, size_t count)
+ * rdi = out, rsi = in, xmm0 = scale, rdx = count
+ */
+    .globl kn_vec4_scale_batch_avx2
+    .type  kn_vec4_scale_batch_avx2, @function
+    .p2align 4
+kn_vec4_scale_batch_avx2:
+    testq           %rdx, %rdx
+    jz              .Lv4s_ret
+
+    vbroadcastss    %xmm0, %ymm1
+
+    cmpq            $2, %rdx
+    jb              .Lv4s_tail1
+
+    .p2align 4
+.Lv4s_loop2:
+    vmovups         0(%rsi), %ymm0
+    vmulps          %ymm1, %ymm0, %ymm0
+    vmovups         %ymm0, 0(%rdi)
+    addq            $32, %rdi
+    addq            $32, %rsi
+    subq            $2, %rdx
+    cmpq            $2, %rdx
+    jae             .Lv4s_loop2
+
+.Lv4s_tail1:
+    testq           %rdx, %rdx
+    jz              .Lv4s_done
+    vmovups         0(%rsi), %xmm0
+    vmulps          %xmm1, %xmm0, %xmm0
+    vmovups         %xmm0, 0(%rdi)
+
+.Lv4s_done:
+    vzeroupper
+.Lv4s_ret:
+    ret
+    .size kn_vec4_scale_batch_avx2, .-kn_vec4_scale_batch_avx2
+
+/*
+ * void kn_vec4_lerp_batch_avx2(float *out_xyzw, const float *a_xyzw,
+ *                              const float *b_xyzw, float t, size_t count)
+ * rdi = out, rsi = a, rdx = b, xmm0 = t, rcx = count
+ * Exact non-FMA: out[i] = a[i] + (b[i] - a[i]) * t
+ */
+    .globl kn_vec4_lerp_batch_avx2
+    .type  kn_vec4_lerp_batch_avx2, @function
+    .p2align 4
+kn_vec4_lerp_batch_avx2:
+    testq           %rcx, %rcx
+    jz              .Lv4l_ret
+
+    vbroadcastss    %xmm0, %ymm3
+
+    cmpq            $2, %rcx
+    jb              .Lv4l_tail1
+
+    .p2align 4
+.Lv4l_loop2:
+    vmovups         0(%rsi), %ymm0
+    vmovups         0(%rdx), %ymm1
+    vsubps          %ymm0, %ymm1, %ymm2
+    vmulps          %ymm3, %ymm2, %ymm2
+    vaddps          %ymm2, %ymm0, %ymm0
+    vmovups         %ymm0, 0(%rdi)
+    addq            $32, %rdi
+    addq            $32, %rsi
+    addq            $32, %rdx
+    subq            $2, %rcx
+    cmpq            $2, %rcx
+    jae             .Lv4l_loop2
+
+.Lv4l_tail1:
+    testq           %rcx, %rcx
+    jz              .Lv4l_done
+    vmovups         0(%rsi), %xmm0
+    vmovups         0(%rdx), %xmm1
+    vsubps          %xmm0, %xmm1, %xmm2
+    vmulps          %xmm3, %xmm2, %xmm2
+    vaddps          %xmm2, %xmm0, %xmm0
+    vmovups         %xmm0, 0(%rdi)
+
+.Lv4l_done:
+    vzeroupper
+.Lv4l_ret:
+    ret
+    .size kn_vec4_lerp_batch_avx2, .-kn_vec4_lerp_batch_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:

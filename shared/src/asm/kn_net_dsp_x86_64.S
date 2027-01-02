@@ -7865,6 +7865,158 @@ kn_byte_sum_u64_avx2:
     ret
 .size kn_byte_sum_u64_avx2, .-kn_byte_sum_u64_avx2
 
+/*
+ * size_t kn_byte_find_eq_avx2(const uint8_t *buf, size_t n, uint8_t val)
+ * rdi = buf, rsi = n, dl = val
+ * Returns index of first byte == val, or n if not found / NULL / empty.
+ */
+.globl kn_byte_find_eq_avx2
+.type kn_byte_find_eq_avx2, @function
+.p2align 4
+kn_byte_find_eq_avx2:
+    movq  %rsi, %rax
+    testq %rdi, %rdi
+    jz    .Lbfe_ret
+    testq %rsi, %rsi
+    jz    .Lbfe_ret
+
+    movq         %rdi, %r8
+    movq         %rsi, %r9
+    movzbl       %dl, %ecx
+    vmovd        %ecx, %xmm0
+    vpbroadcastb %xmm0, %ymm0
+
+    cmpq  $32, %rsi
+    jb    .Lbfe_xmm_chk
+
+.p2align 4
+.Lbfe_ymm:
+    vmovdqu   (%rdi), %ymm1
+    vpcmpeqb  %ymm0, %ymm1, %ymm1
+    vpmovmskb %ymm1, %ecx
+    testl     %ecx, %ecx
+    jnz       .Lbfe_hit_vec
+    addq      $32, %rdi
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Lbfe_ymm
+
+.Lbfe_xmm_chk:
+    cmpq  $16, %rsi
+    jb    .Lbfe_vzu
+    vmovdqu   (%rdi), %xmm1
+    vpcmpeqb  %xmm0, %xmm1, %xmm1
+    vpmovmskb %xmm1, %ecx
+    testl     %ecx, %ecx
+    jnz       .Lbfe_hit_vec
+    addq      $16, %rdi
+    subq      $16, %rsi
+
+.Lbfe_vzu:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lbfe_miss
+
+.p2align 4
+.Lbfe_tail:
+    movb (%rdi), %cl
+    cmpb %dl, %cl
+    je   .Lbfe_hit_tail
+    incq %rdi
+    decq %rsi
+    jnz  .Lbfe_tail
+
+.Lbfe_miss:
+    movq %r9, %rax
+.Lbfe_ret:
+    ret
+
+.Lbfe_hit_vec:
+    vzeroupper
+    bsfl %ecx, %eax
+    subq %r8, %rdi
+    addq %rdi, %rax
+    ret
+
+.Lbfe_hit_tail:
+    movq %rdi, %rax
+    subq %r8, %rax
+    ret
+.size kn_byte_find_eq_avx2, .-kn_byte_find_eq_avx2
+
+/*
+ * uint64_t kn_u16_sum_u64_avx2(const uint16_t *buf, size_t n)
+ * rdi = buf, rsi = n
+ * Exact unsigned widening reduction via vpmovzxwd + vpaddd + vpmovzxdq + vpaddq.
+ */
+.globl kn_u16_sum_u64_avx2
+.type kn_u16_sum_u64_avx2, @function
+.p2align 4
+kn_u16_sum_u64_avx2:
+    xorl  %eax, %eax
+    testq %rdi, %rdi
+    jz    .Lu16s64_done
+    testq %rsi, %rsi
+    jz    .Lu16s64_done
+
+    vpxor %ymm0, %ymm0, %ymm0
+
+    cmpq  $16, %rsi
+    jb    .Lu16s64_chk8
+
+.p2align 4
+.Lu16s64_loop16:
+    vmovdqu       (%rdi), %xmm1
+    vmovdqu       16(%rdi), %xmm2
+    vpmovzxwd     %xmm1, %ymm1
+    vpmovzxwd     %xmm2, %ymm2
+    vpaddd        %ymm2, %ymm1, %ymm1
+    vextracti128  $1, %ymm1, %xmm2
+    vpmovzxdq     %xmm1, %ymm1
+    vpmovzxdq     %xmm2, %ymm2
+    vpaddq        %ymm1, %ymm0, %ymm0
+    vpaddq        %ymm2, %ymm0, %ymm0
+    addq          $32, %rdi
+    subq          $16, %rsi
+    cmpq          $16, %rsi
+    jae           .Lu16s64_loop16
+
+.Lu16s64_chk8:
+    cmpq  $8, %rsi
+    jb    .Lu16s64_red
+    vmovdqu       (%rdi), %xmm1
+    vpmovzxwd     %xmm1, %ymm1
+    vextracti128  $1, %ymm1, %xmm2
+    vpmovzxdq     %xmm1, %ymm1
+    vpmovzxdq     %xmm2, %ymm2
+    vpaddq        %ymm1, %ymm0, %ymm0
+    vpaddq        %ymm2, %ymm0, %ymm0
+    addq          $16, %rdi
+    subq          $8, %rsi
+
+.Lu16s64_red:
+    vextracti128 $1, %ymm0, %xmm1
+    vpaddq       %xmm1, %xmm0, %xmm0
+    vpshufd      $0xee, %xmm0, %xmm1
+    vpaddq       %xmm1, %xmm0, %xmm0
+    vmovq        %xmm0, %rax
+    vzeroupper
+
+    testq %rsi, %rsi
+    jz    .Lu16s64_done
+
+.p2align 4
+.Lu16s64_tail:
+    movzwl (%rdi), %ecx
+    addq   %rcx, %rax
+    addq   $2, %rdi
+    decq   %rsi
+    jnz    .Lu16s64_tail
+
+.Lu16s64_done:
+    ret
+.size kn_u16_sum_u64_avx2, .-kn_u16_sum_u64_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits

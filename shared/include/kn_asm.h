@@ -901,6 +901,20 @@ size_t kn_asm_byte_find_ne(const uint8_t *buf, size_t n, uint8_t val);
 uint64_t kn_byte_sum_u64_scalar(const uint8_t *buf, size_t n);
 uint64_t kn_asm_byte_sum_u64(const uint8_t *buf, size_t n);
 
+/*
+ * Return the index of the first byte equal to val in buf[0..n),
+ * or n when no byte equals val (or buf == NULL / n == 0).
+ */
+size_t kn_byte_find_eq_scalar(const uint8_t *buf, size_t n, uint8_t val);
+size_t kn_asm_byte_find_eq(const uint8_t *buf, size_t n, uint8_t val);
+
+/*
+ * Compute the exact unsigned 64-bit sum of buf[0..n) uint16_t values.
+ * Returns 0 when n == 0 or buf == NULL.
+ */
+uint64_t kn_u16_sum_u64_scalar(const uint16_t *buf, size_t n);
+uint64_t kn_asm_u16_sum_u64(const uint16_t *buf, size_t n);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -1017,6 +1031,8 @@ size_t kn_i16_find_eq_avx2(const int16_t *buf, size_t n, int16_t val);
 size_t kn_i16_find_ne_avx2(const int16_t *buf, size_t n, int16_t val);
 size_t kn_byte_find_ne_avx2(const uint8_t *buf, size_t n, uint8_t val);
 uint64_t kn_byte_sum_u64_avx2(const uint8_t *buf, size_t n);
+size_t kn_byte_find_eq_avx2(const uint8_t *buf, size_t n, uint8_t val);
+uint64_t kn_u16_sum_u64_avx2(const uint16_t *buf, size_t n);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -1182,6 +1198,8 @@ size_t kn_i16_find_eq_wasm_simd128(const int16_t *buf, size_t n, int16_t val);
 size_t kn_i16_find_ne_wasm_simd128(const int16_t *buf, size_t n, int16_t val);
 size_t kn_byte_find_ne_wasm_simd128(const uint8_t *buf, size_t n, uint8_t val);
 uint64_t kn_byte_sum_u64_wasm_simd128(const uint8_t *buf, size_t n);
+size_t kn_byte_find_eq_wasm_simd128(const uint8_t *buf, size_t n, uint8_t val);
+uint64_t kn_u16_sum_u64_wasm_simd128(const uint16_t *buf, size_t n);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],

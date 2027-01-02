@@ -1521,6 +1521,29 @@ uint64_t kn_byte_sum_u64_scalar(const uint8_t *buf, size_t n) {
     return sum;
 }
 
+size_t kn_byte_find_eq_scalar(const uint8_t *buf, size_t n, uint8_t val) {
+    if (!buf || n == 0) {
+        return n;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (buf[i] == val) {
+            return i;
+        }
+    }
+    return n;
+}
+
+uint64_t kn_u16_sum_u64_scalar(const uint16_t *buf, size_t n) {
+    if (!buf || n == 0) {
+        return 0;
+    }
+    uint64_t sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        sum += (uint64_t)buf[i];
+    }
+    return sum;
+}
+
 uint32_t kn_aabb_overlap4_scalar(
     const float qmin[3],
     const float qmax[3],
@@ -4015,6 +4038,49 @@ uint64_t kn_byte_sum_u64_wasm_simd128(const uint8_t *buf, size_t n) {
     return sum;
 }
 
+size_t kn_byte_find_eq_wasm_simd128(const uint8_t *buf, size_t n, uint8_t val) {
+    if (!buf || n == 0) {
+        return n;
+    }
+    const v128_t vt = wasm_i8x16_splat((int8_t)val);
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const v128_t v = wasm_v128_load(buf + i);
+        const uint32_t mask = (uint32_t)wasm_i8x16_bitmask(wasm_i8x16_eq(v, vt));
+        if (mask != 0u) {
+            return i + (size_t)__builtin_ctz(mask);
+        }
+    }
+    for (; i < n; i++) {
+        if (buf[i] == val) {
+            return i;
+        }
+    }
+    return n;
+}
+
+uint64_t kn_u16_sum_u64_wasm_simd128(const uint16_t *buf, size_t n) {
+    if (!buf || n == 0) {
+        return 0;
+    }
+    v128_t acc = wasm_i64x2_splat(0);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const v128_t v = wasm_v128_load(buf + i);
+        const v128_t lo = wasm_u32x4_extend_low_u16x8(v);
+        const v128_t hi = wasm_u32x4_extend_high_u16x8(v);
+        const v128_t s = wasm_i32x4_add(lo, hi);
+        acc = wasm_i64x2_add(acc, wasm_u64x2_extend_low_u32x4(s));
+        acc = wasm_i64x2_add(acc, wasm_u64x2_extend_high_u32x4(s));
+    }
+    uint64_t sum = (uint64_t)wasm_i64x2_extract_lane(acc, 0) +
+                   (uint64_t)wasm_i64x2_extract_lane(acc, 1);
+    for (; i < n; i++) {
+        sum += (uint64_t)buf[i];
+    }
+    return sum;
+}
+
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
     const float qmax[3],
@@ -4400,6 +4466,8 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_i16_find_ne_avx2
 #pragma weak kn_byte_find_ne_avx2
 #pragma weak kn_byte_sum_u64_avx2
+#pragma weak kn_byte_find_eq_avx2
+#pragma weak kn_u16_sum_u64_avx2
 #pragma weak kn_aabb_overlap4_avx2
 #pragma weak kn_vec3_dist_sq4_avx2
 #pragma weak kn_vel_integrate_batch_avx2
@@ -5349,6 +5417,28 @@ uint64_t kn_asm_byte_sum_u64(const uint8_t *buf, size_t n) {
     return kn_byte_sum_u64_wasm_simd128(buf, n);
 #endif
     return kn_byte_sum_u64_scalar(buf, n);
+}
+
+size_t kn_asm_byte_find_eq(const uint8_t *buf, size_t n, uint8_t val) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_byte_find_eq_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_byte_find_eq_avx2(buf, n, val);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_byte_find_eq_wasm_simd128(buf, n, val);
+#endif
+    return kn_byte_find_eq_scalar(buf, n, val);
+}
+
+uint64_t kn_asm_u16_sum_u64(const uint16_t *buf, size_t n) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_u16_sum_u64_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_u16_sum_u64_avx2(buf, n);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_u16_sum_u64_wasm_simd128(buf, n);
+#endif
+    return kn_u16_sum_u64_scalar(buf, n);
 }
 
 uint32_t kn_asm_aabb_overlap4(
