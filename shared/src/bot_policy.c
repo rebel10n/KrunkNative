@@ -87,7 +87,7 @@ static void bp_drs(vec3 to, vec3 from, float *yaw, float *pitch) {
     const float dy = to.y - from.y;
     const float dz = to.z - from.z;
     *yaw = atan2f(-dx, -dz);
-    *pitch = atan2f(dy, hypotf(dx, dz));
+    *pitch = atan2f(dy, kn_hypotf_inline(dx, dz));
 }
 
 void bot_policy_clear(BotPolicyNet *net) {

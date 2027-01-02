@@ -52,7 +52,7 @@ int mode_player_collides(const Player*, vec3 center, vec3 half); // shared/src/m
 
 static float obj_rand(const float lo, const float hi) { return lo + (hi - lo) * (float) ldexp((double) pcg32_random(), -32); }
 
-static float obj_d2d(const vec3 a, const vec3 b) { return hypotf(a.x - b.x, a.z - b.z); }
+static float obj_d2d(const vec3 a, const vec3 b) { return kn_hypotf_inline(a.x - b.x, a.z - b.z); }
 
 static float obj_d3d(const vec3 a, const vec3 b) {
     const float x = a.x - b.x, y = a.y - b.y, z = a.z - b.z;
@@ -284,7 +284,7 @@ static int think_ctf(Game *game, GameBot *bot, Player *self, BotObjective *o) {
         o->role = BOT_ROLE_SUPPORT;
         const float side = (bot->id & 1) ? 1.0f : -1.0f;
         const float vx = enemy_carrier->velocity.x, vz = enemy_carrier->velocity.z;
-        const float vlen = hypotf(vx, vz);
+        const float vlen = kn_hypotf_inline(vx, vz);
         vec3 spot = enemy_carrier->position;
         if (vlen > 0.005f) {
             spot.x += (-vz / vlen) * side * OBJ_ESCORT_OFFSET;
@@ -300,7 +300,7 @@ static int think_ctf(Game *game, GameBot *bot, Player *self, BotObjective *o) {
         // a spot between our flag and theirs, facing them
         const vec3 base = obj_flag_base_feet(own);
         const float dx = enemy->origin.x - base.x, dz = enemy->origin.z - base.z;
-        const float len = hypotf(dx, dz);
+        const float len = kn_hypotf_inline(dx, dz);
         const float off = OBJ_GUARD_OFFSET * (o->rank == 1 ? 0.5f : 1.0f);
         const vec3 spot = len > 1.0f ? (vec3) {base.x + dx / len * off, base.y, base.z + dz / len * off} : base;
         obj_set_goal(o, BOT_GOAL_GUARD, own_i, spot, 1);
@@ -362,7 +362,7 @@ static int think_oneflag(Game *game, GameBot *bot, Player *self, BotObjective *o
         o->role = BOT_ROLE_SUPPORT;
         const float side = (bot->id & 1) ? 1.0f : -1.0f;
         const float vx = carrier->velocity.x, vz = carrier->velocity.z;
-        const float vlen = hypotf(vx, vz);
+        const float vlen = kn_hypotf_inline(vx, vz);
         vec3 spot = carrier->position;
         if (vlen > 0.005f) {
             spot.x += (-vz / vlen) * side * OBJ_ESCORT_OFFSET;

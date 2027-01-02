@@ -57,7 +57,7 @@
 #define BP_MOVE_NONE (-1)
 #define BP_MOVE_BACK 4
 
-static float bp_d2d(const vec3 a, const vec3 b) { return hypotf(a.x - b.x, a.z - b.z); }
+static float bp_d2d(const vec3 a, const vec3 b) { return kn_hypotf_inline(a.x - b.x, a.z - b.z); }
 static float bp_d3d(const vec3 a, const vec3 b) {
     const float x = a.x - b.x, y = a.y - b.y, z = a.z - b.z;
     return sqrtf(x * x + y * y + z * z);
@@ -164,7 +164,7 @@ static int bp_waypoint_done(const GameBot *bot, const Player *self, const int in
     if (d < BP_WAYPOINT_RADIUS) return 1;
     if (kind != BOT_PATH_WALK) return 0;
     // passed it: beyond the waypoint along prev -> wp, within a body of its line
-    const float sx = wp.x - prev.x, sz = wp.z - prev.z, len = hypotf(sx, sz);
+    const float sx = wp.x - prev.x, sz = wp.z - prev.z, len = kn_hypotf_inline(sx, sz);
     if (len < 1.0f) return 0;
     const float ux = sx / len, uz = sz / len;
     const float along = (p.x - wp.x) * ux + (p.z - wp.z) * uz;
@@ -258,12 +258,12 @@ vec3 bot_path_route(Game *game, GameBot *bot, Player *self, const vec3 goal, con
     if (goal_moved > 40.0f || (goal_moved > 8.0f && bp_d2d(goal, self->position) < 60.0f)) stale = 1;
     if (have_route) { // knocked off the segment being walked (or fell off it): replan
         const vec3 wp = bot->path.points[bot->path_index];
-        const float sx = wp.x - prev.x, sz = wp.z - prev.z, len = hypotf(sx, sz);
+        const float sx = wp.x - prev.x, sz = wp.z - prev.z, len = kn_hypotf_inline(sx, sz);
         float off;
         if (len < 1.0f) off = bp_d2d(wp, self->position);
         else {
             const float t = CLAMP(((self->position.x - prev.x) * sx + (self->position.z - prev.z) * sz) / (len * len), 0.0f, 1.0f);
-            off = hypotf(self->position.x - (prev.x + sx * t), self->position.z - (prev.z + sz * t));
+            off = kn_hypotf_inline(self->position.x - (prev.x + sx * t), self->position.z - (prev.z + sz * t));
         }
         if (off > BP_OFF_ROUTE || fabsf(self->position.y - MAX(prev.y, wp.y)) > BP_DROP) stale = 1;
         // standing below the segment's level (fell off it, a drop overshot): it no longer applies
@@ -305,7 +305,7 @@ vec3 bot_path_route(Game *game, GameBot *bot, Player *self, const vec3 goal, con
 
 // The body moves along `dir` already (or barely moves): a hop now goes where it should.
 static int bp_aligned(const Player *self, const vec3 dir) {
-    const float vx = self->velocity.x, vz = self->velocity.z, speed = hypotf(vx, vz);
+    const float vx = self->velocity.x, vz = self->velocity.z, speed = kn_hypotf_inline(vx, vz);
     return speed < BP_SLOW || (vx * dir.x + vz * dir.z) >= 0.8f * speed;
 }
 
@@ -326,7 +326,7 @@ static int bp_ladder_away(const Game *game, const Player *self, float *yaw) {
         const float dx = p.x - o->position.x, dz = p.z - o->position.z;
         const float reach = MAX(o->scale.x, o->scale.z) * 0.5f + 6.0f; // the body's padded reach
         if (fabsf(dx) > reach || fabsf(dz) > reach) continue;
-        const float dist = hypotf(dx, dz);
+        const float dist = kn_hypotf_inline(dx, dz);
         if (dist >= best) continue;
         best = dist;
         // from its centre out through the body; on top of it, the way it faces out
@@ -346,7 +346,7 @@ static int bp_player_ahead(const Game *game, const Player *self, const vec3 dir,
         if (o == self || !o->active) continue;
         const float rx = o->position.x - self->position.x, rz = o->position.z - self->position.z;
         if (fabsf(o->position.y - self->position.y) > BP_HEIGHT) continue;
-        if (hypotf(rx, rz) < BP_PLAYER_RADIUS * 1.5f) continue; // overlapping (spawned together): bodies pass through, walk apart
+        if (kn_hypotf_inline(rx, rz) < BP_PLAYER_RADIUS * 1.5f) continue; // overlapping (spawned together): bodies pass through, walk apart
         const float along = rx * dir.x + rz * dir.z;
         if (along < 0.0f || along > reach + BP_PLAYER_RADIUS) continue;
         const float across = fabsf(-rx * dir.z + rz * dir.x);
@@ -497,7 +497,7 @@ void bot_path_move(Game *game, GameBot *bot, Player *self, const vec3 point, con
     const int kind = on_path && bot->path_index < bot->path.count ? bot->path.kinds[bot->path_index] : BOT_PATH_WALK;
     const int dropping = kind == BOT_PATH_DROP || (!on_path && point.y < p.y - BP_STEP);
     const int jumping = kind == BOT_PATH_JUMP;
-    const float speed = hypotf(self->velocity.x, self->velocity.z);
+    const float speed = kn_hypotf_inline(self->velocity.x, self->velocity.z);
     const float reach = BP_REACH_MIN + speed * BP_REACH_MS;
     // a jump link: hop at the ledge when close and running at it (the walk brings us there; a
     // hop while still carrying the speed of the last segment sideways flies past the ledge)
@@ -560,7 +560,7 @@ void bot_path_guard(Game *game, GameBot *bot, const Player *self, const float lo
     const vec3 p = self->position;
     const float depth = p.y - game->map->death_y - 0.5f; // a top above deathY catches the body
     if (depth <= 0.0f) return;
-    const float vx = self->velocity.x, vz = self->velocity.z, speed = hypotf(vx, vz);
+    const float vx = self->velocity.x, vz = self->velocity.z, speed = kn_hypotf_inline(vx, vz);
     const vec3 vdir = speed > 1e-4f ? (vec3) {vx / speed, 0.0f, vz / speed} : (vec3) {0.0f, 0.0f, 0.0f};
     const float brake_yaw = bp_yaw_to((vec3) {p.x - vdir.x, p.y, p.z - vdir.z}, p);
     float g;

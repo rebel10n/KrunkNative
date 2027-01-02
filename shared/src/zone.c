@@ -108,7 +108,7 @@ static NetZonePacket zone_packet(const WorldZone *zone) {
 
 // Zone.isOutside: dist2D(player, centre) > circleSize.x
 static int zone_outside(const WorldZone *zone, const vec3 p) {
-    return hypotf(p.x - zone->position.x, p.z - zone->position.z) > zone->scale.x;
+    return kn_hypotf_inline(p.x - zone->position.x, p.z - zone->position.z) > zone->scale.x;
 }
 
 void zone_update(Game *game, const float delta) {

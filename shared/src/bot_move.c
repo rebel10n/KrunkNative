@@ -66,7 +66,7 @@ static float bm_wrap(const float a) { return atan2f(sinf(a), cosf(a)); }
 
 static vec3 bm_forward(const float yaw) { return (vec3) {-sinf(yaw), 0.0f, -cosf(yaw)}; }
 
-static float bm_d2d(const vec3 a, const vec3 b) { return hypotf(a.x - b.x, a.z - b.z); }
+static float bm_d2d(const vec3 a, const vec3 b) { return kn_hypotf_inline(a.x - b.x, a.z - b.z); }
 
 void bot_move_reset(BotMove *m) {
     const unsigned char skill = m->skill; // the bot's, not this life's (bot_move_apply refreshes it)
@@ -287,7 +287,7 @@ static int bm_flight(const Game *game, const Player *self, const vec3 feet, cons
     pos[BM_SAMPLES].y = floor_y;
     const vec3 land = pos[BM_SAMPLES];
     // the run past the landing: the slide follows the look, the stop the landing velocity
-    const float v = hypotf(vx, vz);
+    const float v = kn_hypotf_inline(vx, vz);
     const vec3 vdir = v > 1e-4f ? (vec3) {vx / v, 0.0f, vz / v} : look;
     const float slide = v * BM_SLIDE_MS * 1.3f;
     for (int i = 0; i < 2; i++) {
@@ -369,7 +369,7 @@ int bot_move_plan(const Game *game, const Player *self, const float look_yaw, co
     const float up = k->jump_velocity * jump_mlt * weapon_jump * (1.0f - k->crouch_jump * crouch);
     // players.jump: jumpPush adds a tenth of the speed along the LOOK, not the velocity
     const vec3 look = bm_forward(look_yaw);
-    const float speed = hypotf(self->velocity.x, self->velocity.z);
+    const float speed = kn_hypotf_inline(self->velocity.x, self->velocity.z);
     const float push = k->jump_push * jump_mlt * speed;
     // a hop out of a slide: the slide has turned the velocity to the look (player.c: v7 slides always follow
     // the look), so the speed leaves along it. Skytemple: a bot that landed sliding on a drop hopped, and the
@@ -414,7 +414,7 @@ static int bm_path_run(const BotPathSegment *segs, const int n, const vec3 dir, 
     for (int i = 0; i < n; i++) {
         const BotPathSegment *s = &segs[i];
         const float dx = s->to.x - s->from.x, dz = s->to.z - s->from.z;
-        const float len = hypotf(dx, dz);
+        const float len = kn_hypotf_inline(dx, dz);
         if (len < 0.5f) continue;
         const float along = (dx * dir.x + dz * dir.z) / len;
         if (along < BM_CORNER_COS) {
@@ -510,7 +510,7 @@ void bot_move_apply(Game *game, GameBot *bot, Player *self, const float dt, cons
     const float move_yaw = travelling ? look_yaw - (float) *move * (BM_PI / 4.0f) : look_yaw;
     const vec3 dir = bm_forward(move_yaw);
     const float vx = self->velocity.x, vz = self->velocity.z;
-    const float speed = hypotf(vx, vz);
+    const float speed = kn_hypotf_inline(vx, vz);
     const float key_yaw = travelling ? move_yaw : NAN;
     // slideHop (config, off by default): no grounded hop, bhop, air strafe or slide crouch below.
     // Only the single jumps of section 1 are made.

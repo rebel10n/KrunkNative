@@ -735,6 +735,17 @@ extern "C" {
  * kn_rgba_blend_linear_dodge_alpha* computes per-pixel linear dodge
  * ld = min(255, src.rgb + dst.rgb) and blends onto destination RGB using
  * src.a with exact div255 rounding while leaving destination alpha untouched.
+ *
+ * kn_rgba_blend_linear_light_alpha* computes per-pixel linear light
+ * ll = clamp(dst.rgb + 2 * src.rgb - 255, 0, 255) and blends onto destination
+ * RGB using src.a with exact div255 rounding while leaving destination alpha
+ * untouched.
+ *
+ * kn_rgba_blend_pin_light_alpha* computes per-pixel pin light
+ * pl = (src.rgb < 128) ? min(dst.rgb, 2 * src.rgb)
+ *                      : max(dst.rgb, 2 * src.rgb - 255)
+ * and blends onto destination RGB using src.a with exact div255 rounding while
+ * leaving destination alpha untouched.
  */
 
 enum {
@@ -1209,6 +1220,14 @@ void kn_rgba_blend_linear_dodge_alpha_scalar(uint8_t *dst_rgba,
                                              const uint8_t *src_rgba,
                                              size_t pixel_count);
 
+void kn_rgba_blend_linear_light_alpha_scalar(uint8_t *dst_rgba,
+                                             const uint8_t *src_rgba,
+                                             size_t pixel_count);
+
+void kn_rgba_blend_pin_light_alpha_scalar(uint8_t *dst_rgba,
+                                          const uint8_t *src_rgba,
+                                          size_t pixel_count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -1674,6 +1693,14 @@ void kn_rgba_blend_linear_burn_alpha(uint8_t *dst_rgba,
 void kn_rgba_blend_linear_dodge_alpha(uint8_t *dst_rgba,
                                       const uint8_t *src_rgba,
                                       size_t pixel_count);
+
+void kn_rgba_blend_linear_light_alpha(uint8_t *dst_rgba,
+                                      const uint8_t *src_rgba,
+                                      size_t pixel_count);
+
+void kn_rgba_blend_pin_light_alpha(uint8_t *dst_rgba,
+                                   const uint8_t *src_rgba,
+                                   size_t pixel_count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -2144,6 +2171,14 @@ void kn_rgba_blend_linear_burn_alpha_avx2(uint8_t *dst_rgba,
 void kn_rgba_blend_linear_dodge_alpha_avx2(uint8_t *dst_rgba,
                                            const uint8_t *src_rgba,
                                            size_t pixel_count);
+
+void kn_rgba_blend_linear_light_alpha_avx2(uint8_t *dst_rgba,
+                                           const uint8_t *src_rgba,
+                                           size_t pixel_count);
+
+void kn_rgba_blend_pin_light_alpha_avx2(uint8_t *dst_rgba,
+                                        const uint8_t *src_rgba,
+                                        size_t pixel_count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -2612,6 +2647,14 @@ void kn_rgba_blend_linear_burn_alpha_wasm_simd(uint8_t *dst_rgba,
 void kn_rgba_blend_linear_dodge_alpha_wasm_simd(uint8_t *dst_rgba,
                                                 const uint8_t *src_rgba,
                                                 size_t pixel_count);
+
+void kn_rgba_blend_linear_light_alpha_wasm_simd(uint8_t *dst_rgba,
+                                                const uint8_t *src_rgba,
+                                                size_t pixel_count);
+
+void kn_rgba_blend_pin_light_alpha_wasm_simd(uint8_t *dst_rgba,
+                                             const uint8_t *src_rgba,
+                                             size_t pixel_count);
 #endif
 
 #ifdef __cplusplus

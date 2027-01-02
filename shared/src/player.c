@@ -29,12 +29,6 @@
 #include <kn_sdk_client.h>
 #endif
 
-// Promote to double like glibc hypotf to preserve 0-ULP rounding without a libm PLT call.
-static inline float kn_hypotf_inline(float a, float b) {
-    const double da = (double) a, db = (double) b;
-    return (float) sqrt(da * da + db * db);
-}
-
 // Krunker combat constants (v3.1.1 / v7.1.4 src/config.js), used by the spread update and
 // the hitscan/damage code below. Head / leg zones: shared/src/effects.c (player_hit_*).
 #define COMBAT_HEAD_SCALE 2.0f      // config.headScale: headshot band below the top of the hitbox

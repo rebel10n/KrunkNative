@@ -6,7 +6,7 @@
 #include <math.h>
 #include <string.h>
 
-static float sq_d2d(const vec3 a, const vec3 b) { return hypotf(a.x - b.x, a.z - b.z); }
+static float sq_d2d(const vec3 a, const vec3 b) { return kn_hypotf_inline(a.x - b.x, a.z - b.z); }
 
 static int sq_is_team_mode(const Game *game) {
     return game && game->mode && game->mode->config.teams;
@@ -708,7 +708,7 @@ int bot_squad_goal(const Game *game, GameBots *bots, GameBot *bot,
             if (fe) {
                 const float dx = fe->last_seen.x - board->centroid.x;
                 const float dz = fe->last_seen.z - board->centroid.z;
-                const float len = hypotf(dx, dz) > 1.0f ? hypotf(dx, dz) : 1.0f;
+                const float len = kn_hypotf_inline(dx, dz) > 1.0f ? kn_hypotf_inline(dx, dz) : 1.0f;
                 const float px = (-dz / len) * bot->squad.flank_side * BOT_SQUAD_FLANK_OFFSET;
                 const float pz = (dx / len) * bot->squad.flank_side * BOT_SQUAD_FLANK_OFFSET;
                 const vec3 flank = {fe->last_seen.x + px, fe->last_seen.y, fe->last_seen.z + pz};

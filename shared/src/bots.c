@@ -126,7 +126,7 @@ static float bot_d3d(const vec3 a, const vec3 b) {
     return sqrtf(x * x + y * y + z * z);
 }
 
-static float bot_d2d(const vec3 a, const vec3 b) { return hypotf(a.x - b.x, a.z - b.z); }
+static float bot_d2d(const vec3 a, const vec3 b) { return kn_hypotf_inline(a.x - b.x, a.z - b.z); }
 
 // UTILS.getDrs(target, self, yOff): [yaw, pitch] from self to target
 static void bot_drs(const vec3 target, const vec3 self, const float y_off, float *yaw, float *pitch) {

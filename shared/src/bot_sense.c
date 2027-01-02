@@ -59,7 +59,7 @@ static float bs_d3d(const vec3 a, const vec3 b) {
     return sqrtf(x * x + y * y + z * z);
 }
 
-static float bs_d2d(const vec3 a, const vec3 b) { return hypotf(a.x - b.x, a.z - b.z); }
+static float bs_d2d(const vec3 a, const vec3 b) { return kn_hypotf_inline(a.x - b.x, a.z - b.z); }
 
 static float bs_angle_delta(const float from, const float to) { return atan2f(sinf(to - from), cosf(to - from)); }
 
@@ -78,7 +78,7 @@ static vec3 bs_eye(const Player *p) {
 static int bs_in_cone(const Player *self, const float yaw, const vec3 point, const float half) {
     if (half >= BS_PI) return 1;
     const float dx = point.x - self->position.x, dz = point.z - self->position.z;
-    if (hypotf(dx, dz) < 1e-3f) return 1;
+    if (kn_hypotf_inline(dx, dz) < 1e-3f) return 1;
     const float want = -atan2f(dx, -dz); // bs_drs yaw of point from self
     return fabsf(bs_angle_delta(yaw, want)) <= half;
 }
@@ -390,7 +390,7 @@ static void bs_scan(Game *game, BotSense *sense, const Player *self, const float
         int heard = 0, fired = 0;
         if (!visible) {
             fired = o->did_shoot || (prev && prev->shots != serial);
-            const float speed = hypotf(o->velocity.x, o->velocity.z);
+            const float speed = kn_hypotf_inline(o->velocity.x, o->velocity.z);
             const int running = o->on_ground && o->crouch_val < 0.5f && speed > 0.25f * game_constants.player_speed;
             if (fired && distance <= profile->hear_shots) heard = 1;
             else if (running && distance <= profile->hear_steps) heard = 1;
@@ -605,7 +605,7 @@ int bot_sense_search(Game *game, BotSense *sense, const int uid, const Player *s
         // each step, and a new look at the spot it was last known at every fourth step
         sense->search_step++;
         sense->search_timer = BOT_SENSE_SEARCH_STEP_MS;
-        const float speed = hypotf(t->velocity.x, t->velocity.z);
+        const float speed = kn_hypotf_inline(t->velocity.x, t->velocity.z);
         float heading = speed > 5.0f ? atan2f(t->velocity.z, t->velocity.x) : bs_rand_range_sense(sense, -BS_PI, BS_PI);
         if (sense->search_step % 4 == 0) {
             sense->search_point = predicted;
@@ -709,7 +709,7 @@ void bot_sense_aim(BotSense *sense, const BotSenseProfile *profile, const Player
 
     // the target's angular speed across the view makes it harder to track (yaw and pitch combined)
     float angular = 0.0f;
-    if (sense->aim_valid) angular = hypotf(bs_angle_delta(sense->aim_yaw, yaw), pitch - sense->aim_pitch) / (dt > 1.0f ? dt : 1.0f) * 1000.0f; // rad/s
+    if (sense->aim_valid) angular = kn_hypotf_inline(bs_angle_delta(sense->aim_yaw, yaw), pitch - sense->aim_pitch) / (dt > 1.0f ? dt : 1.0f) * 1000.0f; // rad/s
     sense->aim_yaw = yaw;
     sense->aim_pitch = pitch;
     sense->aim_valid = 1;
@@ -770,11 +770,11 @@ void bot_sense_aim(BotSense *sense, const BotSenseProfile *profile, const Player
     // Overshoot and settle curve on genuine angular flicks (> BOT_SENSE_AIM_FLICK_THRESH_RAD).
     const float dy_raw = bs_angle_delta(sense->aim_cur_yaw, yaw);
     const float dp_raw = pitch - sense->aim_cur_pitch;
-    const float disp = hypotf(dy_raw, dp_raw);
+    const float disp = kn_hypotf_inline(dy_raw, dp_raw);
     const float overshoot = CLAMP(profile->aim_overshoot, 0.0f, BOT_SENSE_AIM_OVERSHOOT_MAX);
     const float settle_ms = CLAMP(profile->aim_settle_ms, BOT_SENSE_AIM_SETTLE_MS_MIN, BOT_SENSE_AIM_SETTLE_MS_MAX);
     if (overshoot > 0.0f && disp > BOT_SENSE_AIM_FLICK_THRESH_RAD &&
-        hypotf(sense->aim_ov_yaw, sense->aim_ov_pitch) < 1e-4f) {
+        kn_hypotf_inline(sense->aim_ov_yaw, sense->aim_ov_pitch) < 1e-4f) {
         sense->aim_ov_yaw = dy_raw * overshoot;
         sense->aim_ov_pitch = dp_raw * overshoot * 0.7f;
     }

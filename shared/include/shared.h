@@ -1,4 +1,5 @@
 #pragma once
+#include <math.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h> // skin_stat_index (inline)
@@ -4296,3 +4297,9 @@ static inline void mat4x4(const float *a, const float *b, float *out) {
 #define CLAMP(x, min, max) (x < min ? min : x > max ? max : x)
 #define MIN(a, b) (a < b ? a : b)
 #define MAX(a, b) (a > b ? a : b)
+
+// Promote to double like glibc hypotf to preserve 0-ULP rounding without a libm PLT call.
+static inline float kn_hypotf_inline(float a, float b) {
+    const double da = (double) a, db = (double) b;
+    return (float) sqrt(da * da + db * db);
+}
