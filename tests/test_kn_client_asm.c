@@ -1645,6 +1645,392 @@ static void bench_mat34_xform_pts4(void) {
            scalar_ns, scalar_ns * 0.25, simd_ns, simd_ns * 0.25, scalar_ns / simd_ns, (double)sink);
 }
 
+static int test_pcm_gain_pan_s16(int *out_errors, int *out_max_lsb_err) {
+    static const float gains[] = {0.0f, 0.25f, 1.0f, 1.75f, 2.5f, -1.5f, 1e6f, -1e6f};
+    static const float pans[] = {-2.0f, -1.0f, -0.35f, 0.0f, 0.35f, 1.0f, 2.0f};
+    int errors = 0;
+    int max_err = 0;
+    int checks = 0;
+
+    /* Allocate +2 sentinel int16 slots on each side; unaligned odd byte shift (+1 byte). */
+    enum { MAX_FRAMES = 64, SENT_BYTES = 8 };
+    uint8_t raw_in[MAX_FRAMES * 4 + SENT_BYTES * 2];
+    uint8_t raw_ref[MAX_FRAMES * 4 + SENT_BYTES * 2];
+    uint8_t raw_got[MAX_FRAMES * 4 + SENT_BYTES * 2];
+    uint8_t raw_ali[MAX_FRAMES * 4 + SENT_BYTES * 2];
+    const uint8_t sent = 0xA5u;
+
+    for (size_t n = 0; n <= 33; n++) {
+        for (size_t gi = 0; gi < sizeof(gains) / sizeof(gains[0]); gi++) {
+            for (size_t pi = 0; pi < sizeof(pans) / sizeof(pans[0]); pi++) {
+                const float gain = gains[gi];
+                const float pan = pans[pi];
+                const size_t align_off = (n & 1u) ? 5u : 4u;
+                const size_t nbytes = n * 4u;
+
+                int16_t *in_p = (int16_t *)(raw_in + align_off);
+                int16_t *ref_p = (int16_t *)(raw_ref + align_off);
+                int16_t *got_p = (int16_t *)(raw_got + align_off);
+                int16_t *ali_p = (int16_t *)(raw_ali + align_off);
+
+                memset(raw_in, sent, sizeof(raw_in));
+                memset(raw_ref, sent, sizeof(raw_ref));
+                memset(raw_got, sent, sizeof(raw_got));
+                memset(raw_ali, sent, sizeof(raw_ali));
+
+                for (size_t i = 0; i < n * 2u; i++) {
+                    int16_t v;
+                    if (i == 0) v = -32768;
+                    else if (i == 1) v = 32767;
+                    else if (i == 2) v = -32767;
+                    else if (i == 3) v = 0;
+                    else v = (int16_t)((int32_t)(rng_u32() & 0xffffu) - 32768);
+                    int16_t base = (int16_t)((int32_t)(rng_u32() & 0xffffu) - 32768);
+                    memcpy((uint8_t *)in_p + i * 2u, &v, 2);
+                    memcpy((uint8_t *)ref_p + i * 2u, &base, 2);
+                    memcpy((uint8_t *)got_p + i * 2u, &base, 2);
+                    memcpy((uint8_t *)ali_p + i * 2u, &v, 2);
+                }
+
+                for (int mix = 0; mix <= 1; mix++) {
+                    if (mix == 0) {
+                        for (size_t i = 0; i < n * 2u; i++) {
+                            int16_t v;
+                            memcpy(&v, (uint8_t *)in_p + i * 2u, 2);
+                            memcpy((uint8_t *)ali_p + i * 2u, &v, 2);
+                        }
+                    } else {
+                        for (size_t i = 0; i < n * 2u; i++) {
+                            int16_t v;
+                            memcpy(&v, (uint8_t *)in_p + i * 2u, 2);
+                            memcpy((uint8_t *)ref_p + i * 2u, &v, 2);
+                            memcpy((uint8_t *)got_p + i * 2u, &v, 2);
+                            memcpy((uint8_t *)ali_p + i * 2u, &v, 2);
+                        }
+                    }
+                    kn_pcm_gain_pan_s16_scalar(ref_p, in_p, n, gain, pan, mix);
+                    kn_pcm_gain_pan_s16(got_p, in_p, n, gain, pan, mix);
+                    kn_pcm_gain_pan_s16(ali_p, ali_p, n, gain, pan, mix);
+                    checks++;
+
+                    for (size_t b = 0; b < align_off; b++) {
+                        if (raw_ref[b] != sent || raw_got[b] != sent || raw_ali[b] != sent) {
+                            if (errors < 8) fprintf(stderr, "FAIL pcm_gain_pan pre-sentinel n=%zu mix=%d b=%zu\n", n, mix, b);
+                            errors++;
+                        }
+                    }
+                    for (size_t b = align_off + nbytes; b < sizeof(raw_got); b++) {
+                        if (raw_ref[b] != sent || raw_got[b] != sent || raw_ali[b] != sent) {
+                            if (errors < 8) fprintf(stderr, "FAIL pcm_gain_pan post-sentinel n=%zu mix=%d b=%zu\n", n, mix, b);
+                            errors++;
+                        }
+                    }
+                    for (size_t i = 0; i < n * 2u; i++) {
+                        int16_t vr, vg, va;
+                        memcpy(&vr, (uint8_t *)ref_p + i * 2u, 2);
+                        memcpy(&vg, (uint8_t *)got_p + i * 2u, 2);
+                        memcpy(&va, (uint8_t *)ali_p + i * 2u, 2);
+                        int diff = abs((int)vg - (int)vr);
+                        if (diff > max_err) max_err = diff;
+                        if (vg != vr || va != vr) {
+                            if (errors < 8) {
+                                fprintf(stderr, "FAIL pcm_gain_pan n=%zu g=%g p=%g mix=%d i=%zu ref=%d got=%d ali=%d\n",
+                                        n, gain, pan, mix, i, (int)vr, (int)vg, (int)va);
+                            }
+                            errors++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    printf("pcm_gain_pan_s16: backend=%s checks=%d max_lsb_err=%d parity_errors=%d\n",
+           kn_client_asm_backend_name(), checks, max_err, errors);
+    *out_errors += errors;
+    *out_max_lsb_err = max_err;
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_pcm_gain_pan_s16(void) {
+    enum { FRAMES = 4096 };
+    int16_t *in = (int16_t *)malloc(FRAMES * 2 * sizeof(int16_t));
+    int16_t *out = (int16_t *)malloc(FRAMES * 2 * sizeof(int16_t));
+    if (!in || !out) { free(in); free(out); return; }
+    for (size_t i = 0; i < FRAMES * 2; i++) {
+        in[i] = (int16_t)((int32_t)(rng_u32() & 0xffffu) - 32768);
+        out[i] = (int16_t)((int32_t)(rng_u32() & 0x3fffu) - 8192);
+    }
+    const int iters = 20000;
+    volatile int32_t sink = 0;
+
+    for (int i = 0; i < 500; i++) {
+        kn_pcm_gain_pan_s16_scalar(out, in, FRAMES, 0.75f, -0.25f, 0);
+        kn_pcm_gain_pan_s16(out, in, FRAMES, 0.75f, -0.25f, 0);
+    }
+    double t0 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        kn_pcm_gain_pan_s16_scalar(out, in, FRAMES, 0.75f, -0.25f, 0);
+        sink += out[i & 255];
+    }
+    double t1 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        kn_pcm_gain_pan_s16(out, in, FRAMES, 0.75f, -0.25f, 0);
+        sink += out[i & 255];
+    }
+    double t2 = now_ns();
+    double scalar_ns = (t1 - t0) / (double)(iters * (double)FRAMES);
+    double simd_ns = (t2 - t1) / (double)(iters * (double)FRAMES);
+    printf("bench pcm_gain_pan_s16:   scalar=%.3f ns/frame simd=%.3f ns/frame speedup=%.2fx (mix=0) sink=%d\n",
+           scalar_ns, simd_ns, scalar_ns / simd_ns, (int)sink);
+
+    t0 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        kn_pcm_gain_pan_s16_scalar(out, in, FRAMES, 0.5f, 0.3f, 1);
+        sink += out[i & 255];
+    }
+    t1 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        kn_pcm_gain_pan_s16(out, in, FRAMES, 0.5f, 0.3f, 1);
+        sink += out[i & 255];
+    }
+    t2 = now_ns();
+    scalar_ns = (t1 - t0) / (double)(iters * (double)FRAMES);
+    simd_ns = (t2 - t1) / (double)(iters * (double)FRAMES);
+    printf("bench pcm_gain_pan_s16:   scalar=%.3f ns/frame simd=%.3f ns/frame speedup=%.2fx (mix=1) sink=%d\n",
+           scalar_ns, simd_ns, scalar_ns / simd_ns, (int)sink);
+
+    free(in);
+    free(out);
+}
+
+static int test_rgba_premul_tonemap(int *out_errors, int *out_max_lsb_err) {
+    static const float gains[] = {0.0f, 0.5f, 1.0f, 1.75f, 100.0f, -2.0f};
+    static const uint8_t alphas[] = {0u, 1u, 127u, 128u, 254u, 255u};
+    int errors = 0;
+    int max_err = 0;
+    int checks = 0;
+
+    enum { MAX_PX = 64, SENT_BYTES = 8 };
+    uint8_t raw_in[MAX_PX * 4 + SENT_BYTES * 2];
+    uint8_t raw_ref[MAX_PX * 4 + SENT_BYTES * 2];
+    uint8_t raw_got[MAX_PX * 4 + SENT_BYTES * 2];
+    uint8_t raw_ali[MAX_PX * 4 + SENT_BYTES * 2];
+    const uint8_t sent = 0x5Au;
+
+    for (size_t n = 0; n <= 33; n++) {
+        for (int mode = 0; mode <= 2; mode++) {
+            for (size_t gi = 0; gi < sizeof(gains) / sizeof(gains[0]); gi++) {
+                const float gain = gains[gi];
+                const size_t align_off = (n & 1u) ? 5u : 4u;
+                const size_t nbytes = n * 4u;
+                uint8_t *in_p = raw_in + align_off;
+                uint8_t *ref_p = raw_ref + align_off;
+                uint8_t *got_p = raw_got + align_off;
+                uint8_t *ali_p = raw_ali + align_off;
+
+                memset(raw_in, sent, sizeof(raw_in));
+                memset(raw_ref, sent, sizeof(raw_ref));
+                memset(raw_got, sent, sizeof(raw_got));
+                memset(raw_ali, sent, sizeof(raw_ali));
+
+                for (size_t i = 0; i < n; i++) {
+                    in_p[i * 4 + 0] = (uint8_t)(rng_u32() & 0xffu);
+                    in_p[i * 4 + 1] = (uint8_t)(rng_u32() & 0xffu);
+                    in_p[i * 4 + 2] = (uint8_t)(rng_u32() & 0xffu);
+                    in_p[i * 4 + 3] = (i < 6) ? alphas[i] : (uint8_t)(rng_u32() & 0xffu);
+                }
+                if (n > 0) memcpy(ali_p, in_p, nbytes);
+
+                kn_rgba_premul_tonemap_scalar(ref_p, in_p, n, gain, mode);
+                kn_rgba_premul_tonemap(got_p, in_p, n, gain, mode);
+                kn_rgba_premul_tonemap(ali_p, ali_p, n, gain, mode);
+                checks++;
+
+                for (size_t b = 0; b < align_off; b++) {
+                    if (raw_ref[b] != sent || raw_got[b] != sent || raw_ali[b] != sent) {
+                        if (errors < 8) fprintf(stderr, "FAIL rgba_premul_tonemap pre-sentinel n=%zu mode=%d b=%zu\n", n, mode, b);
+                        errors++;
+                    }
+                }
+                for (size_t b = align_off + nbytes; b < sizeof(raw_got); b++) {
+                    if (raw_ref[b] != sent || raw_got[b] != sent || raw_ali[b] != sent) {
+                        if (errors < 8) fprintf(stderr, "FAIL rgba_premul_tonemap post-sentinel n=%zu mode=%d b=%zu\n", n, mode, b);
+                        errors++;
+                    }
+                }
+                for (size_t i = 0; i < nbytes; i++) {
+                    int diff = abs((int)got_p[i] - (int)ref_p[i]);
+                    if (diff > max_err) max_err = diff;
+                    if (got_p[i] != ref_p[i] || ali_p[i] != ref_p[i]) {
+                        if (errors < 8) {
+                            fprintf(stderr, "FAIL rgba_premul_tonemap n=%zu mode=%d g=%g byte=%zu ref=%u got=%u ali=%u\n",
+                                    n, mode, gain, i, ref_p[i], got_p[i], ali_p[i]);
+                        }
+                        errors++;
+                    }
+                    if ((i & 3u) == 3u && got_p[i] != in_p[i]) {
+                        if (errors < 8) fprintf(stderr, "FAIL rgba_premul_tonemap alpha modified n=%zu mode=%d i=%zu\n", n, mode, i);
+                        errors++;
+                    }
+                }
+            }
+        }
+    }
+
+    printf("rgba_premul_tonemap: backend=%s checks=%d max_lsb_err=%d parity_errors=%d\n",
+           kn_client_asm_backend_name(), checks, max_err, errors);
+    *out_errors += errors;
+    *out_max_lsb_err = max_err;
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_rgba_premul_tonemap(void) {
+    enum { PIXELS = 16384 };
+    uint8_t *in = (uint8_t *)malloc(PIXELS * 4);
+    uint8_t *out = (uint8_t *)malloc(PIXELS * 4);
+    if (!in || !out) { free(in); free(out); return; }
+    for (size_t i = 0; i < PIXELS * 4; i++) in[i] = (uint8_t)(rng_u32() & 0xffu);
+    const int iters = 4000;
+    volatile uint32_t sink = 0;
+
+    for (int mode = 0; mode <= 2; mode++) {
+        for (int i = 0; i < 200; i++) {
+            kn_rgba_premul_tonemap_scalar(out, in, PIXELS, 1.25f, mode);
+            kn_rgba_premul_tonemap(out, in, PIXELS, 1.25f, mode);
+        }
+        double t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            kn_rgba_premul_tonemap_scalar(out, in, PIXELS, 1.25f, mode);
+            sink += out[i & 1023];
+        }
+        double t1 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            kn_rgba_premul_tonemap(out, in, PIXELS, 1.25f, mode);
+            sink += out[i & 1023];
+        }
+        double t2 = now_ns();
+        double scalar_ns = (t1 - t0) / (double)(iters * (double)PIXELS);
+        double simd_ns = (t2 - t1) / (double)(iters * (double)PIXELS);
+        printf("bench rgba_premul_tm[%d]:  scalar=%.3f ns/px simd=%.3f ns/px speedup=%.2fx sink=%u\n",
+               mode, scalar_ns, simd_ns, scalar_ns / simd_ns, (unsigned)sink);
+    }
+
+    free(in);
+    free(out);
+}
+
+static int test_rgba_box_downsample2x(int *out_errors, int *out_max_lsb_err) {
+    static const size_t widths[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 15, 16, 17, 33};
+    static const size_t heights[] = {0, 1, 2, 3, 5, 7, 8, 11, 19};
+    int errors = 0;
+    int max_err = 0;
+    int checks = 0;
+    const uint8_t sent = 0xC3u;
+
+    for (size_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+        for (size_t hi = 0; hi < sizeof(heights) / sizeof(heights[0]); hi++) {
+            const size_t iw = widths[wi];
+            const size_t ih = heights[hi];
+            const size_t ow = iw >> 1;
+            const size_t oh = ih >> 1;
+            for (int pad = 0; pad <= 1; pad++) {
+                const size_t in_stride = iw * 4u + (pad ? 13u : 0u);
+                const size_t out_stride = ow * 4u + (pad ? 9u : 0u);
+                const size_t align_off = pad ? 3u : 0u;
+                const size_t in_total = ih * in_stride + 32u;
+                const size_t out_total = oh * out_stride + 32u;
+                uint8_t *raw_in = (uint8_t *)malloc(in_total);
+                uint8_t *raw_ref = (uint8_t *)malloc(out_total);
+                uint8_t *raw_got = (uint8_t *)malloc(out_total);
+                if (!raw_in || !raw_ref || !raw_got) {
+                    free(raw_in); free(raw_ref); free(raw_got);
+                    errors++;
+                    continue;
+                }
+                memset(raw_in, sent, in_total);
+                memset(raw_ref, sent, out_total);
+                memset(raw_got, sent, out_total);
+
+                uint8_t *in_p = raw_in + align_off;
+                uint8_t *ref_p = raw_ref + align_off;
+                uint8_t *got_p = raw_got + align_off;
+                for (size_t y = 0; y < ih; y++) {
+                    for (size_t x = 0; x < iw * 4u; x++) {
+                        in_p[y * in_stride + x] = (uint8_t)(rng_u32() & 0xffu);
+                    }
+                }
+                /* Force exact rounding edge cases (sum+2)%4 == 0,1,2,3 on first 2x2 block. */
+                if (iw >= 2 && ih >= 2) {
+                    in_p[0] = 0; in_p[4] = 0; in_p[in_stride + 0] = 0; in_p[in_stride + 4] = 1;
+                    in_p[1] = 0; in_p[5] = 0; in_p[in_stride + 1] = 1; in_p[in_stride + 5] = 1;
+                    in_p[2] = 0; in_p[6] = 1; in_p[in_stride + 2] = 1; in_p[in_stride + 6] = 1;
+                    in_p[3] = 255; in_p[7] = 255; in_p[in_stride + 3] = 255; in_p[in_stride + 7] = 255;
+                }
+
+                kn_rgba_box_downsample2x_scalar(ref_p, out_stride, in_p, in_stride, iw, ih);
+                kn_rgba_box_downsample2x(got_p, out_stride, in_p, in_stride, iw, ih);
+                checks++;
+
+                if (memcmp(raw_ref, raw_got, out_total) != 0) {
+                    for (size_t b = 0; b < out_total; b++) {
+                        int diff = abs((int)raw_got[b] - (int)raw_ref[b]);
+                        if (diff > max_err) max_err = diff;
+                        if (raw_got[b] != raw_ref[b] && errors < 8) {
+                            fprintf(stderr, "FAIL rgba_box_ds2x iw=%zu ih=%zu pad=%d byte=%zu ref=%u got=%u\n",
+                                    iw, ih, pad, b, raw_ref[b], raw_got[b]);
+                        }
+                    }
+                    errors++;
+                }
+
+                free(raw_in);
+                free(raw_ref);
+                free(raw_got);
+            }
+        }
+    }
+
+    printf("rgba_box_ds2x:    backend=%s checks=%d max_lsb_err=%d parity_errors=%d\n",
+           kn_client_asm_backend_name(), checks, max_err, errors);
+    *out_errors += errors;
+    *out_max_lsb_err = max_err;
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_rgba_box_downsample2x(void) {
+    enum { IW = 512, IH = 512, OW = IW / 2, OH = IH / 2 };
+    uint8_t *in = (uint8_t *)malloc(IW * IH * 4);
+    uint8_t *out = (uint8_t *)malloc(OW * OH * 4);
+    if (!in || !out) { free(in); free(out); return; }
+    for (size_t i = 0; i < (size_t)IW * IH * 4; i++) in[i] = (uint8_t)(rng_u32() & 0xffu);
+    const int iters = 1000;
+    volatile uint32_t sink = 0;
+
+    for (int i = 0; i < 50; i++) {
+        kn_rgba_box_downsample2x_scalar(out, OW * 4, in, IW * 4, IW, IH);
+        kn_rgba_box_downsample2x(out, OW * 4, in, IW * 4, IW, IH);
+    }
+    double t0 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        kn_rgba_box_downsample2x_scalar(out, OW * 4, in, IW * 4, IW, IH);
+        sink += out[i & 1023];
+    }
+    double t1 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        kn_rgba_box_downsample2x(out, OW * 4, in, IW * 4, IW, IH);
+        sink += out[i & 1023];
+    }
+    double t2 = now_ns();
+    double scalar_ns = (t1 - t0) / (double)(iters * (double)(OW * OH));
+    double simd_ns = (t2 - t1) / (double)(iters * (double)(OW * OH));
+    printf("bench rgba_box_ds2x:      scalar=%.3f ns/outpx simd=%.3f ns/outpx speedup=%.2fx sink=%u\n",
+           scalar_ns, simd_ns, scalar_ns / simd_ns, (unsigned)sink);
+
+    free(in);
+    free(out);
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -1658,6 +2044,9 @@ int main(void) {
     float skin_err = 0.0f;
     float vfx_err = 0.0f;
     float gltf_err = 0.0f;
+    int pcm_err = 0;
+    int rgba_tm_err = 0;
+    int rgba_ds_err = 0;
     test_frustum_cull(&errors);
     test_frustum_cull_sphere(&errors);
     test_xform_vec4(&errors, &max_err);
@@ -1668,6 +2057,9 @@ int main(void) {
     test_skin_mat4_blend4(&errors, &skin_err);
     test_vfx_step_batch(&errors, &vfx_err);
     test_gltf_skin_verts(&errors, &gltf_err);
+    test_pcm_gain_pan_s16(&errors, &pcm_err);
+    test_rgba_premul_tonemap(&errors, &rgba_tm_err);
+    test_rgba_box_downsample2x(&errors, &rgba_ds_err);
     bench_kernels();
     bench_bvh_ray_slab4();
     bench_bvh_ray_tri4();
@@ -1675,13 +2067,17 @@ int main(void) {
     bench_skin_mat4_blend4();
     bench_vfx_step_batch();
     bench_gltf_skin_verts();
+    bench_pcm_gain_pan_s16();
+    bench_rgba_premul_tonemap();
+    bench_rgba_box_downsample2x();
 
     if (errors != 0) {
         fprintf(stderr, "kn_client_asm_test FAILED with %d errors\n", errors);
         return 1;
     }
-    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g)\n",
-           max_err, aabb_err, slab_err, tri4_err, mat34_err, skin_err, vfx_err, gltf_err);
+    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d)\n",
+           max_err, aabb_err, slab_err, tri4_err, mat34_err, skin_err, vfx_err, gltf_err,
+           pcm_err, rgba_tm_err, rgba_ds_err);
     return 0;
 }
 

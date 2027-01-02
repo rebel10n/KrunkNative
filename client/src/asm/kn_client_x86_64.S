@@ -1359,6 +1359,565 @@ kn_mat34_xform_pts4_avx2:
     ret
     .size kn_mat34_xform_pts4_avx2, .-kn_mat34_xform_pts4_avx2
 
+
+/*
+ * void kn_pcm_gain_pan_s16_avx2(
+ *     int16_t *out_lr,        // %rdi
+ *     const int16_t *in_lr,   // %rsi
+ *     size_t frame_count,     // %rdx
+ *     float gain,             // %xmm0
+ *     float pan,              // %xmm1
+ *     int mix_add)            // %ecx
+ *
+ * Stereo gain + constant-gain balance pan + optional saturating mix-add on
+ * interleaved int16 (L, R) frames. Processes 8 frames (16 samples) per YMM
+ * loop, then a 4-frame half-step, then exact 1-frame (4-byte) tail stores.
+ * Clamps in float to [-32768.0f, 32767.0f] before vcvtps2dq so extreme gain
+ * never wraps through INT32_MIN. Aliasing out_lr == in_lr is safe.
+ */
+    .globl kn_pcm_gain_pan_s16_avx2
+    .type  kn_pcm_gain_pan_s16_avx2, @function
+    .p2align 4
+kn_pcm_gain_pan_s16_avx2:
+    testq       %rdx, %rdx
+    jz          .Lgain_ret
+
+    /* Clamp pan to [-1.0f, 1.0f] matching scalar NaN-safe compare order. */
+    vxorps      %xmm4, %xmm4, %xmm4         /* 0.0f */
+    movl        $0x3f800000, %eax           /* 1.0f */
+    vmovd       %eax, %xmm5
+    movl        $0xbf800000, %eax           /* -1.0f */
+    vmovd       %eax, %xmm6
+    vmaxss      %xmm6, %xmm1, %xmm1         /* p = (p > -1) ? p : -1 */
+    vminss      %xmm5, %xmm1, %xmm1         /* p = (p < 1) ? p : 1 */
+
+    /* gain_l = gain * (p > 0 ? 1 - p : 1), gain_r = gain * (p < 0 ? 1 + p : 1). */
+    vsubss      %xmm1, %xmm5, %xmm2         /* 1 - p */
+    vcmpltss    %xmm1, %xmm4, %xmm3         /* 0 < p */
+    vblendvps   %xmm3, %xmm2, %xmm5, %xmm2  /* left scale */
+    vmulss      %xmm0, %xmm2, %xmm2         /* gain_l */
+
+    vaddss      %xmm1, %xmm5, %xmm3         /* 1 + p */
+    vcmpltss    %xmm4, %xmm1, %xmm6         /* p < 0 */
+    vblendvps   %xmm6, %xmm3, %xmm5, %xmm3  /* right scale */
+    vmulss      %xmm0, %xmm3, %xmm3         /* gain_r */
+
+    /* Pack [gL, gR, gL, gR, gL, gR, gL, gR] into ymm7. */
+    vunpcklps   %xmm3, %xmm2, %xmm7
+    vpermq      $0x00, %ymm7, %ymm7
+
+    /* Float clamp bounds for exact int16 saturation before vcvtps2dq. */
+    movl        $0xc7000000, %eax           /* -32768.0f */
+    vmovd       %eax, %xmm5
+    vbroadcastss %xmm5, %ymm5
+    movl        $0x46fffe00, %eax           /* 32767.0f */
+    vmovd       %eax, %xmm6
+    vbroadcastss %xmm6, %ymm6
+
+    testl       %ecx, %ecx
+    jnz         .Lgain_mix_loop8_chk
+
+    /* Overwrite path (mix_add == 0). */
+    cmpq        $8, %rdx
+    jb          .Lgain_ow_tail4
+
+    .p2align 4
+.Lgain_ow_loop8:
+    vpmovsxwd   0(%rsi), %ymm0
+    vpmovsxwd   16(%rsi), %ymm1
+    vcvtdq2ps   %ymm0, %ymm0
+    vcvtdq2ps   %ymm1, %ymm1
+    vmulps      %ymm7, %ymm0, %ymm0
+    vmulps      %ymm7, %ymm1, %ymm1
+    vmaxps      %ymm5, %ymm0, %ymm0
+    vminps      %ymm6, %ymm0, %ymm0
+    vmaxps      %ymm5, %ymm1, %ymm1
+    vminps      %ymm6, %ymm1, %ymm1
+    vcvtps2dq   %ymm0, %ymm0
+    vcvtps2dq   %ymm1, %ymm1
+    vpackssdw   %ymm1, %ymm0, %ymm0
+    vpermq      $0xD8, %ymm0, %ymm0
+    vmovdqu     %ymm0, 0(%rdi)
+
+    addq        $32, %rsi
+    addq        $32, %rdi
+    subq        $8, %rdx
+    cmpq        $8, %rdx
+    jae         .Lgain_ow_loop8
+
+.Lgain_ow_tail4:
+    cmpq        $4, %rdx
+    jb          .Lgain_ow_tail1
+
+    vpmovsxwd   0(%rsi), %ymm0
+    vcvtdq2ps   %ymm0, %ymm0
+    vmulps      %ymm7, %ymm0, %ymm0
+    vmaxps      %ymm5, %ymm0, %ymm0
+    vminps      %ymm6, %ymm0, %ymm0
+    vcvtps2dq   %ymm0, %ymm0
+    vextracti128 $1, %ymm0, %xmm1
+    vpackssdw   %xmm1, %xmm0, %xmm0
+    vmovdqu     %xmm0, 0(%rdi)
+
+    addq        $16, %rsi
+    addq        $16, %rdi
+    subq        $4, %rdx
+
+.Lgain_ow_tail1:
+    testq       %rdx, %rdx
+    jz          .Lgain_done
+
+    .p2align 4
+.Lgain_ow_loop1:
+    vmovd       0(%rsi), %xmm0
+    vpmovsxwd   %xmm0, %xmm0
+    vcvtdq2ps   %xmm0, %xmm0
+    vmulps      %xmm7, %xmm0, %xmm0
+    vmaxps      %xmm5, %xmm0, %xmm0
+    vminps      %xmm6, %xmm0, %xmm0
+    vcvtps2dq   %xmm0, %xmm0
+    vpackssdw   %xmm0, %xmm0, %xmm0
+    vmovd       %xmm0, 0(%rdi)
+
+    addq        $4, %rsi
+    addq        $4, %rdi
+    decq        %rdx
+    jnz         .Lgain_ow_loop1
+    jmp         .Lgain_done
+
+    /* Mix-add path (mix_add != 0). */
+.Lgain_mix_loop8_chk:
+    cmpq        $8, %rdx
+    jb          .Lgain_mix_tail4
+
+    .p2align 4
+.Lgain_mix_loop8:
+    vpmovsxwd   0(%rsi), %ymm0
+    vpmovsxwd   16(%rsi), %ymm1
+    vpmovsxwd   0(%rdi), %ymm2
+    vpmovsxwd   16(%rdi), %ymm3
+    vcvtdq2ps   %ymm0, %ymm0
+    vcvtdq2ps   %ymm1, %ymm1
+    vcvtdq2ps   %ymm2, %ymm2
+    vcvtdq2ps   %ymm3, %ymm3
+    vmulps      %ymm7, %ymm0, %ymm0
+    vmulps      %ymm7, %ymm1, %ymm1
+    vaddps      %ymm2, %ymm0, %ymm0
+    vaddps      %ymm3, %ymm1, %ymm1
+    vmaxps      %ymm5, %ymm0, %ymm0
+    vminps      %ymm6, %ymm0, %ymm0
+    vmaxps      %ymm5, %ymm1, %ymm1
+    vminps      %ymm6, %ymm1, %ymm1
+    vcvtps2dq   %ymm0, %ymm0
+    vcvtps2dq   %ymm1, %ymm1
+    vpackssdw   %ymm1, %ymm0, %ymm0
+    vpermq      $0xD8, %ymm0, %ymm0
+    vmovdqu     %ymm0, 0(%rdi)
+
+    addq        $32, %rsi
+    addq        $32, %rdi
+    subq        $8, %rdx
+    cmpq        $8, %rdx
+    jae         .Lgain_mix_loop8
+
+.Lgain_mix_tail4:
+    cmpq        $4, %rdx
+    jb          .Lgain_mix_tail1
+
+    vpmovsxwd   0(%rsi), %ymm0
+    vpmovsxwd   0(%rdi), %ymm2
+    vcvtdq2ps   %ymm0, %ymm0
+    vcvtdq2ps   %ymm2, %ymm2
+    vmulps      %ymm7, %ymm0, %ymm0
+    vaddps      %ymm2, %ymm0, %ymm0
+    vmaxps      %ymm5, %ymm0, %ymm0
+    vminps      %ymm6, %ymm0, %ymm0
+    vcvtps2dq   %ymm0, %ymm0
+    vextracti128 $1, %ymm0, %xmm1
+    vpackssdw   %xmm1, %xmm0, %xmm0
+    vmovdqu     %xmm0, 0(%rdi)
+
+    addq        $16, %rsi
+    addq        $16, %rdi
+    subq        $4, %rdx
+
+.Lgain_mix_tail1:
+    testq       %rdx, %rdx
+    jz          .Lgain_done
+
+    .p2align 4
+.Lgain_mix_loop1:
+    vmovd       0(%rsi), %xmm0
+    vmovd       0(%rdi), %xmm2
+    vpmovsxwd   %xmm0, %xmm0
+    vpmovsxwd   %xmm2, %xmm2
+    vcvtdq2ps   %xmm0, %xmm0
+    vcvtdq2ps   %xmm2, %xmm2
+    vmulps      %xmm7, %xmm0, %xmm0
+    vaddps      %xmm2, %xmm0, %xmm0
+    vmaxps      %xmm5, %xmm0, %xmm0
+    vminps      %xmm6, %xmm0, %xmm0
+    vcvtps2dq   %xmm0, %xmm0
+    vpackssdw   %xmm0, %xmm0, %xmm0
+    vmovd       %xmm0, 0(%rdi)
+
+    addq        $4, %rsi
+    addq        $4, %rdi
+    decq        %rdx
+    jnz         .Lgain_mix_loop1
+
+.Lgain_done:
+    vzeroupper
+.Lgain_ret:
+    ret
+    .size kn_pcm_gain_pan_s16_avx2, .-kn_pcm_gain_pan_s16_avx2
+
+
+/*
+ * void kn_rgba_premul_tonemap_avx2(
+ *     uint8_t *out_rgba,       // %rdi
+ *     const uint8_t *in_rgba,  // %rsi
+ *     size_t pixel_count,      // %rdx
+ *     float gain,              // %xmm0
+ *     int mode)                // %ecx (0=linear gain, 1=premul, 2=unpremul)
+ *
+ * Processes 4 RGBA8 pixels (16 bytes) per YMM iteration (2 pixels per YMM
+ * register), preserving alpha verbatim via vblendps $0x88. Exact 4-byte
+ * loads/stores handle 0..3 tail pixels. Aliasing out_rgba == in_rgba is safe.
+ */
+    .globl kn_rgba_premul_tonemap_avx2
+    .type  kn_rgba_premul_tonemap_avx2, @function
+    .p2align 4
+kn_rgba_premul_tonemap_avx2:
+    testq       %rdx, %rdx
+    jz          .Lrgba_ret
+
+    vxorps      %ymm5, %ymm5, %ymm5         /* 0.0f */
+    movl        $0x437f0000, %eax           /* 255.0f */
+    vmovd       %eax, %xmm6
+    vbroadcastss %xmm6, %ymm6
+
+    cmpl        $1, %ecx
+    je          .Lrgba_premul
+    cmpl        $2, %ecx
+    je          .Lrgba_unpremul
+
+    /* Mode 0: linear gain on RGB, preserve A. */
+    vbroadcastss %xmm0, %ymm7               /* gain */
+    cmpq        $4, %rdx
+    jb          .Lrgba_lin_tail1
+
+    .p2align 4
+.Lrgba_lin_loop4:
+    vpmovzxbd   0(%rsi), %ymm0
+    vpmovzxbd   8(%rsi), %ymm1
+    vcvtdq2ps   %ymm0, %ymm0
+    vcvtdq2ps   %ymm1, %ymm1
+    vmulps      %ymm7, %ymm0, %ymm2
+    vmulps      %ymm7, %ymm1, %ymm3
+    vblendps    $0x88, %ymm0, %ymm2, %ymm0
+    vblendps    $0x88, %ymm1, %ymm3, %ymm1
+    vmaxps      %ymm5, %ymm0, %ymm0
+    vminps      %ymm6, %ymm0, %ymm0
+    vmaxps      %ymm5, %ymm1, %ymm1
+    vminps      %ymm6, %ymm1, %ymm1
+    vcvtps2dq   %ymm0, %ymm0
+    vcvtps2dq   %ymm1, %ymm1
+    vpackssdw   %ymm1, %ymm0, %ymm0
+    vpermq      $0xD8, %ymm0, %ymm0
+    vextracti128 $1, %ymm0, %xmm1
+    vpackuswb   %xmm1, %xmm0, %xmm0
+    vmovdqu     %xmm0, 0(%rdi)
+
+    addq        $16, %rsi
+    addq        $16, %rdi
+    subq        $4, %rdx
+    cmpq        $4, %rdx
+    jae         .Lrgba_lin_loop4
+
+.Lrgba_lin_tail1:
+    testq       %rdx, %rdx
+    jz          .Lrgba_done
+
+    .p2align 4
+.Lrgba_lin_tloop:
+    vmovd       0(%rsi), %xmm0
+    vpmovzxbd   %xmm0, %xmm0
+    vcvtdq2ps   %xmm0, %xmm0
+    vmulps      %xmm7, %xmm0, %xmm2
+    vblendps    $0x08, %xmm0, %xmm2, %xmm0
+    vmaxps      %xmm5, %xmm0, %xmm0
+    vminps      %xmm6, %xmm0, %xmm0
+    vcvtps2dq   %xmm0, %xmm0
+    vpackssdw   %xmm0, %xmm0, %xmm0
+    vpackuswb   %xmm0, %xmm0, %xmm0
+    vmovd       %xmm0, 0(%rdi)
+
+    addq        $4, %rsi
+    addq        $4, %rdi
+    decq        %rdx
+    jnz         .Lrgba_lin_tloop
+    jmp         .Lrgba_done
+
+    /* Mode 1: premultiply RGB by (A * (1/255)) * gain, preserve A. */
+.Lrgba_premul:
+    movl        $0x3b808081, %eax           /* 1.0f / 255.0f */
+    vmovd       %eax, %xmm7
+    vmulss      %xmm0, %xmm7, %xmm7         /* (1/255) * gain */
+    vbroadcastss %xmm7, %ymm7
+
+    cmpq        $4, %rdx
+    jb          .Lrgba_pm_tail1
+
+    .p2align 4
+.Lrgba_pm_loop4:
+    vpmovzxbd   0(%rsi), %ymm0
+    vpmovzxbd   8(%rsi), %ymm1
+    vcvtdq2ps   %ymm0, %ymm0
+    vcvtdq2ps   %ymm1, %ymm1
+    vpermilps   $0xFF, %ymm0, %ymm2         /* alpha broadcast */
+    vpermilps   $0xFF, %ymm1, %ymm3
+    vmulps      %ymm7, %ymm2, %ymm2         /* a * inv255 * gain */
+    vmulps      %ymm7, %ymm3, %ymm3
+    vmulps      %ymm2, %ymm0, %ymm2
+    vmulps      %ymm3, %ymm1, %ymm3
+    vblendps    $0x88, %ymm0, %ymm2, %ymm0
+    vblendps    $0x88, %ymm1, %ymm3, %ymm1
+    vmaxps      %ymm5, %ymm0, %ymm0
+    vminps      %ymm6, %ymm0, %ymm0
+    vmaxps      %ymm5, %ymm1, %ymm1
+    vminps      %ymm6, %ymm1, %ymm1
+    vcvtps2dq   %ymm0, %ymm0
+    vcvtps2dq   %ymm1, %ymm1
+    vpackssdw   %ymm1, %ymm0, %ymm0
+    vpermq      $0xD8, %ymm0, %ymm0
+    vextracti128 $1, %ymm0, %xmm1
+    vpackuswb   %xmm1, %xmm0, %xmm0
+    vmovdqu     %xmm0, 0(%rdi)
+
+    addq        $16, %rsi
+    addq        $16, %rdi
+    subq        $4, %rdx
+    cmpq        $4, %rdx
+    jae         .Lrgba_pm_loop4
+
+.Lrgba_pm_tail1:
+    testq       %rdx, %rdx
+    jz          .Lrgba_done
+
+    .p2align 4
+.Lrgba_pm_tloop:
+    vmovd       0(%rsi), %xmm0
+    vpmovzxbd   %xmm0, %xmm0
+    vcvtdq2ps   %xmm0, %xmm0
+    vpermilps   $0xFF, %xmm0, %xmm2
+    vmulps      %xmm7, %xmm2, %xmm2
+    vmulps      %xmm2, %xmm0, %xmm2
+    vblendps    $0x08, %xmm0, %xmm2, %xmm0
+    vmaxps      %xmm5, %xmm0, %xmm0
+    vminps      %xmm6, %xmm0, %xmm0
+    vcvtps2dq   %xmm0, %xmm0
+    vpackssdw   %xmm0, %xmm0, %xmm0
+    vpackuswb   %xmm0, %xmm0, %xmm0
+    vmovd       %xmm0, 0(%rdi)
+
+    addq        $4, %rsi
+    addq        $4, %rdi
+    decq        %rdx
+    jnz         .Lrgba_pm_tloop
+    jmp         .Lrgba_done
+
+    /* Mode 2: unpremultiply RGB = (A > 0) ? RGB * (255 * gain / A) : 0, preserve A. */
+.Lrgba_unpremul:
+    vmulss      %xmm6, %xmm0, %xmm7         /* 255.0f * gain */
+    vbroadcastss %xmm7, %ymm7
+    movl        $0x3f800000, %eax           /* 1.0f safe divisor for A == 0 */
+    vmovd       %eax, %xmm8
+    vbroadcastss %xmm8, %ymm8
+
+    cmpq        $4, %rdx
+    jb          .Lrgba_upm_tail1
+
+    .p2align 4
+.Lrgba_upm_loop4:
+    vpmovzxbd   0(%rsi), %ymm0
+    vpmovzxbd   8(%rsi), %ymm1
+    vcvtdq2ps   %ymm0, %ymm0
+    vcvtdq2ps   %ymm1, %ymm1
+    vpermilps   $0xFF, %ymm0, %ymm2         /* A */
+    vpermilps   $0xFF, %ymm1, %ymm3
+    vcmpltps    %ymm2, %ymm5, %ymm4         /* 0 < A */
+    vcmpltps    %ymm3, %ymm5, %ymm9         /* 0 < A */
+    vblendvps   %ymm4, %ymm2, %ymm8, %ymm2  /* safe divisor */
+    vblendvps   %ymm9, %ymm3, %ymm8, %ymm3
+    vdivps      %ymm2, %ymm7, %ymm2         /* (255 * gain) / safe_A */
+    vdivps      %ymm3, %ymm7, %ymm3
+    vandps      %ymm4, %ymm2, %ymm2         /* 0 when A == 0 */
+    vandps      %ymm9, %ymm3, %ymm3
+    vmulps      %ymm2, %ymm0, %ymm2
+    vmulps      %ymm3, %ymm1, %ymm3
+    vblendps    $0x88, %ymm0, %ymm2, %ymm0
+    vblendps    $0x88, %ymm1, %ymm3, %ymm1
+    vmaxps      %ymm5, %ymm0, %ymm0
+    vminps      %ymm6, %ymm0, %ymm0
+    vmaxps      %ymm5, %ymm1, %ymm1
+    vminps      %ymm6, %ymm1, %ymm1
+    vcvtps2dq   %ymm0, %ymm0
+    vcvtps2dq   %ymm1, %ymm1
+    vpackssdw   %ymm1, %ymm0, %ymm0
+    vpermq      $0xD8, %ymm0, %ymm0
+    vextracti128 $1, %ymm0, %xmm1
+    vpackuswb   %xmm1, %xmm0, %xmm0
+    vmovdqu     %xmm0, 0(%rdi)
+
+    addq        $16, %rsi
+    addq        $16, %rdi
+    subq        $4, %rdx
+    cmpq        $4, %rdx
+    jae         .Lrgba_upm_loop4
+
+.Lrgba_upm_tail1:
+    testq       %rdx, %rdx
+    jz          .Lrgba_done
+
+    .p2align 4
+.Lrgba_upm_tloop:
+    vmovd       0(%rsi), %xmm0
+    vpmovzxbd   %xmm0, %xmm0
+    vcvtdq2ps   %xmm0, %xmm0
+    vpermilps   $0xFF, %xmm0, %xmm2
+    vcmpltps    %xmm2, %xmm5, %xmm4
+    vblendvps   %xmm4, %xmm2, %xmm8, %xmm2
+    vdivps      %xmm2, %xmm7, %xmm2
+    vandps      %xmm4, %xmm2, %xmm2
+    vmulps      %xmm2, %xmm0, %xmm2
+    vblendps    $0x08, %xmm0, %xmm2, %xmm0
+    vmaxps      %xmm5, %xmm0, %xmm0
+    vminps      %xmm6, %xmm0, %xmm0
+    vcvtps2dq   %xmm0, %xmm0
+    vpackssdw   %xmm0, %xmm0, %xmm0
+    vpackuswb   %xmm0, %xmm0, %xmm0
+    vmovd       %xmm0, 0(%rdi)
+
+    addq        $4, %rsi
+    addq        $4, %rdi
+    decq        %rdx
+    jnz         .Lrgba_upm_tloop
+
+.Lrgba_done:
+    vzeroupper
+.Lrgba_ret:
+    ret
+    .size kn_rgba_premul_tonemap_avx2, .-kn_rgba_premul_tonemap_avx2
+
+
+/*
+ * void kn_rgba_box_downsample2x_avx2(
+ *     uint8_t *out_rgba,       // %rdi
+ *     size_t out_stride_bytes, // %rsi
+ *     const uint8_t *in_rgba,  // %rdx
+ *     size_t in_stride_bytes,  // %rcx
+ *     size_t in_width,         // %r8
+ *     size_t in_height)        // %r9
+ *
+ * Exact integer 2x2 RGBA8 box-filter downsample: (p0 + p1 + q0 + q1 + 2) >> 2.
+ * Processes 4 output pixels (8x2 input pixels) per YMM iteration, then exact
+ * 1-output-pixel (2x2 input = 8-byte row loads, 4-byte store) tail loop.
+ * Odd trailing width/height pixels are ignored.
+ */
+    .globl kn_rgba_box_downsample2x_avx2
+    .type  kn_rgba_box_downsample2x_avx2, @function
+    .p2align 4
+kn_rgba_box_downsample2x_avx2:
+    shrq        $1, %r8                 /* out_width */
+    jz          .Lds_ret
+    shrq        $1, %r9                 /* out_height */
+    jz          .Lds_ret
+
+    vpxor       %ymm6, %ymm6, %ymm6     /* zero */
+    movl        $0x00020002, %eax       /* uint16 rounding bias +2 */
+    vmovd       %eax, %xmm7
+    vpbroadcastd %xmm7, %ymm7
+
+    .p2align 4
+.Lds_row_loop:
+    movq        %rdi, %r10              /* out row cursor */
+    movq        %rdx, %r11              /* in row0 cursor */
+    leaq        (%rdx,%rcx), %rax       /* in row1 cursor */
+    pushq       %r8
+
+    cmpq        $4, %r8
+    jb          .Lds_col_tail1
+
+    .p2align 4
+.Lds_col_loop4:
+    vmovdqu     0(%r11), %ymm0          /* row0: p0..p3 | p4..p7 */
+    vmovdqu     0(%rax), %ymm1          /* row1: q0..q3 | q4..q7 */
+
+    vpunpcklbw  %ymm6, %ymm0, %ymm2     /* p0, p1 | p4, p5 (u16) */
+    vpunpckhbw  %ymm6, %ymm0, %ymm3     /* p2, p3 | p6, p7 (u16) */
+    vpunpcklbw  %ymm6, %ymm1, %ymm4     /* q0, q1 | q4, q5 (u16) */
+    vpunpckhbw  %ymm6, %ymm1, %ymm5     /* q2, q3 | q6, q7 (u16) */
+
+    vpaddw      %ymm4, %ymm2, %ymm2     /* p0+q0, p1+q1 | p4+q4, p5+q5 */
+    vpaddw      %ymm5, %ymm3, %ymm3     /* p2+q2, p3+q3 | p6+q6, p7+q7 */
+
+    vpsrldq     $8, %ymm2, %ymm4        /* p1+q1, 0 | p5+q5, 0 */
+    vpsrldq     $8, %ymm3, %ymm5        /* p3+q3, 0 | p7+q7, 0 */
+    vpaddw      %ymm4, %ymm2, %ymm2     /* s0, ? | s2, ? */
+    vpaddw      %ymm5, %ymm3, %ymm3     /* s1, ? | s3, ? */
+
+    vpunpcklqdq %ymm3, %ymm2, %ymm2     /* s0, s1 | s2, s3 (u16) */
+    vpaddw      %ymm7, %ymm2, %ymm2     /* + 2 */
+    vpsrlw      $2, %ymm2, %ymm2        /* >> 2 */
+
+    vextracti128 $1, %ymm2, %xmm3       /* o2, o3 (u16) */
+    vpackuswb   %xmm3, %xmm2, %xmm2     /* o0, o1, o2, o3 (u8) */
+    vmovdqu     %xmm2, 0(%r10)
+
+    addq        $32, %r11
+    addq        $32, %rax
+    addq        $16, %r10
+    subq        $4, %r8
+    cmpq        $4, %r8
+    jae         .Lds_col_loop4
+
+.Lds_col_tail1:
+    testq       %r8, %r8
+    jz          .Lds_row_next
+
+    .p2align 4
+.Lds_col_tloop:
+    vmovq       0(%r11), %xmm0          /* p0, p1 (8 bytes) */
+    vmovq       0(%rax), %xmm1          /* q0, q1 (8 bytes) */
+    vpmovzxbw   %xmm0, %xmm0
+    vpmovzxbw   %xmm1, %xmm1
+    vpaddw      %xmm1, %xmm0, %xmm0
+    vpsrldq     $8, %xmm0, %xmm1
+    vpaddw      %xmm1, %xmm0, %xmm0
+    vpaddw      %xmm7, %xmm0, %xmm0
+    vpsrlw      $2, %xmm0, %xmm0
+    vpackuswb   %xmm0, %xmm0, %xmm0
+    vmovd       %xmm0, 0(%r10)
+
+    addq        $8, %r11
+    addq        $8, %rax
+    addq        $4, %r10
+    decq        %r8
+    jnz         .Lds_col_tloop
+
+.Lds_row_next:
+    popq        %r8
+    addq        %rsi, %rdi
+    leaq        (%rdx,%rcx,2), %rdx
+    decq        %r9
+    jnz         .Lds_row_loop
+
+    vzeroupper
+.Lds_ret:
+    ret
+    .size kn_rgba_box_downsample2x_avx2, .-kn_rgba_box_downsample2x_avx2
+
 #endif
 
 .section .note.GNU-stack,"",@progbits

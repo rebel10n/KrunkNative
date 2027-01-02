@@ -55,6 +55,98 @@ uint32_t kn_asm_ray_aabb4(
     float out_tmin[4]);
 
 /*
+ * SoA layout for 4 oriented bounding boxes matching MapShootableBox
+ * (shared/include/map_spatial.h): rotated about Y around (center_x, center_z)
+ * with local X in [-half_x, half_x], local Z in [-half_z, half_z], and
+ * world Y in [min_y, max_y].
+ */
+typedef struct KnObb4Soa {
+    float center_x[4];
+    float center_z[4];
+    float cos_y[4];
+    float sin_y[4];
+    float half_x[4];
+    float half_z[4];
+    float min_y[4];
+    float max_y[4];
+} KnObb4Soa;
+
+/*
+ * Intersect 1 world-space ray (origin, dir) against 4 Y-rotated OBBs in SoA
+ * layout over t in [0, t_max]. Transforms origin and dir into each box's
+ * local frame matching map_spatial_ray_box() inverse rotateY:
+ *   dx = origin.x - center_x; dz = origin.z - center_z;
+ *   ox = dx * cos_y - dz * sin_y; oz = dx * sin_y + dz * cos_y;
+ *   rdx = dir.x * cos_y - dir.z * sin_y; rdz = dir.x * sin_y + dir.z * cos_y;
+ * Returns a 4-bit hit mask where bit i is 1 if box i hits within [0, t_max].
+ * If out_tmin is non-NULL, writes clamped entry t (>= 0.0f) for each lane.
+ */
+uint32_t kn_ray_obb4_scalar(
+    const float origin[3],
+    const float dir[3],
+    const KnObb4Soa *boxes,
+    float t_max,
+    float out_tmin[4]);
+
+uint32_t kn_asm_ray_obb4(
+    const float origin[3],
+    const float dir[3],
+    const KnObb4Soa *boxes,
+    float t_max,
+    float out_tmin[4]);
+
+/*
+ * Swept moving-AABB broadphase filter over count static SoA AABBs.
+ * Query box (qmin, qmax) translates by delta over t in [0, 1].
+ * Tests per-axis swept AABB slab intersection (Minkowski difference).
+ * If out_hits is non-NULL, writes 1 for each hitting box and 0 otherwise.
+ * Returns the total number of hitting boxes.
+ */
+size_t kn_aabb_sweep_batch_scalar(
+    const float qmin[3],
+    const float qmax[3],
+    const float delta[3],
+    const float *minx,
+    const float *miny,
+    const float *minz,
+    const float *maxx,
+    const float *maxy,
+    const float *maxz,
+    size_t count,
+    uint8_t *out_hits);
+
+size_t kn_asm_aabb_sweep_batch(
+    const float qmin[3],
+    const float qmax[3],
+    const float delta[3],
+    const float *minx,
+    const float *miny,
+    const float *minz,
+    const float *maxx,
+    const float *maxy,
+    const float *maxz,
+    size_t count,
+    uint8_t *out_hits);
+
+/*
+ * 4-wide SoA normalized quaternion slerp (x/y/z/w layout) with shortest-path
+ * dot sign flip, linear fallback when dot > 0.9995f, and identity fallback
+ * for zero-length or non-finite inputs.
+ * Safe when output pointers alias a and/or b.
+ */
+void kn_quat_slerp4_scalar(
+    float ox[4], float oy[4], float oz[4], float ow[4],
+    const float ax[4], const float ay[4], const float az[4], const float aw[4],
+    const float bx[4], const float by[4], const float bz[4], const float bw[4],
+    float t);
+
+void kn_asm_quat_slerp4(
+    float ox[4], float oy[4], float oz[4], float ow[4],
+    const float ax[4], const float ay[4], const float az[4], const float aw[4],
+    const float bx[4], const float by[4], const float bz[4], const float bw[4],
+    float t);
+
+/*
  * Castagnoli CRC32C (polynomial 0x1EDC6F41, reflected 0x82F63B78).
  * Inverted on entry and exit so kn_asm_crc32c(0, "123456789", 9) == 0xe3069283u
  * and sequential chunks chain via seed = prev_crc.
@@ -245,6 +337,32 @@ uint32_t kn_ray_aabb4_avx2(
     float t_max,
     float out_tmin[4]);
 
+uint32_t kn_ray_obb4_avx2(
+    const float origin[3],
+    const float dir[3],
+    const KnObb4Soa *boxes,
+    float t_max,
+    float out_tmin[4]);
+
+size_t kn_aabb_sweep_batch_avx2(
+    const float qmin[3],
+    const float qmax[3],
+    const float delta[3],
+    const float *minx,
+    const float *miny,
+    const float *minz,
+    const float *maxx,
+    const float *maxy,
+    const float *maxz,
+    size_t count,
+    uint8_t *out_hits);
+
+void kn_quat_slerp4_avx2(
+    float ox[4], float oy[4], float oz[4], float ow[4],
+    const float ax[4], const float ay[4], const float az[4], const float aw[4],
+    const float bx[4], const float by[4], const float bz[4], const float bw[4],
+    float t);
+
 uint32_t kn_crc32c_sse42(uint32_t seed, const uint8_t *data, size_t len);
 void kn_ws_unmask_avx2(uint8_t *buf, size_t len, uint32_t mask);
 void kn_ws_mask_copy_avx2(uint8_t *dst, const uint8_t *src, size_t len, uint32_t mask);
@@ -312,6 +430,32 @@ uint32_t kn_ray_aabb4_wasm_simd128(
     const float maxz[4],
     float t_max,
     float out_tmin[4]);
+
+uint32_t kn_ray_obb4_wasm_simd128(
+    const float origin[3],
+    const float dir[3],
+    const KnObb4Soa *boxes,
+    float t_max,
+    float out_tmin[4]);
+
+size_t kn_aabb_sweep_batch_wasm_simd128(
+    const float qmin[3],
+    const float qmax[3],
+    const float delta[3],
+    const float *minx,
+    const float *miny,
+    const float *minz,
+    const float *maxx,
+    const float *maxy,
+    const float *maxz,
+    size_t count,
+    uint8_t *out_hits);
+
+void kn_quat_slerp4_wasm_simd128(
+    float ox[4], float oy[4], float oz[4], float ow[4],
+    const float ax[4], const float ay[4], const float az[4], const float aw[4],
+    const float bx[4], const float by[4], const float bz[4], const float bw[4],
+    float t);
 
 void kn_ws_unmask_wasm_simd128(uint8_t *buf, size_t len, uint32_t mask);
 void kn_ws_mask_copy_wasm_simd128(uint8_t *dst, const uint8_t *src, size_t len, uint32_t mask);

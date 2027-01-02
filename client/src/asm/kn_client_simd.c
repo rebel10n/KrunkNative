@@ -349,6 +349,94 @@ void kn_gltf_skin_verts_scalar(float *out_pos,
     }
 }
 
+void kn_pcm_gain_pan_s16_scalar(int16_t *out_lr,
+                                const int16_t *in_lr,
+                                size_t frame_count,
+                                float gain,
+                                float pan,
+                                int mix_add) {
+    if (frame_count == 0) return;
+    float p = pan > -1.0f ? pan : -1.0f;
+    p = p < 1.0f ? p : 1.0f;
+    const float gl = gain * (p > 0.0f ? (1.0f - p) : 1.0f);
+    const float gr = gain * (p < 0.0f ? (1.0f + p) : 1.0f);
+    for (size_t i = 0; i < frame_count; i++) {
+        const size_t idx = i * 2;
+        float l = (float)in_lr[idx + 0] * gl;
+        float r = (float)in_lr[idx + 1] * gr;
+        if (mix_add) {
+            l += (float)out_lr[idx + 0];
+            r += (float)out_lr[idx + 1];
+        }
+        l = l > -32768.0f ? l : -32768.0f;
+        l = l < 32767.0f ? l : 32767.0f;
+        r = r > -32768.0f ? r : -32768.0f;
+        r = r < 32767.0f ? r : 32767.0f;
+        out_lr[idx + 0] = (int16_t)rintf(l);
+        out_lr[idx + 1] = (int16_t)rintf(r);
+    }
+}
+
+void kn_rgba_premul_tonemap_scalar(uint8_t *out_rgba,
+                                   const uint8_t *in_rgba,
+                                   size_t pixel_count,
+                                   float gain,
+                                   int mode) {
+    if (pixel_count == 0) return;
+    const float inv255_gain = (1.0f / 255.0f) * gain;
+    const float num255_gain = 255.0f * gain;
+    for (size_t i = 0; i < pixel_count; i++) {
+        const size_t idx = i * 4;
+        const float r = (float)in_rgba[idx + 0];
+        const float g = (float)in_rgba[idx + 1];
+        const float b = (float)in_rgba[idx + 2];
+        const uint8_t a_u8 = in_rgba[idx + 3];
+        float scale;
+        if (mode == KN_RGBA_MODE_PREMUL) {
+            scale = (float)a_u8 * inv255_gain;
+        } else if (mode == KN_RGBA_MODE_UNPREMUL) {
+            scale = (a_u8 > 0) ? (num255_gain / (float)a_u8) : 0.0f;
+        } else {
+            scale = gain;
+        }
+        float ro = r * scale;
+        float go = g * scale;
+        float bo = b * scale;
+        ro = ro > 0.0f ? ro : 0.0f; ro = ro < 255.0f ? ro : 255.0f;
+        go = go > 0.0f ? go : 0.0f; go = go < 255.0f ? go : 255.0f;
+        bo = bo > 0.0f ? bo : 0.0f; bo = bo < 255.0f ? bo : 255.0f;
+        out_rgba[idx + 0] = (uint8_t)rintf(ro);
+        out_rgba[idx + 1] = (uint8_t)rintf(go);
+        out_rgba[idx + 2] = (uint8_t)rintf(bo);
+        out_rgba[idx + 3] = a_u8;
+    }
+}
+
+void kn_rgba_box_downsample2x_scalar(uint8_t *out_rgba,
+                                     size_t out_stride_bytes,
+                                     const uint8_t *in_rgba,
+                                     size_t in_stride_bytes,
+                                     size_t in_width,
+                                     size_t in_height) {
+    const size_t ow = in_width >> 1;
+    const size_t oh = in_height >> 1;
+    if (ow == 0 || oh == 0) return;
+    for (size_t y = 0; y < oh; y++) {
+        uint8_t *dst = out_rgba + y * out_stride_bytes;
+        const uint8_t *r0 = in_rgba + (y * 2) * in_stride_bytes;
+        const uint8_t *r1 = r0 + in_stride_bytes;
+        for (size_t x = 0; x < ow; x++) {
+            const size_t sx = x * 8;
+            const size_t dx = x * 4;
+            for (size_t c = 0; c < 4; c++) {
+                const uint32_t sum = (uint32_t)r0[sx + c] + (uint32_t)r0[sx + 4 + c] +
+                                     (uint32_t)r1[sx + c] + (uint32_t)r1[sx + 4 + c] + 2u;
+                dst[dx + c] = (uint8_t)(sum >> 2);
+            }
+        }
+    }
+}
+
 #if defined(__wasm_simd128__)
 
 uint32_t kn_frustum_cull_aabb4_wasm_simd(const float planes[24],
@@ -853,6 +941,195 @@ void kn_gltf_skin_verts_wasm_simd(float *out_pos,
     }
 }
 
+void kn_pcm_gain_pan_s16_wasm_simd(int16_t *out_lr,
+                                   const int16_t *in_lr,
+                                   size_t frame_count,
+                                   float gain,
+                                   float pan,
+                                   int mix_add) {
+    if (frame_count == 0) return;
+    float p = pan > -1.0f ? pan : -1.0f;
+    p = p < 1.0f ? p : 1.0f;
+    const float gl = gain * (p > 0.0f ? (1.0f - p) : 1.0f);
+    const float gr = gain * (p < 0.0f ? (1.0f + p) : 1.0f);
+    const v128_t vg = wasm_f32x4_make(gl, gr, gl, gr);
+    const v128_t vmin = wasm_f32x4_splat(-32768.0f);
+    const v128_t vmax = wasm_f32x4_splat(32767.0f);
+
+    size_t i = 0;
+    for (; i + 4 <= frame_count; i += 4) {
+        const size_t idx = i * 2;
+        const v128_t vi = wasm_v128_load(in_lr + idx);
+        v128_t lo = wasm_f32x4_mul(wasm_f32x4_convert_i32x4(wasm_i32x4_extend_low_i16x8(vi)), vg);
+        v128_t hi = wasm_f32x4_mul(wasm_f32x4_convert_i32x4(wasm_i32x4_extend_high_i16x8(vi)), vg);
+        if (mix_add) {
+            const v128_t vo = wasm_v128_load(out_lr + idx);
+            lo = wasm_f32x4_add(lo, wasm_f32x4_convert_i32x4(wasm_i32x4_extend_low_i16x8(vo)));
+            hi = wasm_f32x4_add(hi, wasm_f32x4_convert_i32x4(wasm_i32x4_extend_high_i16x8(vo)));
+        }
+        lo = wasm_f32x4_pmin(vmax, wasm_f32x4_pmax(vmin, lo));
+        hi = wasm_f32x4_pmin(vmax, wasm_f32x4_pmax(vmin, hi));
+        const v128_t ilo = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(lo));
+        const v128_t ihi = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(hi));
+        wasm_v128_store(out_lr + idx, wasm_i16x8_narrow_i32x4(ilo, ihi));
+    }
+    for (; i < frame_count; i++) {
+        const size_t idx = i * 2;
+        float l = (float)in_lr[idx + 0] * gl;
+        float r = (float)in_lr[idx + 1] * gr;
+        if (mix_add) {
+            l += (float)out_lr[idx + 0];
+            r += (float)out_lr[idx + 1];
+        }
+        l = l > -32768.0f ? l : -32768.0f;
+        l = l < 32767.0f ? l : 32767.0f;
+        r = r > -32768.0f ? r : -32768.0f;
+        r = r < 32767.0f ? r : 32767.0f;
+        out_lr[idx + 0] = (int16_t)rintf(l);
+        out_lr[idx + 1] = (int16_t)rintf(r);
+    }
+}
+
+void kn_rgba_premul_tonemap_wasm_simd(uint8_t *out_rgba,
+                                      const uint8_t *in_rgba,
+                                      size_t pixel_count,
+                                      float gain,
+                                      int mode) {
+    if (pixel_count == 0) return;
+    const v128_t vzero = wasm_f32x4_splat(0.0f);
+    const v128_t v255 = wasm_f32x4_splat(255.0f);
+    const v128_t vone = wasm_f32x4_splat(1.0f);
+    const v128_t vgain = wasm_f32x4_splat(gain);
+    const v128_t vinv = wasm_f32x4_splat((1.0f / 255.0f) * gain);
+    const v128_t vnum = wasm_f32x4_splat(255.0f * gain);
+    const v128_t va_mask = wasm_i32x4_make(0, 0, 0, -1);
+
+    size_t i = 0;
+    for (; i + 4 <= pixel_count; i += 4) {
+        const v128_t px = wasm_v128_load(in_rgba + i * 4);
+        const v128_t wlo = wasm_u16x8_extend_low_u8x16(px);
+        const v128_t whi = wasm_u16x8_extend_high_u8x16(px);
+        v128_t p0 = wasm_f32x4_convert_u32x4(wasm_u32x4_extend_low_u16x8(wlo));
+        v128_t p1 = wasm_f32x4_convert_u32x4(wasm_u32x4_extend_high_u16x8(wlo));
+        v128_t p2 = wasm_f32x4_convert_u32x4(wasm_u32x4_extend_low_u16x8(whi));
+        v128_t p3 = wasm_f32x4_convert_u32x4(wasm_u32x4_extend_high_u16x8(whi));
+        v128_t o0, o1, o2, o3;
+        if (mode == KN_RGBA_MODE_PREMUL) {
+            const v128_t a0 = wasm_f32x4_mul(wasm_i32x4_shuffle(p0, p0, 3, 3, 3, 3), vinv);
+            const v128_t a1 = wasm_f32x4_mul(wasm_i32x4_shuffle(p1, p1, 3, 3, 3, 3), vinv);
+            const v128_t a2 = wasm_f32x4_mul(wasm_i32x4_shuffle(p2, p2, 3, 3, 3, 3), vinv);
+            const v128_t a3 = wasm_f32x4_mul(wasm_i32x4_shuffle(p3, p3, 3, 3, 3, 3), vinv);
+            o0 = wasm_f32x4_mul(p0, a0);
+            o1 = wasm_f32x4_mul(p1, a1);
+            o2 = wasm_f32x4_mul(p2, a2);
+            o3 = wasm_f32x4_mul(p3, a3);
+        } else if (mode == KN_RGBA_MODE_UNPREMUL) {
+            const v128_t a0 = wasm_i32x4_shuffle(p0, p0, 3, 3, 3, 3);
+            const v128_t a1 = wasm_i32x4_shuffle(p1, p1, 3, 3, 3, 3);
+            const v128_t a2 = wasm_i32x4_shuffle(p2, p2, 3, 3, 3, 3);
+            const v128_t a3 = wasm_i32x4_shuffle(p3, p3, 3, 3, 3, 3);
+            const v128_t m0 = wasm_f32x4_gt(a0, vzero);
+            const v128_t m1 = wasm_f32x4_gt(a1, vzero);
+            const v128_t m2 = wasm_f32x4_gt(a2, vzero);
+            const v128_t m3 = wasm_f32x4_gt(a3, vzero);
+            o0 = wasm_f32x4_mul(p0, wasm_v128_and(m0, wasm_f32x4_div(vnum, wasm_v128_bitselect(a0, vone, m0))));
+            o1 = wasm_f32x4_mul(p1, wasm_v128_and(m1, wasm_f32x4_div(vnum, wasm_v128_bitselect(a1, vone, m1))));
+            o2 = wasm_f32x4_mul(p2, wasm_v128_and(m2, wasm_f32x4_div(vnum, wasm_v128_bitselect(a2, vone, m2))));
+            o3 = wasm_f32x4_mul(p3, wasm_v128_and(m3, wasm_f32x4_div(vnum, wasm_v128_bitselect(a3, vone, m3))));
+        } else {
+            o0 = wasm_f32x4_mul(p0, vgain);
+            o1 = wasm_f32x4_mul(p1, vgain);
+            o2 = wasm_f32x4_mul(p2, vgain);
+            o3 = wasm_f32x4_mul(p3, vgain);
+        }
+        o0 = wasm_v128_bitselect(p0, o0, va_mask);
+        o1 = wasm_v128_bitselect(p1, o1, va_mask);
+        o2 = wasm_v128_bitselect(p2, o2, va_mask);
+        o3 = wasm_v128_bitselect(p3, o3, va_mask);
+        o0 = wasm_f32x4_pmin(v255, wasm_f32x4_pmax(vzero, o0));
+        o1 = wasm_f32x4_pmin(v255, wasm_f32x4_pmax(vzero, o1));
+        o2 = wasm_f32x4_pmin(v255, wasm_f32x4_pmax(vzero, o2));
+        o3 = wasm_f32x4_pmin(v255, wasm_f32x4_pmax(vzero, o3));
+        const v128_t i0 = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(o0));
+        const v128_t i1 = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(o1));
+        const v128_t i2 = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(o2));
+        const v128_t i3 = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(o3));
+        const v128_t lo16 = wasm_i16x8_narrow_i32x4(i0, i1);
+        const v128_t hi16 = wasm_i16x8_narrow_i32x4(i2, i3);
+        wasm_v128_store(out_rgba + i * 4, wasm_u8x16_narrow_i16x8(lo16, hi16));
+    }
+    for (; i < pixel_count; i++) {
+        const size_t idx = i * 4;
+        const float r = (float)in_rgba[idx + 0];
+        const float g = (float)in_rgba[idx + 1];
+        const float b = (float)in_rgba[idx + 2];
+        const uint8_t a_u8 = in_rgba[idx + 3];
+        float scale;
+        if (mode == KN_RGBA_MODE_PREMUL) {
+            scale = (float)a_u8 * ((1.0f / 255.0f) * gain);
+        } else if (mode == KN_RGBA_MODE_UNPREMUL) {
+            scale = (a_u8 > 0) ? ((255.0f * gain) / (float)a_u8) : 0.0f;
+        } else {
+            scale = gain;
+        }
+        float ro = r * scale;
+        float go = g * scale;
+        float bo = b * scale;
+        ro = ro > 0.0f ? ro : 0.0f; ro = ro < 255.0f ? ro : 255.0f;
+        go = go > 0.0f ? go : 0.0f; go = go < 255.0f ? go : 255.0f;
+        bo = bo > 0.0f ? bo : 0.0f; bo = bo < 255.0f ? bo : 255.0f;
+        out_rgba[idx + 0] = (uint8_t)rintf(ro);
+        out_rgba[idx + 1] = (uint8_t)rintf(go);
+        out_rgba[idx + 2] = (uint8_t)rintf(bo);
+        out_rgba[idx + 3] = a_u8;
+    }
+}
+
+void kn_rgba_box_downsample2x_wasm_simd(uint8_t *out_rgba,
+                                        size_t out_stride_bytes,
+                                        const uint8_t *in_rgba,
+                                        size_t in_stride_bytes,
+                                        size_t in_width,
+                                        size_t in_height) {
+    const size_t ow = in_width >> 1;
+    const size_t oh = in_height >> 1;
+    if (ow == 0 || oh == 0) return;
+    const v128_t vtwo = wasm_i16x8_splat(2);
+    for (size_t y = 0; y < oh; y++) {
+        uint8_t *dst = out_rgba + y * out_stride_bytes;
+        const uint8_t *r0 = in_rgba + (y * 2) * in_stride_bytes;
+        const uint8_t *r1 = r0 + in_stride_bytes;
+        size_t x = 0;
+        for (; x + 4 <= ow; x += 4) {
+            const size_t sx = x * 8;
+            const v128_t r0a = wasm_v128_load(r0 + sx);
+            const v128_t r0b = wasm_v128_load(r0 + sx + 16);
+            const v128_t r1a = wasm_v128_load(r1 + sx);
+            const v128_t r1b = wasm_v128_load(r1 + sx + 16);
+            const v128_t v0_lo = wasm_i16x8_add(wasm_u16x8_extend_low_u8x16(r0a), wasm_u16x8_extend_low_u8x16(r1a));
+            const v128_t v0_hi = wasm_i16x8_add(wasm_u16x8_extend_high_u8x16(r0a), wasm_u16x8_extend_high_u8x16(r1a));
+            const v128_t v1_lo = wasm_i16x8_add(wasm_u16x8_extend_low_u8x16(r0b), wasm_u16x8_extend_low_u8x16(r1b));
+            const v128_t v1_hi = wasm_i16x8_add(wasm_u16x8_extend_high_u8x16(r0b), wasm_u16x8_extend_high_u8x16(r1b));
+            const v128_t o01 = wasm_u16x8_shr(wasm_i16x8_add(
+                wasm_i16x8_add(wasm_i64x2_shuffle(v0_lo, v0_hi, 0, 2),
+                               wasm_i64x2_shuffle(v0_lo, v0_hi, 1, 3)), vtwo), 2);
+            const v128_t o23 = wasm_u16x8_shr(wasm_i16x8_add(
+                wasm_i16x8_add(wasm_i64x2_shuffle(v1_lo, v1_hi, 0, 2),
+                               wasm_i64x2_shuffle(v1_lo, v1_hi, 1, 3)), vtwo), 2);
+            wasm_v128_store(dst + x * 4, wasm_u8x16_narrow_i16x8(o01, o23));
+        }
+        for (; x < ow; x++) {
+            const size_t sx = x * 8;
+            const size_t dx = x * 4;
+            for (size_t c = 0; c < 4; c++) {
+                const uint32_t sum = (uint32_t)r0[sx + c] + (uint32_t)r0[sx + 4 + c] +
+                                     (uint32_t)r1[sx + c] + (uint32_t)r1[sx + 4 + c] + 2u;
+                dst[dx + c] = (uint8_t)(sum >> 2);
+            }
+        }
+    }
+}
+
 #endif /* __wasm_simd128__ */
 
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
@@ -944,6 +1221,26 @@ extern void kn_gltf_skin_verts_avx2(float *out_pos,
                                     size_t joint_count,
                                     size_t vertex_count) __attribute__((weak));
 
+extern void kn_pcm_gain_pan_s16_avx2(int16_t *out_lr,
+                                     const int16_t *in_lr,
+                                     size_t frame_count,
+                                     float gain,
+                                     float pan,
+                                     int mix_add) __attribute__((weak));
+
+extern void kn_rgba_premul_tonemap_avx2(uint8_t *out_rgba,
+                                        const uint8_t *in_rgba,
+                                        size_t pixel_count,
+                                        float gain,
+                                        int mode) __attribute__((weak));
+
+extern void kn_rgba_box_downsample2x_avx2(uint8_t *out_rgba,
+                                          size_t out_stride_bytes,
+                                          const uint8_t *in_rgba,
+                                          size_t in_stride_bytes,
+                                          size_t in_width,
+                                          size_t in_height) __attribute__((weak));
+
 int kn_client_asm_has_avx2_fma(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -997,6 +1294,18 @@ static int kn_client_asm_use_avx2_gltf_skin(void) {
     return kn_gltf_skin_verts_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
+static int kn_client_asm_use_avx2_pcm_gain_pan(void) {
+    return kn_pcm_gain_pan_s16_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
+static int kn_client_asm_use_avx2_rgba_tonemap(void) {
+    return kn_rgba_premul_tonemap_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
+static int kn_client_asm_use_avx2_rgba_downsample(void) {
+    return kn_rgba_box_downsample2x_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
 #else
 
 int kn_client_asm_has_avx2_fma(void) {
@@ -1011,7 +1320,9 @@ const char *kn_client_asm_backend_name(void) {
         kn_client_asm_use_avx2_xform() && kn_client_asm_use_avx2_aabb_xform() &&
         kn_client_asm_use_avx2_slab() && kn_client_asm_use_avx2_tri4() &&
         kn_client_asm_use_avx2_mat34_pts4() && kn_client_asm_use_avx2_skin_blend() &&
-        kn_client_asm_use_avx2_vfx_step() && kn_client_asm_use_avx2_gltf_skin()) {
+        kn_client_asm_use_avx2_vfx_step() && kn_client_asm_use_avx2_gltf_skin() &&
+        kn_client_asm_use_avx2_pcm_gain_pan() && kn_client_asm_use_avx2_rgba_tonemap() &&
+        kn_client_asm_use_avx2_rgba_downsample()) {
         return "x86_64-avx2-fma";
     }
     return "scalar-c11";
@@ -1230,5 +1541,69 @@ void kn_gltf_skin_verts(float *out_pos,
     kn_gltf_skin_verts_scalar(out_pos, out_pos_stride_bytes, out_normals,
                               in_pos, in_pos_stride_bytes, in_normals,
                               joints, weights, joint_mats, joint_count, vertex_count);
+#endif
+}
+
+void kn_pcm_gain_pan_s16(int16_t *out_lr,
+                         const int16_t *in_lr,
+                         size_t frame_count,
+                         float gain,
+                         float pan,
+                         int mix_add) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_pcm_gain_pan()) {
+        kn_pcm_gain_pan_s16_avx2(out_lr, in_lr, frame_count, gain, pan, mix_add);
+        return;
+    }
+    kn_pcm_gain_pan_s16_scalar(out_lr, in_lr, frame_count, gain, pan, mix_add);
+#elif defined(__wasm_simd128__)
+    kn_pcm_gain_pan_s16_wasm_simd(out_lr, in_lr, frame_count, gain, pan, mix_add);
+#else
+    kn_pcm_gain_pan_s16_scalar(out_lr, in_lr, frame_count, gain, pan, mix_add);
+#endif
+}
+
+void kn_rgba_premul_tonemap(uint8_t *out_rgba,
+                            const uint8_t *in_rgba,
+                            size_t pixel_count,
+                            float gain,
+                            int mode) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_tonemap()) {
+        kn_rgba_premul_tonemap_avx2(out_rgba, in_rgba, pixel_count, gain, mode);
+        return;
+    }
+    kn_rgba_premul_tonemap_scalar(out_rgba, in_rgba, pixel_count, gain, mode);
+#elif defined(__wasm_simd128__)
+    kn_rgba_premul_tonemap_wasm_simd(out_rgba, in_rgba, pixel_count, gain, mode);
+#else
+    kn_rgba_premul_tonemap_scalar(out_rgba, in_rgba, pixel_count, gain, mode);
+#endif
+}
+
+void kn_rgba_box_downsample2x(uint8_t *out_rgba,
+                              size_t out_stride_bytes,
+                              const uint8_t *in_rgba,
+                              size_t in_stride_bytes,
+                              size_t in_width,
+                              size_t in_height) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_downsample()) {
+        kn_rgba_box_downsample2x_avx2(out_rgba, out_stride_bytes,
+                                      in_rgba, in_stride_bytes,
+                                      in_width, in_height);
+        return;
+    }
+    kn_rgba_box_downsample2x_scalar(out_rgba, out_stride_bytes,
+                                    in_rgba, in_stride_bytes,
+                                    in_width, in_height);
+#elif defined(__wasm_simd128__)
+    kn_rgba_box_downsample2x_wasm_simd(out_rgba, out_stride_bytes,
+                                       in_rgba, in_stride_bytes,
+                                       in_width, in_height);
+#else
+    kn_rgba_box_downsample2x_scalar(out_rgba, out_stride_bytes,
+                                    in_rgba, in_stride_bytes,
+                                    in_width, in_height);
 #endif
 }

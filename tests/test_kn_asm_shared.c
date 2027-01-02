@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "kn_asm.h"
+#include "map_spatial.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -1169,6 +1170,376 @@ static int test_vec3_lerp_batch(float *out_max_err, uint32_t *out_mismatches) {
     return (mismatches != 0 || max_err > 1e-4f) ? 1 : 0;
 }
 
+static int test_ray_obb4(float *out_max_err, uint32_t *out_mask_mismatches) {
+    float max_err = 0.0f;
+    float map_err = 0.0f;
+    uint32_t mismatches = 0;
+
+    /* 1. Deterministic axis-aligned, rotated, behind-origin, inside, parallel, tangent grazing. */
+    {
+        KnObb4Soa boxes;
+        float angles[4] = {0.0f, 0.78539816f, -0.52359878f, 2.3561945f};
+        float cx[4] = { 5.0f,  5.0f, -5.0f,  0.0f};
+        float cz[4] = { 0.0f,  0.0f,  0.0f,  0.0f};
+        float hx[4] = { 1.0f,  2.0f,  1.0f,  1.0f};
+        float hz[4] = { 1.0f,  0.5f,  1.0f,  1.0f};
+        float miny[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+        float maxy[4] = { 1.0f,  1.0f,  1.0f,  1.0f};
+        for (int i = 0; i < 4; i++) {
+            boxes.center_x[i] = cx[i];
+            boxes.center_z[i] = cz[i];
+            boxes.cos_y[i] = cosf(angles[i]);
+            boxes.sin_y[i] = sinf(angles[i]);
+            boxes.half_x[i] = hx[i];
+            boxes.half_z[i] = hz[i];
+            boxes.min_y[i] = miny[i];
+            boxes.max_y[i] = maxy[i];
+        }
+
+        float origin[3] = {0.0f, 0.0f, 0.0f};
+        float dir[3] = {1.0f, 0.0f, 0.0f};
+        float t_raw[6] = {-777.0f, 0, 0, 0, 0, -777.0f};
+        float t_ref[4];
+        uint32_t m_ref = kn_ray_obb4_scalar(origin, dir, &boxes, 100.0f, t_ref);
+        uint32_t m_got = kn_asm_ray_obb4(origin, dir, &boxes, 100.0f, t_raw + 1);
+        uint32_t m_null = kn_asm_ray_obb4(origin, dir, &boxes, 100.0f, NULL);
+        if (m_got != m_ref || m_null != m_ref || t_raw[0] != -777.0f || t_raw[5] != -777.0f) {
+            mismatches++;
+        }
+        /* Boxes 0, 1, 3 should hit (box 2 is behind at x=-5). */
+        if (m_got != 0xBu) mismatches++;
+        for (int i = 0; i < 4; i++) {
+            float e = fabsf(t_raw[1 + i] - t_ref[i]);
+            if (e > max_err) max_err = e;
+        }
+        /* Negative t_max rejects everything. */
+        if (kn_asm_ray_obb4(origin, dir, &boxes, -1.0f, NULL) != 0u) mismatches++;
+
+        /* Parallel axis-aligned rays: inside, outside, and exact tangent grazing on +/-planes. */
+        float graze_orig[3][3] = {
+            {0.0f, 1.0f, 0.0f},   /* y == max_y, rdy == 0 */
+            {0.0f, -1.0f, 0.0f},  /* y == min_y, rdy == 0 */
+            {0.0f, 1.001f, 0.0f}  /* y > max_y, rdy == 0 */
+        };
+        uint32_t exp_m[3] = {0xBu, 0xBu, 0x0u};
+        for (int g = 0; g < 3; g++) {
+            uint32_t mr = kn_ray_obb4_scalar(graze_orig[g], dir, &boxes, 100.0f, t_ref);
+            uint32_t mg = kn_asm_ray_obb4(graze_orig[g], dir, &boxes, 100.0f, t_raw + 1);
+            if (mr != exp_m[g] || mg != exp_m[g]) mismatches++;
+        }
+        /* X/Z parallel tangent grazing on unrotated box 0. */
+        float z_dir[3] = {0.0f, 0.0f, 1.0f};
+        float x_graze[4][3] = {
+            {4.0f, 0.0f, -5.0f},   /* ox == -half_x */
+            {6.0f, 0.0f, -5.0f},   /* ox == +half_x */
+            {3.99f, 0.0f, -5.0f},  /* ox < -half_x */
+            {6.01f, 0.0f, -5.0f}   /* ox > +half_x */
+        };
+        uint32_t x_exp[4] = {1u, 1u, 0u, 0u};
+        for (int g = 0; g < 4; g++) {
+            uint32_t mr = kn_ray_obb4_scalar(x_graze[g], z_dir, &boxes, 100.0f, t_ref);
+            uint32_t mg = kn_asm_ray_obb4(x_graze[g], z_dir, &boxes, 100.0f, t_raw + 1);
+            if ((mr & 1u) != x_exp[g] || (mg & 1u) != x_exp[g] || mr != mg) mismatches++;
+        }
+        /* Y-only ray grazing local X/Z planes. */
+        float y_dir[3] = {0.0f, 1.0f, 0.0f};
+        float y_orig[3] = {5.0f, -5.0f, 0.0f};
+        uint32_t myr = kn_ray_obb4_scalar(y_orig, y_dir, &boxes, 100.0f, t_ref);
+        uint32_t myg = kn_asm_ray_obb4(y_orig, y_dir, &boxes, 100.0f, t_raw + 1);
+        if (myr != 0x3u || myg != 0x3u) mismatches++;
+    }
+
+    /* 2. Parity against unaligned KnObb4Soa, scalar, and map_spatial_ray_box(). */
+    uint8_t *raw_soa = (uint8_t *)malloc(sizeof(KnObb4Soa) + 16);
+    if (!raw_soa) {
+        *out_mask_mismatches = 1;
+        return 1;
+    }
+    for (int iter = 0; iter < 50000; iter++) {
+        KnObb4Soa *boxes = (KnObb4Soa *)(raw_soa + (iter & 7));
+        MapShootableBox mb[4];
+        memset(mb, 0, sizeof(mb));
+        for (int i = 0; i < 4; i++) {
+            float ang = (i == 0 && (iter & 3) == 0) ? 0.0f : rng_f32(-3.1415926f, 3.1415926f);
+            float c = cosf(ang), s = sinf(ang);
+            float cx = rng_f32(-20.0f, 20.0f);
+            float cz = rng_f32(-20.0f, 20.0f);
+            float hx = rng_f32(0.2f, 5.0f);
+            float hz = rng_f32(0.2f, 5.0f);
+            float y0 = rng_f32(-10.0f, 10.0f);
+            float y1 = y0 + rng_f32(0.5f, 8.0f);
+            boxes->center_x[i] = cx;
+            boxes->center_z[i] = cz;
+            boxes->cos_y[i] = c;
+            boxes->sin_y[i] = s;
+            boxes->half_x[i] = hx;
+            boxes->half_z[i] = hz;
+            boxes->min_y[i] = y0;
+            boxes->max_y[i] = y1;
+            mb[i].center_x = cx;
+            mb[i].center_z = cz;
+            mb[i].cos_y = c;
+            mb[i].sin_y = s;
+            mb[i].half_x = hx;
+            mb[i].half_z = hz;
+            mb[i].min_x = cx - hx;
+            mb[i].max_x = cx + hx;
+            mb[i].min_z = cz - hz;
+            mb[i].max_z = cz + hz;
+            mb[i].min_y = y0;
+            mb[i].max_y = y1;
+            mb[i].rotated = (fabsf(ang) > 1e-4f) ? 1u : 0u;
+        }
+        float origin[3] = {rng_f32(-25.0f, 25.0f), rng_f32(-15.0f, 15.0f), rng_f32(-25.0f, 25.0f)};
+        float dir[3] = {rng_f32(-1.0f, 1.0f), rng_f32(-1.0f, 1.0f), rng_f32(-1.0f, 1.0f)};
+        float t_max = rng_f32(1.0f, 100.0f);
+        float t_ref[4], t_got[4];
+        uint32_t m_ref = kn_ray_obb4_scalar(origin, dir, boxes, t_max, t_ref);
+        uint32_t m_got = kn_asm_ray_obb4(origin, dir, boxes, t_max, t_got);
+        if (m_got != m_ref) {
+            mismatches++;
+        }
+        vec3 vo = {origin[0], origin[1], origin[2]};
+        vec3 vd = {dir[0], dir[1], dir[2]};
+        for (int i = 0; i < 4; i++) {
+            if ((m_ref & (1u << i)) != 0) {
+                float e = fabsf(t_got[i] - t_ref[i]);
+                if (e > max_err) max_err = e;
+                /* Cross-check strict interior hits against map_spatial_ray_box(). */
+                if (t_ref[i] > 1e-3f && t_ref[i] < t_max - 1e-3f) {
+                    float t_map = map_spatial_ray_box(vo, vd, &mb[i]);
+                    if (t_map > 0.0f) {
+                        float em = fabsf(t_got[i] - t_map);
+                        if (em > map_err) map_err = em;
+                    }
+                }
+            }
+        }
+    }
+    free(raw_soa);
+    if (map_err > max_err) max_err = map_err;
+
+    *out_max_err = max_err;
+    *out_mask_mismatches = mismatches;
+    return (mismatches != 0 || max_err > 1e-4f) ? 1 : 0;
+}
+
+static int test_aabb_sweep_batch(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    const size_t sizes[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 15, 16, 17, 31, 32, 33, 127, 256, 1029};
+    const size_t max_n = 1029 + 16;
+
+    float *buf = (float *)malloc(max_n * 6 * sizeof(float));
+    uint8_t *h_ref = (uint8_t *)malloc(max_n + 4);
+    uint8_t *h_got = (uint8_t *)malloc(max_n + 4);
+    if (!buf || !h_ref || !h_got) {
+        free(buf); free(h_ref); free(h_got);
+        return 1;
+    }
+
+    float *minx = buf + 0 * max_n, *miny = buf + 1 * max_n, *minz = buf + 2 * max_n;
+    float *maxx = buf + 3 * max_n, *maxy = buf + 4 * max_n, *maxz = buf + 5 * max_n;
+
+    /* 1. NULL / zero / non-finite guards. */
+    {
+        float qmin[3] = {0, 0, 0}, qmax[3] = {1, 1, 1}, d[3] = {1, 0, 0};
+        memset(h_got, 0xAA, 16);
+        if (kn_asm_aabb_sweep_batch(qmin, qmax, d, minx, miny, minz, maxx, maxy, maxz, 0, h_got) != 0) mismatches++;
+        if (h_got[0] != 0xAA) mismatches++;
+        if (kn_asm_aabb_sweep_batch(NULL, qmax, d, minx, miny, minz, maxx, maxy, maxz, 8, h_got) != 0) mismatches++;
+        for (int i = 0; i < 8; i++) if (h_got[i] != 0) mismatches++;
+
+        float d_nan[3] = {NAN, 0.0f, 0.0f};
+        float d_inf[3] = {0.0f, INFINITY, 0.0f};
+        memset(h_got, 0xAA, 16);
+        if (kn_asm_aabb_sweep_batch(qmin, qmax, d_nan, minx, miny, minz, maxx, maxy, maxz, 9, h_got) != 0) mismatches++;
+        for (int i = 0; i < 9; i++) if (h_got[i] != 0) mismatches++;
+        memset(h_got, 0xAA, 16);
+        if (kn_asm_aabb_sweep_batch(qmin, qmax, d_inf, minx, miny, minz, maxx, maxy, maxz, 9, h_got) != 0) mismatches++;
+        for (int i = 0; i < 9; i++) if (h_got[i] != 0) mismatches++;
+    }
+
+    /* 2. Deterministic cases: start overlap, mid-sweep hit, end touch, behind, side miss. */
+    {
+        float qmin[3] = {0.0f, 0.0f, 0.0f};
+        float qmax[3] = {1.0f, 1.0f, 1.0f};
+        float delta[3] = {10.0f, 0.0f, 0.0f};
+        /* 0: overlap at t=0, 1: mid-sweep x=[4,5], 2: end touch x=[11,12], 3: beyond x=[11.1,12],
+         * 4: behind x=[-2,-1], 5: side miss y=[1.1,2], 6: side touch y=[1,2], 7: z miss */
+        float bx0[8] = {0.5f, 4.0f, 11.0f, 11.1f, -2.0f, 4.0f, 4.0f, 4.0f};
+        float bx1[8] = {1.5f, 5.0f, 12.0f, 12.0f, -1.0f, 5.0f, 5.0f, 5.0f};
+        float by0[8] = {0.0f, 0.0f,  0.0f,  0.0f,  0.0f, 1.1f, 1.0f, 0.0f};
+        float by1[8] = {1.0f, 1.0f,  1.0f,  1.0f,  1.0f, 2.0f, 2.0f, 1.0f};
+        float bz0[8] = {0.0f, 0.0f,  0.0f,  0.0f,  0.0f, 0.0f, 0.0f, 1.1f};
+        float bz1[8] = {1.0f, 1.0f,  1.0f,  1.0f,  1.0f, 1.0f, 1.0f, 2.0f};
+        uint8_t exp[8] = {1, 1, 1, 0, 0, 0, 1, 0};
+        size_t nr = kn_aabb_sweep_batch_scalar(qmin, qmax, delta, bx0, by0, bz0, bx1, by1, bz1, 8, h_ref);
+        size_t ng = kn_asm_aabb_sweep_batch(qmin, qmax, delta, bx0, by0, bz0, bx1, by1, bz1, 8, h_got);
+        size_t nn = kn_asm_aabb_sweep_batch(qmin, qmax, delta, bx0, by0, bz0, bx1, by1, bz1, 8, NULL);
+        if (nr != 4 || ng != 4 || nn != 4 || memcmp(h_ref, exp, 8) != 0 || memcmp(h_got, exp, 8) != 0) {
+            mismatches++;
+        }
+    }
+
+    /* 3. All 8 moving-axis combinations x all sizes with unaligned offsets + N+2 sentinels. */
+    for (int mask = 0; mask < 8; mask++) {
+        float qmin[3] = {-1.0f, -1.0f, -1.0f};
+        float qmax[3] = { 1.0f,  1.0f,  1.0f};
+        float delta[3] = {
+            (mask & 1) ? ((mask & 4) ? -12.0f : 12.0f) : 0.0f,
+            (mask & 2) ? ((mask & 1) ?  -8.0f :  8.0f) : 0.0f,
+            (mask & 4) ? ((mask & 2) ?  10.0f : -10.0f) : 0.0f
+        };
+        for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+            size_t n = sizes[si];
+            size_t off = (si + (size_t)mask) & 7u;
+            for (size_t i = 0; i < n; i++) {
+                float cx = rng_f32(-18.0f, 18.0f), cy = rng_f32(-18.0f, 18.0f), cz = rng_f32(-18.0f, 18.0f);
+                float hx = rng_f32(0.0f, 3.0f), hy = rng_f32(0.0f, 3.0f), hz = rng_f32(0.0f, 3.0f);
+                minx[off + i] = cx - hx; maxx[off + i] = cx + hx;
+                miny[off + i] = cy - hy; maxy[off + i] = cy + hy;
+                minz[off + i] = cz - hz; maxz[off + i] = cz + hz;
+            }
+            h_ref[0] = h_ref[n + 1] = 0xCC;
+            h_got[0] = h_got[n + 1] = 0xCC;
+            size_t cr = kn_aabb_sweep_batch_scalar(
+                qmin, qmax, delta,
+                minx + off, miny + off, minz + off,
+                maxx + off, maxy + off, maxz + off,
+                n, h_ref + 1);
+            size_t cg = kn_asm_aabb_sweep_batch(
+                qmin, qmax, delta,
+                minx + off, miny + off, minz + off,
+                maxx + off, maxy + off, maxz + off,
+                n, h_got + 1);
+            size_t cn = kn_asm_aabb_sweep_batch(
+                qmin, qmax, delta,
+                minx + off, miny + off, minz + off,
+                maxx + off, maxy + off, maxz + off,
+                n, NULL);
+            if (h_got[0] != 0xCC || h_got[n + 1] != 0xCC || cr != cg || cr != cn ||
+                (n > 0 && memcmp(h_ref + 1, h_got + 1, n) != 0)) {
+                mismatches++;
+            }
+        }
+    }
+
+    free(buf); free(h_ref); free(h_got);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
+static int test_quat_slerp4(float *out_max_err, uint32_t *out_mismatches) {
+    float max_err = 0.0f;
+    float max_norm_err = 0.0f;
+    uint32_t mismatches = 0;
+
+    /* 1. Deterministic edge cases: identical, antipodal, orthogonal, zero, NaN, Inf, non-unit. */
+    {
+        float ax[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float ay[4] = {0.0f, 0.70710678f, 0.0f, 0.0f};
+        float az[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float aw[4] = {1.0f, 0.70710678f, 0.0f, NAN};
+
+        float bx[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float by[4] = {0.0f, -0.70710678f, 1.0f, 0.0f};
+        float bz[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float bw[4] = {1.0f, -0.70710678f, 0.0f, INFINITY};
+
+        const float ts[] = {-0.5f, 0.0f, 0.25f, 0.5f, 0.75f, 1.0f, 1.5f, NAN};
+        for (size_t ti = 0; ti < sizeof(ts) / sizeof(ts[0]); ti++) {
+            float rx[4], ry[4], rz[4], rw[4];
+            float gx[6], gy[6], gz[6], gw[6];
+            gx[0] = gx[5] = gy[0] = gy[5] = gz[0] = gz[5] = gw[0] = gw[5] = -999.0f;
+            kn_quat_slerp4_scalar(rx, ry, rz, rw, ax, ay, az, aw, bx, by, bz, bw, ts[ti]);
+            kn_asm_quat_slerp4(gx + 1, gy + 1, gz + 1, gw + 1, ax, ay, az, aw, bx, by, bz, bw, ts[ti]);
+            if (gx[0] != -999.0f || gx[5] != -999.0f || gy[0] != -999.0f || gy[5] != -999.0f ||
+                gz[0] != -999.0f || gz[5] != -999.0f || gw[0] != -999.0f || gw[5] != -999.0f) {
+                mismatches++;
+            }
+            for (int i = 0; i < 4; i++) {
+                float e0 = fabsf(gx[1 + i] - rx[i]);
+                float e1 = fabsf(gy[1 + i] - ry[i]);
+                float e2 = fabsf(gz[1 + i] - rz[i]);
+                float e3 = fabsf(gw[1 + i] - rw[i]);
+                if (e0 > max_err) max_err = e0;
+                if (e1 > max_err) max_err = e1;
+                if (e2 > max_err) max_err = e2;
+                if (e3 > max_err) max_err = e3;
+                float nrm = sqrtf(gx[1+i]*gx[1+i] + gy[1+i]*gy[1+i] + gz[1+i]*gz[1+i] + gw[1+i]*gw[1+i]);
+                float ne = fabsf(nrm - 1.0f);
+                if (ne > max_norm_err) max_norm_err = ne;
+            }
+            /* Antipodal lane 1 must stay unit equal (up to sign) to a[1] for all finite t. */
+            if (isfinite(ts[ti])) {
+                float d = fabsf(gx[2]*ax[1] + gy[2]*ay[1] + gz[2]*az[1] + gw[2]*aw[1]);
+                if (fabsf(d - 1.0f) > 1e-5f) mismatches++;
+            }
+        }
+    }
+
+    /* 2. Nearly-identical (dot around 0.9995 threshold), negative dot, random + aliasing. */
+    for (int iter = 0; iter < 50000; iter++) {
+        float ax[4], ay[4], az[4], aw[4], bx[4], by[4], bz[4], bw[4];
+        float rx[4], ry[4], rz[4], rw[4], gx[4], gy[4], gz[4], gw[4];
+        for (int i = 0; i < 4; i++) {
+            ax[i] = rng_f32(-3.0f, 3.0f); ay[i] = rng_f32(-3.0f, 3.0f);
+            az[i] = rng_f32(-3.0f, 3.0f); aw[i] = rng_f32(-3.0f, 3.0f);
+            if ((iter & 7) == 0) {
+                /* Force near-identical / near-antipodal for linear fallback coverage. */
+                float sgn = (i & 1) ? -1.0f : 1.0f;
+                float eps = (i & 2) ? 0.005f : 0.04f;
+                bx[i] = sgn * (ax[i] + rng_f32(-eps, eps));
+                by[i] = sgn * (ay[i] + rng_f32(-eps, eps));
+                bz[i] = sgn * (az[i] + rng_f32(-eps, eps));
+                bw[i] = sgn * (aw[i] + rng_f32(-eps, eps));
+            } else {
+                bx[i] = rng_f32(-3.0f, 3.0f); by[i] = rng_f32(-3.0f, 3.0f);
+                bz[i] = rng_f32(-3.0f, 3.0f); bw[i] = rng_f32(-3.0f, 3.0f);
+            }
+        }
+        float t = (iter & 15) == 0 ? rng_f32(-1.5f, 2.5f) : rng_f32(0.0f, 1.0f);
+        kn_quat_slerp4_scalar(rx, ry, rz, rw, ax, ay, az, aw, bx, by, bz, bw, t);
+        kn_asm_quat_slerp4(gx, gy, gz, gw, ax, ay, az, aw, bx, by, bz, bw, t);
+        for (int i = 0; i < 4; i++) {
+            float e0 = fabsf(gx[i] - rx[i]);
+            float e1 = fabsf(gy[i] - ry[i]);
+            float e2 = fabsf(gz[i] - rz[i]);
+            float e3 = fabsf(gw[i] - rw[i]);
+            if (e0 > max_err) max_err = e0;
+            if (e1 > max_err) max_err = e1;
+            if (e2 > max_err) max_err = e2;
+            if (e3 > max_err) max_err = e3;
+            float nrm = sqrtf(gx[i]*gx[i] + gy[i]*gy[i] + gz[i]*gz[i] + gw[i]*gw[i]);
+            float ne = fabsf(nrm - 1.0f);
+            if (ne > max_norm_err) max_norm_err = ne;
+        }
+        if (iter < 200) {
+            memcpy(gx, ax, sizeof(gx)); memcpy(gy, ay, sizeof(gy));
+            memcpy(gz, az, sizeof(gz)); memcpy(gw, aw, sizeof(gw));
+            kn_asm_quat_slerp4(gx, gy, gz, gw, gx, gy, gz, gw, bx, by, bz, bw, t);
+            for (int i = 0; i < 4; i++) {
+                float e = fmaxf(fmaxf(fabsf(gx[i] - rx[i]), fabsf(gy[i] - ry[i])),
+                                fmaxf(fabsf(gz[i] - rz[i]), fabsf(gw[i] - rw[i])));
+                if (e > max_err) max_err = e;
+            }
+            memcpy(gx, bx, sizeof(gx)); memcpy(gy, by, sizeof(gy));
+            memcpy(gz, bz, sizeof(gz)); memcpy(gw, bw, sizeof(gw));
+            kn_asm_quat_slerp4(gx, gy, gz, gw, ax, ay, az, aw, gx, gy, gz, gw, t);
+            for (int i = 0; i < 4; i++) {
+                float e = fmaxf(fmaxf(fabsf(gx[i] - rx[i]), fabsf(gy[i] - ry[i])),
+                                fmaxf(fabsf(gz[i] - rz[i]), fabsf(gw[i] - rw[i])));
+                if (e > max_err) max_err = e;
+            }
+        }
+    }
+
+    if (max_norm_err > 1e-5f) mismatches++;
+    *out_max_err = max_err;
+    *out_mismatches = mismatches;
+    return (mismatches != 0 || max_err > 1e-5f) ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -1667,6 +2038,122 @@ static void bench_all(void) {
         }
         free(a); free(b); free(out);
     }
+
+    /* 15. ray_obb4 */
+    {
+        KnObb4Soa boxes;
+        float angles[4] = {0.0f, 0.78539816f, -0.52359878f, 1.2f};
+        for (int i = 0; i < 4; i++) {
+            boxes.center_x[i] = 6.0f + (float)i * 2.0f;
+            boxes.center_z[i] = (float)(i - 1) * 0.5f;
+            boxes.cos_y[i] = cosf(angles[i]);
+            boxes.sin_y[i] = sinf(angles[i]);
+            boxes.half_x[i] = 1.5f;
+            boxes.half_z[i] = 1.0f;
+            boxes.min_y[i] = -1.0f;
+            boxes.max_y[i] = 2.0f;
+        }
+        float origin[3] = {0.0f, 0.5f, 0.0f};
+        float dir[3] = {0.98f, 0.1f, 0.15f};
+        float t_out[4];
+        const int iters = 2000000;
+        uint32_t acc = 0;
+        double t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            origin[1] = 0.5f + (float)(i & 3) * 0.01f;
+            acc ^= kn_ray_obb4_scalar(origin, dir, &boxes, 100.0f, t_out);
+        }
+        double t_scalar = (now_ns() - t0) / (double)iters;
+        g_sink_u32 ^= acc;
+        g_sink_f32 += t_out[0];
+
+        acc = 0;
+        t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            origin[1] = 0.5f + (float)(i & 3) * 0.01f;
+            acc ^= kn_asm_ray_obb4(origin, dir, &boxes, 100.0f, t_out);
+        }
+        double t_asm = (now_ns() - t0) / (double)iters;
+        g_sink_u32 ^= acc;
+        g_sink_f32 += t_out[0];
+        printf("BENCH ray_obb4:    scalar=%.2f ns/op  asm=%.2f ns/op  speedup=%.2fx\n",
+               t_scalar, t_asm, t_scalar / t_asm);
+    }
+
+    /* 16. aabb_sweep_batch (1024 and 4096 boxes) */
+    {
+        const size_t ssizes[2] = {1024, 4096};
+        const int siters[2] = {50000, 10000};
+        const size_t max_n = 4096;
+        float *buf = (float *)malloc(max_n * 6 * sizeof(float));
+        uint8_t *hits = (uint8_t *)malloc(max_n);
+        if (buf && hits) {
+            float *minx = buf + 0 * max_n, *miny = buf + 1 * max_n, *minz = buf + 2 * max_n;
+            float *maxx = buf + 3 * max_n, *maxy = buf + 4 * max_n, *maxz = buf + 5 * max_n;
+            for (size_t i = 0; i < max_n; i++) {
+                float cx = rng_f32(-60.0f, 60.0f), cy = rng_f32(-20.0f, 20.0f), cz = rng_f32(-60.0f, 60.0f);
+                float hx = rng_f32(0.5f, 3.0f), hy = rng_f32(0.5f, 3.0f), hz = rng_f32(0.5f, 3.0f);
+                minx[i] = cx - hx; maxx[i] = cx + hx;
+                miny[i] = cy - hy; maxy[i] = cy + hy;
+                minz[i] = cz - hz; maxz[i] = cz + hz;
+            }
+            float qmin[3] = {-0.5f, -0.5f, -0.5f};
+            float qmax[3] = { 0.5f,  0.5f,  0.5f};
+            float delta[3] = {12.0f, -1.5f, 8.0f};
+            for (int s = 0; s < 2; s++) {
+                size_t cnt = ssizes[s];
+                int iters = siters[s];
+                size_t acc = 0;
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_aabb_sweep_batch_scalar(qmin, qmax, delta, minx, miny, minz, maxx, maxy, maxz, cnt, hits);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc ^ hits[0];
+
+                acc = 0;
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_asm_aabb_sweep_batch(qmin, qmax, delta, minx, miny, minz, maxx, maxy, maxz, cnt, hits);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc ^ hits[0];
+                printf("BENCH aabb_sweep_%zu: scalar=%.2f ns/op  asm=%.2f ns/op  speedup=%.2fx\n",
+                       cnt, t_scalar, t_asm, t_scalar / t_asm);
+            }
+        }
+        free(buf); free(hits);
+    }
+
+    /* 17. quat_slerp4 */
+    {
+        float ax[4] = {0.1f, -0.3f, 0.5f, 0.2f}, ay[4] = {0.4f, 0.2f, -0.1f, -0.6f};
+        float az[4] = {-0.2f, 0.5f, 0.3f, 0.1f}, aw[4] = {0.8f, 0.7f, 0.6f, 0.9f};
+        float bx[4] = {-0.2f, 0.4f, 0.1f, -0.3f}, by[4] = {0.3f, -0.5f, 0.2f, 0.4f};
+        float bz[4] = {0.5f, 0.1f, -0.4f, 0.2f}, bw[4] = {0.7f, -0.8f, 0.9f, 0.6f};
+        float ox[4], oy[4], oz[4], ow[4];
+        const int iters = 1000000;
+        double t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            float t = (float)(i & 15) * (1.0f / 16.0f);
+            kn_quat_slerp4_scalar(ox, oy, oz, ow, ax, ay, az, aw, bx, by, bz, bw, t);
+            ax[0] = ox[0];
+        }
+        double t_scalar = (now_ns() - t0) / (double)iters;
+        g_sink_f32 += ow[0];
+
+        ax[0] = 0.1f;
+        t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            float t = (float)(i & 15) * (1.0f / 16.0f);
+            kn_asm_quat_slerp4(ox, oy, oz, ow, ax, ay, az, aw, bx, by, bz, bw, t);
+            ax[0] = ox[0];
+        }
+        double t_asm = (now_ns() - t0) / (double)iters;
+        g_sink_f32 += ow[0];
+        printf("BENCH quat_slerp4: scalar=%.2f ns/op  asm=%.2f ns/op  speedup=%.2fx\n",
+               t_scalar, t_asm, t_scalar / t_asm);
+    }
 }
 
 int main(void) {
@@ -1746,8 +2233,25 @@ int main(void) {
     printf("PARITY vec3_lerp_batch: err=%.8g  mismatches=%u  status=%s\n",
            (double)lerp_err, lerp_mm, rc_lerp == 0 ? "PASS" : "FAIL");
 
+    float obb_err = 0.0f;
+    uint32_t obb_mm = 0;
+    int rc_obb = test_ray_obb4(&obb_err, &obb_mm);
+    printf("PARITY ray_obb4:   err=%.8g  mask_mismatches=%u  status=%s\n",
+           (double)obb_err, obb_mm, rc_obb == 0 ? "PASS" : "FAIL");
+
+    uint32_t sw_mm = 0;
+    int rc_sw = test_aabb_sweep_batch(&sw_mm);
+    printf("PARITY aabb_sweep_batch: mismatches=%u  status=%s\n", sw_mm, rc_sw == 0 ? "PASS" : "FAIL");
+
+    float slerp_err = 0.0f;
+    uint32_t slerp_mm = 0;
+    int rc_slerp = test_quat_slerp4(&slerp_err, &slerp_mm);
+    printf("PARITY quat_slerp4: err=%.8g  mismatches=%u  status=%s\n",
+           (double)slerp_err, slerp_mm, rc_slerp == 0 ? "PASS" : "FAIL");
+
     if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_aabb || rc_dist || rc_vel ||
-        rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp) {
+        rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp ||
+        rc_obb || rc_sw || rc_slerp) {
         return 1;
     }
 

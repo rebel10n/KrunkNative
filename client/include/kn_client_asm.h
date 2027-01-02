@@ -87,7 +87,37 @@ extern "C" {
  *   - When in_normals and out_normals are both non-NULL, normals are skinned by
  *     the upper 3x3 and normalized (fallback (0, 1, 0) if len <= 1e-6f; copied
  *     from in_normals if total weight <= 0.0f).
+ *
+ * kn_pcm_gain_pan_s16* applies stereo gain + constant-gain balance pan with
+ * optional saturating mix-add to interleaved int16 stereo frames (L, R):
+ *   p = clamp(pan, -1.0f, 1.0f)
+ *   gain_l = gain * (p > 0.0f ? 1.0f - p : 1.0f)
+ *   gain_r = gain * (p < 0.0f ? 1.0f + p : 1.0f)
+ *   acc = (mix_add ? (float)out_lr[i] : 0.0f) + (float)in_lr[i] * gain_ch
+ *   out_lr[i] = (int16_t)rintf(clamp(acc, -32768.0f, 32767.0f))
+ * Handles arbitrary frame_count, unaligned pointers, and out_lr == in_lr.
+ *
+ * kn_rgba_premul_tonemap* applies linear gain, premultiply, or unpremultiply
+ * to RGBA8 pixels with RGB clamped to [0, 255] (round-to-nearest-even) and A
+ * preserved verbatim:
+ *   KN_RGBA_MODE_LINEAR_GAIN (0): rgb *= gain
+ *   KN_RGBA_MODE_PREMUL      (1): rgb *= (a / 255.0f) * gain
+ *   KN_RGBA_MODE_UNPREMUL    (2): rgb = (a > 0) ? rgb * (255.0f / a) * gain : 0
+ * Handles arbitrary pixel_count, unaligned pointers, and out_rgba == in_rgba.
+ *
+ * kn_rgba_box_downsample2x* performs exact integer 2x2 RGBA8 box-filter mipmap
+ * downsampling:
+ *   out_width = in_width / 2, out_height = in_height / 2
+ *   out[c] = (p0[c] + p1[c] + q0[c] + q1[c] + 2) >> 2
+ * Trailing odd width/height pixels are ignored; no-op when in_width < 2 or
+ * in_height < 2. Supports arbitrary row strides and unaligned pointers.
  */
+
+enum {
+    KN_RGBA_MODE_LINEAR_GAIN = 0,
+    KN_RGBA_MODE_PREMUL      = 1,
+    KN_RGBA_MODE_UNPREMUL    = 2
+};
 
 uint32_t kn_frustum_cull_aabb4_scalar(const float planes[24],
                                       const float minx[4],
@@ -172,6 +202,26 @@ void kn_gltf_skin_verts_scalar(float *out_pos,
                                size_t joint_count,
                                size_t vertex_count);
 
+void kn_pcm_gain_pan_s16_scalar(int16_t *out_lr,
+                                const int16_t *in_lr,
+                                size_t frame_count,
+                                float gain,
+                                float pan,
+                                int mix_add);
+
+void kn_rgba_premul_tonemap_scalar(uint8_t *out_rgba,
+                                   const uint8_t *in_rgba,
+                                   size_t pixel_count,
+                                   float gain,
+                                   int mode);
+
+void kn_rgba_box_downsample2x_scalar(uint8_t *out_rgba,
+                                     size_t out_stride_bytes,
+                                     const uint8_t *in_rgba,
+                                     size_t in_stride_bytes,
+                                     size_t in_width,
+                                     size_t in_height);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -254,6 +304,26 @@ void kn_gltf_skin_verts(float *out_pos,
                         const float *joint_mats,
                         size_t joint_count,
                         size_t vertex_count);
+
+void kn_pcm_gain_pan_s16(int16_t *out_lr,
+                         const int16_t *in_lr,
+                         size_t frame_count,
+                         float gain,
+                         float pan,
+                         int mix_add);
+
+void kn_rgba_premul_tonemap(uint8_t *out_rgba,
+                            const uint8_t *in_rgba,
+                            size_t pixel_count,
+                            float gain,
+                            int mode);
+
+void kn_rgba_box_downsample2x(uint8_t *out_rgba,
+                              size_t out_stride_bytes,
+                              const uint8_t *in_rgba,
+                              size_t in_stride_bytes,
+                              size_t in_width,
+                              size_t in_height);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -341,6 +411,26 @@ void kn_gltf_skin_verts_avx2(float *out_pos,
                              const float *joint_mats,
                              size_t joint_count,
                              size_t vertex_count);
+
+void kn_pcm_gain_pan_s16_avx2(int16_t *out_lr,
+                              const int16_t *in_lr,
+                              size_t frame_count,
+                              float gain,
+                              float pan,
+                              int mix_add);
+
+void kn_rgba_premul_tonemap_avx2(uint8_t *out_rgba,
+                                 const uint8_t *in_rgba,
+                                 size_t pixel_count,
+                                 float gain,
+                                 int mode);
+
+void kn_rgba_box_downsample2x_avx2(uint8_t *out_rgba,
+                                   size_t out_stride_bytes,
+                                   const uint8_t *in_rgba,
+                                   size_t in_stride_bytes,
+                                   size_t in_width,
+                                   size_t in_height);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -426,6 +516,26 @@ void kn_gltf_skin_verts_wasm_simd(float *out_pos,
                                   const float *joint_mats,
                                   size_t joint_count,
                                   size_t vertex_count);
+
+void kn_pcm_gain_pan_s16_wasm_simd(int16_t *out_lr,
+                                   const int16_t *in_lr,
+                                   size_t frame_count,
+                                   float gain,
+                                   float pan,
+                                   int mix_add);
+
+void kn_rgba_premul_tonemap_wasm_simd(uint8_t *out_rgba,
+                                      const uint8_t *in_rgba,
+                                      size_t pixel_count,
+                                      float gain,
+                                      int mode);
+
+void kn_rgba_box_downsample2x_wasm_simd(uint8_t *out_rgba,
+                                        size_t out_stride_bytes,
+                                        const uint8_t *in_rgba,
+                                        size_t in_stride_bytes,
+                                        size_t in_width,
+                                        size_t in_height);
 #endif
 
 #ifdef __cplusplus

@@ -719,6 +719,285 @@ kn_vec3_lerp_batch_avx2:
     ret
 .size kn_vec3_lerp_batch_avx2, .-kn_vec3_lerp_batch_avx2
 
+/*
+ * void kn_quat_slerp4_avx2(
+ *     float ox[4], float oy[4], float oz[4], float ow[4],
+ *     const float ax[4], const float ay[4], const float az[4], const float aw[4],
+ *     const float bx[4], const float by[4], const float bz[4], const float bw[4],
+ *     float t)
+ *   %rdi=ox, %rsi=oy, %rdx=oz, %rcx=ow
+ *   %r8=ax,  %r9=ay,  8(%rsp)=az,  16(%rsp)=aw
+ *   24(%rsp)=bx, 32(%rsp)=by, 40(%rsp)=bz, 48(%rsp)=bw
+ *   %xmm0=t
+ *
+ * 4-wide SoA normalized quaternion slerp using 128-bit VEX AVX2/FMA
+ * (no YMM transition penalty, no libm calls).
+ * - Zero-length / non-finite input quaternions fall back to identity (0,0,0,1).
+ * - Shortest-path dot sign flip when dot < 0.
+ * - Linear blend fallback when dot > 0.9995f.
+ * - Degree-7 minimax acos(x)/sqrt(1-x) (max err ~2.9e-8 on [0,1]).
+ * - Range-reduced degree-9 odd minimax sin(r) (max err ~6.6e-9 on [-pi/2,pi/2]).
+ * - Output re-normalized with identity fallback.
+ * - Aliasing-safe when output pointers alias a and/or b.
+ */
+.section .rodata
+.p2align 4
+.Lsl_zero:      .long 0x00000000
+.Lsl_one:       .long 0x3f800000
+.Lsl_inf:       .long 0x7f800000
+.Lsl_sign:      .long 0x80000000
+.Lsl_thresh:    .long 0x3f7fdf3b /* 0.9995f */
+.Lsl_inv_pi:    .long 0x3ea2f983 /* 1/pi */
+.Lsl_pi_hi:     .long 0x40490fdb /* pi high */
+.Lsl_pi_lo:     .long 0xb3bbbd2e /* pi low */
+.Lsl_acos7:     .long 0xba9ed32c
+.Lsl_acos6:     .long 0x3bd4b6d4
+.Lsl_acos5:     .long 0xbc89f63f
+.Lsl_acos4:     .long 0x3cfbacf6
+.Lsl_acos3:     .long 0xbd4d44a8
+.Lsl_acos2:     .long 0x3db6354d
+.Lsl_acos1:     .long 0xbe5bbf9e
+.Lsl_acos0:     .long 0x3fc90fda
+.Lsl_sin4:      .long 0x362ed369
+.Lsl_sin3:      .long 0xb94fb66d
+.Lsl_sin2:      .long 0x3c088758
+.Lsl_sin1:      .long 0xbe2aaaa5
+.text
+
+.p2align 4
+.globl kn_quat_slerp4_avx2
+.type kn_quat_slerp4_avx2, @function
+kn_quat_slerp4_avx2:
+    /* Load stack args before adjusting %rsp. */
+    movq  8(%rsp), %r10          /* az */
+    movq 16(%rsp), %r11          /* aw */
+    vmovups (%r8),  %xmm1        /* ax */
+    vmovups (%r9),  %xmm2        /* ay */
+    vmovups (%r10), %xmm3        /* az */
+    vmovups (%r11), %xmm4        /* aw */
+
+    movq 24(%rsp), %r8           /* bx */
+    movq 32(%rsp), %r9           /* by */
+    movq 40(%rsp), %r10          /* bz */
+    movq 48(%rsp), %r11          /* bw */
+    vmovups (%r8),  %xmm5        /* bx */
+    vmovups (%r9),  %xmm6        /* by */
+    vmovups (%r10), %xmm7        /* bz */
+    vmovups (%r11), %xmm8        /* bw */
+
+    /* Broadcast t into xmm0, stash normalized a and b on stack (152 bytes aligns %rsp to 16B). */
+    subq    $152, %rsp
+    vshufps $0x00, %xmm0, %xmm0, %xmm0
+    vmovaps %xmm0, 128(%rsp)     /* t */
+
+    vxorps       %xmm12, %xmm12, %xmm12
+    vbroadcastss .Lsl_one(%rip), %xmm13
+    vbroadcastss .Lsl_inf(%rip), %xmm14
+
+    /* Normalize a; invalid (len2 <= 0 or !isfinite) -> (0,0,0,1). */
+    vmulps       %xmm1, %xmm1, %xmm9
+    vfmadd231ps  %xmm2, %xmm2, %xmm9
+    vfmadd231ps  %xmm3, %xmm3, %xmm9
+    vfmadd231ps  %xmm4, %xmm4, %xmm9
+    vcmpltps     %xmm9, %xmm12, %xmm10   /* 0 < len2 */
+    vcmpltps     %xmm14, %xmm9, %xmm11   /* len2 < +inf */
+    vandps       %xmm11, %xmm10, %xmm10  /* valid_a */
+    vsqrtps      %xmm9, %xmm9
+    vdivps       %xmm9, %xmm13, %xmm9    /* 1 / len_a */
+    vandps       %xmm10, %xmm9, %xmm9
+    vmulps       %xmm9, %xmm1, %xmm1
+    vmulps       %xmm9, %xmm2, %xmm2
+    vmulps       %xmm9, %xmm3, %xmm3
+    vmulps       %xmm9, %xmm4, %xmm4
+    vblendvps    %xmm10, %xmm4, %xmm13, %xmm4
+    vandps       %xmm10, %xmm1, %xmm1
+    vandps       %xmm10, %xmm2, %xmm2
+    vandps       %xmm10, %xmm3, %xmm3
+
+    /* Normalize b; invalid -> (0,0,0,1). */
+    vmulps       %xmm5, %xmm5, %xmm9
+    vfmadd231ps  %xmm6, %xmm6, %xmm9
+    vfmadd231ps  %xmm7, %xmm7, %xmm9
+    vfmadd231ps  %xmm8, %xmm8, %xmm9
+    vcmpltps     %xmm9, %xmm12, %xmm10
+    vcmpltps     %xmm14, %xmm9, %xmm11
+    vandps       %xmm11, %xmm10, %xmm10  /* valid_b */
+    vsqrtps      %xmm9, %xmm9
+    vdivps       %xmm9, %xmm13, %xmm9
+    vandps       %xmm10, %xmm9, %xmm9
+    vmulps       %xmm9, %xmm5, %xmm5
+    vmulps       %xmm9, %xmm6, %xmm6
+    vmulps       %xmm9, %xmm7, %xmm7
+    vmulps       %xmm9, %xmm8, %xmm8
+    vblendvps    %xmm10, %xmm8, %xmm13, %xmm8
+    vandps       %xmm10, %xmm5, %xmm5
+    vandps       %xmm10, %xmm6, %xmm6
+    vandps       %xmm10, %xmm7, %xmm7
+
+    /* dot = a . b */
+    vmulps       %xmm5, %xmm1, %xmm9
+    vfmadd231ps  %xmm6, %xmm2, %xmm9
+    vfmadd231ps  %xmm7, %xmm3, %xmm9
+    vfmadd231ps  %xmm8, %xmm4, %xmm9
+
+    /* Shortest path: if dot < 0, negate b and dot. */
+    vbroadcastss .Lsl_sign(%rip), %xmm11
+    vandps       %xmm11, %xmm9, %xmm10   /* sign bit of dot (0x80000000 if dot < 0) */
+    vxorps       %xmm10, %xmm9, %xmm9    /* dot = |dot| */
+    vxorps       %xmm10, %xmm5, %xmm5
+    vxorps       %xmm10, %xmm6, %xmm6
+    vxorps       %xmm10, %xmm7, %xmm7
+    vxorps       %xmm10, %xmm8, %xmm8
+
+    /* Clamp dot to [0, 1]. */
+    vminps       %xmm13, %xmm9, %xmm9
+    vmaxps       %xmm12, %xmm9, %xmm9
+
+    /* Save normalized a and sign-flipped normalized b. */
+    vmovaps      %xmm1,  0(%rsp)
+    vmovaps      %xmm2, 16(%rsp)
+    vmovaps      %xmm3, 32(%rsp)
+    vmovaps      %xmm4, 48(%rsp)
+    vmovaps      %xmm5, 64(%rsp)
+    vmovaps      %xmm6, 80(%rsp)
+    vmovaps      %xmm7, 96(%rsp)
+    vmovaps      %xmm8, 112(%rsp)
+
+    /* linear_mask = (dot > 0.9995f) */
+    vbroadcastss .Lsl_thresh(%rip), %xmm10
+    vcmpltps     %xmm9, %xmm10, %xmm15   /* 0.9995 < dot */
+
+    /* Clamp safe dot for slerp branch (avoid division by 0 if any lane is linear). */
+    vminps       %xmm10, %xmm9, %xmm0    /* safe_dot = min(dot, 0.9995) */
+
+    /* sqrt(1 - safe_dot) and inv_sin_theta = 1 / sqrt(1 - safe_dot^2). */
+    vsubps       %xmm0, %xmm13, %xmm1    /* 1 - safe_dot */
+    vsqrtps      %xmm1, %xmm2            /* sqrt(1 - safe_dot) */
+    vaddps       %xmm0, %xmm13, %xmm3    /* 1 + safe_dot */
+    vmulps       %xmm3, %xmm1, %xmm3     /* 1 - safe_dot^2 */
+    vsqrtps      %xmm3, %xmm3            /* sin(theta) */
+    vdivps       %xmm3, %xmm13, %xmm3    /* inv_sin = 1 / sin(theta) */
+
+    /* Degree-7 Horner polynomial P(safe_dot) for acos(x) / sqrt(1-x). */
+    vbroadcastss .Lsl_acos7(%rip), %xmm4
+    vbroadcastss .Lsl_acos6(%rip), %xmm5
+    vfmadd213ps  %xmm5, %xmm0, %xmm4
+    vbroadcastss .Lsl_acos5(%rip), %xmm5
+    vfmadd213ps  %xmm5, %xmm0, %xmm4
+    vbroadcastss .Lsl_acos4(%rip), %xmm5
+    vfmadd213ps  %xmm5, %xmm0, %xmm4
+    vbroadcastss .Lsl_acos3(%rip), %xmm5
+    vfmadd213ps  %xmm5, %xmm0, %xmm4
+    vbroadcastss .Lsl_acos2(%rip), %xmm5
+    vfmadd213ps  %xmm5, %xmm0, %xmm4
+    vbroadcastss .Lsl_acos1(%rip), %xmm5
+    vfmadd213ps  %xmm5, %xmm0, %xmm4
+    vbroadcastss .Lsl_acos0(%rip), %xmm5
+    vfmadd213ps  %xmm5, %xmm0, %xmm4
+    vmulps       %xmm4, %xmm2, %xmm0     /* theta = sqrt(1 - safe_dot) * P(safe_dot) */
+
+    /* x0 = (1 - t) * theta, x1 = t * theta */
+    vmovaps      128(%rsp), %xmm1        /* t */
+    vsubps       %xmm1, %xmm13, %xmm2    /* 1 - t */
+    vmulps       %xmm0, %xmm2, %xmm4     /* x0 = (1 - t) * theta */
+    vmulps       %xmm0, %xmm1, %xmm5     /* x1 = t * theta */
+
+    /* Range-reduced sin(x0) using Cody-Waite pi_hi/pi_lo and degree-9 odd poly. */
+    vbroadcastss .Lsl_inv_pi(%rip), %xmm6
+    vbroadcastss .Lsl_pi_hi(%rip), %xmm7
+    vbroadcastss .Lsl_pi_lo(%rip), %xmm8
+    vbroadcastss .Lsl_sign(%rip), %xmm11
+
+    vmulps       %xmm6, %xmm4, %xmm9
+    vroundps     $0x08, %xmm9, %xmm9     /* k = round_nearest_even(x0 / pi) */
+    vcvtps2dq    %xmm9, %xmm10
+    vpslld       $31, %xmm10, %xmm10     /* sign flip mask if k is odd */
+    vfnmadd231ps %xmm7, %xmm9, %xmm4     /* x0 - k*pi_hi */
+    vfnmadd231ps %xmm8, %xmm9, %xmm4     /* r = x0 - k*pi_hi - k*pi_lo */
+    vxorps       %xmm10, %xmm4, %xmm4    /* r = (k & 1) ? -r : r */
+    vmulps       %xmm4, %xmm4, %xmm9     /* r2 */
+    vbroadcastss .Lsl_sin4(%rip), %xmm10
+    vbroadcastss .Lsl_sin3(%rip), %xmm12
+    vfmadd213ps  %xmm12, %xmm9, %xmm10
+    vbroadcastss .Lsl_sin2(%rip), %xmm12
+    vfmadd213ps  %xmm12, %xmm9, %xmm10
+    vbroadcastss .Lsl_sin1(%rip), %xmm12
+    vfmadd213ps  %xmm12, %xmm9, %xmm10
+    vfmadd213ps  %xmm13, %xmm9, %xmm10
+    vmulps       %xmm10, %xmm4, %xmm4    /* sin(x0) */
+    vmulps       %xmm3, %xmm4, %xmm4     /* s0 = sin(x0) * inv_sin */
+
+    /* Range-reduced sin(x1). */
+    vmulps       %xmm6, %xmm5, %xmm9
+    vroundps     $0x08, %xmm9, %xmm9
+    vcvtps2dq    %xmm9, %xmm10
+    vpslld       $31, %xmm10, %xmm10
+    vfnmadd231ps %xmm7, %xmm9, %xmm5
+    vfnmadd231ps %xmm8, %xmm9, %xmm5
+    vxorps       %xmm10, %xmm5, %xmm5
+    vmulps       %xmm5, %xmm5, %xmm9
+    vbroadcastss .Lsl_sin4(%rip), %xmm10
+    vbroadcastss .Lsl_sin3(%rip), %xmm12
+    vfmadd213ps  %xmm12, %xmm9, %xmm10
+    vbroadcastss .Lsl_sin2(%rip), %xmm12
+    vfmadd213ps  %xmm12, %xmm9, %xmm10
+    vbroadcastss .Lsl_sin1(%rip), %xmm12
+    vfmadd213ps  %xmm12, %xmm9, %xmm10
+    vfmadd213ps  %xmm13, %xmm9, %xmm10
+    vmulps       %xmm10, %xmm5, %xmm5    /* sin(x1) */
+    vmulps       %xmm3, %xmm5, %xmm5     /* s1 = sin(x1) * inv_sin */
+
+    /* Blend linear weights (1-t, t) where dot > 0.9995f. */
+    vblendvps    %xmm15, %xmm2, %xmm4, %xmm4 /* s0 */
+    vblendvps    %xmm15, %xmm1, %xmm5, %xmm5 /* s1 */
+
+    /* Blend normalized a and b. */
+    vmovaps      0(%rsp), %xmm0
+    vmulps       %xmm4, %xmm0, %xmm0
+    vfmadd231ps  64(%rsp), %xmm5, %xmm0  /* rx */
+
+    vmovaps      16(%rsp), %xmm1
+    vmulps       %xmm4, %xmm1, %xmm1
+    vfmadd231ps  80(%rsp), %xmm5, %xmm1  /* ry */
+
+    vmovaps      32(%rsp), %xmm2
+    vmulps       %xmm4, %xmm2, %xmm2
+    vfmadd231ps  96(%rsp), %xmm5, %xmm2  /* rz */
+
+    vmovaps      48(%rsp), %xmm3
+    vmulps       %xmm4, %xmm3, %xmm3
+    vfmadd231ps  112(%rsp), %xmm5, %xmm3 /* rw */
+
+    /* Re-normalize output; invalid -> identity (0,0,0,1). */
+    vxorps       %xmm12, %xmm12, %xmm12
+    vmulps       %xmm0, %xmm0, %xmm9
+    vfmadd231ps  %xmm1, %xmm1, %xmm9
+    vfmadd231ps  %xmm2, %xmm2, %xmm9
+    vfmadd231ps  %xmm3, %xmm3, %xmm9
+    vcmpltps     %xmm9, %xmm12, %xmm10
+    vcmpltps     %xmm14, %xmm9, %xmm11
+    vandps       %xmm11, %xmm10, %xmm10
+    vsqrtps      %xmm9, %xmm9
+    vdivps       %xmm9, %xmm13, %xmm9
+    vandps       %xmm10, %xmm9, %xmm9
+    vmulps       %xmm9, %xmm0, %xmm0
+    vmulps       %xmm9, %xmm1, %xmm1
+    vmulps       %xmm9, %xmm2, %xmm2
+    vmulps       %xmm9, %xmm3, %xmm3
+    vblendvps    %xmm10, %xmm3, %xmm13, %xmm3
+    vandps       %xmm10, %xmm0, %xmm0
+    vandps       %xmm10, %xmm1, %xmm1
+    vandps       %xmm10, %xmm2, %xmm2
+
+    vmovups      %xmm0, (%rdi)
+    vmovups      %xmm1, (%rsi)
+    vmovups      %xmm2, (%rdx)
+    vmovups      %xmm3, (%rcx)
+
+    addq         $152, %rsp
+    ret
+.size kn_quat_slerp4_avx2, .-kn_quat_slerp4_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits

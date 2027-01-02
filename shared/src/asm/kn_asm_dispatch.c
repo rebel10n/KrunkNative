@@ -84,6 +84,232 @@ uint32_t kn_ray_aabb4_scalar(
     return mask;
 }
 
+uint32_t kn_ray_obb4_scalar(
+    const float origin[3],
+    const float dir[3],
+    const KnObb4Soa *boxes,
+    float t_max,
+    float out_tmin[4]) {
+    uint32_t mask = 0;
+    const float wox = origin[0];
+    const float woy = origin[1];
+    const float woz = origin[2];
+    const float wdx = dir[0];
+    const float wdy = dir[1];
+    const float wdz = dir[2];
+
+    for (int i = 0; i < 4; i++) {
+        const float c = boxes->cos_y[i];
+        const float s = boxes->sin_y[i];
+        const float dx = wox - boxes->center_x[i];
+        const float dz = woz - boxes->center_z[i];
+        const float ox = dx * c - dz * s;
+        const float oz = dx * s + dz * c;
+        const float rdx = wdx * c - wdz * s;
+        const float rdz = wdx * s + wdz * c;
+        const float hx = boxes->half_x[i];
+        const float hz = boxes->half_z[i];
+        const float min_y = boxes->min_y[i];
+        const float max_y = boxes->max_y[i];
+
+        float tmin = 0.0f;
+        float tmax = t_max;
+        int par_miss = 0;
+
+        if (rdx == 0.0f) {
+            if (ox < -hx || ox > hx) par_miss = 1;
+        } else {
+            const float tx1 = (-hx - ox) / rdx;
+            const float tx2 = ( hx - ox) / rdx;
+            const float txlo = (tx1 < tx2) ? tx1 : tx2;
+            const float txhi = (tx1 > tx2) ? tx1 : tx2;
+            tmin = (txlo > tmin) ? txlo : tmin;
+            tmax = (txhi < tmax) ? txhi : tmax;
+        }
+
+        if (rdz == 0.0f) {
+            if (oz < -hz || oz > hz) par_miss = 1;
+        } else {
+            const float tz1 = (-hz - oz) / rdz;
+            const float tz2 = ( hz - oz) / rdz;
+            const float tzlo = (tz1 < tz2) ? tz1 : tz2;
+            const float tzhi = (tz1 > tz2) ? tz1 : tz2;
+            tmin = (tzlo > tmin) ? tzlo : tmin;
+            tmax = (tzhi < tmax) ? tzhi : tmax;
+        }
+
+        if (wdy == 0.0f) {
+            if (woy < min_y || woy > max_y) par_miss = 1;
+        } else {
+            const float ty1 = (min_y - woy) / wdy;
+            const float ty2 = (max_y - woy) / wdy;
+            const float tylo = (ty1 < ty2) ? ty1 : ty2;
+            const float tyhi = (ty1 > ty2) ? ty1 : ty2;
+            tmin = (tylo > tmin) ? tylo : tmin;
+            tmax = (tyhi < tmax) ? tyhi : tmax;
+        }
+
+        if (out_tmin) {
+            out_tmin[i] = tmin;
+        }
+        if (!par_miss && tmin <= tmax) {
+            mask |= (1u << i);
+        }
+    }
+    return mask;
+}
+
+size_t kn_aabb_sweep_batch_scalar(
+    const float qmin[3],
+    const float qmax[3],
+    const float delta[3],
+    const float *minx,
+    const float *miny,
+    const float *minz,
+    const float *maxx,
+    const float *maxy,
+    const float *maxz,
+    size_t count,
+    uint8_t *out_hits) {
+    if (count == 0) {
+        return 0;
+    }
+    if (!qmin || !qmax || !delta || !minx || !miny || !minz || !maxx || !maxy || !maxz) {
+        if (out_hits) memset(out_hits, 0, count);
+        return 0;
+    }
+    for (int k = 0; k < 3; k++) {
+        if (!isfinite(qmin[k]) || !isfinite(qmax[k]) || !isfinite(delta[k])) {
+            if (out_hits) memset(out_hits, 0, count);
+            return 0;
+        }
+    }
+
+    const int mov_x = (delta[0] != 0.0f);
+    const int mov_y = (delta[1] != 0.0f);
+    const int mov_z = (delta[2] != 0.0f);
+    const float inv_dx = mov_x ? (1.0f / delta[0]) : 0.0f;
+    const float inv_dy = mov_y ? (1.0f / delta[1]) : 0.0f;
+    const float inv_dz = mov_z ? (1.0f / delta[2]) : 0.0f;
+    const float qminx = qmin[0], qminy = qmin[1], qminz = qmin[2];
+    const float qmaxx = qmax[0], qmaxy = qmax[1], qmaxz = qmax[2];
+
+    size_t hits = 0;
+    for (size_t i = 0; i < count; i++) {
+        float tmin = 0.0f;
+        float tmax = 1.0f;
+        int ok = 1;
+
+        if (mov_x) {
+            const float t1 = (minx[i] - qmaxx) * inv_dx;
+            const float t2 = (maxx[i] - qminx) * inv_dx;
+            const float tlo = (t1 < t2) ? t1 : t2;
+            const float thi = (t1 > t2) ? t1 : t2;
+            tmin = (tlo > tmin) ? tlo : tmin;
+            tmax = (thi < tmax) ? thi : tmax;
+        } else if (!(qminx <= maxx[i] && minx[i] <= qmaxx)) {
+            ok = 0;
+        }
+
+        if (mov_y) {
+            const float t1 = (miny[i] - qmaxy) * inv_dy;
+            const float t2 = (maxy[i] - qminy) * inv_dy;
+            const float tlo = (t1 < t2) ? t1 : t2;
+            const float thi = (t1 > t2) ? t1 : t2;
+            tmin = (tlo > tmin) ? tlo : tmin;
+            tmax = (thi < tmax) ? thi : tmax;
+        } else if (!(qminy <= maxy[i] && miny[i] <= qmaxy)) {
+            ok = 0;
+        }
+
+        if (mov_z) {
+            const float t1 = (minz[i] - qmaxz) * inv_dz;
+            const float t2 = (maxz[i] - qminz) * inv_dz;
+            const float tlo = (t1 < t2) ? t1 : t2;
+            const float thi = (t1 > t2) ? t1 : t2;
+            tmin = (tlo > tmin) ? tlo : tmin;
+            tmax = (thi < tmax) ? thi : tmax;
+        } else if (!(qminz <= maxz[i] && minz[i] <= qmaxz)) {
+            ok = 0;
+        }
+
+        const uint8_t hit = (ok && tmin <= tmax) ? 1u : 0u;
+        hits += hit;
+        if (out_hits) {
+            out_hits[i] = hit;
+        }
+    }
+    return hits;
+}
+
+void kn_quat_slerp4_scalar(
+    float ox[4], float oy[4], float oz[4], float ow[4],
+    const float ax[4], const float ay[4], const float az[4], const float aw[4],
+    const float bx[4], const float by[4], const float bz[4], const float bw[4],
+    float t) {
+    float rx[4], ry[4], rz[4], rw[4];
+    for (int i = 0; i < 4; i++) {
+        float x0 = ax[i], y0 = ay[i], z0 = az[i], w0 = aw[i];
+        float l0 = x0 * x0 + y0 * y0 + z0 * z0 + w0 * w0;
+        if (l0 > 0.0f && isfinite(l0)) {
+            float inv = 1.0f / sqrtf(l0);
+            x0 *= inv; y0 *= inv; z0 *= inv; w0 *= inv;
+        } else {
+            x0 = 0.0f; y0 = 0.0f; z0 = 0.0f; w0 = 1.0f;
+        }
+
+        float x1 = bx[i], y1 = by[i], z1 = bz[i], w1 = bw[i];
+        float l1 = x1 * x1 + y1 * y1 + z1 * z1 + w1 * w1;
+        if (l1 > 0.0f && isfinite(l1)) {
+            float inv = 1.0f / sqrtf(l1);
+            x1 *= inv; y1 *= inv; z1 *= inv; w1 *= inv;
+        } else {
+            x1 = 0.0f; y1 = 0.0f; z1 = 0.0f; w1 = 1.0f;
+        }
+
+        float dot = x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1;
+        if (dot < 0.0f) {
+            dot = -dot;
+            x1 = -x1; y1 = -y1; z1 = -z1; w1 = -w1;
+        }
+        if (dot > 1.0f) dot = 1.0f;
+        if (dot < 0.0f) dot = 0.0f;
+
+        float s0, s1;
+        if (dot > 0.9995f) {
+            s0 = 1.0f - t;
+            s1 = t;
+        } else {
+            const float theta = acosf(dot);
+            const float inv_sin = 1.0f / sqrtf(1.0f - dot * dot);
+            s0 = sinf((1.0f - t) * theta) * inv_sin;
+            s1 = sinf(t * theta) * inv_sin;
+        }
+
+        float qx = s0 * x0 + s1 * x1;
+        float qy = s0 * y0 + s1 * y1;
+        float qz = s0 * z0 + s1 * z1;
+        float qw = s0 * w0 + s1 * w1;
+        float lq = qx * qx + qy * qy + qz * qz + qw * qw;
+        if (lq > 0.0f && isfinite(lq)) {
+            float inv = 1.0f / sqrtf(lq);
+            rx[i] = qx * inv;
+            ry[i] = qy * inv;
+            rz[i] = qz * inv;
+            rw[i] = qw * inv;
+        } else {
+            rx[i] = 0.0f;
+            ry[i] = 0.0f;
+            rz[i] = 0.0f;
+            rw[i] = 1.0f;
+        }
+    }
+    memcpy(ox, rx, sizeof(rx));
+    memcpy(oy, ry, sizeof(ry));
+    memcpy(oz, rz, sizeof(rz));
+    memcpy(ow, rw, sizeof(rw));
+}
+
 /* Castagnoli CRC32C table generated lazily once (poly 0x82F63B78u). */
 static uint32_t g_crc32c_table[256];
 static atomic_int g_crc32c_table_ready = 0;
@@ -395,6 +621,298 @@ uint32_t kn_ray_aabb4_wasm_simd128(
         wasm_v128_store(out_tmin, tmin);
     }
     return (uint32_t)wasm_i32x4_bitmask(wasm_f32x4_le(tmin, tmax));
+}
+
+uint32_t kn_ray_obb4_wasm_simd128(
+    const float origin[3],
+    const float dir[3],
+    const KnObb4Soa *boxes,
+    float t_max,
+    float out_tmin[4]) {
+    const v128_t zero = wasm_f32x4_splat(0.0f);
+    v128_t tmin = zero;
+    v128_t tmax = wasm_f32x4_splat(t_max);
+
+    const v128_t dx = wasm_f32x4_sub(wasm_f32x4_splat(origin[0]), wasm_v128_load(boxes->center_x));
+    const v128_t dz = wasm_f32x4_sub(wasm_f32x4_splat(origin[2]), wasm_v128_load(boxes->center_z));
+    const v128_t c = wasm_v128_load(boxes->cos_y);
+    const v128_t s = wasm_v128_load(boxes->sin_y);
+
+    const v128_t ox = wasm_f32x4_sub(wasm_f32x4_mul(dx, c), wasm_f32x4_mul(dz, s));
+    const v128_t oz = wasm_f32x4_add(wasm_f32x4_mul(dx, s), wasm_f32x4_mul(dz, c));
+    const v128_t wdx = wasm_f32x4_splat(dir[0]);
+    const v128_t wdz = wasm_f32x4_splat(dir[2]);
+    const v128_t rdx = wasm_f32x4_sub(wasm_f32x4_mul(wdx, c), wasm_f32x4_mul(wdz, s));
+    const v128_t rdz = wasm_f32x4_add(wasm_f32x4_mul(wdx, s), wasm_f32x4_mul(wdz, c));
+
+    v128_t par_miss = wasm_i32x4_splat(0);
+
+    {
+        const v128_t hx = wasm_v128_load(boxes->half_x);
+        const v128_t nhx = wasm_f32x4_neg(hx);
+        const v128_t par = wasm_f32x4_eq(rdx, zero);
+        par_miss = wasm_v128_or(par_miss, wasm_v128_and(par,
+            wasm_v128_or(wasm_f32x4_lt(ox, nhx), wasm_f32x4_gt(ox, hx))));
+        const v128_t t1 = wasm_f32x4_div(wasm_f32x4_sub(nhx, ox), rdx);
+        const v128_t t2 = wasm_f32x4_div(wasm_f32x4_sub(hx, ox), rdx);
+        const v128_t ctmin = wasm_f32x4_pmax(tmin, wasm_f32x4_pmin(t2, t1));
+        const v128_t ctmax = wasm_f32x4_pmin(tmax, wasm_f32x4_pmax(t2, t1));
+        tmin = wasm_v128_bitselect(tmin, ctmin, par);
+        tmax = wasm_v128_bitselect(tmax, ctmax, par);
+    }
+    {
+        const v128_t hz = wasm_v128_load(boxes->half_z);
+        const v128_t nhz = wasm_f32x4_neg(hz);
+        const v128_t par = wasm_f32x4_eq(rdz, zero);
+        par_miss = wasm_v128_or(par_miss, wasm_v128_and(par,
+            wasm_v128_or(wasm_f32x4_lt(oz, nhz), wasm_f32x4_gt(oz, hz))));
+        const v128_t t1 = wasm_f32x4_div(wasm_f32x4_sub(nhz, oz), rdz);
+        const v128_t t2 = wasm_f32x4_div(wasm_f32x4_sub(hz, oz), rdz);
+        const v128_t ctmin = wasm_f32x4_pmax(tmin, wasm_f32x4_pmin(t2, t1));
+        const v128_t ctmax = wasm_f32x4_pmin(tmax, wasm_f32x4_pmax(t2, t1));
+        tmin = wasm_v128_bitselect(tmin, ctmin, par);
+        tmax = wasm_v128_bitselect(tmax, ctmax, par);
+    }
+    {
+        const v128_t oy = wasm_f32x4_splat(origin[1]);
+        const v128_t rdy = wasm_f32x4_splat(dir[1]);
+        const v128_t min_y = wasm_v128_load(boxes->min_y);
+        const v128_t max_y = wasm_v128_load(boxes->max_y);
+        const v128_t par = wasm_f32x4_eq(rdy, zero);
+        par_miss = wasm_v128_or(par_miss, wasm_v128_and(par,
+            wasm_v128_or(wasm_f32x4_lt(oy, min_y), wasm_f32x4_gt(oy, max_y))));
+        const v128_t t1 = wasm_f32x4_div(wasm_f32x4_sub(min_y, oy), rdy);
+        const v128_t t2 = wasm_f32x4_div(wasm_f32x4_sub(max_y, oy), rdy);
+        const v128_t ctmin = wasm_f32x4_pmax(tmin, wasm_f32x4_pmin(t2, t1));
+        const v128_t ctmax = wasm_f32x4_pmin(tmax, wasm_f32x4_pmax(t2, t1));
+        tmin = wasm_v128_bitselect(tmin, ctmin, par);
+        tmax = wasm_v128_bitselect(tmax, ctmax, par);
+    }
+
+    if (out_tmin) {
+        wasm_v128_store(out_tmin, tmin);
+    }
+    const v128_t hit = wasm_v128_andnot(wasm_f32x4_le(tmin, tmax), par_miss);
+    return (uint32_t)wasm_i32x4_bitmask(hit);
+}
+
+size_t kn_aabb_sweep_batch_wasm_simd128(
+    const float qmin[3],
+    const float qmax[3],
+    const float delta[3],
+    const float *minx,
+    const float *miny,
+    const float *minz,
+    const float *maxx,
+    const float *maxy,
+    const float *maxz,
+    size_t count,
+    uint8_t *out_hits) {
+    if (count == 0) {
+        return 0;
+    }
+    if (!qmin || !qmax || !delta || !minx || !miny || !minz || !maxx || !maxy || !maxz) {
+        if (out_hits) memset(out_hits, 0, count);
+        return 0;
+    }
+    for (int k = 0; k < 3; k++) {
+        if (!isfinite(qmin[k]) || !isfinite(qmax[k]) || !isfinite(delta[k])) {
+            if (out_hits) memset(out_hits, 0, count);
+            return 0;
+        }
+    }
+
+    const int mov_x = (delta[0] != 0.0f);
+    const int mov_y = (delta[1] != 0.0f);
+    const int mov_z = (delta[2] != 0.0f);
+    const float inv_dx = mov_x ? (1.0f / delta[0]) : 0.0f;
+    const float inv_dy = mov_y ? (1.0f / delta[1]) : 0.0f;
+    const float inv_dz = mov_z ? (1.0f / delta[2]) : 0.0f;
+
+    const v128_t vzero = wasm_f32x4_splat(0.0f);
+    const v128_t vone = wasm_f32x4_splat(1.0f);
+    const v128_t vqminx = wasm_f32x4_splat(qmin[0]), vqmaxx = wasm_f32x4_splat(qmax[0]);
+    const v128_t vqminy = wasm_f32x4_splat(qmin[1]), vqmaxy = wasm_f32x4_splat(qmax[1]);
+    const v128_t vqminz = wasm_f32x4_splat(qmin[2]), vqmaxz = wasm_f32x4_splat(qmax[2]);
+    const v128_t vidx = wasm_f32x4_splat(inv_dx);
+    const v128_t vidy = wasm_f32x4_splat(inv_dy);
+    const v128_t vidz = wasm_f32x4_splat(inv_dz);
+    static const uint32_t lut4[16] = {
+        0x00000000u, 0x00000001u, 0x00000100u, 0x00000101u,
+        0x00010000u, 0x00010001u, 0x00010100u, 0x00010101u,
+        0x01000000u, 0x01000001u, 0x01000100u, 0x01000101u,
+        0x01010000u, 0x01010001u, 0x01010100u, 0x01010101u
+    };
+    static const uint8_t pop4[16] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4};
+
+    size_t hits = 0;
+    size_t i = 0;
+    for (; i + 4 <= count; i += 4) {
+        v128_t tmin = vzero;
+        v128_t tmax = vone;
+        v128_t static_ok = wasm_i32x4_splat(-1);
+
+        {
+            const v128_t bmin = wasm_v128_load(minx + i);
+            const v128_t bmax = wasm_v128_load(maxx + i);
+            if (mov_x) {
+                const v128_t t1 = wasm_f32x4_mul(wasm_f32x4_sub(bmin, vqmaxx), vidx);
+                const v128_t t2 = wasm_f32x4_mul(wasm_f32x4_sub(bmax, vqminx), vidx);
+                tmin = wasm_f32x4_pmax(tmin, wasm_f32x4_pmin(t2, t1));
+                tmax = wasm_f32x4_pmin(tmax, wasm_f32x4_pmax(t2, t1));
+            } else {
+                static_ok = wasm_v128_and(static_ok,
+                    wasm_v128_and(wasm_f32x4_le(vqminx, bmax), wasm_f32x4_le(bmin, vqmaxx)));
+            }
+        }
+        {
+            const v128_t bmin = wasm_v128_load(miny + i);
+            const v128_t bmax = wasm_v128_load(maxy + i);
+            if (mov_y) {
+                const v128_t t1 = wasm_f32x4_mul(wasm_f32x4_sub(bmin, vqmaxy), vidy);
+                const v128_t t2 = wasm_f32x4_mul(wasm_f32x4_sub(bmax, vqminy), vidy);
+                tmin = wasm_f32x4_pmax(tmin, wasm_f32x4_pmin(t2, t1));
+                tmax = wasm_f32x4_pmin(tmax, wasm_f32x4_pmax(t2, t1));
+            } else {
+                static_ok = wasm_v128_and(static_ok,
+                    wasm_v128_and(wasm_f32x4_le(vqminy, bmax), wasm_f32x4_le(bmin, vqmaxy)));
+            }
+        }
+        {
+            const v128_t bmin = wasm_v128_load(minz + i);
+            const v128_t bmax = wasm_v128_load(maxz + i);
+            if (mov_z) {
+                const v128_t t1 = wasm_f32x4_mul(wasm_f32x4_sub(bmin, vqmaxz), vidz);
+                const v128_t t2 = wasm_f32x4_mul(wasm_f32x4_sub(bmax, vqminz), vidz);
+                tmin = wasm_f32x4_pmax(tmin, wasm_f32x4_pmin(t2, t1));
+                tmax = wasm_f32x4_pmin(tmax, wasm_f32x4_pmax(t2, t1));
+            } else {
+                static_ok = wasm_v128_and(static_ok,
+                    wasm_v128_and(wasm_f32x4_le(vqminz, bmax), wasm_f32x4_le(bmin, vqmaxz)));
+            }
+        }
+        const uint32_t m = (uint32_t)wasm_i32x4_bitmask(
+            wasm_v128_and(static_ok, wasm_f32x4_le(tmin, tmax)));
+        hits += pop4[m];
+        if (out_hits) {
+            memcpy(out_hits + i, &lut4[m], 4);
+        }
+    }
+    if (i < count) {
+        hits += kn_aabb_sweep_batch_scalar(
+            qmin, qmax, delta,
+            minx + i, miny + i, minz + i,
+            maxx + i, maxy + i, maxz + i,
+            count - i, out_hits ? (out_hits + i) : NULL);
+    }
+    return hits;
+}
+
+static inline v128_t kn_w_sin_poly(v128_t x) {
+    const v128_t inv_pi = wasm_f32x4_splat(0.31830988618379067f);
+    const v128_t pi_hi = wasm_f32x4_splat(3.1415927410125732f);
+    const v128_t pi_lo = wasm_f32x4_splat(-8.742277657347586e-8f);
+    const v128_t k = wasm_f32x4_nearest(wasm_f32x4_mul(x, inv_pi));
+    const v128_t odd_sign = wasm_i32x4_shl(wasm_i32x4_trunc_sat_f32x4(k), 31);
+    v128_t r = wasm_f32x4_sub(wasm_f32x4_sub(x, wasm_f32x4_mul(k, pi_hi)), wasm_f32x4_mul(k, pi_lo));
+    r = wasm_v128_xor(r, odd_sign);
+    const v128_t r2 = wasm_f32x4_mul(r, r);
+    v128_t p = wasm_f32x4_splat(2.605107635e-06f);
+    p = wasm_f32x4_add(wasm_f32x4_mul(p, r2), wasm_f32x4_splat(-1.980901741e-04f));
+    p = wasm_f32x4_add(wasm_f32x4_mul(p, r2), wasm_f32x4_splat(8.333050171e-03f));
+    p = wasm_f32x4_add(wasm_f32x4_mul(p, r2), wasm_f32x4_splat(-1.666665795e-01f));
+    p = wasm_f32x4_add(wasm_f32x4_mul(p, r2), wasm_f32x4_splat(1.0f));
+    return wasm_f32x4_mul(r, p);
+}
+
+void kn_quat_slerp4_wasm_simd128(
+    float ox[4], float oy[4], float oz[4], float ow[4],
+    const float ax[4], const float ay[4], const float az[4], const float aw[4],
+    const float bx[4], const float by[4], const float bz[4], const float bw[4],
+    float t) {
+    const v128_t zero = wasm_f32x4_splat(0.0f);
+    const v128_t one = wasm_f32x4_splat(1.0f);
+    const v128_t inf = wasm_f32x4_splat(INFINITY);
+    const v128_t vt = wasm_f32x4_splat(t);
+    const v128_t vomt = wasm_f32x4_sub(one, vt);
+
+    v128_t vax = wasm_v128_load(ax), vay = wasm_v128_load(ay);
+    v128_t vaz = wasm_v128_load(az), vaw = wasm_v128_load(aw);
+    {
+        const v128_t l2 = wasm_f32x4_add(
+            wasm_f32x4_add(wasm_f32x4_mul(vax, vax), wasm_f32x4_mul(vay, vay)),
+            wasm_f32x4_add(wasm_f32x4_mul(vaz, vaz), wasm_f32x4_mul(vaw, vaw)));
+        const v128_t valid = wasm_v128_and(wasm_f32x4_gt(l2, zero), wasm_f32x4_lt(l2, inf));
+        const v128_t inv = wasm_v128_and(valid, wasm_f32x4_div(one, wasm_f32x4_sqrt(l2)));
+        vax = wasm_v128_and(valid, wasm_f32x4_mul(vax, inv));
+        vay = wasm_v128_and(valid, wasm_f32x4_mul(vay, inv));
+        vaz = wasm_v128_and(valid, wasm_f32x4_mul(vaz, inv));
+        vaw = wasm_v128_bitselect(wasm_f32x4_mul(vaw, inv), one, valid);
+    }
+
+    v128_t vbx = wasm_v128_load(bx), vby = wasm_v128_load(by);
+    v128_t vbz = wasm_v128_load(bz), vbw = wasm_v128_load(bw);
+    {
+        const v128_t l2 = wasm_f32x4_add(
+            wasm_f32x4_add(wasm_f32x4_mul(vbx, vbx), wasm_f32x4_mul(vby, vby)),
+            wasm_f32x4_add(wasm_f32x4_mul(vbz, vbz), wasm_f32x4_mul(vbw, vbw)));
+        const v128_t valid = wasm_v128_and(wasm_f32x4_gt(l2, zero), wasm_f32x4_lt(l2, inf));
+        const v128_t inv = wasm_v128_and(valid, wasm_f32x4_div(one, wasm_f32x4_sqrt(l2)));
+        vbx = wasm_v128_and(valid, wasm_f32x4_mul(vbx, inv));
+        vby = wasm_v128_and(valid, wasm_f32x4_mul(vby, inv));
+        vbz = wasm_v128_and(valid, wasm_f32x4_mul(vbz, inv));
+        vbw = wasm_v128_bitselect(wasm_f32x4_mul(vbw, inv), one, valid);
+    }
+
+    v128_t dot = wasm_f32x4_add(
+        wasm_f32x4_add(wasm_f32x4_mul(vax, vbx), wasm_f32x4_mul(vay, vby)),
+        wasm_f32x4_add(wasm_f32x4_mul(vaz, vbz), wasm_f32x4_mul(vaw, vbw)));
+    const v128_t sign = wasm_v128_and(dot, wasm_i32x4_splat((int32_t)0x80000000u));
+    dot = wasm_v128_xor(dot, sign);
+    vbx = wasm_v128_xor(vbx, sign);
+    vby = wasm_v128_xor(vby, sign);
+    vbz = wasm_v128_xor(vbz, sign);
+    vbw = wasm_v128_xor(vbw, sign);
+    dot = wasm_f32x4_pmax(zero, wasm_f32x4_pmin(one, dot));
+
+    const v128_t thresh = wasm_f32x4_splat(0.9995f);
+    const v128_t linear = wasm_f32x4_gt(dot, thresh);
+    const v128_t sd = wasm_f32x4_pmin(thresh, dot);
+
+    const v128_t om = wasm_f32x4_sub(one, sd);
+    const v128_t inv_sin = wasm_f32x4_div(one, wasm_f32x4_sqrt(wasm_f32x4_mul(om, wasm_f32x4_add(one, sd))));
+    v128_t ap = wasm_f32x4_splat(-1.211737770e-03f);
+    ap = wasm_f32x4_add(wasm_f32x4_mul(ap, sd), wasm_f32x4_splat(6.491521428e-03f));
+    ap = wasm_f32x4_add(wasm_f32x4_mul(ap, sd), wasm_f32x4_splat(-1.684105241e-02f));
+    ap = wasm_f32x4_add(wasm_f32x4_mul(ap, sd), wasm_f32x4_splat(3.072212242e-02f));
+    ap = wasm_f32x4_add(wasm_f32x4_mul(ap, sd), wasm_f32x4_splat(-5.011430310e-02f));
+    ap = wasm_f32x4_add(wasm_f32x4_mul(ap, sd), wasm_f32x4_splat(8.896885320e-02f));
+    ap = wasm_f32x4_add(wasm_f32x4_mul(ap, sd), wasm_f32x4_splat(-2.145981556e-01f));
+    ap = wasm_f32x4_add(wasm_f32x4_mul(ap, sd), wasm_f32x4_splat(1.570796298e+00f));
+    const v128_t theta = wasm_f32x4_mul(wasm_f32x4_sqrt(om), ap);
+
+    const v128_t s0 = wasm_v128_bitselect(vomt, wasm_f32x4_mul(kn_w_sin_poly(wasm_f32x4_mul(vomt, theta)), inv_sin), linear);
+    const v128_t s1 = wasm_v128_bitselect(vt, wasm_f32x4_mul(kn_w_sin_poly(wasm_f32x4_mul(vt, theta)), inv_sin), linear);
+
+    v128_t rx = wasm_f32x4_add(wasm_f32x4_mul(s0, vax), wasm_f32x4_mul(s1, vbx));
+    v128_t ry = wasm_f32x4_add(wasm_f32x4_mul(s0, vay), wasm_f32x4_mul(s1, vby));
+    v128_t rz = wasm_f32x4_add(wasm_f32x4_mul(s0, vaz), wasm_f32x4_mul(s1, vbz));
+    v128_t rw = wasm_f32x4_add(wasm_f32x4_mul(s0, vaw), wasm_f32x4_mul(s1, vbw));
+
+    const v128_t lq = wasm_f32x4_add(
+        wasm_f32x4_add(wasm_f32x4_mul(rx, rx), wasm_f32x4_mul(ry, ry)),
+        wasm_f32x4_add(wasm_f32x4_mul(rz, rz), wasm_f32x4_mul(rw, rw)));
+    const v128_t valid = wasm_v128_and(wasm_f32x4_gt(lq, zero), wasm_f32x4_lt(lq, inf));
+    const v128_t inv = wasm_v128_and(valid, wasm_f32x4_div(one, wasm_f32x4_sqrt(lq)));
+    rx = wasm_v128_and(valid, wasm_f32x4_mul(rx, inv));
+    ry = wasm_v128_and(valid, wasm_f32x4_mul(ry, inv));
+    rz = wasm_v128_and(valid, wasm_f32x4_mul(rz, inv));
+    rw = wasm_v128_bitselect(wasm_f32x4_mul(rw, inv), one, valid);
+
+    wasm_v128_store(ox, rx);
+    wasm_v128_store(oy, ry);
+    wasm_v128_store(oz, rz);
+    wasm_v128_store(ow, rw);
 }
 
 void kn_ws_unmask_wasm_simd128(uint8_t *buf, size_t len, uint32_t mask) {
@@ -738,6 +1256,9 @@ const char *kn_asm_backend_name(void) {
 /* Weak references so targets that glob shared/src/*.c without .S still link cleanly. */
 #pragma weak kn_mat4_mul_avx2
 #pragma weak kn_ray_aabb4_avx2
+#pragma weak kn_ray_obb4_avx2
+#pragma weak kn_aabb_sweep_batch_avx2
+#pragma weak kn_quat_slerp4_avx2
 #pragma weak kn_crc32c_sse42
 #pragma weak kn_ws_unmask_avx2
 #pragma weak kn_ws_mask_copy_avx2
@@ -784,6 +1305,67 @@ uint32_t kn_asm_ray_aabb4(
     return kn_ray_aabb4_wasm_simd128(origin, inv_dir, minx, miny, minz, maxx, maxy, maxz, t_max, out_tmin);
 #endif
     return kn_ray_aabb4_scalar(origin, inv_dir, minx, miny, minz, maxx, maxy, maxz, t_max, out_tmin);
+}
+
+uint32_t kn_asm_ray_obb4(
+    const float origin[3],
+    const float dir[3],
+    const KnObb4Soa *boxes,
+    float t_max,
+    float out_tmin[4]) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    const uint32_t caps = kn_asm_cpu_caps();
+    if (kn_ray_obb4_avx2 &&
+        (caps & (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) == (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) {
+        return kn_ray_obb4_avx2(origin, dir, boxes, t_max, out_tmin);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_ray_obb4_wasm_simd128(origin, dir, boxes, t_max, out_tmin);
+#endif
+    return kn_ray_obb4_scalar(origin, dir, boxes, t_max, out_tmin);
+}
+
+size_t kn_asm_aabb_sweep_batch(
+    const float qmin[3],
+    const float qmax[3],
+    const float delta[3],
+    const float *minx,
+    const float *miny,
+    const float *minz,
+    const float *maxx,
+    const float *maxy,
+    const float *maxz,
+    size_t count,
+    uint8_t *out_hits) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    const uint32_t caps = kn_asm_cpu_caps();
+    if (kn_aabb_sweep_batch_avx2 &&
+        (caps & (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) == (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) {
+        return kn_aabb_sweep_batch_avx2(qmin, qmax, delta, minx, miny, minz, maxx, maxy, maxz, count, out_hits);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_aabb_sweep_batch_wasm_simd128(qmin, qmax, delta, minx, miny, minz, maxx, maxy, maxz, count, out_hits);
+#endif
+    return kn_aabb_sweep_batch_scalar(qmin, qmax, delta, minx, miny, minz, maxx, maxy, maxz, count, out_hits);
+}
+
+void kn_asm_quat_slerp4(
+    float ox[4], float oy[4], float oz[4], float ow[4],
+    const float ax[4], const float ay[4], const float az[4], const float aw[4],
+    const float bx[4], const float by[4], const float bz[4], const float bw[4],
+    float t) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    const uint32_t caps = kn_asm_cpu_caps();
+    if (kn_quat_slerp4_avx2 &&
+        (caps & (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) == (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) {
+        kn_quat_slerp4_avx2(ox, oy, oz, ow, ax, ay, az, aw, bx, by, bz, bw, t);
+        return;
+    }
+#elif defined(__wasm_simd128__)
+    kn_quat_slerp4_wasm_simd128(ox, oy, oz, ow, ax, ay, az, aw, bx, by, bz, bw, t);
+    return;
+#endif
+    kn_quat_slerp4_scalar(ox, oy, oz, ow, ax, ay, az, aw, bx, by, bz, bw, t);
 }
 
 uint32_t kn_asm_crc32c(uint32_t seed, const uint8_t *data, size_t len) {
