@@ -330,8 +330,11 @@ static int build_node(NodeList *list, BuildPrim *prims, const int first, const i
     const int index = node_alloc(list);
     if (index < 0) return -1;
     float min[3], max[3];
-    aabb_reset(min, max);
-    for (int i = first; i < first + count; i++) aabb_add_box(min, max, prims[i].min, prims[i].max);
+    if (count > 0) {
+        kn_aabb_merge_batch(min, max, prims[first].min, sizeof(BuildPrim), (size_t) count);
+    } else {
+        aabb_reset(min, max);
+    }
 
     int split = 0;
     if (depth < RT_MAX_DEPTH - 1 && count > 1) split = build_split(prims, first, count, leaf_max, min, max);
@@ -432,9 +435,12 @@ static void blas_refit(RtScene *rt, RtBlas *blas, const Geometry *geometry) {
                                &rt->tris[(size_t) (blas->tri_first + first) * 9],
                                3u * sizeof(float), (size_t) node->b * 3u);
         } else {
-            aabb_reset(node->aabb_min, node->aabb_max);
-            aabb_add_box(node->aabb_min, node->aabb_max, blas->nodes[node->a].aabb_min, blas->nodes[node->a].aabb_max);
-            aabb_add_box(node->aabb_min, node->aabb_max, blas->nodes[node->b].aabb_min, blas->nodes[node->b].aabb_max);
+            float child_boxes[12];
+            memcpy(child_boxes + 0, blas->nodes[node->a].aabb_min, 3 * sizeof(float));
+            memcpy(child_boxes + 3, blas->nodes[node->a].aabb_max, 3 * sizeof(float));
+            memcpy(child_boxes + 6, blas->nodes[node->b].aabb_min, 3 * sizeof(float));
+            memcpy(child_boxes + 9, blas->nodes[node->b].aabb_max, 3 * sizeof(float));
+            kn_aabb_merge_batch(node->aabb_min, node->aabb_max, child_boxes, 6u * sizeof(float), 2u);
         }
     }
     blas->tri_epoch = geometry->tri_epoch;
@@ -869,9 +875,12 @@ void rt_scene_build(RtScene *rt, const Scene *scene, const Scene *shadow_only) {
 
     // the root over both halves (an empty half's inverted box adds nothing)
     RtNode *root = &rt->tlas[0];
-    aabb_reset(root->aabb_min, root->aabb_max);
-    aabb_add_box(root->aabb_min, root->aabb_max, rt->tlas[1].aabb_min, rt->tlas[1].aabb_max);
-    aabb_add_box(root->aabb_min, root->aabb_max, rt->tlas[dyn_at].aabb_min, rt->tlas[dyn_at].aabb_max);
+    float root_boxes[12];
+    memcpy(root_boxes + 0, rt->tlas[1].aabb_min, 3 * sizeof(float));
+    memcpy(root_boxes + 3, rt->tlas[1].aabb_max, 3 * sizeof(float));
+    memcpy(root_boxes + 6, rt->tlas[dyn_at].aabb_min, 3 * sizeof(float));
+    memcpy(root_boxes + 9, rt->tlas[dyn_at].aabb_max, 3 * sizeof(float));
+    kn_aabb_merge_batch(root->aabb_min, root->aabb_max, root_boxes, 6u * sizeof(float), 2u);
     root->a = 1;
     root->b = dyn_at;
     if (!rt->instance_count) rt->tlas_count = 0;

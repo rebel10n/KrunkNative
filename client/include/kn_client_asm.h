@@ -145,6 +145,20 @@ extern "C" {
  * kn_mat4_transpose4* transposes 4 contiguous 4x4 float matrices (64 floats):
  *   out[m*16 + c*4 + r] = in[m*16 + r*4 + c] for m = 0..3, r = 0..3, c = 0..3.
  * Handles unaligned pointers and aliasing (out == in or overlapping ranges).
+ *
+ * kn_mat4_trs_batch* constructs count row-major 4x4 affine TRS matrices
+ * (T * R(q) * S, translation in m[3], m[7], m[11]) from separate contiguous
+ * translation (count * 3), quaternion (count * 4, x, y, z, w), and scale
+ * (count * 3) arrays, matching client/src/gltf.c quaternion rotation order.
+ * Raw quaternions are used without normalization. Handles arbitrary count,
+ * unaligned pointers, and aliasing (out_mats may alias any input array).
+ *
+ * kn_aabb_merge_batch* computes the component-wise [3] enclosing union of
+ * count AABBs stored as contiguous (min[3], max[3]) float pairs separated by
+ * stride_bytes (24 for tightly packed boxes). NaN bounds are ignored matching
+ * (x < acc) ? x : acc and (x > acc) ? x : acc. When count == 0 (or all bounds
+ * are NaN), writes out_min = {FLT_MAX, FLT_MAX, FLT_MAX} and
+ * out_max = {-FLT_MAX, -FLT_MAX, -FLT_MAX}.
  */
 
 enum {
@@ -285,6 +299,18 @@ void kn_vec3_cross_batch_scalar(float *out_xyz,
 void kn_mat4_transpose4_scalar(float out[64],
                                const float in[64]);
 
+void kn_mat4_trs_batch_scalar(float *out_mats,
+                              const float *trans,
+                              const float *quats,
+                              const float *scales,
+                              size_t count);
+
+void kn_aabb_merge_batch_scalar(float out_min[3],
+                                float out_max[3],
+                                const float *in_boxes,
+                                size_t stride_bytes,
+                                size_t count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -416,6 +442,18 @@ void kn_vec3_cross_batch(float *out_xyz,
 
 void kn_mat4_transpose4(float out[64],
                         const float in[64]);
+
+void kn_mat4_trs_batch(float *out_mats,
+                       const float *trans,
+                       const float *quats,
+                       const float *scales,
+                       size_t count);
+
+void kn_aabb_merge_batch(float out_min[3],
+                         float out_max[3],
+                         const float *in_boxes,
+                         size_t stride_bytes,
+                         size_t count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -552,6 +590,18 @@ void kn_vec3_cross_batch_avx2(float *out_xyz,
 
 void kn_mat4_transpose4_avx2(float out[64],
                              const float in[64]);
+
+void kn_mat4_trs_batch_avx2(float *out_mats,
+                            const float *trans,
+                            const float *quats,
+                            const float *scales,
+                            size_t count);
+
+void kn_aabb_merge_batch_avx2(float out_min[3],
+                              float out_max[3],
+                              const float *in_boxes,
+                              size_t stride_bytes,
+                              size_t count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -686,6 +736,18 @@ void kn_vec3_cross_batch_wasm_simd(float *out_xyz,
 
 void kn_mat4_transpose4_wasm_simd(float out[64],
                                   const float in[64]);
+
+void kn_mat4_trs_batch_wasm_simd(float *out_mats,
+                                 const float *trans,
+                                 const float *quats,
+                                 const float *scales,
+                                 size_t count);
+
+void kn_aabb_merge_batch_wasm_simd(float out_min[3],
+                                   float out_max[3],
+                                   const float *in_boxes,
+                                   size_t stride_bytes,
+                                   size_t count);
 #endif
 
 #ifdef __cplusplus

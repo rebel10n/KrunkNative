@@ -48,6 +48,51 @@
 .Lkn_hex_0f:
     .byte 0x0F
 
+/* Hex decode 2-LUT classifier (hi nibble 3='0'..'9', 4='A'..'F', 6='a'..'f'). */
+.p2align 4
+.Lkn_hdec_hi:
+    .byte 0, 0, 0, 1, 2, 0, 2, 0
+    .byte 0, 0, 0, 0, 0, 0, 0, 0
+.Lkn_hdec_lo:
+    .byte 1, 3, 3, 3, 3, 3, 3, 1
+    .byte 1, 1, 0, 0, 0, 0, 0, 0
+.Lkn_hdec_off:
+    .byte 0, 0, 0, 0, 9, 0, 9, 0
+    .byte 0, 0, 0, 0, 0, 0, 0, 0
+.Lkn_hdec_mul:
+    .word 0x0110
+.p2align 4
+.Lkn_hdec_scalar_lut:
+    .fill 48, 1, 0xFF
+    .byte 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
+    .fill 7, 1, 0xFF
+    .byte 10, 11, 12, 13, 14, 15
+    .fill 26, 1, 0xFF
+    .byte 10, 11, 12, 13, 14, 15
+    .fill 153, 1, 0xFF
+
+/* Standard RFC 4648 base64 encode constants (Mula/Lemire vpshufb). */
+.p2align 4
+.Lkn_b64_shuf:
+    .byte 1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10
+.Lkn_b64_lut:
+    .byte 65, 71, -4, -4, -4, -4, -4, -4
+    .byte -4, -4, -4, -4, -19, -16, 0, 0
+.Lkn_b64_alpha:
+    .ascii "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+.Lkn_b64_m0:
+    .long 0x0fc0fc00
+.Lkn_b64_m1:
+    .long 0x04000040
+.Lkn_b64_m2:
+    .long 0x003f03f0
+.Lkn_b64_m3:
+    .long 0x01000010
+.Lkn_b64_c51:
+    .byte 51
+.Lkn_b64_c25:
+    .byte 25
+
 .text
 
 /*
@@ -755,6 +800,386 @@ kn_hex_encode_avx2:
 .Lhex_ret:
     ret
 .size kn_hex_encode_avx2, .-kn_hex_encode_avx2
+
+/*
+ * int kn_hex_decode_avx2(
+ *     uint8_t *out,            %rdi
+ *     const char *in,          %rsi
+ *     size_t len)              %rdx
+ *
+ * Case-insensitive ASCII hex decoder (0-9, a-f, A-F).
+ * 64 ASCII bytes (32 output bytes) per iteration using vpshufb + vpmaddubsw,
+ * 32-byte (16 output bytes) step, and 256-entry scalar LUT tail.
+ * Validates each chunk before writing to out.
+ * Returns (int)(len / 2) on success, 0 when len == 0, -1 on error.
+ */
+.p2align 4
+.globl kn_hex_decode_avx2
+.type kn_hex_decode_avx2, @function
+kn_hex_decode_avx2:
+    testq %rdx, %rdx
+    jz    .Lhdec_ret_zero
+    testq $1, %rdx
+    jnz   .Lhdec_ret_err
+    testq %rdi, %rdi
+    jz    .Lhdec_ret_err
+    testq %rsi, %rsi
+    jz    .Lhdec_ret_err
+
+    /* Reject output lengths that overflow signed int. */
+    movq  %rdx, %r10
+    shrq  $1, %r10
+    movl  $0x7fffffff, %eax
+    cmpq  %rax, %r10
+    ja    .Lhdec_ret_err
+
+    cmpq $32, %rdx
+    jb   .Lhdec_tail
+
+    vbroadcasti128 .Lkn_hdec_hi(%rip), %ymm8
+    vbroadcasti128 .Lkn_hdec_lo(%rip), %ymm9
+    vbroadcasti128 .Lkn_hdec_off(%rip), %ymm10
+    vpbroadcastb   .Lkn_hex_0f(%rip), %ymm11
+    vpbroadcastw   .Lkn_hdec_mul(%rip), %ymm12
+    vpxor          %ymm13, %ymm13, %ymm13
+
+    cmpq $64, %rdx
+    jb   .Lhdec_step32
+
+.p2align 4
+.Lhdec_loop64:
+    vmovdqu  0(%rsi), %ymm0
+    vmovdqu 32(%rsi), %ymm4
+
+    /* First 32 ASCII bytes -> 16 output bytes (ymm0 -> ymm3). */
+    vpsrlw   $4, %ymm0, %ymm1
+    vpand    %ymm11, %ymm1, %ymm1
+    vpand    %ymm11, %ymm0, %ymm2
+    vpshufb  %ymm1, %ymm8, %ymm3
+    vpshufb  %ymm2, %ymm9, %ymm0
+    vpand    %ymm0, %ymm3, %ymm3
+    vpcmpeqb %ymm13, %ymm3, %ymm3
+
+    vpshufb  %ymm1, %ymm10, %ymm1
+    vpaddb   %ymm1, %ymm2, %ymm0
+
+    /* Second 32 ASCII bytes -> 16 output bytes (ymm4 -> ymm7). */
+    vpsrlw   $4, %ymm4, %ymm5
+    vpand    %ymm11, %ymm5, %ymm5
+    vpand    %ymm11, %ymm4, %ymm6
+    vpshufb  %ymm5, %ymm8, %ymm7
+    vpshufb  %ymm6, %ymm9, %ymm4
+    vpand    %ymm4, %ymm7, %ymm7
+    vpcmpeqb %ymm13, %ymm7, %ymm7
+
+    vpor      %ymm7, %ymm3, %ymm3
+    vpmovmskb %ymm3, %eax
+    testl     %eax, %eax
+    jnz       .Lhdec_err_vzero
+
+    vpshufb    %ymm5, %ymm10, %ymm5
+    vpaddb     %ymm5, %ymm6, %ymm4
+
+    /* AT&T vpmaddubsw: src1(signed=%ymm12), src2(unsigned=%ymm0), dst. */
+    vpmaddubsw %ymm12, %ymm0, %ymm0
+    vpmaddubsw %ymm12, %ymm4, %ymm4
+    vpackuswb  %ymm4, %ymm0, %ymm0
+    vpermq     $0xD8, %ymm0, %ymm0
+    vmovdqu    %ymm0, (%rdi)
+
+    addq $64, %rsi
+    addq $32, %rdi
+    subq $64, %rdx
+    cmpq $64, %rdx
+    jae  .Lhdec_loop64
+
+    cmpq $32, %rdx
+    jb   .Lhdec_vzero
+
+.Lhdec_step32:
+    vmovdqu   (%rsi), %ymm0
+    vpsrlw    $4, %ymm0, %ymm1
+    vpand     %ymm11, %ymm1, %ymm1
+    vpand     %ymm11, %ymm0, %ymm2
+    vpshufb   %ymm1, %ymm8, %ymm3
+    vpshufb   %ymm2, %ymm9, %ymm0
+    vpand     %ymm0, %ymm3, %ymm3
+    vpcmpeqb  %ymm13, %ymm3, %ymm3
+    vpmovmskb %ymm3, %eax
+    testl     %eax, %eax
+    jnz       .Lhdec_err_vzero
+
+    vpshufb      %ymm1, %ymm10, %ymm1
+    vpaddb       %ymm1, %ymm2, %ymm0
+    vpmaddubsw   %ymm12, %ymm0, %ymm0
+    vextracti128 $1, %ymm0, %xmm1
+    vpackuswb    %xmm1, %xmm0, %xmm0
+    vmovdqu      %xmm0, (%rdi)
+
+    addq $32, %rsi
+    addq $16, %rdi
+    subq $32, %rdx
+
+.Lhdec_vzero:
+    vzeroupper
+    testq %rdx, %rdx
+    jz    .Lhdec_ret_ok
+
+.Lhdec_tail:
+    leaq .Lkn_hdec_scalar_lut(%rip), %r8
+.p2align 4
+.Lhdec_loop1:
+    movzbl (%rsi), %eax
+    movzbl 1(%rsi), %ecx
+    movzbl (%r8, %rax), %eax
+    movzbl (%r8, %rcx), %ecx
+    movl   %eax, %r9d
+    orl    %ecx, %r9d
+    testb  $0x80, %r9b
+    jnz    .Lhdec_ret_err
+    shll   $4, %eax
+    orl    %ecx, %eax
+    movb   %al, (%rdi)
+    addq   $2, %rsi
+    incq   %rdi
+    subq   $2, %rdx
+    jnz    .Lhdec_loop1
+
+.Lhdec_ret_ok:
+    movl %r10d, %eax
+    ret
+
+.Lhdec_ret_zero:
+    xorl %eax, %eax
+    ret
+
+.Lhdec_err_vzero:
+    vzeroupper
+.Lhdec_ret_err:
+    movl $-1, %eax
+    ret
+.size kn_hex_decode_avx2, .-kn_hex_decode_avx2
+
+/*
+ * void kn_base64_encode_avx2(
+ *     char *out,               %rdi
+ *     const uint8_t *in,       %rsi
+ *     size_t len)              %rdx
+ *
+ * Standard RFC 4648 base64 encoder with '=' padding (no trailing NUL byte).
+ * 48B->64B unrolled AVX2 fast path (guarded at >= 52B), 24B->32B AVX2 step
+ * (guarded at >= 28B), 12B->16B XMM step (guarded at >= 12B), and scalar tail.
+ * Never reads past in + len or before in.
+ */
+.p2align 4
+.globl kn_base64_encode_avx2
+.type kn_base64_encode_avx2, @function
+kn_base64_encode_avx2:
+    testq %rdx, %rdx
+    jz    .Lb64_ret
+    testq %rdi, %rdi
+    jz    .Lb64_ret
+    testq %rsi, %rsi
+    jz    .Lb64_ret
+
+    cmpq $12, %rdx
+    jb   .Lb64_tail
+
+    vbroadcasti128 .Lkn_b64_shuf(%rip), %ymm8
+    vbroadcasti128 .Lkn_b64_lut(%rip), %ymm9
+    vpbroadcastd   .Lkn_b64_m0(%rip), %ymm10
+    vpbroadcastd   .Lkn_b64_m1(%rip), %ymm11
+    vpbroadcastd   .Lkn_b64_m2(%rip), %ymm12
+    vpbroadcastd   .Lkn_b64_m3(%rip), %ymm13
+    vpbroadcastb   .Lkn_b64_c51(%rip), %ymm14
+    vpbroadcastb   .Lkn_b64_c25(%rip), %ymm15
+
+    cmpq $52, %rdx
+    jb   .Lb64_check28
+
+.p2align 4
+.Lb64_loop48:
+    vmovdqu      0(%rsi), %xmm0
+    vinserti128  $1, 12(%rsi), %ymm0, %ymm0
+    vmovdqu      24(%rsi), %xmm4
+    vinserti128  $1, 36(%rsi), %ymm4, %ymm4
+
+    vpshufb  %ymm8, %ymm0, %ymm0
+    vpshufb  %ymm8, %ymm4, %ymm4
+
+    vpand    %ymm10, %ymm0, %ymm1
+    vpmulhuw %ymm11, %ymm1, %ymm1
+    vpand    %ymm12, %ymm0, %ymm2
+    vpmullw  %ymm13, %ymm2, %ymm2
+    vpor     %ymm2, %ymm1, %ymm0
+
+    vpand    %ymm10, %ymm4, %ymm5
+    vpmulhuw %ymm11, %ymm5, %ymm5
+    vpand    %ymm12, %ymm4, %ymm6
+    vpmullw  %ymm13, %ymm6, %ymm6
+    vpor     %ymm6, %ymm5, %ymm4
+
+    vpsubusb %ymm14, %ymm0, %ymm1
+    vpcmpgtb %ymm15, %ymm0, %ymm2
+    vpsubb   %ymm2, %ymm1, %ymm1
+    vpshufb  %ymm1, %ymm9, %ymm1
+    vpaddb   %ymm1, %ymm0, %ymm0
+
+    vpsubusb %ymm14, %ymm4, %ymm5
+    vpcmpgtb %ymm15, %ymm4, %ymm6
+    vpsubb   %ymm6, %ymm5, %ymm5
+    vpshufb  %ymm5, %ymm9, %ymm5
+    vpaddb   %ymm5, %ymm4, %ymm4
+
+    vmovdqu %ymm0,  0(%rdi)
+    vmovdqu %ymm4, 32(%rdi)
+    addq    $48, %rsi
+    addq    $64, %rdi
+    subq    $48, %rdx
+    cmpq    $52, %rdx
+    jae     .Lb64_loop48
+
+.Lb64_check28:
+    cmpq $28, %rdx
+    jb   .Lb64_check12
+
+    vmovdqu      0(%rsi), %xmm0
+    vinserti128  $1, 12(%rsi), %ymm0, %ymm0
+    vpshufb      %ymm8, %ymm0, %ymm0
+    vpand        %ymm10, %ymm0, %ymm1
+    vpmulhuw     %ymm11, %ymm1, %ymm1
+    vpand        %ymm12, %ymm0, %ymm2
+    vpmullw      %ymm13, %ymm2, %ymm2
+    vpor         %ymm2, %ymm1, %ymm0
+    vpsubusb     %ymm14, %ymm0, %ymm1
+    vpcmpgtb     %ymm15, %ymm0, %ymm2
+    vpsubb       %ymm2, %ymm1, %ymm1
+    vpshufb      %ymm1, %ymm9, %ymm1
+    vpaddb       %ymm1, %ymm0, %ymm0
+    vmovdqu      %ymm0, (%rdi)
+    addq         $24, %rsi
+    addq         $32, %rdi
+    subq         $24, %rdx
+
+.Lb64_check12:
+    cmpq $12, %rdx
+    jb   .Lb64_vzero
+
+.p2align 4
+.Lb64_loop12:
+    vmovq    0(%rsi), %xmm0
+    vpinsrd  $2, 8(%rsi), %xmm0, %xmm0
+    vpshufb  %xmm8, %xmm0, %xmm0
+    vpand    %xmm10, %xmm0, %xmm1
+    vpmulhuw %xmm11, %xmm1, %xmm1
+    vpand    %xmm12, %xmm0, %xmm2
+    vpmullw  %xmm13, %xmm2, %xmm2
+    vpor     %xmm2, %xmm1, %xmm0
+    vpsubusb %xmm14, %xmm0, %xmm1
+    vpcmpgtb %xmm15, %xmm0, %xmm2
+    vpsubb   %xmm2, %xmm1, %xmm1
+    vpshufb  %xmm1, %xmm9, %xmm1
+    vpaddb   %xmm1, %xmm0, %xmm0
+    vmovdqu  %xmm0, (%rdi)
+    addq     $12, %rsi
+    addq     $16, %rdi
+    subq     $12, %rdx
+    cmpq     $12, %rdx
+    jae      .Lb64_loop12
+
+.Lb64_vzero:
+    vzeroupper
+    testq %rdx, %rdx
+    jz    .Lb64_ret
+
+.Lb64_tail:
+    leaq .Lkn_b64_alpha(%rip), %r8
+    cmpq $3, %rdx
+    jb   .Lb64_rem
+
+.p2align 4
+.Lb64_loop3:
+    movzbl 0(%rsi), %eax
+    movzbl 1(%rsi), %ecx
+    movzbl 2(%rsi), %r9d
+    shll   $16, %eax
+    shll   $8, %ecx
+    orl    %ecx, %eax
+    orl    %r9d, %eax
+
+    movl   %eax, %ecx
+    shrl   $18, %ecx
+    movzbl (%r8, %rcx), %ecx
+    movb   %cl, 0(%rdi)
+
+    movl   %eax, %ecx
+    shrl   $12, %ecx
+    andl   $63, %ecx
+    movzbl (%r8, %rcx), %ecx
+    movb   %cl, 1(%rdi)
+
+    movl   %eax, %ecx
+    shrl   $6, %ecx
+    andl   $63, %ecx
+    movzbl (%r8, %rcx), %ecx
+    movb   %cl, 2(%rdi)
+
+    andl   $63, %eax
+    movzbl (%r8, %rax), %eax
+    movb   %al, 3(%rdi)
+
+    addq $3, %rsi
+    addq $4, %rdi
+    subq $3, %rdx
+    cmpq $3, %rdx
+    jae  .Lb64_loop3
+
+.Lb64_rem:
+    testq %rdx, %rdx
+    jz    .Lb64_ret
+
+    movzbl 0(%rsi), %eax
+    shll   $16, %eax
+    cmpq   $2, %rdx
+    jb     .Lb64_rem1
+    movzbl 1(%rsi), %ecx
+    shll   $8, %ecx
+    orl    %ecx, %eax
+
+    movl   %eax, %ecx
+    shrl   $18, %ecx
+    movzbl (%r8, %rcx), %ecx
+    movb   %cl, 0(%rdi)
+
+    movl   %eax, %ecx
+    shrl   $12, %ecx
+    andl   $63, %ecx
+    movzbl (%r8, %rcx), %ecx
+    movb   %cl, 1(%rdi)
+
+    shrl   $6, %eax
+    andl   $63, %eax
+    movzbl (%r8, %rax), %eax
+    movb   %al, 2(%rdi)
+    movb   $'=', 3(%rdi)
+    ret
+
+.Lb64_rem1:
+    movl   %eax, %ecx
+    shrl   $18, %ecx
+    movzbl (%r8, %rcx), %ecx
+    movb   %cl, 0(%rdi)
+
+    shrl   $12, %eax
+    andl   $63, %eax
+    movzbl (%r8, %rax), %eax
+    movb   %al, 1(%rdi)
+    movb   $'=', 2(%rdi)
+    movb   $'=', 3(%rdi)
+
+.Lb64_ret:
+    ret
+.size kn_base64_encode_avx2, .-kn_base64_encode_avx2
 
 #endif /* __x86_64__ */
 

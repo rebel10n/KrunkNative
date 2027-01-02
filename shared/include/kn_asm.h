@@ -342,6 +342,27 @@ int kn_asm_utf8_valid(const uint8_t *s, size_t len);
 void kn_hex_encode_scalar(char *out, const uint8_t *in, size_t len);
 void kn_asm_hex_encode(char *out, const uint8_t *in, size_t len);
 
+/*
+ * Case-insensitive hexadecimal decoding (ASCII '0'-'9', 'a'-'f', 'A'-'F').
+ * Writes len / 2 bytes to out and returns (int)(len / 2) on success.
+ * Returns 0 when len == 0 (even if out or in is NULL).
+ * Returns -1 if len is odd, if out or in is NULL (with len > 0), or if any
+ * input byte is not a valid ASCII hex digit. out must hold at least len / 2
+ * bytes and must not overlap in.
+ */
+int kn_hex_decode_scalar(uint8_t *out, const char *in, size_t len);
+int kn_asm_hex_decode(uint8_t *out, const char *in, size_t len);
+
+/*
+ * Standard RFC 4648 base64 encoding with '=' padding (alphabet A-Z, a-z, 0-9,
+ * '+', '/'). Writes ((len + 2) / 3) * 4 ASCII bytes into out. Does not write
+ * a trailing NUL byte; callers needing a C string must set out[out_len] = '\0'.
+ * No-op when len == 0 or when out or in is NULL. out must hold at least
+ * ((len + 2) / 3) * 4 bytes and must not overlap in.
+ */
+void kn_base64_encode_scalar(char *out, const uint8_t *in, size_t len);
+void kn_asm_base64_encode(char *out, const uint8_t *in, size_t len);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -388,6 +409,8 @@ void kn_ws_unmask_avx2(uint8_t *buf, size_t len, uint32_t mask);
 void kn_ws_mask_copy_avx2(uint8_t *dst, const uint8_t *src, size_t len, uint32_t mask);
 int kn_utf8_valid_avx2(const uint8_t *s, size_t len);
 void kn_hex_encode_avx2(char *out, const uint8_t *in, size_t len);
+int kn_hex_decode_avx2(uint8_t *out, const char *in, size_t len);
+void kn_base64_encode_avx2(char *out, const uint8_t *in, size_t len);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -483,6 +506,8 @@ void kn_ws_unmask_wasm_simd128(uint8_t *buf, size_t len, uint32_t mask);
 void kn_ws_mask_copy_wasm_simd128(uint8_t *dst, const uint8_t *src, size_t len, uint32_t mask);
 int kn_utf8_valid_wasm_simd128(const uint8_t *s, size_t len);
 void kn_hex_encode_wasm_simd128(char *out, const uint8_t *in, size_t len);
+int kn_hex_decode_wasm_simd128(uint8_t *out, const char *in, size_t len);
+void kn_base64_encode_wasm_simd128(char *out, const uint8_t *in, size_t len);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],

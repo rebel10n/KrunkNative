@@ -2647,6 +2647,432 @@ kn_mat4_transpose4_avx2:
     ret
     .size kn_mat4_transpose4_avx2, .-kn_mat4_transpose4_avx2
 
+
+/*
+ * void kn_mat4_trs_batch_avx2(
+ *     float *out_mats,      // %rdi (count * 16, row-major 4x4)
+ *     const float *trans,   // %rsi (count * 3)
+ *     const float *quats,   // %rdx (count * 4, x, y, z, w)
+ *     const float *scales,  // %rcx (count * 3)
+ *     size_t count)         // %r8
+ *
+ * Constructs count row-major 4x4 TRS matrices (T * R(q) * S, translation in
+ * m[3], m[7], m[11]) matching client/src/gltf.c quaternion rotation order.
+ * Processes 8 matrices per YMM iteration with zero stack spills and full
+ * aliasing safety (all inputs loaded before storing).
+ */
+    .globl kn_mat4_trs_batch_avx2
+    .type  kn_mat4_trs_batch_avx2, @function
+    .p2align 4
+kn_mat4_trs_batch_avx2:
+    testq   %r8, %r8
+    jz      .Ltrs_ret
+
+    movl    $0x3f800000, %eax   /* 1.0f */
+
+    cmpq    $8, %r8
+    jb      .Ltrs_tail
+
+    .p2align 4
+.Ltrs_loop8:
+    /* Load 8 quaternions and transpose AoS4 -> SoA4 into ymm0(x), ymm1(y), ymm2(z), ymm3(w). */
+    vmovups     0(%rdx), %xmm4
+    vinsertf128 $1, 64(%rdx), %ymm4, %ymm4
+    vmovups     16(%rdx), %xmm5
+    vinsertf128 $1, 80(%rdx), %ymm5, %ymm5
+    vmovups     32(%rdx), %xmm6
+    vinsertf128 $1, 96(%rdx), %ymm6, %ymm6
+    vmovups     48(%rdx), %xmm7
+    vinsertf128 $1, 112(%rdx), %ymm7, %ymm7
+
+    vunpcklps   %ymm5, %ymm4, %ymm8
+    vunpckhps   %ymm5, %ymm4, %ymm9
+    vunpcklps   %ymm7, %ymm6, %ymm10
+    vunpckhps   %ymm7, %ymm6, %ymm11
+    vshufps     $0x44, %ymm10, %ymm8, %ymm0     /* x */
+    vshufps     $0xEE, %ymm10, %ymm8, %ymm1     /* y */
+    vshufps     $0x44, %ymm11, %ymm9, %ymm2     /* z */
+    vshufps     $0xEE, %ymm11, %ymm9, %ymm3     /* w */
+
+    /* Products matching scalar quat-to-matrix formula (no FMA for bit parity). */
+    vaddps      %ymm0, %ymm0, %ymm4             /* x2 */
+    vaddps      %ymm1, %ymm1, %ymm5             /* y2 */
+    vaddps      %ymm2, %ymm2, %ymm6             /* z2 */
+
+    vmulps      %ymm4, %ymm3, %ymm13            /* wx */
+    vmulps      %ymm5, %ymm3, %ymm14            /* wy */
+    vmulps      %ymm6, %ymm3, %ymm15            /* wz */
+
+    vmulps      %ymm5, %ymm1, %ymm7             /* yy */
+    vmulps      %ymm6, %ymm1, %ymm8             /* yz */
+    vmulps      %ymm6, %ymm2, %ymm9             /* zz */
+    vmulps      %ymm4, %ymm0, %ymm10            /* xx */
+    vmulps      %ymm5, %ymm0, %ymm11            /* xy */
+    vmulps      %ymm6, %ymm0, %ymm12            /* xz */
+
+    /* Rotation entries (unscaled). */
+    vmovd           %eax, %xmm0
+    vbroadcastss    %xmm0, %ymm0                /* 1.0f */
+
+    vaddps      %ymm9, %ymm7, %ymm1             /* yy + zz */
+    vsubps      %ymm1, %ymm0, %ymm1             /* r00 */
+    vsubps      %ymm15, %ymm11, %ymm2           /* r01 = xy - wz */
+    vaddps      %ymm14, %ymm12, %ymm3           /* r02 = xz + wy */
+
+    vaddps      %ymm15, %ymm11, %ymm4           /* r10 = xy + wz */
+    vaddps      %ymm9, %ymm10, %ymm5            /* xx + zz */
+    vsubps      %ymm5, %ymm0, %ymm5             /* r11 */
+    vsubps      %ymm13, %ymm8, %ymm6            /* r12 = yz - wx */
+
+    vsubps      %ymm14, %ymm12, %ymm12          /* r20 = xz - wy */
+    vaddps      %ymm13, %ymm8, %ymm8            /* r21 = yz + wx */
+    vaddps      %ymm7, %ymm10, %ymm10           /* xx + yy */
+    vsubps      %ymm10, %ymm0, %ymm10           /* r22 */
+
+    /* Deinterleave 8 scales (96 bytes) into ymm0(sx), ymm7(sy), ymm9(sz). */
+    vmovups     0(%rcx),  %ymm0
+    vmovups     32(%rcx), %ymm7
+    vmovups     64(%rcx), %ymm9
+
+    vperm2f128  $0x30, %ymm7, %ymm0, %ymm11
+    vperm2f128  $0x21, %ymm9, %ymm0, %ymm13
+    vperm2f128  $0x30, %ymm9, %ymm7, %ymm14
+
+    vblendps    $0x44, %ymm13, %ymm11, %ymm0
+    vblendps    $0x22, %ymm14, %ymm0, %ymm0
+    vpermilps   $0x6C, %ymm0, %ymm0             /* sx */
+
+    vblendps    $0x22, %ymm11, %ymm13, %ymm7
+    vblendps    $0x44, %ymm14, %ymm7, %ymm7
+    vpermilps   $0xB1, %ymm7, %ymm7             /* sy */
+
+    vblendps    $0x22, %ymm13, %ymm14, %ymm9
+    vblendps    $0x44, %ymm11, %ymm9, %ymm9
+    vpermilps   $0xC6, %ymm9, %ymm9             /* sz */
+
+    vmulps      %ymm0, %ymm1, %ymm1             /* m00 */
+    vmulps      %ymm0, %ymm4, %ymm4             /* m10 */
+    vmulps      %ymm0, %ymm12, %ymm12           /* m20 */
+
+    vmulps      %ymm7, %ymm2, %ymm2             /* m01 */
+    vmulps      %ymm7, %ymm5, %ymm5             /* m11 */
+    vmulps      %ymm7, %ymm8, %ymm8             /* m21 */
+
+    vmulps      %ymm9, %ymm3, %ymm3             /* m02 */
+    vmulps      %ymm9, %ymm6, %ymm6             /* m12 */
+    vmulps      %ymm9, %ymm10, %ymm10           /* m22 */
+
+    /* Deinterleave 8 translations (96 bytes) into ymm13(tx), ymm14(ty), ymm15(tz). */
+    vmovups     0(%rsi),  %ymm0
+    vmovups     32(%rsi), %ymm7
+    vmovups     64(%rsi), %ymm9
+
+    vperm2f128  $0x30, %ymm7, %ymm0, %ymm11
+    vperm2f128  $0x21, %ymm9, %ymm0, %ymm13
+    vperm2f128  $0x30, %ymm9, %ymm7, %ymm14
+
+    vblendps    $0x44, %ymm13, %ymm11, %ymm0
+    vblendps    $0x22, %ymm14, %ymm0, %ymm0
+    vpermilps   $0x6C, %ymm0, %ymm0             /* tx */
+
+    vblendps    $0x22, %ymm11, %ymm13, %ymm7
+    vblendps    $0x44, %ymm14, %ymm7, %ymm7
+    vpermilps   $0xB1, %ymm7, %ymm7             /* ty */
+
+    vblendps    $0x22, %ymm13, %ymm14, %ymm9
+    vblendps    $0x44, %ymm11, %ymm9, %ymm9
+    vpermilps   $0xC6, %ymm9, %ymm15            /* tz */
+
+    vmovaps     %ymm0, %ymm13                   /* tx */
+    vmovaps     %ymm7, %ymm14                   /* ty */
+
+    /* Store row 0: (m00, m01, m02, tx). */
+    vunpcklps   %ymm2, %ymm1, %ymm0
+    vunpckhps   %ymm2, %ymm1, %ymm7
+    vunpcklps   %ymm13, %ymm3, %ymm9
+    vunpckhps   %ymm13, %ymm3, %ymm11
+    vshufps     $0x44, %ymm9, %ymm0, %ymm1
+    vshufps     $0xEE, %ymm9, %ymm0, %ymm2
+    vshufps     $0x44, %ymm11, %ymm7, %ymm3
+    vshufps     $0xEE, %ymm11, %ymm7, %ymm13
+    vmovups       %xmm1, 0(%rdi)
+    vextractf128  $1, %ymm1, 256(%rdi)
+    vmovups       %xmm2, 64(%rdi)
+    vextractf128  $1, %ymm2, 320(%rdi)
+    vmovups       %xmm3, 128(%rdi)
+    vextractf128  $1, %ymm3, 384(%rdi)
+    vmovups       %xmm13, 192(%rdi)
+    vextractf128  $1, %ymm13, 448(%rdi)
+
+    /* Store row 1: (m10, m11, m12, ty). */
+    vunpcklps   %ymm5, %ymm4, %ymm0
+    vunpckhps   %ymm5, %ymm4, %ymm7
+    vunpcklps   %ymm14, %ymm6, %ymm9
+    vunpckhps   %ymm14, %ymm6, %ymm11
+    vshufps     $0x44, %ymm9, %ymm0, %ymm4
+    vshufps     $0xEE, %ymm9, %ymm0, %ymm5
+    vshufps     $0x44, %ymm11, %ymm7, %ymm6
+    vshufps     $0xEE, %ymm11, %ymm7, %ymm14
+    vmovups       %xmm4, 16(%rdi)
+    vextractf128  $1, %ymm4, 272(%rdi)
+    vmovups       %xmm5, 80(%rdi)
+    vextractf128  $1, %ymm5, 336(%rdi)
+    vmovups       %xmm6, 144(%rdi)
+    vextractf128  $1, %ymm6, 400(%rdi)
+    vmovups       %xmm14, 208(%rdi)
+    vextractf128  $1, %ymm14, 464(%rdi)
+
+    /* Store row 2: (m20, m21, m22, tz). */
+    vunpcklps   %ymm8, %ymm12, %ymm0
+    vunpckhps   %ymm8, %ymm12, %ymm7
+    vunpcklps   %ymm15, %ymm10, %ymm9
+    vunpckhps   %ymm15, %ymm10, %ymm11
+    vshufps     $0x44, %ymm9, %ymm0, %ymm12
+    vshufps     $0xEE, %ymm9, %ymm0, %ymm8
+    vshufps     $0x44, %ymm11, %ymm7, %ymm10
+    vshufps     $0xEE, %ymm11, %ymm7, %ymm15
+    vmovups       %xmm12, 32(%rdi)
+    vextractf128  $1, %ymm12, 288(%rdi)
+    vmovups       %xmm8, 96(%rdi)
+    vextractf128  $1, %ymm8, 352(%rdi)
+    vmovups       %xmm10, 160(%rdi)
+    vextractf128  $1, %ymm10, 416(%rdi)
+    vmovups       %xmm15, 224(%rdi)
+    vextractf128  $1, %ymm15, 480(%rdi)
+
+    /* Store row 3: (0, 0, 0, 1). */
+    vxorps      %xmm0, %xmm0, %xmm0
+    vinsertps   $0x30, %xmm0, %xmm0, %xmm0
+    vmovd       %eax, %xmm1
+    vinsertps   $0x30, %xmm1, %xmm0, %xmm0
+    vmovups     %xmm0, 48(%rdi)
+    vmovups     %xmm0, 112(%rdi)
+    vmovups     %xmm0, 176(%rdi)
+    vmovups     %xmm0, 240(%rdi)
+    vmovups     %xmm0, 304(%rdi)
+    vmovups     %xmm0, 368(%rdi)
+    vmovups     %xmm0, 432(%rdi)
+    vmovups     %xmm0, 496(%rdi)
+
+    addq    $96, %rsi
+    addq    $128, %rdx
+    addq    $96, %rcx
+    addq    $512, %rdi
+    subq    $8, %r8
+    cmpq    $8, %r8
+    jae     .Ltrs_loop8
+
+.Ltrs_tail:
+    testq   %r8, %r8
+    jz      .Ltrs_done
+
+    vmovd   %eax, %xmm14            /* 1.0f */
+    vxorps  %xmm15, %xmm15, %xmm15  /* 0.0f */
+    vinsertps $0x30, %xmm14, %xmm15, %xmm15 /* [0, 0, 0, 1] */
+
+    .p2align 4
+.Ltrs_tloop:
+    vmovups 0(%rdx), %xmm0          /* [x, y, z, w] */
+    vmovsd  0(%rcx), %xmm11
+    vinsertps $0x20, 8(%rcx), %xmm11, %xmm11 /* [sx, sy, sz, 0] */
+    vmovsd  0(%rsi), %xmm12
+    vinsertps $0x20, 8(%rsi), %xmm12, %xmm12 /* [tx, ty, tz, 0] */
+
+    vaddss  %xmm0, %xmm0, %xmm4     /* x2 */
+    vpermilps $0x55, %xmm0, %xmm1   /* y */
+    vpermilps $0xAA, %xmm0, %xmm2   /* z */
+    vpermilps $0xFF, %xmm0, %xmm3   /* w */
+    vaddss  %xmm1, %xmm1, %xmm5     /* y2 */
+    vaddss  %xmm2, %xmm2, %xmm6     /* z2 */
+
+    vmulss  %xmm4, %xmm0, %xmm7     /* xx */
+    vmulss  %xmm5, %xmm0, %xmm8     /* xy */
+    vmulss  %xmm6, %xmm0, %xmm9     /* xz */
+    vmulss  %xmm5, %xmm1, %xmm10    /* yy */
+    vmulss  %xmm6, %xmm1, %xmm13    /* yz */
+    vmulss  %xmm6, %xmm2, %xmm1     /* zz */
+
+    vmulss  %xmm4, %xmm3, %xmm4     /* wx */
+    vmulss  %xmm5, %xmm3, %xmm5     /* wy */
+    vmulss  %xmm6, %xmm3, %xmm6     /* wz */
+
+    vpermilps $0x00, %xmm11, %xmm0  /* sx */
+    vpermilps $0x55, %xmm11, %xmm2  /* sy */
+    vpermilps $0xAA, %xmm11, %xmm3  /* sz */
+
+    /* Row 0 */
+    vaddss  %xmm1, %xmm10, %xmm11
+    vsubss  %xmm11, %xmm14, %xmm11
+    vmulss  %xmm0, %xmm11, %xmm11
+    vmovss  %xmm11, 0(%rdi)
+
+    vsubss  %xmm6, %xmm8, %xmm11
+    vmulss  %xmm2, %xmm11, %xmm11
+    vmovss  %xmm11, 4(%rdi)
+
+    vaddss  %xmm5, %xmm9, %xmm11
+    vmulss  %xmm3, %xmm11, %xmm11
+    vmovss  %xmm11, 8(%rdi)
+
+    vmovss  %xmm12, 12(%rdi)
+
+    /* Row 1 */
+    vaddss  %xmm6, %xmm8, %xmm11
+    vmulss  %xmm0, %xmm11, %xmm11
+    vmovss  %xmm11, 16(%rdi)
+
+    vaddss  %xmm1, %xmm7, %xmm11
+    vsubss  %xmm11, %xmm14, %xmm11
+    vmulss  %xmm2, %xmm11, %xmm11
+    vmovss  %xmm11, 20(%rdi)
+
+    vsubss  %xmm4, %xmm13, %xmm11
+    vmulss  %xmm3, %xmm11, %xmm11
+    vmovss  %xmm11, 24(%rdi)
+
+    vextractps $1, %xmm12, 28(%rdi)
+
+    /* Row 2 */
+    vsubss  %xmm5, %xmm9, %xmm11
+    vmulss  %xmm0, %xmm11, %xmm11
+    vmovss  %xmm11, 32(%rdi)
+
+    vaddss  %xmm4, %xmm13, %xmm11
+    vmulss  %xmm2, %xmm11, %xmm11
+    vmovss  %xmm11, 36(%rdi)
+
+    vaddss  %xmm10, %xmm7, %xmm11
+    vsubss  %xmm11, %xmm14, %xmm11
+    vmulss  %xmm3, %xmm11, %xmm11
+    vmovss  %xmm11, 40(%rdi)
+
+    vextractps $2, %xmm12, 44(%rdi)
+
+    /* Row 3 */
+    vmovups %xmm15, 48(%rdi)
+
+    addq    $12, %rsi
+    addq    $16, %rdx
+    addq    $12, %rcx
+    addq    $64, %rdi
+    decq    %r8
+    jnz     .Ltrs_tloop
+
+.Ltrs_done:
+    vzeroupper
+.Ltrs_ret:
+    ret
+    .size kn_mat4_trs_batch_avx2, .-kn_mat4_trs_batch_avx2
+
+
+/*
+ * void kn_aabb_merge_batch_avx2(
+ *     float out_min[3],     // %rdi
+ *     float out_max[3],     // %rsi
+ *     const float *in_boxes,// %rdx (min[3], max[3] pairs)
+ *     size_t stride_bytes,  // %rcx (24 when tightly packed)
+ *     size_t count)         // %r8
+ *
+ * Merges count AABBs into one enclosing [3] min/max box.
+ * Uses AT&T operand order `vminps %acc, %x, %acc` = (x < acc) ? x : acc so
+ * NaN inputs leave the accumulator unchanged, matching the scalar kernel.
+ * Fast path for stride_bytes == 24 processes 4 boxes (96 bytes = 3 exact YMM
+ * loads) per iteration with zero inner-loop shuffles.
+ */
+    .globl kn_aabb_merge_batch_avx2
+    .type  kn_aabb_merge_batch_avx2, @function
+    .p2align 4
+kn_aabb_merge_batch_avx2:
+    movl            $0x7f7fffff, %eax       /* FLT_MAX */
+    vmovd           %eax, %xmm0
+    vbroadcastss    %xmm0, %ymm0            /* min acc 0 */
+    movl            $0xff7fffff, %eax       /* -FLT_MAX */
+    vmovd           %eax, %xmm3
+    vbroadcastss    %xmm3, %ymm3            /* max acc 0 */
+
+    testq   %r8, %r8
+    jz      .Lam_store_xmm
+
+    cmpq    $24, %rcx
+    jne     .Lam_strided
+
+    cmpq    $4, %r8
+    jb      .Lam_tail
+
+    vmovaps %ymm0, %ymm1                    /* min acc 1 (offset 32) */
+    vmovaps %ymm0, %ymm2                    /* min acc 2 (offset 64) */
+    vmovaps %ymm3, %ymm4                    /* max acc 1 (offset 32) */
+    vmovaps %ymm3, %ymm5                    /* max acc 2 (offset 64) */
+
+    .p2align 4
+.Lam_loop4:
+    vmovups 0(%rdx),  %ymm6
+    vmovups 32(%rdx), %ymm7
+    vmovups 64(%rdx), %ymm8
+
+    vminps  %ymm0, %ymm6, %ymm0
+    vminps  %ymm1, %ymm7, %ymm1
+    vminps  %ymm2, %ymm8, %ymm2
+    vmaxps  %ymm3, %ymm6, %ymm3
+    vmaxps  %ymm4, %ymm7, %ymm4
+    vmaxps  %ymm5, %ymm8, %ymm5
+
+    addq    $96, %rdx
+    subq    $4, %r8
+    cmpq    $4, %r8
+    jae     .Lam_loop4
+
+    /*
+     * Reduce fixed-polarity lanes:
+     *   phase 0: [mn0x mn0y mn0z mx0x | mx0y mx0z mn1x mn1y]
+     *   phase 1: [mn1z mx1x mx1y mx1z | mn2x mn2y mn2z mx2x]
+     *   phase 2: [mx2y mx2z mn3x mn3y | mn3z mx3x mx3y mx3z]
+     */
+    vextractf128    $1, %ymm0, %xmm7        /* [_, _, mn1x, mn1y] */
+    vextractf128    $1, %ymm1, %xmm9        /* [mn2x, mn2y, mn2z, _] */
+    vextractf128    $1, %ymm2, %xmm11       /* [mn3z, _, _, _] */
+    vminps          %xmm9, %xmm0, %xmm0     /* [min02x, min02y, min02z, _] */
+    vshufps         $0x0E, %xmm1, %xmm7, %xmm7   /* [mn1x, mn1y, mn1z, mn1z] */
+    vshufps         $0x0E, %xmm11, %xmm2, %xmm10 /* [mn3x, mn3y, mn3z, mn3z] */
+    vminps          %xmm10, %xmm7, %xmm7    /* [min13x, min13y, min13z, _] */
+    vminps          %xmm7, %xmm0, %xmm0     /* [min_x, min_y, min_z, _] */
+
+    vextractf128    $1, %ymm3, %xmm7        /* [mx0y, mx0z, _, _] */
+    vextractf128    $1, %ymm4, %xmm9        /* [_, _, _, mx2x] */
+    vextractf128    $1, %ymm5, %xmm11       /* [_, mx3x, mx3y, mx3z] */
+    vmaxps          %xmm9, %xmm3, %xmm3     /* [_, _, _, max02x] */
+    vmaxps          %xmm5, %xmm7, %xmm7     /* [max02y, max02z, _, _] */
+    vshufps         $0x4F, %xmm7, %xmm3, %xmm3   /* [max02x, max02x, max02y, max02z] */
+    vpermilps       $0xF9, %xmm3, %xmm3          /* [max02x, max02y, max02z, max02z] */
+    vmaxps          %xmm11, %xmm4, %xmm4    /* [_, max13x, max13y, max13z] */
+    vpermilps       $0xF9, %xmm4, %xmm4          /* [max13x, max13y, max13z, max13z] */
+    vmaxps          %xmm4, %xmm3, %xmm3     /* [max_x, max_y, max_z, _] */
+
+.Lam_tail:
+    testq   %r8, %r8
+    jz      .Lam_store_xmm
+
+    .p2align 4
+.Lam_strided:
+    vmovsd      0(%rdx), %xmm6
+    vinsertps   $0x20, 8(%rdx), %xmm6, %xmm6
+    vmovsd      12(%rdx), %xmm7
+    vinsertps   $0x20, 20(%rdx), %xmm7, %xmm7
+    vminps      %xmm0, %xmm6, %xmm0
+    vmaxps      %xmm3, %xmm7, %xmm3
+    addq        %rcx, %rdx
+    decq        %r8
+    jnz         .Lam_strided
+
+.Lam_store_xmm:
+    vmovsd      %xmm0, 0(%rdi)
+    vextractps  $2, %xmm0, 8(%rdi)
+    vmovsd      %xmm3, 0(%rsi)
+    vextractps  $2, %xmm3, 8(%rsi)
+    vzeroupper
+    ret
+    .size kn_aabb_merge_batch_avx2, .-kn_aabb_merge_batch_avx2
+
 #endif
 
 .section .note.GNU-stack,"",@progbits

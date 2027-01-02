@@ -82,6 +82,41 @@ static void test_encodings(void) {
         CHECK_EQ_INT(kn_hex_encode(all, 256, hx, sizeof hx), 512);
         CHECK_EQ_STR(hx, ref);
         CHECK(hx[512] == 0);
+
+        /* hex_decode roundtrip, uppercase, invalid chars, odd length, cap, and len=0. */
+        uint8_t dec[256];
+        CHECK_EQ_INT(kn_hex_decode(NULL, 0, NULL, 0), 0);
+        CHECK_EQ_INT(kn_hex_decode(hx, 2, dec, 0), -1);
+        CHECK_EQ_INT(kn_hex_decode(hx, 3, dec, sizeof dec), -1);
+        CHECK_EQ_INT(kn_hex_decode(NULL, 2, dec, sizeof dec), -1);
+        CHECK_EQ_INT(kn_hex_decode(hx, 2, NULL, 1), -1);
+        CHECK_EQ_INT(kn_hex_decode(hx, 512, dec, sizeof dec), 256);
+        CHECK(memcmp(dec, all, 256) == 0);
+        for (int i = 0; i < 512; i++) {
+            if (hx[i] >= 'a' && hx[i] <= 'f') hx[i] = (char)(hx[i] - 'a' + 'A');
+        }
+        CHECK_EQ_INT(kn_hex_decode(hx, 512, dec, sizeof dec), 256);
+        CHECK(memcmp(dec, all, 256) == 0);
+        hx[131] = 'G';
+        CHECK_EQ_INT(kn_hex_decode(hx, 512, dec, sizeof dec), -1);
+
+        /* base64_encode lengths 0..131 with padding, cap check, and NUL terminator. */
+        char b64[200];
+        CHECK_EQ_INT(kn_base64_encode(NULL, 0, b64, 1, 0, 1), 0);
+        CHECK(b64[0] == 0);
+        CHECK_EQ_INT(kn_base64_encode(all, 1, b64, 0, 0, 1), -1);
+        CHECK_EQ_INT(kn_base64_encode(all, 1, b64, 4, 0, 1), -1);
+        CHECK_EQ_INT(kn_base64_encode(all, 3, b64, 5, 0, 0), 4);
+        CHECK(b64[4] == 0);
+        CHECK_EQ_INT(kn_base64_encode(NULL, 4, b64, sizeof b64, 0, 1), -1);
+        for (size_t n = 0; n <= 131; n++) {
+            size_t expect = ((n + 2) / 3) * 4;
+            int got = kn_base64_encode(all, n, b64, sizeof b64, 0, 1);
+            CHECK_EQ_INT(got, (int)expect);
+            CHECK(b64[expect] == 0);
+            int dlen = kn_base64_decode(b64, expect, dec, sizeof dec);
+            CHECK(dlen == (int)n && memcmp(dec, all, n) == 0);
+        }
     }
     char acc[29];
     CHECK(kn_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==", acc) == 0);

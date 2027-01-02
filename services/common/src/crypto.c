@@ -2,6 +2,7 @@
 #include "knsvc/crypto.h"
 #include "knsvc/buf.h"
 
+#include <limits.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
@@ -16,10 +17,14 @@
 #endif
 
 #if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
-/* Targets that link kn_shared override this weak ref with the SIMD/AVX2 encoder;
- * standalone knsvc consumers use the inline lowercase nibble loop below. */
+/* Targets that link kn_shared override these weak refs with SIMD/AVX2 kernels;
+ * standalone knsvc consumers use the inline scalar loops below. */
 extern void kn_asm_hex_encode(char *out, const uint8_t *in, size_t len);
+extern int kn_asm_hex_decode(uint8_t *out, const char *in, size_t len);
+extern void kn_asm_base64_encode(char *out, const uint8_t *in, size_t len);
 #pragma weak kn_asm_hex_encode
+#pragma weak kn_asm_hex_decode
+#pragma weak kn_asm_base64_encode
 #endif
 
 #define PW_SALT_LEN 16
@@ -312,7 +317,14 @@ static int hexval(char c) {
 }
 
 int kn_hex_decode(const char *in, size_t len, uint8_t *out, size_t cap) {
-    if (len % 2 || cap < len / 2) return -1;
+    if (len == 0) return 0;
+    if ((len & 1u) || (len >> 1) > cap || (len >> 1) > (size_t)INT_MAX) return -1;
+    if (!in || !out) return -1;
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+    if (kn_asm_hex_decode) {
+        return kn_asm_hex_decode(out, in, len);
+    }
+#endif
     for (size_t i = 0; i < len / 2; i++) {
         int hi = hexval(in[2 * i]), lo = hexval(in[2 * i + 1]);
         if (hi < 0 || lo < 0) return -1;
@@ -322,12 +334,38 @@ int kn_hex_decode(const char *in, size_t len, uint8_t *out, size_t cap) {
 }
 
 int kn_base64_encode(const void *in, size_t len, char *out, size_t cap, int url, int pad) {
+    if (cap == 0) return -1;
+    const size_t full = len / 3;
+    const size_t rem = len % 3;
+    const size_t max_groups = (cap - 1) / 4;
+    size_t need;
+    if (pad) {
+        const size_t total_groups = full + (rem ? 1 : 0);
+        if (total_groups > max_groups) return -1;
+        need = total_groups * 4;
+    } else {
+        const size_t rem_chars = rem ? rem + 1 : 0;
+        if (full > max_groups || cap - 1 - full * 4 < rem_chars) return -1;
+        need = full * 4 + rem_chars;
+    }
+    if (need > (size_t)INT_MAX) return -1;
+    if (len == 0) {
+        if (!out) return -1;
+        out[0] = 0;
+        return 0;
+    }
+    if (!in || !out) return -1;
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+    if (!url && (pad || rem == 0) && kn_asm_base64_encode) {
+        kn_asm_base64_encode(out, (const uint8_t *)in, len);
+        out[need] = 0;
+        return (int)need;
+    }
+#endif
     const char *alpha = url ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
                             : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     const uint8_t *p = in;
     size_t o = 0;
-    size_t need = pad ? ((len + 2) / 3) * 4 : (len / 3) * 4 + (len % 3 ? len % 3 + 1 : 0);
-    if (cap < need + 1) return -1;
     size_t i = 0;
     for (; i + 2 < len; i += 3) {
         uint32_t v = (uint32_t)p[i] << 16 | (uint32_t)p[i + 1] << 8 | p[i + 2];

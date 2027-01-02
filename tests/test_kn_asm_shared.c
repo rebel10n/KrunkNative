@@ -1870,6 +1870,198 @@ static int test_hex_encode(uint32_t *out_mismatches) {
     return mismatches != 0 ? 1 : 0;
 }
 
+static int test_hex_decode(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    int printed = 0;
+    const size_t max_bytes = 65536;
+    const size_t max_hex = max_bytes * 2;
+    uint8_t *orig = (uint8_t *)malloc(max_bytes + 64);
+    char *hx = (char *)malloc(max_hex + 64);
+    uint8_t *ref = (uint8_t *)malloc(max_bytes + 64);
+    uint8_t *got = (uint8_t *)malloc(max_bytes + 64);
+    if (!orig || !hx || !ref || !got) {
+        free(orig); free(hx); free(ref); free(got);
+        return 1;
+    }
+    for (size_t i = 0; i < max_bytes + 32; i++) {
+        orig[i] = (uint8_t)(rng_next() & 0xffu);
+    }
+
+    /* NULL, zero-length, and odd-length guards. */
+    got[0] = 0xCCu;
+    if (kn_asm_hex_decode(NULL, NULL, 0) != 0 || kn_hex_decode_scalar(NULL, NULL, 0) != 0) mismatches++;
+    if (kn_asm_hex_decode(got, NULL, 2) != -1 || kn_asm_hex_decode(NULL, hx, 2) != -1) mismatches++;
+    if (kn_asm_hex_decode(got, "abc", 3) != -1 || kn_asm_hex_decode(got, "a", 1) != -1) mismatches++;
+    if (kn_asm_hex_decode(got, "0123456789abcdef0123456789abcdef0", 33) != -1) mismatches++;
+    if (got[0] != 0xCCu) mismatches++;
+
+    /* Exhaustive byte counts 0..131 (hex lengths 0..262), mixed case, unaligned +1 offsets, sentinels. */
+    static const char hex_lo[] = "0123456789abcdef";
+    static const char hex_hi[] = "0123456789ABCDEF";
+    for (size_t n = 0; n <= 131; n++) {
+        size_t hlen = n * 2;
+        for (size_t soff = 0; soff < 4; soff++) {
+            size_t doff = ((n + soff) & 3u) + 1u;
+            for (size_t i = 0; i < n; i++) {
+                const char *lut = ((i + soff) & 1u) ? hex_hi : hex_lo;
+                hx[soff + 2 * i] = lut[orig[i] >> 4];
+                hx[soff + 2 * i + 1] = lut[orig[i] & 15u];
+            }
+            memset(ref + doff - 1, 0xCC, n + 2);
+            memset(got + doff - 1, 0xCC, n + 2);
+            int r = kn_hex_decode_scalar(ref + doff, hx + soff, hlen);
+            int g = kn_asm_hex_decode(got + doff, hx + soff, hlen);
+            if (r != (int)n || g != (int)n ||
+                got[doff - 1] != 0xCCu || got[doff + n] != 0xCCu ||
+                memcmp(ref + doff, got + doff, n) != 0 ||
+                memcmp(orig, got + doff, n) != 0) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL hex_decode n=%zu soff=%zu doff=%zu r=%d g=%d\n",
+                            n, soff, doff, r, g);
+                    printed++;
+                }
+                mismatches++;
+            }
+        }
+    }
+
+    /* Full 0x00..0xFF single-byte validity check at every position across chunk sizes. */
+    const size_t test_hlens[] = {2, 30, 32, 34, 62, 64, 66, 96, 128, 130};
+    for (size_t li = 0; li < sizeof(test_hlens) / sizeof(test_hlens[0]); li++) {
+        size_t hlen = test_hlens[li];
+        memset(hx + 1, 'a', hlen);
+        for (int b = 0; b < 256; b++) {
+            int expect_ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+            size_t pos = ((size_t)b * 7u) % hlen;
+            hx[1 + pos] = (char)(uint8_t)b;
+            int r = kn_hex_decode_scalar(ref + 1, hx + 1, hlen);
+            int g = kn_asm_hex_decode(got + 1, hx + 1, hlen);
+            int exp = expect_ok ? (int)(hlen / 2) : -1;
+            if (r != exp || g != exp || (expect_ok && memcmp(ref + 1, got + 1, hlen / 2) != 0)) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL hex_decode char=0x%02x hlen=%zu pos=%zu r=%d g=%d exp=%d\n",
+                            b, hlen, pos, r, g, exp);
+                    printed++;
+                }
+                mismatches++;
+            }
+            hx[1 + pos] = 'a';
+        }
+    }
+
+    /* Invalid char at every position in a 130-char hex string. */
+    memset(hx + 1, '5', 130);
+    for (size_t pos = 0; pos < 130; pos++) {
+        hx[1 + pos] = 'G';
+        if (kn_asm_hex_decode(got + 1, hx + 1, 130) != -1) {
+            if (printed < 8) {
+                fprintf(stderr, "FAIL hex_decode invalid 'G' at pos=%zu\n", pos);
+                printed++;
+            }
+            mismatches++;
+        }
+        hx[1 + pos] = '5';
+    }
+
+    /* 64 KiB roundtrip with sentinels. */
+    kn_asm_hex_encode(hx + 1, orig, max_bytes);
+    ref[0] = got[0] = 0x5Au;
+    ref[max_bytes + 1] = got[max_bytes + 1] = 0xA5u;
+    int r64 = kn_hex_decode_scalar(ref + 1, hx + 1, max_hex);
+    int g64 = kn_asm_hex_decode(got + 1, hx + 1, max_hex);
+    if (r64 != (int)max_bytes || g64 != (int)max_bytes ||
+        got[0] != 0x5Au || got[max_bytes + 1] != 0xA5u ||
+        memcmp(ref + 1, got + 1, max_bytes) != 0) {
+        mismatches++;
+    }
+
+    free(orig); free(hx); free(ref); free(got);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
+static int test_base64_encode(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    int printed = 0;
+    const size_t cap = 65536 + 64;
+    uint8_t *in = (uint8_t *)malloc(cap);
+    char *ref = (char *)malloc(((cap + 2) / 3) * 4 + 16);
+    char *got = (char *)malloc(((cap + 2) / 3) * 4 + 16);
+    if (!in || !ref || !got) {
+        free(in); free(ref); free(got);
+        return 1;
+    }
+    for (size_t i = 0; i < cap; i++) {
+        in[i] = (uint8_t)(rng_next() & 0xffu);
+    }
+
+    /* NULL and zero-length guards. */
+    got[0] = (char)0xCC;
+    kn_asm_base64_encode(NULL, in, 16);
+    kn_asm_base64_encode(got, NULL, 16);
+    kn_asm_base64_encode(got, in, 0);
+    if ((uint8_t)got[0] != 0xCCu) {
+        mismatches++;
+    }
+
+    /* RFC 4648 section 10 test vectors. */
+    static const char *rfc_in[] = {"", "f", "fo", "foo", "foob", "fooba", "foobar"};
+    static const char *rfc_out[] = {"", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"};
+    for (size_t i = 0; i < sizeof(rfc_in) / sizeof(rfc_in[0]); i++) {
+        size_t n = strlen(rfc_in[i]);
+        size_t en = strlen(rfc_out[i]);
+        memset(got, 0xCC, en + 2);
+        kn_asm_base64_encode(got + 1, (const uint8_t *)rfc_in[i], n);
+        if ((uint8_t)got[0] != 0xCCu || (uint8_t)got[1 + en] != 0xCCu ||
+            memcmp(got + 1, rfc_out[i], en) != 0) {
+            if (printed < 8) {
+                fprintf(stderr, "FAIL base64_encode RFC vector %zu\n", i);
+                printed++;
+            }
+            mismatches++;
+        }
+    }
+
+    /* Exhaustive lengths 0..131 (all mod-3, 12B, 24B, 28B, 48B, 52B boundaries), unaligned +1 offsets, sentinels. */
+    for (size_t len = 0; len <= 131; len++) {
+        size_t out_n = ((len + 2) / 3) * 4;
+        for (size_t soff = 0; soff < 4; soff++) {
+            size_t doff = ((len + soff) & 3u) + 1u;
+            memset(ref + doff - 1, 0xCC, out_n + 2);
+            memset(got + doff - 1, 0xCC, out_n + 2);
+            kn_base64_encode_scalar(ref + doff, in + soff, len);
+            kn_asm_base64_encode(got + doff, in + soff, len);
+            if ((uint8_t)got[doff - 1] != 0xCCu || (uint8_t)got[doff + out_n] != 0xCCu ||
+                memcmp(ref + doff, got + doff, out_n) != 0) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL base64_encode len=%zu soff=%zu doff=%zu\n", len, soff, doff);
+                    printed++;
+                }
+                mismatches++;
+            }
+        }
+    }
+
+    /* 64 KiB parity with sentinels (and 65535 mod 3 == 0, 65534 mod 3 == 2, 65536 mod 3 == 1). */
+    const size_t big_lens[3] = {65534, 65535, 65536};
+    for (size_t bi = 0; bi < 3; bi++) {
+        size_t n = big_lens[bi];
+        size_t out_n = ((n + 2) / 3) * 4;
+        ref[0] = got[0] = (char)0x5A;
+        ref[out_n + 1] = got[out_n + 1] = (char)0xA5;
+        kn_base64_encode_scalar(ref + 1, in + 1, n);
+        kn_asm_base64_encode(got + 1, in + 1, n);
+        if ((uint8_t)got[0] != 0x5Au || (uint8_t)got[out_n + 1] != 0xA5u ||
+            memcmp(ref + 1, got + 1, out_n) != 0) {
+            mismatches++;
+        }
+    }
+
+    free(in); free(ref); free(got);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -2568,6 +2760,77 @@ static void bench_all(void) {
         free(hin);
         free(hout);
     }
+
+    /* 20. hex_decode (4 KiB and 64 KiB output bytes; 8 KiB / 128 KiB ASCII hex input) */
+    {
+        const size_t hsizes[2] = {4096, 65536};
+        const int hiters[2] = {50000, 5000};
+        uint8_t *raw = (uint8_t *)malloc(65536);
+        char *hx = (char *)malloc(65536 * 2);
+        uint8_t *out = (uint8_t *)malloc(65536);
+        if (raw && hx && out) {
+            for (size_t i = 0; i < 65536; i++) {
+                raw[i] = (uint8_t)(rng_next() & 0xffu);
+            }
+            kn_asm_hex_encode(hx, raw, 65536);
+            for (int s = 0; s < 2; s++) {
+                size_t sz = hsizes[s];
+                size_t hlen = sz * 2;
+                int iters = hiters[s];
+                int acc = 0;
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_hex_decode_scalar(out, hx, hlen);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc ^ out[0];
+
+                acc = 0;
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_asm_hex_decode(out, hx, hlen);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc ^ out[0];
+                printf("BENCH hex_decode_%zu: scalar=%.2f ns/op (%.2f GB/s in)  asm=%.2f ns/op (%.2f GB/s in)  speedup=%.2fx\n",
+                       sz, t_scalar, (double)hlen / t_scalar, t_asm, (double)hlen / t_asm, t_scalar / t_asm);
+            }
+        }
+        free(raw); free(hx); free(out);
+    }
+
+    /* 21. base64_encode (4 KiB and 64 KiB) */
+    {
+        const size_t bsizes[2] = {4096, 65536};
+        const int biters[2] = {50000, 5000};
+        uint8_t *bin = (uint8_t *)malloc(65536);
+        char *bout = (char *)malloc(((65536 + 2) / 3) * 4);
+        if (bin && bout) {
+            for (size_t i = 0; i < 65536; i++) {
+                bin[i] = (uint8_t)(rng_next() & 0xffu);
+            }
+            for (int s = 0; s < 2; s++) {
+                size_t sz = bsizes[s];
+                int iters = biters[s];
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_base64_encode_scalar(bout, bin, sz);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)(uint8_t)bout[0];
+
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_asm_base64_encode(bout, bin, sz);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)(uint8_t)bout[0];
+                printf("BENCH base64_encode_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, (double)sz / t_scalar, t_asm, (double)sz / t_asm, t_scalar / t_asm);
+            }
+        }
+        free(bin); free(bout);
+    }
 }
 
 int main(void) {
@@ -2602,6 +2865,14 @@ int main(void) {
     uint32_t hex_mm = 0;
     int rc_hex = test_hex_encode(&hex_mm);
     printf("PARITY hex_encode: mismatches=%u  status=%s\n", hex_mm, rc_hex == 0 ? "PASS" : "FAIL");
+
+    uint32_t hdec_mm = 0;
+    int rc_hdec = test_hex_decode(&hdec_mm);
+    printf("PARITY hex_decode: mismatches=%u  status=%s\n", hdec_mm, rc_hdec == 0 ? "PASS" : "FAIL");
+
+    uint32_t b64_mm = 0;
+    int rc_b64 = test_base64_encode(&b64_mm);
+    printf("PARITY base64_encode: mismatches=%u  status=%s\n", b64_mm, rc_b64 == 0 ? "PASS" : "FAIL");
 
     uint32_t aabb_mm = 0;
     int rc_aabb = test_aabb_overlap4(&aabb_mm);
@@ -2722,7 +2993,7 @@ int main(void) {
     printf("PARITY map_spatial_ray_obb4: mismatches=%u  status=%s\n",
            ms_obb_mm, rc_ms_obb == 0 ? "PASS" : "FAIL");
 
-    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_aabb || rc_dist || rc_vel ||
+    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_hdec || rc_b64 || rc_aabb || rc_dist || rc_vel ||
         rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp ||
         rc_obb || rc_sw || rc_slerp || rc_ms_obb) {
         return 1;

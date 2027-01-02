@@ -4,6 +4,7 @@
 
 #include "kn_client_asm.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2816,6 +2817,433 @@ static void bench_w12_geom(void) {
            (m1 - m0) / (m2 - m1), (double)msink);
 }
 
+static void gltf_ref_trs_euler(float m[16], const float t[3], const float q[4], const float s[3]) {
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    const float m11 = 1.0f - 2.0f * (y * y + z * z);
+    const float m12 = 2.0f * (x * y - w * z);
+    const float m13 = 2.0f * (x * z + w * y);
+    const float m22 = 1.0f - 2.0f * (x * x + z * z);
+    const float m23 = 2.0f * (y * z - w * x);
+    const float m32 = 2.0f * (y * z + w * x);
+    const float m33 = 1.0f - 2.0f * (x * x + y * y);
+    const float ey = asinf(m13 < -1.0f ? -1.0f : (m13 > 1.0f ? 1.0f : m13));
+    float ex, ez;
+    if (fabsf(m13) < 0.9999999f) {
+        ex = atan2f(-m23, m33);
+        ez = atan2f(-m12, m11);
+    } else {
+        ex = atan2f(m32, m22);
+        ez = 0.0f;
+    }
+    const float cx = cosf(ex), sx = sinf(ex);
+    const float cy = cosf(ey), sy = sinf(ey);
+    const float cz = cosf(ez), sz = sinf(ez);
+    const float r[9] = {
+        cy * cz, -cy * sz, sy,
+        cx * sz + sx * sy * cz, cx * cz - sx * sy * sz, -sx * cy,
+        sx * sz - cx * sy * cz, sx * cz + cx * sy * sz, cx * cy,
+    };
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) m[i * 4 + j] = r[i * 3 + j] * s[j];
+    }
+    m[3] = t[0]; m[7] = t[1]; m[11] = t[2];
+    m[12] = m[13] = m[14] = 0.0f; m[15] = 1.0f;
+}
+
+static int test_mat4_trs_batch(int *out_errors, float *out_max_err) {
+    int errors = 0;
+    float max_err = 0.0f;
+    float max_euler_err = 0.0f;
+    const uint32_t SENT_U32 = 0xFEEDFACEu;
+    float sent;
+    memcpy(&sent, &SENT_U32, sizeof(sent));
+
+    static const size_t counts[] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 257
+    };
+    const size_t ncounts = sizeof(counts) / sizeof(counts[0]);
+
+    for (size_t ci = 0; ci < ncounts; ci++) {
+        const size_t n = counts[ci];
+        for (int off = 0; off <= 1; off++) {
+            const size_t nt = n * 3u;
+            const size_t nq = n * 4u;
+            const size_t nm = n * 16u;
+            float *raw_t = (float *)malloc((nt + 2u) * sizeof(float));
+            float *raw_q = (float *)malloc((nq + 2u) * sizeof(float));
+            float *raw_s = (float *)malloc((nt + 2u) * sizeof(float));
+            float *raw_ref = (float *)malloc((nm + 2u) * sizeof(float));
+            float *raw_got = (float *)malloc((nm + 2u) * sizeof(float));
+            if (!raw_t || !raw_q || !raw_s || !raw_ref || !raw_got) {
+                free(raw_t); free(raw_q); free(raw_s); free(raw_ref); free(raw_got);
+                errors++;
+                continue;
+            }
+            raw_t[0] = raw_t[1 + nt] = sent;
+            raw_q[0] = raw_q[1 + nq] = sent;
+            raw_s[0] = raw_s[1 + nt] = sent;
+            raw_ref[0] = raw_ref[1 + nm] = sent;
+            raw_got[0] = raw_got[1 + nm] = sent;
+            float *tp = raw_t + off;
+            float *qp = raw_q + off;
+            float *sp = raw_s + off;
+            float *rp = raw_ref + off;
+            float *gp = raw_got + off;
+
+            for (size_t i = 0; i < n; i++) {
+                tp[i * 3u + 0] = rng_f32(-50.0f, 50.0f);
+                tp[i * 3u + 1] = rng_f32(-50.0f, 50.0f);
+                tp[i * 3u + 2] = rng_f32(-50.0f, 50.0f);
+                float qx = rng_f32(-1.0f, 1.0f);
+                float qy = rng_f32(-1.0f, 1.0f);
+                float qz = rng_f32(-1.0f, 1.0f);
+                float qw = rng_f32(-1.0f, 1.0f);
+                if (i == 0) {
+                    /* Identity quaternion. */
+                    qx = 0.0f; qy = 0.0f; qz = 0.0f; qw = 1.0f;
+                } else if (i == 1) {
+                    /* Negated identity quaternion. */
+                    qx = 0.0f; qy = 0.0f; qz = 0.0f; qw = -1.0f;
+                } else if (i == 2) {
+                    /* Non-unit quaternion. */
+                    qx = 1.2f; qy = -0.8f; qz = 0.5f; qw = 2.3f;
+                } else if (i == 3) {
+                    /* Zero quaternion. */
+                    qx = 0.0f; qy = 0.0f; qz = 0.0f; qw = 0.0f;
+                } else if ((i % 7u) == 0u) {
+                    /* Normalized random quaternion, cross-checked against gltf.c Euler path. */
+                    float l = sqrtf(qx * qx + qy * qy + qz * qz + qw * qw);
+                    if (l > 0.0f) { qx /= l; qy /= l; qz /= l; qw /= l; }
+                    else { qx = qy = qz = 0.0f; qw = 1.0f; }
+                } else if ((i % 5u) == 0u) {
+                    /* Negative-sign normalized quaternion. */
+                    float l = sqrtf(qx * qx + qy * qy + qz * qz + qw * qw);
+                    if (l > 0.0f) { qx = -qx / l; qy = -qy / l; qz = -qz / l; qw = -qw / l; }
+                }
+                qp[i * 4u + 0] = qx;
+                qp[i * 4u + 1] = qy;
+                qp[i * 4u + 2] = qz;
+                qp[i * 4u + 3] = qw;
+
+                sp[i * 3u + 0] = rng_f32(-4.0f, 4.0f);
+                sp[i * 3u + 1] = rng_f32(-4.0f, 4.0f);
+                sp[i * 3u + 2] = rng_f32(-4.0f, 4.0f);
+                if (i == 1) {
+                    /* Zero scale on all axes. */
+                    sp[i * 3u + 0] = sp[i * 3u + 1] = sp[i * 3u + 2] = 0.0f;
+                } else if (i == 2) {
+                    /* Mixed zero and negative scales. */
+                    sp[i * 3u + 0] = -2.5f; sp[i * 3u + 1] = 0.0f; sp[i * 3u + 2] = -0.5f;
+                }
+            }
+
+            if (off == 0 && n == 19) {
+                /* Inject NaN into one quaternion component to verify exact NaN parity. */
+                uint32_t nan_bits = 0x7fc00123u;
+                memcpy(&qp[11u * 4u + 2], &nan_bits, sizeof(float));
+            }
+
+            kn_mat4_trs_batch_scalar(rp, tp, qp, sp, n);
+            kn_mat4_trs_batch(gp, tp, qp, sp, n);
+
+            for (size_t i = 0; i < nm; i++) {
+                const int rn = isnan(rp[i]);
+                const int gn = isnan(gp[i]);
+                if (rn || gn) {
+                    if (rn != gn) {
+                        if (errors < 8) {
+                            fprintf(stderr, "FAIL mat4_trs NaN n=%zu off=%d i=%zu ref=%g got=%g\n",
+                                    n, off, i, rp[i], gp[i]);
+                        }
+                        errors++;
+                    }
+                    continue;
+                }
+                const float err = fabsf(rp[i] - gp[i]);
+                if (err > max_err) max_err = err;
+                if (err != 0.0f) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL mat4_trs n=%zu off=%d i=%zu ref=%.9g got=%.9g err=%g\n",
+                                n, off, i, rp[i], gp[i], err);
+                    }
+                    errors++;
+                }
+            }
+
+            /* Cross-check normalized quaternions against gltf.c Euler XYZ formula. */
+            if (off == 0 && n == 257) {
+                for (size_t i = 0; i < n; i++) {
+                    const float *q = qp + i * 4u;
+                    const float len2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+                    if (fabsf(len2 - 1.0f) > 1e-4f) continue;
+                    float em[16];
+                    gltf_ref_trs_euler(em, tp + i * 3u, q, sp + i * 3u);
+                    for (int k = 0; k < 16; k++) {
+                        const float e = fabsf(gp[i * 16u + (size_t)k] - em[k]);
+                        if (e > max_euler_err) max_euler_err = e;
+                        if (e > 5e-5f) {
+                            if (errors < 8) {
+                                fprintf(stderr, "FAIL mat4_trs euler parity i=%zu k=%d got=%g euler=%g err=%g\n",
+                                        i, k, gp[i * 16u + (size_t)k], em[k], e);
+                            }
+                            errors++;
+                        }
+                    }
+                }
+            }
+
+            if (off == 1) {
+                if (memcmp(&raw_got[0], &sent, 4) != 0 || memcmp(&raw_got[1 + nm], &sent, 4) != 0) {
+                    if (errors < 8) fprintf(stderr, "FAIL mat4_trs sentinel n=%zu\n", n);
+                    errors++;
+                }
+            }
+
+            free(raw_t); free(raw_q); free(raw_s); free(raw_ref); free(raw_got);
+        }
+    }
+
+    /* Verify q and -q produce identical matrices, plus count==1 aliasing. */
+    {
+        float t[3] = {3.0f, -4.5f, 9.25f};
+        float q_pos[4] = {0.2f, -0.4f, 0.6f, 0.663325f};
+        float q_neg[4] = {-q_pos[0], -q_pos[1], -q_pos[2], -q_pos[3]};
+        float s[3] = {1.5f, -2.0f, 0.75f};
+        float m_pos[16], m_neg[16];
+        kn_mat4_trs_batch(m_pos, t, q_pos, s, 1u);
+        kn_mat4_trs_batch(m_neg, t, q_neg, s, 1u);
+        for (int k = 0; k < 16; k++) {
+            const float e = fabsf(m_pos[k] - m_neg[k]);
+            if (e > 1e-6f) {
+                fprintf(stderr, "FAIL mat4_trs neg-quat k=%d pos=%g neg=%g\n", k, m_pos[k], m_neg[k]);
+                errors++;
+            }
+        }
+
+        float alias_t[16], alias_q[16], alias_s[16];
+        memcpy(alias_t, t, sizeof(t));
+        memcpy(alias_q, q_pos, sizeof(q_pos));
+        memcpy(alias_s, s, sizeof(s));
+        kn_mat4_trs_batch(alias_t, alias_t, q_pos, s, 1u);
+        kn_mat4_trs_batch(alias_q, t, alias_q, s, 1u);
+        kn_mat4_trs_batch(alias_s, t, q_pos, alias_s, 1u);
+        if (memcmp(m_pos, alias_t, sizeof(m_pos)) != 0 ||
+            memcmp(m_pos, alias_q, sizeof(m_pos)) != 0 ||
+            memcmp(m_pos, alias_s, sizeof(m_pos)) != 0) {
+            fprintf(stderr, "FAIL mat4_trs count=1 aliasing\n");
+            errors++;
+        }
+    }
+
+    printf("mat4_trs_batch:   backend=%s max_abs_err=%g euler_max_err=%g parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_err, max_euler_err, errors);
+    *out_errors += errors;
+    *out_max_err = max_err;
+    return errors == 0 ? 0 : 1;
+}
+
+static int test_aabb_merge_batch(int *out_errors) {
+    int errors = 0;
+    const uint32_t SENT_U32 = 0xFEEDFACEu;
+    float sent;
+    memcpy(&sent, &SENT_U32, sizeof(sent));
+
+    static const size_t counts[] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 1027
+    };
+    static const size_t strides[] = {24u, 32u, 40u, 64u};
+    const size_t ncounts = sizeof(counts) / sizeof(counts[0]);
+    const size_t nstrides = sizeof(strides) / sizeof(strides[0]);
+
+    for (size_t si = 0; si < nstrides; si++) {
+        const size_t stride = strides[si];
+        const size_t sf = stride / sizeof(float);
+        for (size_t ci = 0; ci < ncounts; ci++) {
+            const size_t n = counts[ci];
+            for (int off = 0; off <= 1; off++) {
+                const size_t nf = n * sf;
+                float *raw = (float *)malloc((nf + 2u) * sizeof(float));
+                if (!raw) { errors++; continue; }
+                for (size_t i = 0; i < nf + 2u; i++) raw[i] = sent;
+                float *bp = raw + off;
+                for (size_t i = 0; i < n; i++) {
+                    float *b = bp + i * sf;
+                    b[0] = rng_f32(-500.0f, 500.0f);
+                    b[1] = rng_f32(-500.0f, 500.0f);
+                    b[2] = rng_f32(-500.0f, 500.0f);
+                    b[3] = b[0] + rng_f32(0.0f, 50.0f);
+                    b[4] = b[1] + rng_f32(0.0f, 50.0f);
+                    b[5] = b[2] + rng_f32(0.0f, 50.0f);
+                }
+
+                float raw_rmin[5], raw_rmax[5], raw_gmin[5], raw_gmax[5];
+                for (int k = 0; k < 5; k++) {
+                    raw_rmin[k] = raw_rmax[k] = raw_gmin[k] = raw_gmax[k] = sent;
+                }
+                kn_aabb_merge_batch_scalar(raw_rmin + off, raw_rmax + off, bp, stride, n);
+                kn_aabb_merge_batch(raw_gmin + off, raw_gmax + off, bp, stride, n);
+
+                if (memcmp(raw_rmin + off, raw_gmin + off, 3 * sizeof(float)) != 0 ||
+                    memcmp(raw_rmax + off, raw_gmax + off, 3 * sizeof(float)) != 0) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL aabb_merge stride=%zu n=%zu off=%d min=(%g,%g,%g vs %g,%g,%g) max=(%g,%g,%g vs %g,%g,%g)\n",
+                                stride, n, off,
+                                raw_rmin[off + 0], raw_rmin[off + 1], raw_rmin[off + 2],
+                                raw_gmin[off + 0], raw_gmin[off + 1], raw_gmin[off + 2],
+                                raw_rmax[off + 0], raw_rmax[off + 1], raw_rmax[off + 2],
+                                raw_gmax[off + 0], raw_gmax[off + 1], raw_gmax[off + 2]);
+                    }
+                    errors++;
+                }
+                if (off == 1) {
+                    if (memcmp(&raw_gmin[0], &sent, 4) != 0 || memcmp(&raw_gmin[4], &sent, 4) != 0 ||
+                        memcmp(&raw_gmax[0], &sent, 4) != 0 || memcmp(&raw_gmax[4], &sent, 4) != 0) {
+                        if (errors < 8) fprintf(stderr, "FAIL aabb_merge sentinel stride=%zu n=%zu\n", stride, n);
+                        errors++;
+                    }
+                }
+                free(raw);
+            }
+        }
+    }
+
+    /* Empty (count=0) exact FLT_MAX / -FLT_MAX check. */
+    {
+        float mn[3] = {0}, mx[3] = {0};
+        kn_aabb_merge_batch(mn, mx, NULL, 24u, 0u);
+        if (mn[0] != FLT_MAX || mn[1] != FLT_MAX || mn[2] != FLT_MAX ||
+            mx[0] != -FLT_MAX || mx[1] != -FLT_MAX || mx[2] != -FLT_MAX) {
+            fprintf(stderr, "FAIL aabb_merge empty\n");
+            errors++;
+        }
+    }
+
+    /* All-NaN boxes (counts 1..11) must return FLT_MAX / -FLT_MAX. */
+    {
+        uint32_t nan_bits = 0x7fc00001u;
+        float nan_f;
+        memcpy(&nan_f, &nan_bits, sizeof(nan_f));
+        float boxes[11 * 6];
+        for (int i = 0; i < 11 * 6; i++) boxes[i] = nan_f;
+        for (size_t n = 1; n <= 11; n++) {
+            float rmin[3], rmax[3], gmin[3], gmax[3];
+            kn_aabb_merge_batch_scalar(rmin, rmax, boxes, 24u, n);
+            kn_aabb_merge_batch(gmin, gmax, boxes, 24u, n);
+            if (memcmp(rmin, gmin, sizeof(rmin)) != 0 || memcmp(rmax, gmax, sizeof(rmax)) != 0 ||
+                gmin[0] != FLT_MAX || gmin[1] != FLT_MAX || gmin[2] != FLT_MAX ||
+                gmax[0] != -FLT_MAX || gmax[1] != -FLT_MAX || gmax[2] != -FLT_MAX) {
+                fprintf(stderr, "FAIL aabb_merge all-NaN n=%zu\n", n);
+                errors++;
+            }
+        }
+    }
+
+    /* Mixed NaN lanes, -0.0, +/-Inf, and inverted boxes across all phase positions. */
+    {
+        uint32_t nan_bits = 0x7fc0abcdu;
+        float nan_f;
+        memcpy(&nan_f, &nan_bits, sizeof(nan_f));
+        for (int pos = 0; pos < 11 * 6; pos++) {
+            float boxes[11 * 6];
+            for (int i = 0; i < 11 * 6; i++) boxes[i] = rng_f32(-100.0f, 100.0f);
+            boxes[pos] = nan_f;
+            if (pos == 0) boxes[1] = -0.0f;
+            if (pos == 1) boxes[2] = INFINITY;
+            if (pos == 2) boxes[3] = -INFINITY;
+            float rmin[3], rmax[3], gmin[3], gmax[3];
+            kn_aabb_merge_batch_scalar(rmin, rmax, boxes, 24u, 11u);
+            kn_aabb_merge_batch(gmin, gmax, boxes, 24u, 11u);
+            if (memcmp(rmin, gmin, sizeof(rmin)) != 0 || memcmp(rmax, gmax, sizeof(rmax)) != 0) {
+                if (errors < 8) fprintf(stderr, "FAIL aabb_merge mixed-NaN pos=%d\n", pos);
+                errors++;
+            }
+        }
+    }
+
+    printf("aabb_merge_batch: backend=%s bit_exact_errors=%d\n",
+           kn_client_asm_backend_name(), errors);
+    *out_errors += errors;
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_w13_trs_aabb(void) {
+    enum { NTRS = 1024, NBOX = 4096 };
+    float *ts = (float *)malloc((size_t)NTRS * 3u * sizeof(float));
+    float *qs = (float *)malloc((size_t)NTRS * 4u * sizeof(float));
+    float *ss = (float *)malloc((size_t)NTRS * 3u * sizeof(float));
+    float *mo = (float *)malloc((size_t)NTRS * 16u * sizeof(float));
+    if (ts && qs && ss && mo) {
+        for (size_t i = 0; i < (size_t)NTRS; i++) {
+            ts[i * 3u + 0] = rng_f32(-10.0f, 10.0f);
+            ts[i * 3u + 1] = rng_f32(-10.0f, 10.0f);
+            ts[i * 3u + 2] = rng_f32(-10.0f, 10.0f);
+            float x = rng_f32(-1.0f, 1.0f), y = rng_f32(-1.0f, 1.0f);
+            float z = rng_f32(-1.0f, 1.0f), w = rng_f32(-1.0f, 1.0f);
+            float l = sqrtf(x * x + y * y + z * z + w * w);
+            if (l > 0.0f) { x /= l; y /= l; z /= l; w /= l; }
+            qs[i * 4u + 0] = x; qs[i * 4u + 1] = y; qs[i * 4u + 2] = z; qs[i * 4u + 3] = w;
+            ss[i * 3u + 0] = rng_f32(0.1f, 3.0f);
+            ss[i * 3u + 1] = rng_f32(0.1f, 3.0f);
+            ss[i * 3u + 2] = rng_f32(0.1f, 3.0f);
+        }
+        volatile float sink = 0.0f;
+        const int iters = 5000;
+        for (int i = 0; i < 100; i++) {
+            kn_mat4_trs_batch_scalar(mo, ts, qs, ss, NTRS);
+            kn_mat4_trs_batch(mo, ts, qs, ss, NTRS);
+        }
+        double t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            kn_mat4_trs_batch_scalar(mo, ts, qs, ss, NTRS);
+            sink += mo[i & 15];
+        }
+        double t1 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            kn_mat4_trs_batch(mo, ts, qs, ss, NTRS);
+            sink += mo[i & 15];
+        }
+        double t2 = now_ns();
+        printf("bench mat4_trs_batch:     scalar=%.3f ns/mat simd=%.3f ns/mat speedup=%.2fx sink=%g\n",
+               (t1 - t0) / ((double)iters * NTRS), (t2 - t1) / ((double)iters * NTRS),
+               (t1 - t0) / (t2 - t1), (double)sink);
+    }
+    free(ts); free(qs); free(ss); free(mo);
+
+    float *boxes = (float *)malloc((size_t)NBOX * 6u * sizeof(float));
+    if (boxes) {
+        for (size_t i = 0; i < (size_t)NBOX; i++) {
+            boxes[i * 6u + 0] = rng_f32(-100.0f, 100.0f);
+            boxes[i * 6u + 1] = rng_f32(-100.0f, 100.0f);
+            boxes[i * 6u + 2] = rng_f32(-100.0f, 100.0f);
+            boxes[i * 6u + 3] = boxes[i * 6u + 0] + rng_f32(0.0f, 10.0f);
+            boxes[i * 6u + 4] = boxes[i * 6u + 1] + rng_f32(0.0f, 10.0f);
+            boxes[i * 6u + 5] = boxes[i * 6u + 2] + rng_f32(0.0f, 10.0f);
+        }
+        float mn[3], mx[3];
+        volatile float sink = 0.0f;
+        const int iters = 10000;
+        for (int i = 0; i < 100; i++) {
+            kn_aabb_merge_batch_scalar(mn, mx, boxes, 24u, NBOX);
+            kn_aabb_merge_batch(mn, mx, boxes, 24u, NBOX);
+        }
+        double t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            kn_aabb_merge_batch_scalar(mn, mx, boxes, 24u, NBOX);
+            sink += mn[0] + mx[2];
+        }
+        double t1 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            kn_aabb_merge_batch(mn, mx, boxes, 24u, NBOX);
+            sink += mn[0] + mx[2];
+        }
+        double t2 = now_ns();
+        printf("bench aabb_merge_batch:   scalar=%.3f ns/box simd=%.3f ns/box speedup=%.2fx sink=%g\n",
+               (t1 - t0) / ((double)iters * NBOX), (t2 - t1) / ((double)iters * NBOX),
+               (t1 - t0) / (t2 - t1), (double)sink);
+    }
+    free(boxes);
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -2837,6 +3265,7 @@ int main(void) {
     float vnorm_err = 0.0f;
     float mmul_err = 0.0f;
     float vcross_err = 0.0f;
+    float trs_err = 0.0f;
     test_frustum_cull(&errors);
     test_frustum_cull_sphere(&errors);
     test_xform_vec4(&errors, &max_err);
@@ -2857,6 +3286,8 @@ int main(void) {
     test_mat4_mul_batch(&errors, &mmul_err);
     test_vec3_cross_batch(&errors, &vcross_err);
     test_mat4_transpose4(&errors);
+    test_mat4_trs_batch(&errors, &trs_err);
+    test_aabb_merge_batch(&errors);
     bench_kernels();
     bench_bvh_ray_slab4();
     bench_bvh_ray_tri4();
@@ -2870,14 +3301,15 @@ int main(void) {
     bench_rgba_flip_y();
     bench_w11_geom();
     bench_w12_geom();
+    bench_w13_trs_aabb();
 
     if (errors != 0) {
         fprintf(stderr, "kn_client_asm_test FAILED with %d errors\n", errors);
         return 1;
     }
-    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g vec3_cross_err=%g mat4_t4_err=0)\n",
+    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g vec3_cross_err=%g mat4_t4_err=0 mat4_trs_err=%g aabb_merge_err=0)\n",
            max_err, aabb_err, slab_err, tri4_err, mat34_err, skin_err, vfx_err, gltf_err,
-           pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err, vcross_err);
+           pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err, vcross_err, trs_err);
     return 0;
 }
 

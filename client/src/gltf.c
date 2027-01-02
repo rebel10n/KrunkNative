@@ -56,6 +56,12 @@ extern void kn_vec3_normalize_batch(float *out_xyz,
 
 extern void kn_mat4_transpose4(float out[64],
                                const float in[64]) __attribute__((weak));
+
+extern void kn_mat4_trs_batch(float *out_mats,
+                              const float *trans,
+                              const float *quats,
+                              const float *scales,
+                              size_t count) __attribute__((weak));
 #endif
 
 #define GLTF_MAX_JOINT_INFLUENCES 4
@@ -128,6 +134,7 @@ struct GltfModel {
 
 struct GltfInstanceNode {
     MeshTransform transform;
+    vec3 applied_rot;
     float t[3], r[4], s[3];   // current TRS
     float blend_t[3], blend_r[4], blend_s[3]; // snapshot for clip crossfade
     float *weights;           // morph weights of the node's mesh (instance-owned)
@@ -1197,6 +1204,7 @@ static void node_apply(GltfInstanceNode *node) {
     node->transform.position = (vec3) {node->t[0], node->t[1], node->t[2]};
     node->transform.rotation = quat_to_euler_xyz(node->r);
     node->transform.scale = (vec3) {node->s[0], node->s[1], node->s[2]};
+    node->applied_rot = node->transform.rotation;
     node->root_valid = 0;
 }
 
@@ -1295,6 +1303,55 @@ static Mesh *instance_mesh(const GltfModel *model, const GltfPrimitive *prim, Ge
 
 static void instance_update_skin_nodes(GltfInstance *instance) {
     const size_t nodes_count = instance->model->data->nodes_count;
+#if ((defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)) || defined(__EMSCRIPTEN__)
+#if !defined(__EMSCRIPTEN__)
+    if (kn_mat4_trs_batch != NULL) {
+#endif
+        enum { CHUNK = 64 };
+        size_t idx[CHUNK];
+        float ts[CHUNK * 3];
+        float rs[CHUNK * 4];
+        float ss[CHUNK * 3];
+        float mats[CHUNK * 16];
+        size_t pending = 0;
+        for (size_t n = 0; n < nodes_count; n++) {
+            GltfInstanceNode *node = &instance->nodes[n];
+            const int script_dirty =
+                memcmp(&node->transform.position, node->t, sizeof(node->t)) != 0 ||
+                memcmp(&node->transform.scale, node->s, sizeof(node->s)) != 0 ||
+                memcmp(&node->transform.rotation, &node->applied_rot, sizeof(node->applied_rot)) != 0;
+            if (script_dirty) {
+                node_local_from_transform(node);
+                continue;
+            }
+            idx[pending] = n;
+            memcpy(&ts[pending * 3], node->t, sizeof(node->t));
+            memcpy(&rs[pending * 4], node->r, sizeof(node->r));
+            memcpy(&ss[pending * 3], node->s, sizeof(node->s));
+            pending++;
+            if (pending == CHUNK) {
+                kn_mat4_trs_batch(mats, ts, rs, ss, pending);
+                for (size_t k = 0; k < pending; k++) {
+                    GltfInstanceNode *dst = &instance->nodes[idx[k]];
+                    memcpy(dst->local, &mats[k * 16], sizeof(dst->local));
+                    dst->root_valid = 0;
+                }
+                pending = 0;
+            }
+        }
+        if (pending > 0) {
+            kn_mat4_trs_batch(mats, ts, rs, ss, pending);
+            for (size_t k = 0; k < pending; k++) {
+                GltfInstanceNode *dst = &instance->nodes[idx[k]];
+                memcpy(dst->local, &mats[k * 16], sizeof(dst->local));
+                dst->root_valid = 0;
+            }
+        }
+        return;
+#if !defined(__EMSCRIPTEN__)
+    }
+#endif
+#endif
     for (size_t n = 0; n < nodes_count; n++) node_local_from_transform(&instance->nodes[n]);
 }
 
