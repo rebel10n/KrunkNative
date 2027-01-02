@@ -246,8 +246,11 @@ static int node_alloc(NodeList *list) {
 // along the widest centroid axis so the depth stays bounded.
 static int build_split(BuildPrim *prims, const int first, const int count, const int leaf_max, const float node_min[3], const float node_max[3]) {
     float cmin[3], cmax[3];
-    aabb_reset(cmin, cmax);
-    for (int i = first; i < first + count; i++) aabb_add_point(cmin, cmax, prims[i].centroid);
+    if (count > 0) {
+        kn_aabb_bounds_pts(cmin, cmax, prims[first].centroid, sizeof(BuildPrim), (size_t) count);
+    } else {
+        aabb_reset(cmin, cmax);
+    }
     int widest_axis = 0;
     for (int a = 1; a < 3; a++) if (cmax[a] - cmin[a] > cmax[widest_axis] - cmin[widest_axis]) widest_axis = a;
 

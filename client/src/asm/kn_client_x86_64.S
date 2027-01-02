@@ -3327,10 +3327,264 @@ kn_vec3_scale_add_batch_avx2:
     ret
     .size kn_vec3_scale_add_batch_avx2, .-kn_vec3_scale_add_batch_avx2
 
+
+/*
+ * uint32_t kn_ray_sphere4_avx2(
+ *     const float orig[3],     // %rdi
+ *     const float dir[3],      // %rsi
+ *     float t_max,             // %xmm0
+ *     const float cx[4],       // %rdx
+ *     const float cy[4],       // %rcx
+ *     const float cz[4],       // %r8
+ *     const float r[4],        // %r9
+ *     float out_t[4])          // 8(%rsp)
+ *
+ * 4-wide analytic ray-sphere intersection (SoA layout). Handles origin-inside,
+ * tangent (disc == 0), behind-origin, t_max, zero/negative radius, zero dir,
+ * and NaN inputs (ordered comparisons reject NaNs). Returns 4-bit hit mask in
+ * %eax; writes closest root in (1e-7f, t_max] (or FLT_MAX on miss) to out_t
+ * when non-NULL. Zero stack usage; safe for unaligned pointers.
+ */
+    .globl kn_ray_sphere4_avx2
+    .type  kn_ray_sphere4_avx2, @function
+    .p2align 4
+kn_ray_sphere4_avx2:
+    movq            8(%rsp), %r10           /* out_t */
+
+    vbroadcastss    0(%rdi), %xmm1          /* ox */
+    vbroadcastss    4(%rdi), %xmm2          /* oy */
+    vbroadcastss    8(%rdi), %xmm3          /* oz */
+    vbroadcastss    0(%rsi), %xmm4          /* dx */
+    vbroadcastss    4(%rsi), %xmm5          /* dy */
+    vbroadcastss    8(%rsi), %xmm6          /* dz */
+
+    vsubps          0(%rdx), %xmm1, %xmm1   /* ocx */
+    vsubps          0(%rcx), %xmm2, %xmm2   /* ocy */
+    vsubps          0(%r8),  %xmm3, %xmm3   /* ocz */
+
+    /* a = dx*dx + dy*dy + dz*dz */
+    vmulps          %xmm4, %xmm4, %xmm7
+    vfmadd231ps     %xmm5, %xmm5, %xmm7
+    vfmadd231ps     %xmm6, %xmm6, %xmm7     /* a */
+
+    /* b = ocx*dx + ocy*dy + ocz*dz */
+    vmulps          %xmm1, %xmm4, %xmm8
+    vfmadd231ps     %xmm2, %xmm5, %xmm8
+    vfmadd231ps     %xmm3, %xmm6, %xmm8     /* b */
+
+    /* c = ocx*ocx + ocy*ocy + ocz*ocz - r*r */
+    vmovups         0(%r9), %xmm9           /* r */
+    vmulps          %xmm9, %xmm9, %xmm10    /* r*r */
+    vmulps          %xmm1, %xmm1, %xmm1
+    vfmadd231ps     %xmm2, %xmm2, %xmm1
+    vfmadd231ps     %xmm3, %xmm3, %xmm1
+    vsubps          %xmm10, %xmm1, %xmm1    /* c */
+
+    /* disc = b*b - a*c */
+    vmulps          %xmm8, %xmm8, %xmm2
+    vfnmadd231ps    %xmm7, %xmm1, %xmm2     /* disc */
+
+    /* valid = (r > 0) & (a > 0) & (disc >= 0) (ordered) */
+    vxorps          %xmm11, %xmm11, %xmm11  /* 0.0f */
+    vcmpltps        %xmm9,  %xmm11, %xmm9   /* 0 < r */
+    vcmpltps        %xmm7,  %xmm11, %xmm12  /* 0 < a */
+    vcmpleps        %xmm2,  %xmm11, %xmm13  /* 0 <= disc */
+    vandps          %xmm12, %xmm9,  %xmm9
+    vandps          %xmm13, %xmm9,  %xmm9   /* valid */
+
+    /* sq = sqrt(max(disc, 0)), inv_a = 1.0f / a */
+    vmaxps          %xmm11, %xmm2, %xmm2
+    vsqrtps         %xmm2, %xmm2            /* sq */
+    movl            $0x3f800000, %eax       /* 1.0f */
+    vmovd           %eax, %xmm12
+    vbroadcastss    %xmm12, %xmm12
+    vdivps          %xmm7, %xmm12, %xmm12   /* inv_a */
+
+    /* t0 = (-b - sq) * inv_a, t1 = (-b + sq) * inv_a */
+    vxorps          %xmm11, %xmm11, %xmm11
+    vsubps          %xmm8, %xmm11, %xmm8    /* -b */
+    vsubps          %xmm2, %xmm8,  %xmm1    /* -b - sq */
+    vaddps          %xmm2, %xmm8,  %xmm2    /* -b + sq */
+    vmulps          %xmm12, %xmm1, %xmm1    /* t0 */
+    vmulps          %xmm12, %xmm2, %xmm2    /* t1 */
+
+    /* m0 = valid & (t0 > RT_EPS) & (t0 <= t_max) */
+    /* m1 = valid & (t1 > RT_EPS) & (t1 <= t_max) */
+    vbroadcastss    %xmm0, %xmm0            /* t_max */
+    movl            $0x33d6bf95, %eax       /* 1e-7f */
+    vmovd           %eax, %xmm3
+    vbroadcastss    %xmm3, %xmm3            /* RT_EPS */
+
+    vcmpltps        %xmm1, %xmm3, %xmm4     /* RT_EPS < t0 */
+    vcmpleps        %xmm0, %xmm1, %xmm5     /* t0 <= t_max */
+    vandps          %xmm5, %xmm4, %xmm4
+    vandps          %xmm9, %xmm4, %xmm4     /* m0 */
+
+    vcmpltps        %xmm2, %xmm3, %xmm6     /* RT_EPS < t1 */
+    vcmpleps        %xmm0, %xmm2, %xmm7     /* t1 <= t_max */
+    vandps          %xmm7, %xmm6, %xmm6
+    vandps          %xmm9, %xmm6, %xmm6     /* m1 */
+
+    vorps           %xmm6, %xmm4, %xmm8     /* hit */
+    testq           %r10, %r10
+    jz              .Lrsph_ret
+
+    movl            $0x7f7fffff, %eax       /* FLT_MAX */
+    vmovd           %eax, %xmm9
+    vbroadcastss    %xmm9, %xmm9
+    vblendvps       %xmm6, %xmm2, %xmm9, %xmm9  /* m1 ? t1 : FLT_MAX */
+    vblendvps       %xmm4, %xmm1, %xmm9, %xmm9  /* m0 ? t0 : (m1 ? t1 : FLT_MAX) */
+    vmovups         %xmm9, 0(%r10)
+
+.Lrsph_ret:
+    vmovmskps       %xmm8, %eax
+    ret
+    .size kn_ray_sphere4_avx2, .-kn_ray_sphere4_avx2
+
+
+/*
+ * void kn_rgba_blend_over_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     size_t pixel_count)      // %rdx
+ *
+ * Exact integer Porter-Duff src-over RGBA8 composite matching
+ * client/src/html/engine/svg.c svg_over:
+ *   sa = src[3], inv = 255 - sa
+ *   out_rgb = min(255, (src_rgb * sa + 127) / 255 + (dst_rgb * inv + 127) / 255)
+ *   out_a   = min(255, sa + (dst_a * inv + 127) / 255)
+ * Uses exact uint16_t division trick ((x + 128) + ((x + 128) >> 8)) >> 8,
+ * proven bit-exact for all x in [0, 65025] with zero overflow.
+ * Processes 4 pixels (16 bytes) per YMM iteration, then 1-pixel tail.
+ * Zero stack usage; safe for dst == src and unaligned pointers.
+ */
+    .globl kn_rgba_blend_over_avx2
+    .type  kn_rgba_blend_over_avx2, @function
+    .p2align 4
+kn_rgba_blend_over_avx2:
+    testq           %rdx, %rdx
+    jz              .Lover_ret
+
+    movl            $0x00ff00ff, %eax
+    vmovd           %eax, %xmm7
+    vpbroadcastd    %xmm7, %ymm7            /* 255 (u16x16) */
+
+    movl            $0x00800080, %eax
+    vmovd           %eax, %xmm6
+    vpbroadcastd    %xmm6, %ymm6            /* 128 (u16x16) */
+
+    vmovdqa         .Lover_ashuf(%rip), %ymm8
+    vmovdqa         .Lover_amask(%rip), %ymm9
+
+    cmpq            $4, %rdx
+    jb              .Lover_tail1
+
+    .p2align 4
+.Lover_loop4:
+    /* Load 4 src pixels and 4 dst pixels with exact 8-byte lane loads (no over-read). */
+    vmovq           0(%rsi), %xmm1          /* s0, s1 */
+    vmovq           8(%rsi), %xmm2          /* s2, s3 */
+    vpmovzxbw       %xmm1, %xmm1
+    vpmovzxbw       %xmm2, %xmm2
+    vinserti128     $1, %xmm2, %ymm1, %ymm0 /* s u16: [p0,p1 | p2,p3] */
+
+    vmovq           0(%rdi), %xmm4          /* d0, d1 */
+    vmovq           8(%rdi), %xmm5          /* d2, d3 */
+    vpmovzxbw       %xmm4, %xmm4
+    vpmovzxbw       %xmm5, %xmm5
+    vinserti128     $1, %xmm5, %ymm4, %ymm3 /* d u16: [p0,p1 | p2,p3] */
+
+    vpshufb         %ymm8, %ymm0, %ymm1     /* sa broadcast per pixel */
+    vpsubw          %ymm1, %ymm7, %ymm2     /* inv = 255 - sa */
+
+    vpmullw         %ymm1, %ymm0, %ymm0     /* src * sa (max 65025) */
+    vpmullw         %ymm2, %ymm3, %ymm3     /* dst * inv (max 65025) */
+
+    /* Exact (x + 127) / 255 = ((x + 128) + ((x + 128) >> 8)) >> 8 */
+    vpaddw          %ymm6, %ymm0, %ymm0
+    vpsrlw          $8, %ymm0, %ymm4
+    vpaddw          %ymm4, %ymm0, %ymm0
+    vpsrlw          $8, %ymm0, %ymm0        /* src_term */
+
+    vpaddw          %ymm6, %ymm3, %ymm3
+    vpsrlw          $8, %ymm3, %ymm5
+    vpaddw          %ymm5, %ymm3, %ymm3
+    vpsrlw          $8, %ymm3, %ymm3        /* dst_term */
+
+    /* Replace alpha lane of src_term with sa. */
+    vpblendvb       %ymm9, %ymm1, %ymm0, %ymm0
+
+    vpaddw          %ymm3, %ymm0, %ymm0     /* sum (u16, max 510) */
+    vpminuw         %ymm7, %ymm0, %ymm0     /* clamp to 255 */
+
+    vextracti128    $1, %ymm0, %xmm1
+    vpackuswb       %xmm1, %xmm0, %xmm0     /* 4 packed RGBA8 pixels */
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rsi
+    addq            $16, %rdi
+    subq            $4, %rdx
+    cmpq            $4, %rdx
+    jae             .Lover_loop4
+
+.Lover_tail1:
+    testq           %rdx, %rdx
+    jz              .Lover_done
+
+    .p2align 4
+.Lover_tloop:
+    vmovd           0(%rsi), %xmm0
+    vpmovzxbw       %xmm0, %xmm0            /* s u16 */
+    vmovd           0(%rdi), %xmm3
+    vpmovzxbw       %xmm3, %xmm3            /* d u16 */
+
+    vpshufb         %xmm8, %xmm0, %xmm1     /* sa broadcast */
+    vpsubw          %xmm1, %xmm7, %xmm2     /* inv = 255 - sa */
+
+    vpmullw         %xmm1, %xmm0, %xmm0
+    vpmullw         %xmm2, %xmm3, %xmm3
+
+    vpaddw          %xmm6, %xmm0, %xmm0
+    vpsrlw          $8, %xmm0, %xmm4
+    vpaddw          %xmm4, %xmm0, %xmm0
+    vpsrlw          $8, %xmm0, %xmm0
+
+    vpaddw          %xmm6, %xmm3, %xmm3
+    vpsrlw          $8, %xmm3, %xmm5
+    vpaddw          %xmm5, %xmm3, %xmm3
+    vpsrlw          $8, %xmm3, %xmm3
+
+    vpblendvb       %xmm9, %xmm1, %xmm0, %xmm0
+
+    vpaddw          %xmm3, %xmm0, %xmm0
+    vpminuw         %xmm7, %xmm0, %xmm0
+
+    vpackuswb       %xmm0, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rsi
+    addq            $4, %rdi
+    decq            %rdx
+    jnz             .Lover_tloop
+
+.Lover_done:
+    vzeroupper
+.Lover_ret:
+    ret
+    .size kn_rgba_blend_over_avx2, .-kn_rgba_blend_over_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:
     .long 0, 4, 1, 5, 2, 6, 3, 7
+    .p2align 5
+.Lover_ashuf:
+    .byte 6, 7, 6, 7, 6, 7, 6, 7, 14, 15, 14, 15, 14, 15, 14, 15
+    .byte 6, 7, 6, 7, 6, 7, 6, 7, 14, 15, 14, 15, 14, 15, 14, 15
+    .p2align 5
+.Lover_amask:
+    .word 0x0000, 0x0000, 0x0000, 0xffff, 0x0000, 0x0000, 0x0000, 0xffff
+    .word 0x0000, 0x0000, 0x0000, 0xffff, 0x0000, 0x0000, 0x0000, 0xffff
 
 #endif
 

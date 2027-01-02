@@ -3607,6 +3607,451 @@ static void bench_w14_rt2(void) {
     free(va); free(vb); free(vo);
 }
 
+static int test_ray_sphere4(int *out_errors, float *out_max_rel) {
+    int errors = 0;
+    float max_abs = 0.0f;
+    float max_rel = 0.0f;
+
+    /* Targeted edge cases: origin-inside, tangent, behind-origin, t_max,
+     * zero-radius, negative-radius, zero-dir, NaN, out_t == NULL. */
+    struct {
+        const char *name;
+        float orig[3];
+        float dir[3];
+        float t_max;
+        float cx[4], cy[4], cz[4], r[4];
+    } cases[] = {
+        {
+            "origin_inside_tangent_behind_miss",
+            {0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, 20.0f,
+            {0.0f, 5.0f, -5.0f, 5.0f},
+            {0.0f, 1.0f,  0.0f, 3.0f},
+            {0.0f, 0.0f,  0.0f, 0.0f},
+            {2.0f, 1.0f,  1.0f, 1.0f}
+        },
+        {
+            "zero_neg_radius_and_tmax_boundary",
+            {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, 4.0f,
+            {0.0f, 0.0f, 0.0f, 0.0f},
+            {0.0f, 0.0f, 0.0f, 0.0f},
+            {5.0f, 5.0f, 5.0f, 6.0f},
+            {0.0f, -2.0f, 1.0f, 1.0f}
+        },
+        {
+            "zero_dir",
+            {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 100.0f,
+            {0.0f, 1.0f, 2.0f, 3.0f},
+            {0.0f, 0.0f, 0.0f, 0.0f},
+            {0.0f, 0.0f, 0.0f, 0.0f},
+            {1.0f, 1.0f, 1.0f, 1.0f}
+        },
+        {
+            "origin_on_surface_exiting",
+            {-1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, 10.0f,
+            {0.0f, 2.0f, -2.0f, 0.0f},
+            {0.0f, 0.0f,  0.0f, 0.0f},
+            {0.0f, 0.0f,  0.0f, 0.0f},
+            {1.0f, 1.0f,  1.0f, 2.0f}
+        },
+        {
+            "non_unit_dir_and_far_tmax",
+            {1.0f, -2.0f, 3.0f}, {2.0f, 0.0f, 0.0f}, 1.5f,
+            {3.0f, 7.0f, 5.0f, -5.0f},
+            {-2.0f, -2.0f, -2.0f, -2.0f},
+            {3.0f, 3.0f, 3.0f, 3.0f},
+            {1.0f, 1.0f, 1.0f, 1.0f}
+        },
+        {
+            "nan_and_inf_lanes",
+            {0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, 50.0f,
+            {NAN, 10.0f, INFINITY, 10.0f},
+            {0.0f, 0.0f, 0.0f, 0.0f},
+            {0.0f, 0.0f, 0.0f, 0.0f},
+            {1.0f, 2.0f, 1.0f, NAN}
+        },
+        {
+            "negative_tmax",
+            {0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, -1.0f,
+            {5.0f, 0.0f, 10.0f, 2.0f},
+            {0.0f, 0.0f, 0.0f, 0.0f},
+            {0.0f, 0.0f, 0.0f, 0.0f},
+            {1.0f, 3.0f, 1.0f, 1.0f}
+        }
+    };
+
+    const uint32_t sent_bits = 0x7fc12345u;
+    float sent = 0.0f;
+    memcpy(&sent, &sent_bits, 4);
+
+    for (int off = 0; off <= 1; off++) {
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+            float raw_cx[6], raw_cy[6], raw_cz[6], raw_r[6], raw_tref[6], raw_tgot[6];
+            raw_tref[0] = raw_tref[5] = sent;
+            raw_tgot[0] = raw_tgot[5] = sent;
+            float *cx = raw_cx + off, *cy = raw_cy + off, *cz = raw_cz + off, *r = raw_r + off;
+            float *tref = raw_tref + off, *tgot = raw_tgot + off;
+            memcpy(cx, cases[ci].cx, 4 * sizeof(float));
+            memcpy(cy, cases[ci].cy, 4 * sizeof(float));
+            memcpy(cz, cases[ci].cz, 4 * sizeof(float));
+            memcpy(r,  cases[ci].r,  4 * sizeof(float));
+
+            const uint32_t mref = kn_ray_sphere4_scalar(cases[ci].orig, cases[ci].dir, cases[ci].t_max, cx, cy, cz, r, tref);
+            const uint32_t mgot = kn_ray_sphere4(cases[ci].orig, cases[ci].dir, cases[ci].t_max, cx, cy, cz, r, tgot);
+            const uint32_t mnull = kn_ray_sphere4(cases[ci].orig, cases[ci].dir, cases[ci].t_max, cx, cy, cz, r, NULL);
+            if (mref != mgot || mref != mnull) {
+                if (errors < 8) {
+                    fprintf(stderr, "FAIL ray_sphere4 case=%s off=%d mask ref=%u got=%u null=%u\n",
+                            cases[ci].name, off, mref, mgot, mnull);
+                }
+                errors++;
+            }
+            for (int k = 0; k < 4; k++) {
+                if ((mref & (1u << k)) != 0u) {
+                    const float err = fabsf(tgot[k] - tref[k]);
+                    const float rel = err / fmaxf(1.0f, fabsf(tref[k]));
+                    if (err > max_abs) max_abs = err;
+                    if (rel > max_rel) max_rel = rel;
+                    if (rel > 1e-5f) {
+                        if (errors < 8) {
+                            fprintf(stderr, "FAIL ray_sphere4 case=%s off=%d lane=%d ref=%g got=%g rel=%g\n",
+                                    cases[ci].name, off, k, tref[k], tgot[k], rel);
+                        }
+                        errors++;
+                    }
+                } else if (tgot[k] != FLT_MAX) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL ray_sphere4 case=%s off=%d lane=%d miss_t=%g\n",
+                                cases[ci].name, off, k, tgot[k]);
+                    }
+                    errors++;
+                }
+            }
+            if (off == 1) {
+                if (memcmp(&raw_tgot[0], &sent, 4) != 0 || memcmp(&raw_tgot[5], &sent, 4) != 0) {
+                    if (errors < 8) fprintf(stderr, "FAIL ray_sphere4 sentinel case=%s\n", cases[ci].name);
+                    errors++;
+                }
+            }
+        }
+    }
+
+    /* Randomized stress test across 20000 4-wide rays (aligned + unaligned +1). */
+    for (int it = 0; it < 20000; it++) {
+        const int off = it & 1;
+        float orig[3] = {rng_f32(-10.0f, 10.0f), rng_f32(-10.0f, 10.0f), rng_f32(-10.0f, 10.0f)};
+        float dir[3]  = {rng_f32(-2.0f, 2.0f), rng_f32(-2.0f, 2.0f), rng_f32(-2.0f, 2.0f)};
+        if (fabsf(dir[0]) + fabsf(dir[1]) + fabsf(dir[2]) < 1e-3f) dir[0] = 1.0f;
+        const float t_max = (it % 11 == 0) ? rng_f32(0.1f, 5.0f) : rng_f32(1.0f, 50.0f);
+
+        float raw_cx[6], raw_cy[6], raw_cz[6], raw_r[6], raw_tref[6], raw_tgot[6];
+        raw_tref[0] = raw_tref[5] = sent;
+        raw_tgot[0] = raw_tgot[5] = sent;
+        float *cx = raw_cx + off, *cy = raw_cy + off, *cz = raw_cz + off, *r = raw_r + off;
+        float *tref = raw_tref + off, *tgot = raw_tgot + off;
+        for (int k = 0; k < 4; k++) {
+            cx[k] = rng_f32(-12.0f, 12.0f);
+            cy[k] = rng_f32(-12.0f, 12.0f);
+            cz[k] = rng_f32(-12.0f, 12.0f);
+            r[k]  = (it % 17 == 0 && k == 2) ? 0.0f : rng_f32(0.05f, 8.0f);
+        }
+
+        const uint32_t mref = kn_ray_sphere4_scalar(orig, dir, t_max, cx, cy, cz, r, tref);
+        const uint32_t mgot = kn_ray_sphere4(orig, dir, t_max, cx, cy, cz, r, tgot);
+        if (mref != mgot) {
+            /* Allow rare FMA discriminant boundary flip only when |disc| is tiny. */
+            int boundary_ok = 1;
+            const float a = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+            for (int k = 0; k < 4; k++) {
+                if (((mref ^ mgot) & (1u << k)) == 0u) continue;
+                const float ocx = orig[0] - cx[k], ocy = orig[1] - cy[k], ocz = orig[2] - cz[k];
+                const float b = ocx * dir[0] + ocy * dir[1] + ocz * dir[2];
+                const float c = ocx * ocx + ocy * ocy + ocz * ocz - r[k] * r[k];
+                const float disc = b * b - a * c;
+                const float scale = fmaxf(1.0f, fabsf(b * b) + fabsf(a * c));
+                if (fabsf(disc) / scale > 1e-5f) {
+                    boundary_ok = 0;
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL ray_sphere4 rnd it=%d lane=%d mref=%u mgot=%u disc=%g\n",
+                                it, k, mref, mgot, disc);
+                    }
+                    errors++;
+                }
+            }
+            if (!boundary_ok) continue;
+        }
+        const uint32_t both = mref & mgot;
+        for (int k = 0; k < 4; k++) {
+            if ((both & (1u << k)) != 0u) {
+                const float err = fabsf(tgot[k] - tref[k]);
+                const float rel = err / fmaxf(1.0f, fabsf(tref[k]));
+                if (err > max_abs) max_abs = err;
+                if (rel > max_rel) max_rel = rel;
+                if (rel > 1e-4f) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL ray_sphere4 rnd it=%d lane=%d ref=%g got=%g rel=%g\n",
+                                it, k, tref[k], tgot[k], rel);
+                    }
+                    errors++;
+                }
+            } else if (((mref | mgot) & (1u << k)) == 0u && tgot[k] != FLT_MAX) {
+                if (errors < 8) {
+                    fprintf(stderr, "FAIL ray_sphere4 rnd it=%d lane=%d miss_t=%g\n", it, k, tgot[k]);
+                }
+                errors++;
+            }
+        }
+        if (off == 1 && (memcmp(&raw_tgot[0], &sent, 4) != 0 || memcmp(&raw_tgot[5], &sent, 4) != 0)) {
+            if (errors < 8) fprintf(stderr, "FAIL ray_sphere4 rnd sentinel it=%d\n", it);
+            errors++;
+        }
+    }
+
+    printf("ray_sphere4:      backend=%s max_abs_err=%g max_rel_err=%g parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_abs, max_rel, errors);
+    *out_errors += errors;
+    *out_max_rel = max_rel;
+    return errors == 0 ? 0 : 1;
+}
+
+static int test_rgba_blend_over(int *out_errors, int *out_max_lsb) {
+    int errors = 0;
+    int max_lsb = 0;
+    const uint8_t sent[4] = {0xA5u, 0x5Au, 0x3Cu, 0xC3u};
+    const uint8_t key_alphas[] = {0u, 1u, 127u, 254u, 255u};
+
+    /* Exhaustive alpha grid: every key alpha src x dst x sample RGB values. */
+    {
+        const size_t n = 256u;
+        uint8_t *src = (uint8_t *)malloc(n * 4u);
+        uint8_t *dref = (uint8_t *)malloc(n * 4u);
+        uint8_t *dgot = (uint8_t *)malloc(n * 4u);
+        if (src && dref && dgot) {
+            for (size_t i = 0; i < n; i++) {
+                const uint8_t sa = key_alphas[i % 5u];
+                const uint8_t da = key_alphas[(i / 5u) % 5u];
+                src[i * 4u + 0] = (uint8_t)((i * 37u) & 255u);
+                src[i * 4u + 1] = (uint8_t)((i * 73u + 13u) & 255u);
+                src[i * 4u + 2] = (uint8_t)((i * 151u + 29u) & 255u);
+                src[i * 4u + 3] = sa;
+                dref[i * 4u + 0] = (uint8_t)((i * 53u + 7u) & 255u);
+                dref[i * 4u + 1] = (uint8_t)((i * 97u + 19u) & 255u);
+                dref[i * 4u + 2] = (uint8_t)((i * 193u + 41u) & 255u);
+                dref[i * 4u + 3] = da;
+            }
+            memcpy(dgot, dref, n * 4u);
+            kn_rgba_blend_over_scalar(dref, src, n);
+            kn_rgba_blend_over(dgot, src, n);
+            for (size_t i = 0; i < n * 4u; i++) {
+                const int d = abs((int)dgot[i] - (int)dref[i]);
+                if (d > max_lsb) max_lsb = d;
+                if (d != 0) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL rgba_blend_over grid idx=%zu ref=%u got=%u sa=%u\n",
+                                i, dref[i], dgot[i], src[(i / 4u) * 4u + 3u]);
+                    }
+                    errors++;
+                }
+            }
+        }
+        free(src); free(dref); free(dgot);
+    }
+
+    /* Full 256x256 (v, sa) verification against exact scalar formula. */
+    {
+        const size_t n = 65536u;
+        uint8_t *src = (uint8_t *)malloc(n * 4u);
+        uint8_t *dref = (uint8_t *)malloc(n * 4u);
+        uint8_t *dgot = (uint8_t *)malloc(n * 4u);
+        if (src && dref && dgot) {
+            for (size_t i = 0; i < n; i++) {
+                const uint8_t v = (uint8_t)(i & 255u);
+                const uint8_t a = (uint8_t)((i >> 8) & 255u);
+                src[i * 4u + 0] = v;
+                src[i * 4u + 1] = (uint8_t)(255u - v);
+                src[i * 4u + 2] = (uint8_t)((v * 3u) & 255u);
+                src[i * 4u + 3] = a;
+                dref[i * 4u + 0] = (uint8_t)((v * 5u + 17u) & 255u);
+                dref[i * 4u + 1] = a;
+                dref[i * 4u + 2] = (uint8_t)(255u - a);
+                dref[i * 4u + 3] = (uint8_t)((v + a) & 255u);
+            }
+            memcpy(dgot, dref, n * 4u);
+            kn_rgba_blend_over_scalar(dref, src, n);
+            kn_rgba_blend_over(dgot, src, n);
+            for (size_t i = 0; i < n * 4u; i++) {
+                const int d = abs((int)dgot[i] - (int)dref[i]);
+                if (d > max_lsb) max_lsb = d;
+                if (d != 0) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL rgba_blend_over full65k idx=%zu ref=%u got=%u\n",
+                                i, dref[i], dgot[i]);
+                    }
+                    errors++;
+                }
+            }
+        }
+        free(src); free(dref); free(dgot);
+    }
+
+    /* Counts 0..33, unaligned +1 byte offsets, sentinels, and dst == src aliasing. */
+    for (size_t n = 0; n <= 33; n++) {
+        for (int off = 0; off <= 1; off++) {
+            const size_t bytes = n * 4u;
+            const size_t alloc = bytes + 8u;
+            uint8_t *raw_src  = (uint8_t *)malloc(alloc);
+            uint8_t *raw_dref = (uint8_t *)malloc(alloc);
+            uint8_t *raw_dgot = (uint8_t *)malloc(alloc);
+            uint8_t *raw_aref = (uint8_t *)malloc(alloc);
+            uint8_t *raw_agot = (uint8_t *)malloc(alloc);
+            if (!raw_src || !raw_dref || !raw_dgot || !raw_aref || !raw_agot) {
+                free(raw_src); free(raw_dref); free(raw_dgot); free(raw_aref); free(raw_agot);
+                errors++;
+                continue;
+            }
+            memcpy(raw_dgot, sent, 4);
+            memcpy(raw_dgot + 4 + bytes, sent, 4);
+            memcpy(raw_agot, sent, 4);
+            memcpy(raw_agot + 4 + bytes, sent, 4);
+
+            uint8_t *src  = raw_src + (off ? 1 : 0);
+            uint8_t *dref = raw_dref + (off ? 1 : 0);
+            uint8_t *dgot = raw_dgot + (off ? 4 : 0);
+            uint8_t *aref = raw_aref + (off ? 1 : 0);
+            uint8_t *agot = raw_agot + (off ? 4 : 0);
+
+            for (size_t i = 0; i < n; i++) {
+                const uint8_t sa = (i < 5u) ? key_alphas[i] : (uint8_t)(rng_u32() & 255u);
+                const uint8_t da = (i < 5u) ? key_alphas[4u - i] : (uint8_t)(rng_u32() & 255u);
+                src[i * 4u + 0] = (uint8_t)(rng_u32() & 255u);
+                src[i * 4u + 1] = (uint8_t)(rng_u32() & 255u);
+                src[i * 4u + 2] = (uint8_t)(rng_u32() & 255u);
+                src[i * 4u + 3] = sa;
+                dref[i * 4u + 0] = (uint8_t)(rng_u32() & 255u);
+                dref[i * 4u + 1] = (uint8_t)(rng_u32() & 255u);
+                dref[i * 4u + 2] = (uint8_t)(rng_u32() & 255u);
+                dref[i * 4u + 3] = da;
+            }
+            if (bytes > 0) {
+                memcpy(dgot, dref, bytes);
+                memcpy(aref, src, bytes);
+                memcpy(agot, src, bytes);
+            }
+            if (off) {
+                memcpy(raw_dgot, sent, 4);
+                memcpy(raw_dgot + 4 + bytes, sent, 4);
+                memcpy(raw_agot, sent, 4);
+                memcpy(raw_agot + 4 + bytes, sent, 4);
+            }
+
+            kn_rgba_blend_over_scalar(dref, src, n);
+            kn_rgba_blend_over(dgot, src, n);
+            kn_rgba_blend_over_scalar(aref, aref, n);
+            kn_rgba_blend_over(agot, agot, n);
+
+            for (size_t i = 0; i < bytes; i++) {
+                const int d1 = abs((int)dgot[i] - (int)dref[i]);
+                const int d2 = abs((int)agot[i] - (int)aref[i]);
+                if (d1 > max_lsb) max_lsb = d1;
+                if (d2 > max_lsb) max_lsb = d2;
+                if (d1 != 0 || d2 != 0) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL rgba_blend_over n=%zu off=%d idx=%zu d1=%d d2=%d\n",
+                                n, off, i, d1, d2);
+                    }
+                    errors++;
+                }
+            }
+            if (off) {
+                if (memcmp(raw_dgot, sent, 4) != 0 || memcmp(raw_dgot + 4 + bytes, sent, 4) != 0 ||
+                    memcmp(raw_agot, sent, 4) != 0 || memcmp(raw_agot + 4 + bytes, sent, 4) != 0) {
+                    if (errors < 8) fprintf(stderr, "FAIL rgba_blend_over sentinel n=%zu\n", n);
+                    errors++;
+                }
+            }
+
+            free(raw_src); free(raw_dref); free(raw_dgot); free(raw_aref); free(raw_agot);
+        }
+    }
+
+    printf("rgba_blend_over:  backend=%s max_lsb_err=%d parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_lsb, errors);
+    *out_errors += errors;
+    *out_max_lsb = max_lsb;
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_w15_sphere_over(void) {
+    enum { NSPH = 1024, NPX = 65536 };
+    float *cx = (float *)malloc((size_t)NSPH * 4u * sizeof(float));
+    float *cy = (float *)malloc((size_t)NSPH * 4u * sizeof(float));
+    float *cz = (float *)malloc((size_t)NSPH * 4u * sizeof(float));
+    float *cr = (float *)malloc((size_t)NSPH * 4u * sizeof(float));
+    if (cx && cy && cz && cr) {
+        for (size_t i = 0; i < (size_t)NSPH * 4u; i++) {
+            cx[i] = rng_f32(-20.0f, 20.0f);
+            cy[i] = rng_f32(-20.0f, 20.0f);
+            cz[i] = rng_f32(-20.0f, 20.0f);
+            cr[i] = rng_f32(0.5f, 6.0f);
+        }
+        const float orig[3] = {0.0f, 0.0f, 0.0f};
+        const float dir[3]  = {0.57735027f, 0.57735027f, 0.57735027f};
+        float out_t[4];
+        volatile uint32_t sink = 0;
+        const int iters = 2000;
+        for (int i = 0; i < 50; i++) {
+            sink += kn_ray_sphere4_scalar(orig, dir, 100.0f, cx, cy, cz, cr, out_t);
+            sink += kn_ray_sphere4(orig, dir, 100.0f, cx, cy, cz, cr, out_t);
+        }
+        double t0 = now_ns();
+        for (int it = 0; it < iters; it++) {
+            for (size_t k = 0; k < NSPH; k++) {
+                sink += kn_ray_sphere4_scalar(orig, dir, 100.0f, cx + k * 4u, cy + k * 4u, cz + k * 4u, cr + k * 4u, out_t);
+            }
+        }
+        double t1 = now_ns();
+        for (int it = 0; it < iters; it++) {
+            for (size_t k = 0; k < NSPH; k++) {
+                sink += kn_ray_sphere4(orig, dir, 100.0f, cx + k * 4u, cy + k * 4u, cz + k * 4u, cr + k * 4u, out_t);
+            }
+        }
+        double t2 = now_ns();
+        printf("bench ray_sphere4:        scalar=%.3f ns/4sph simd=%.3f ns/4sph speedup=%.2fx sink=%u\n",
+               (t1 - t0) / ((double)iters * NSPH), (t2 - t1) / ((double)iters * NSPH),
+               (t1 - t0) / (t2 - t1), (unsigned)sink);
+    }
+    free(cx); free(cy); free(cz); free(cr);
+
+    uint8_t *src = (uint8_t *)malloc((size_t)NPX * 4u);
+    uint8_t *dst = (uint8_t *)malloc((size_t)NPX * 4u);
+    if (src && dst) {
+        for (size_t i = 0; i < (size_t)NPX * 4u; i++) {
+            src[i] = (uint8_t)(rng_u32() & 255u);
+            dst[i] = (uint8_t)(rng_u32() & 255u);
+        }
+        volatile uint32_t sink = 0;
+        const int iters = 1000;
+        for (int i = 0; i < 20; i++) {
+            kn_rgba_blend_over_scalar(dst, src, NPX);
+            kn_rgba_blend_over(dst, src, NPX);
+        }
+        double t0 = now_ns();
+        for (int it = 0; it < iters; it++) {
+            kn_rgba_blend_over_scalar(dst, src, NPX);
+            sink += dst[it & 255];
+        }
+        double t1 = now_ns();
+        for (int it = 0; it < iters; it++) {
+            kn_rgba_blend_over(dst, src, NPX);
+            sink += dst[it & 255];
+        }
+        double t2 = now_ns();
+        printf("bench rgba_blend_over:    scalar=%.3f ns/px simd=%.3f ns/px speedup=%.2fx sink=%u\n",
+               (t1 - t0) / ((double)iters * NPX), (t2 - t1) / ((double)iters * NPX),
+               (t1 - t0) / (t2 - t1), (unsigned)sink);
+    }
+    free(src); free(dst);
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -3631,6 +4076,8 @@ int main(void) {
     float trs_err = 0.0f;
     float vdot_rel = 0.0f;
     float vsa_rel = 0.0f;
+    float sph4_rel = 0.0f;
+    int over_lsb = 0;
     test_frustum_cull(&errors);
     test_frustum_cull_sphere(&errors);
     test_xform_vec4(&errors, &max_err);
@@ -3655,6 +4102,8 @@ int main(void) {
     test_aabb_merge_batch(&errors);
     test_vec4_dot_batch(&errors, &vdot_rel);
     test_vec3_scale_add_batch(&errors, &vsa_rel);
+    test_ray_sphere4(&errors, &sph4_rel);
+    test_rgba_blend_over(&errors, &over_lsb);
     bench_kernels();
     bench_bvh_ray_slab4();
     bench_bvh_ray_tri4();
@@ -3670,14 +4119,15 @@ int main(void) {
     bench_w12_geom();
     bench_w13_trs_aabb();
     bench_w14_rt2();
+    bench_w15_sphere_over();
 
     if (errors != 0) {
         fprintf(stderr, "kn_client_asm_test FAILED with %d errors\n", errors);
         return 1;
     }
-    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g vec3_cross_err=%g mat4_t4_err=0 mat4_trs_err=%g aabb_merge_err=0 vec4_dot_rel=%g vec3_sa_rel=%g)\n",
+    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g vec3_cross_err=%g mat4_t4_err=0 mat4_trs_err=%g aabb_merge_err=0 vec4_dot_rel=%g vec3_sa_rel=%g ray_sph4_rel=%g rgba_over_lsb=%d)\n",
            max_err, aabb_err, slab_err, tri4_err, mat34_err, skin_err, vfx_err, gltf_err,
-           pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err, vcross_err, trs_err, vdot_rel, vsa_rel);
+           pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err, vcross_err, trs_err, vdot_rel, vsa_rel, sph4_rel, over_lsb);
     return 0;
 }
 

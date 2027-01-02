@@ -378,6 +378,30 @@ void kn_asm_base64_encode(char *out, const uint8_t *in, size_t len);
 int kn_base64_decode_scalar(uint8_t *out, const char *in, size_t len);
 int kn_asm_base64_decode(uint8_t *out, const char *in, size_t len);
 
+/*
+ * RFC 4648 URL-safe base64 decoding (alphabet A-Z, a-z, 0-9, '-', '_').
+ * Accepts properly padded input (length % 4 == 0 with 1 or 2 trailing '='
+ * chars) and unpadded input (length % 4 != 1 with no '=' chars).
+ * Rejects standard '+'/'/', whitespace, any other non-alphabet byte, bad '='
+ * padding (misplaced, >2 '=', or padded length not divisible by 4), length
+ * % 4 == 1, non-canonical nonzero trailing padding bits, NULL with len > 0,
+ * and outputs larger than INT_MAX.
+ * Writes exact decoded byte count to out (never past out + ret) and returns
+ * it on success; returns 0 when len == 0 (even if out or in is NULL), -1 on
+ * error. out must not overlap in.
+ */
+int kn_base64url_decode_scalar(uint8_t *out, const char *in, size_t len);
+int kn_asm_base64url_decode(uint8_t *out, const char *in, size_t len);
+
+/*
+ * Scan s[0..len-1] for the first byte requiring RFC 8259 JSON string escaping:
+ * '"', '\\', or any control byte < 0x20 (unsigned).
+ * Returns the byte index in [0, len) of the first match, or len if clean.
+ * Returns 0 when len == 0 or s == NULL.
+ */
+size_t kn_json_escape_scan_scalar(const char *s, size_t len);
+size_t kn_asm_json_escape_scan(const char *s, size_t len);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -427,6 +451,8 @@ void kn_hex_encode_avx2(char *out, const uint8_t *in, size_t len);
 int kn_hex_decode_avx2(uint8_t *out, const char *in, size_t len);
 void kn_base64_encode_avx2(char *out, const uint8_t *in, size_t len);
 int kn_base64_decode_avx2(uint8_t *out, const char *in, size_t len);
+int kn_base64url_decode_avx2(uint8_t *out, const char *in, size_t len);
+size_t kn_json_escape_scan_avx2(const char *s, size_t len);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -525,6 +551,8 @@ void kn_hex_encode_wasm_simd128(char *out, const uint8_t *in, size_t len);
 int kn_hex_decode_wasm_simd128(uint8_t *out, const char *in, size_t len);
 void kn_base64_encode_wasm_simd128(char *out, const uint8_t *in, size_t len);
 int kn_base64_decode_wasm_simd128(uint8_t *out, const char *in, size_t len);
+int kn_base64url_decode_wasm_simd128(uint8_t *out, const char *in, size_t len);
+size_t kn_json_escape_scan_wasm_simd128(const char *s, size_t len);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],

@@ -171,6 +171,35 @@ extern "C" {
  *   out[i] = a[i] + s * b[i] for i = 0 .. count*3 - 1.
  * Handles arbitrary count, unaligned pointers, and aliasing (out == a,
  * out == b, or out == a == b).
+ *
+ * kn_ray_sphere4* tests one ray (orig, dir, t_max) against 4 spheres in SoA
+ * layout (cx[4], cy[4], cz[4], r[4]):
+ *   oc = orig - center
+ *   a  = dot(dir, dir)
+ *   b  = dot(oc, dir)
+ *   c  = dot(oc, oc) - r*r
+ *   disc = b*b - a*c
+ *   Rejects if r <= 0.0f, a <= 0.0f, or disc < 0.0f.
+ *   t0 = (-b - sqrtf(disc)) / a, t1 = (-b + sqrtf(disc)) / a
+ *   Picks the smallest root in (RT_EPS, t_max] (RT_EPS = 1e-7f), so
+ *   origin-inside hits return t1, behind-origin spheres miss, and tangent
+ *   hits with disc == 0 are accepted.
+ *   Returns a 4-bit hit mask (bit k = 1 if sphere k hit). If out_t is non-NULL,
+ *   writes the hit t for hit lanes and FLT_MAX for missed lanes.
+ *
+ * kn_rgba_blend_over* performs exact integer Porter-Duff src-over compositing
+ * on count RGBA8 pixels (straight src over straight/alpha dst, standard
+ * premultiplied alpha output for RGB and A, or premul=0/1 matching
+ * client/src/html/engine/svg.c svg_over):
+ *   sa = src[i*4 + 3]
+ *   if sa == 0: leave dst[i*4..i*4+3] untouched
+ *   if sa == 255: copy src[i*4..i*4+3] to dst[i*4..i*4+3]
+ *   else:
+ *     inv = 255 - sa
+ *     dst[c] = clamp255((src[c] * sa + 127) / 255 + (dst[c] * inv + 127) / 255)
+ *     dst[3] = sa + (dst[3] * inv + 127) / 255
+ * Handles arbitrary pixel_count, unaligned pointers, and exact in-place
+ * aliasing (dst_rgba == src_rgba or distinct buffers).
  */
 
 enum {
@@ -335,6 +364,19 @@ void kn_vec3_scale_add_batch_scalar(float *out_xyz,
                                     float s,
                                     size_t count);
 
+uint32_t kn_ray_sphere4_scalar(const float orig[3],
+                               const float dir[3],
+                               float t_max,
+                               const float cx[4],
+                               const float cy[4],
+                               const float cz[4],
+                               const float r[4],
+                               float out_t[4]);
+
+void kn_rgba_blend_over_scalar(uint8_t *dst_rgba,
+                               const uint8_t *src_rgba,
+                               size_t pixel_count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -490,6 +532,19 @@ void kn_vec3_scale_add_batch(float *out_xyz,
                              const float *b_xyz,
                              float s,
                              size_t count);
+
+uint32_t kn_ray_sphere4(const float orig[3],
+                        const float dir[3],
+                        float t_max,
+                        const float cx[4],
+                        const float cy[4],
+                        const float cz[4],
+                        const float r[4],
+                        float out_t[4]);
+
+void kn_rgba_blend_over(uint8_t *dst_rgba,
+                        const uint8_t *src_rgba,
+                        size_t pixel_count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -650,6 +705,19 @@ void kn_vec3_scale_add_batch_avx2(float *out_xyz,
                                   const float *b_xyz,
                                   float s,
                                   size_t count);
+
+uint32_t kn_ray_sphere4_avx2(const float orig[3],
+                             const float dir[3],
+                             float t_max,
+                             const float cx[4],
+                             const float cy[4],
+                             const float cz[4],
+                             const float r[4],
+                             float out_t[4]);
+
+void kn_rgba_blend_over_avx2(uint8_t *dst_rgba,
+                             const uint8_t *src_rgba,
+                             size_t pixel_count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -808,6 +876,19 @@ void kn_vec3_scale_add_batch_wasm_simd(float *out_xyz,
                                        const float *b_xyz,
                                        float s,
                                        size_t count);
+
+uint32_t kn_ray_sphere4_wasm_simd(const float orig[3],
+                                  const float dir[3],
+                                  float t_max,
+                                  const float cx[4],
+                                  const float cy[4],
+                                  const float cz[4],
+                                  const float r[4],
+                                  float out_t[4]);
+
+void kn_rgba_blend_over_wasm_simd(uint8_t *dst_rgba,
+                                  const uint8_t *src_rgba,
+                                  size_t pixel_count);
 #endif
 
 #ifdef __cplusplus

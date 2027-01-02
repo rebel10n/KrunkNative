@@ -660,6 +660,78 @@ void kn_vec3_scale_add_batch_scalar(float *out_xyz,
     }
 }
 
+uint32_t kn_ray_sphere4_scalar(const float orig[3],
+                               const float dir[3],
+                               float t_max,
+                               const float cx[4],
+                               const float cy[4],
+                               const float cz[4],
+                               const float r[4],
+                               float out_t[4]) {
+    const float eps = 1e-7f;
+    const float dx = dir[0], dy = dir[1], dz = dir[2];
+    const float a = dx * dx + dy * dy + dz * dz;
+    uint32_t mask = 0u;
+    for (int k = 0; k < 4; k++) {
+        const float rk = r[k];
+        float hit_t = FLT_MAX;
+        if (rk > 0.0f && a > 0.0f) {
+            const float ocx = orig[0] - cx[k];
+            const float ocy = orig[1] - cy[k];
+            const float ocz = orig[2] - cz[k];
+            const float b = ocx * dx + ocy * dy + ocz * dz;
+            const float c = ocx * ocx + ocy * ocy + ocz * ocz - rk * rk;
+            const float disc = b * b - a * c;
+            if (disc >= 0.0f) {
+                const float sq = sqrtf(disc);
+                const float inv_a = 1.0f / a;
+                const float t0 = (-b - sq) * inv_a;
+                const float t1 = (-b + sq) * inv_a;
+                if (t0 > eps && t0 <= t_max) {
+                    hit_t = t0;
+                    mask |= (1u << k);
+                } else if (t1 > eps && t1 <= t_max) {
+                    hit_t = t1;
+                    mask |= (1u << k);
+                }
+            }
+        }
+        if (out_t) out_t[k] = hit_t;
+    }
+    return mask;
+}
+
+static inline uint8_t kn_mul255_round(unsigned v, unsigned a) {
+    return (uint8_t)((v * a + 127u) / 255u);
+}
+
+void kn_rgba_blend_over_scalar(uint8_t *dst_rgba,
+                               const uint8_t *src_rgba,
+                               size_t pixel_count) {
+    for (size_t i = 0; i < pixel_count; i++) {
+        const uint8_t *s = src_rgba + i * 4u;
+        uint8_t *d = dst_rgba + i * 4u;
+        const unsigned sa = s[3];
+        if (sa == 0u) continue;
+        if (sa == 255u) {
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            d[3] = 255u;
+            continue;
+        }
+        const unsigned inv = 255u - sa;
+        const unsigned r = (unsigned)kn_mul255_round(s[0], sa) + (unsigned)kn_mul255_round(d[0], inv);
+        const unsigned g = (unsigned)kn_mul255_round(s[1], sa) + (unsigned)kn_mul255_round(d[1], inv);
+        const unsigned b = (unsigned)kn_mul255_round(s[2], sa) + (unsigned)kn_mul255_round(d[2], inv);
+        const unsigned a = sa + (unsigned)kn_mul255_round(d[3], inv);
+        d[0] = (uint8_t)(r > 255u ? 255u : r);
+        d[1] = (uint8_t)(g > 255u ? 255u : g);
+        d[2] = (uint8_t)(b > 255u ? 255u : b);
+        d[3] = (uint8_t)(a > 255u ? 255u : a);
+    }
+}
+
 #if defined(__wasm_simd128__)
 
 uint32_t kn_frustum_cull_aabb4_wasm_simd(const float planes[24],
@@ -1950,6 +2022,117 @@ void kn_vec3_scale_add_batch_wasm_simd(float *out_xyz,
     }
 }
 
+uint32_t kn_ray_sphere4_wasm_simd(const float orig[3],
+                                  const float dir[3],
+                                  float t_max,
+                                  const float cx[4],
+                                  const float cy[4],
+                                  const float cz[4],
+                                  const float r[4],
+                                  float out_t[4]) {
+    const v128_t vox = wasm_f32x4_splat(orig[0]);
+    const v128_t voy = wasm_f32x4_splat(orig[1]);
+    const v128_t voz = wasm_f32x4_splat(orig[2]);
+    const v128_t vdx = wasm_f32x4_splat(dir[0]);
+    const v128_t vdy = wasm_f32x4_splat(dir[1]);
+    const v128_t vdz = wasm_f32x4_splat(dir[2]);
+    const v128_t vzero = wasm_f32x4_splat(0.0f);
+    const v128_t veps = wasm_f32x4_splat(1e-7f);
+    const v128_t vtmax = wasm_f32x4_splat(t_max);
+    const v128_t vfltmax = wasm_f32x4_splat(FLT_MAX);
+
+    const v128_t va = wasm_f32x4_add(
+        wasm_f32x4_add(wasm_f32x4_mul(vdx, vdx), wasm_f32x4_mul(vdy, vdy)),
+        wasm_f32x4_mul(vdz, vdz));
+    const v128_t vr = wasm_v128_load(r);
+    const v128_t ocx = wasm_f32x4_sub(vox, wasm_v128_load(cx));
+    const v128_t ocy = wasm_f32x4_sub(voy, wasm_v128_load(cy));
+    const v128_t ocz = wasm_f32x4_sub(voz, wasm_v128_load(cz));
+
+    const v128_t vb = wasm_f32x4_add(
+        wasm_f32x4_add(wasm_f32x4_mul(ocx, vdx), wasm_f32x4_mul(ocy, vdy)),
+        wasm_f32x4_mul(ocz, vdz));
+    const v128_t vc = wasm_f32x4_sub(
+        wasm_f32x4_add(
+            wasm_f32x4_add(wasm_f32x4_mul(ocx, ocx), wasm_f32x4_mul(ocy, ocy)),
+            wasm_f32x4_mul(ocz, ocz)),
+        wasm_f32x4_mul(vr, vr));
+    const v128_t vdisc = wasm_f32x4_sub(wasm_f32x4_mul(vb, vb), wasm_f32x4_mul(va, vc));
+
+    const v128_t valid_in = wasm_v128_and(
+        wasm_v128_and(wasm_f32x4_gt(vr, vzero), wasm_f32x4_gt(va, vzero)),
+        wasm_f32x4_ge(vdisc, vzero));
+
+    const v128_t vsq = wasm_f32x4_sqrt(wasm_f32x4_max(vdisc, vzero));
+    const v128_t vinv_a = wasm_f32x4_div(wasm_f32x4_splat(1.0f), va);
+    const v128_t vnb = wasm_f32x4_neg(vb);
+    const v128_t vt0 = wasm_f32x4_mul(wasm_f32x4_sub(vnb, vsq), vinv_a);
+    const v128_t vt1 = wasm_f32x4_mul(wasm_f32x4_add(vnb, vsq), vinv_a);
+
+    const v128_t m0 = wasm_v128_and(valid_in,
+        wasm_v128_and(wasm_f32x4_gt(vt0, veps), wasm_f32x4_le(vt0, vtmax)));
+    const v128_t m1 = wasm_v128_and(valid_in,
+        wasm_v128_and(wasm_f32x4_gt(vt1, veps), wasm_f32x4_le(vt1, vtmax)));
+    const v128_t hit = wasm_v128_or(m0, m1);
+
+    if (out_t) {
+        const v128_t t_pick = wasm_v128_bitselect(vt0, wasm_v128_bitselect(vt1, vfltmax, m1), m0);
+        wasm_v128_store(out_t, t_pick);
+    }
+    return (uint32_t)wasm_i32x4_bitmask(hit);
+}
+
+static inline v128_t kn_div255_u16_wasm(v128_t x) {
+    /* Exact (x + 127) / 255 for all x in [0, 65025] using uint16_t math. */
+    const v128_t c128 = wasm_i16x8_splat(128);
+    const v128_t t = wasm_i16x8_add(x, c128);
+    return wasm_u16x8_shr(wasm_i16x8_add(t, wasm_u16x8_shr(t, 8)), 8);
+}
+
+void kn_rgba_blend_over_wasm_simd(uint8_t *dst_rgba,
+                                  const uint8_t *src_rgba,
+                                  size_t pixel_count) {
+    const v128_t v255 = wasm_i16x8_splat(255);
+    const v128_t vzero = wasm_i16x8_splat(0);
+    size_t i = 0;
+    for (; i + 4u <= pixel_count; i += 4u) {
+        const uint8_t *sp = src_rgba + i * 4u;
+        uint8_t *dp = dst_rgba + i * 4u;
+        const v128_t s8 = wasm_v128_load(sp);
+        const v128_t d8 = wasm_v128_load(dp);
+
+        const v128_t s_lo = wasm_u16x8_extend_low_u8x16(s8);
+        const v128_t s_hi = wasm_u16x8_extend_high_u8x16(s8);
+        const v128_t d_lo = wasm_u16x8_extend_low_u8x16(d8);
+        const v128_t d_hi = wasm_u16x8_extend_high_u8x16(d8);
+
+        /* Broadcast alpha lane (3 and 7) across each pixel's 4 u16 lanes. */
+        const v128_t sa_lo = wasm_i16x8_shuffle(s_lo, s_lo, 3, 3, 3, 3, 7, 7, 7, 7);
+        const v128_t sa_hi = wasm_i16x8_shuffle(s_hi, s_hi, 3, 3, 3, 3, 7, 7, 7, 7);
+        const v128_t inv_lo = wasm_i16x8_sub(v255, sa_lo);
+        const v128_t inv_hi = wasm_i16x8_sub(v255, sa_hi);
+
+        /* src_term = (src_rgb * sa + 127) / 255; alpha lane replaced by sa. */
+        const v128_t sr_lo = kn_div255_u16_wasm(wasm_i16x8_mul(s_lo, sa_lo));
+        const v128_t sr_hi = kn_div255_u16_wasm(wasm_i16x8_mul(s_hi, sa_hi));
+        const v128_t dr_lo = kn_div255_u16_wasm(wasm_i16x8_mul(d_lo, inv_lo));
+        const v128_t dr_hi = kn_div255_u16_wasm(wasm_i16x8_mul(d_hi, inv_hi));
+
+        const v128_t a_mask = wasm_i16x8_make(0, 0, 0, -1, 0, 0, 0, -1);
+        const v128_t st_lo = wasm_v128_bitselect(sa_lo, sr_lo, a_mask);
+        const v128_t st_hi = wasm_v128_bitselect(sa_hi, sr_hi, a_mask);
+
+        const v128_t out_lo = wasm_u16x8_min(wasm_i16x8_add(st_lo, dr_lo), v255);
+        const v128_t out_hi = wasm_u16x8_min(wasm_i16x8_add(st_hi, dr_hi), v255);
+        const v128_t packed = wasm_u8x16_narrow_i16x8(wasm_i16x8_max(out_lo, vzero),
+                                                      wasm_i16x8_max(out_hi, vzero));
+        wasm_v128_store(dp, packed);
+    }
+    if (i < pixel_count) {
+        kn_rgba_blend_over_scalar(dst_rgba + i * 4u, src_rgba + i * 4u, pixel_count - i);
+    }
+}
+
 #endif /* __wasm_simd128__ */
 
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
@@ -2114,6 +2297,19 @@ extern void kn_vec3_scale_add_batch_avx2(float *out_xyz,
                                          float s,
                                          size_t count) __attribute__((weak));
 
+extern uint32_t kn_ray_sphere4_avx2(const float orig[3],
+                                    const float dir[3],
+                                    float t_max,
+                                    const float cx[4],
+                                    const float cy[4],
+                                    const float cz[4],
+                                    const float r[4],
+                                    float out_t[4]) __attribute__((weak));
+
+extern void kn_rgba_blend_over_avx2(uint8_t *dst_rgba,
+                                    const uint8_t *src_rgba,
+                                    size_t pixel_count) __attribute__((weak));
+
 int kn_client_asm_has_avx2_fma(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -2219,6 +2415,14 @@ static int kn_client_asm_use_avx2_vec3_scale_add(void) {
     return kn_vec3_scale_add_batch_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
+static int kn_client_asm_use_avx2_ray_sphere4(void) {
+    return kn_ray_sphere4_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
+static int kn_client_asm_use_avx2_rgba_blend_over(void) {
+    return kn_rgba_blend_over_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
 #else
 
 int kn_client_asm_has_avx2_fma(void) {
@@ -2240,7 +2444,8 @@ const char *kn_client_asm_backend_name(void) {
         kn_client_asm_use_avx2_mat4_mul() && kn_client_asm_use_avx2_vec3_cross() &&
         kn_client_asm_use_avx2_mat4_transpose4() && kn_client_asm_use_avx2_mat4_trs() &&
         kn_client_asm_use_avx2_aabb_merge() && kn_client_asm_use_avx2_vec4_dot() &&
-        kn_client_asm_use_avx2_vec3_scale_add()) {
+        kn_client_asm_use_avx2_vec3_scale_add() && kn_client_asm_use_avx2_ray_sphere4() &&
+        kn_client_asm_use_avx2_rgba_blend_over()) {
         return "x86_64-avx2-fma";
     }
     return "scalar-c11";
@@ -2696,5 +2901,41 @@ void kn_vec3_scale_add_batch(float *out_xyz,
     kn_vec3_scale_add_batch_wasm_simd(out_xyz, a_xyz, b_xyz, s, count);
 #else
     kn_vec3_scale_add_batch_scalar(out_xyz, a_xyz, b_xyz, s, count);
+#endif
+}
+
+uint32_t kn_ray_sphere4(const float orig[3],
+                        const float dir[3],
+                        float t_max,
+                        const float cx[4],
+                        const float cy[4],
+                        const float cz[4],
+                        const float r[4],
+                        float out_t[4]) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_ray_sphere4()) {
+        return kn_ray_sphere4_avx2(orig, dir, t_max, cx, cy, cz, r, out_t);
+    }
+    return kn_ray_sphere4_scalar(orig, dir, t_max, cx, cy, cz, r, out_t);
+#elif defined(__wasm_simd128__)
+    return kn_ray_sphere4_wasm_simd(orig, dir, t_max, cx, cy, cz, r, out_t);
+#else
+    return kn_ray_sphere4_scalar(orig, dir, t_max, cx, cy, cz, r, out_t);
+#endif
+}
+
+void kn_rgba_blend_over(uint8_t *dst_rgba,
+                        const uint8_t *src_rgba,
+                        size_t pixel_count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_blend_over()) {
+        kn_rgba_blend_over_avx2(dst_rgba, src_rgba, pixel_count);
+        return;
+    }
+    kn_rgba_blend_over_scalar(dst_rgba, src_rgba, pixel_count);
+#elif defined(__wasm_simd128__)
+    kn_rgba_blend_over_wasm_simd(dst_rgba, src_rgba, pixel_count);
+#else
+    kn_rgba_blend_over_scalar(dst_rgba, src_rgba, pixel_count);
 #endif
 }

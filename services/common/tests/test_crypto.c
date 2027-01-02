@@ -130,7 +130,11 @@ static void test_encodings(void) {
         CHECK_EQ_INT(kn_base64_decode("AAAA", 4, dec, 2), -1);
         CHECK_EQ_INT(kn_base64_decode("Zg==!", 5, dec, sizeof dec), -1);
         CHECK_EQ_INT(kn_base64_decode("-_!_", 4, dec, sizeof dec), -1);
+        CHECK_EQ_INT(kn_base64_decode("-_-", 3, dec, sizeof dec), -1);
+        CHECK_EQ_INT(kn_base64_decode("-__=", 4, dec, sizeof dec), -1);
+        CHECK_EQ_INT(kn_base64_decode("-_==", 4, dec, sizeof dec), -1);
         CHECK_EQ_INT(kn_base64_decode("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!", 33, dec, sizeof dec), -1);
+        CHECK_EQ_INT(kn_base64_decode("----------------_---------------!", 33, dec, sizeof dec), -1);
         {
             const size_t big_n = 65536;
             uint8_t *big_in = (uint8_t *)malloc(big_n);
@@ -148,6 +152,20 @@ static void test_encodings(void) {
             /* Corrupt one byte inside the 64 KiB stream. */
             big_b64[1 + 1000] = '@';
             CHECK_EQ_INT(kn_base64_decode(big_b64 + 1, (size_t)blen, big_out + 1, big_n), -1);
+
+            /* 64 KiB URL-safe roundtrip (unpadded and padded) + single-byte corruption. */
+            int ublen = kn_base64_encode(big_in, big_n, big_b64 + 1, ((big_n + 2) / 3) * 4 + 2, 1, 0);
+            CHECK(ublen > 0);
+            big_out[0] = 0x5Au;
+            big_out[big_n + 1] = 0xA5u;
+            CHECK_EQ_INT(kn_base64_decode(big_b64 + 1, (size_t)ublen, big_out + 1, big_n), (int)big_n);
+            CHECK(big_out[0] == 0x5Au && big_out[big_n + 1] == 0xA5u);
+            CHECK(memcmp(big_in, big_out + 1, big_n) == 0);
+            big_b64[1 + 1000] = '!';
+            CHECK_EQ_INT(kn_base64_decode(big_b64 + 1, (size_t)ublen, big_out + 1, big_n), -1);
+            /* Mixed std+url alphabet fallback check matching existing b64val() behavior. */
+            CHECK_EQ_INT(kn_base64_decode("+-_/", 4, dec, sizeof dec), 3);
+            CHECK(dec[0] == 0xfbu && dec[1] == 0xefu && dec[2] == 0xffu);
             free(big_in); free(big_b64); free(big_out);
         }
     }

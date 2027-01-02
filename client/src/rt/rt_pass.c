@@ -2478,14 +2478,7 @@ static int vm_local_box(const Geometry *geometry, float lo[3], float hi[3]) {
         }
         VmBox *b = &g_vm_boxes[g_vm_box_next];
         g_vm_box_next = (g_vm_box_next + 1) % VM_BOX_CACHE;
-        const float *p = geometry->tri_positions;
-        for (int k = 0; k < 3; k++) b->lo[k] = b->hi[k] = p[k];
-        for (int v = 1; v < geometry->tri_vertex_count; v++)
-            for (int k = 0; k < 3; k++) {
-                const float x = p[v * 3 + k];
-                if (x < b->lo[k]) b->lo[k] = x;
-                if (x > b->hi[k]) b->hi[k] = x;
-            }
+        kn_aabb_bounds_pts(b->lo, b->hi, geometry->tri_positions, 3u * sizeof(float), (size_t) geometry->tri_vertex_count);
         b->geometry = geometry; b->epoch = geometry->tri_epoch; b->count = geometry->tri_vertex_count;
         memcpy(lo, b->lo, sizeof(b->lo)); memcpy(hi, b->hi, sizeof(b->hi));
         return 1;
