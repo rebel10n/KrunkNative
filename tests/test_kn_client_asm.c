@@ -15253,6 +15253,60 @@ static void bench_w47_pair(const char *name,
     }
 }
 
+static int test_w51_const_pair(const char *name,
+                               void (*fn_scalar)(uint8_t *, const uint8_t *, uint8_t, size_t),
+                               void (*fn_simd)(uint8_t *, const uint8_t *, uint8_t, size_t),
+                               int *out_max_lsb) {
+    static const uint8_t alphas[5] = {0u, 1u, 127u, 128u, 255u};
+    static const size_t lens[11] = {0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 65};
+    int errs = 0, max_lsb = 0;
+    uint8_t src[65 * 4], dref[65 * 4], dgot[65 * 4];
+    for (size_t i = 0; i < sizeof(src); i++) src[i] = (uint8_t)(rng_u32() & 0xffu);
+    for (size_t ai = 0; ai < 5; ai++) {
+        uint8_t a = alphas[ai];
+        for (size_t li = 0; li < 11; li++) {
+            size_t n = lens[li];
+            for (size_t i = 0; i < n * 4; i++) { dref[i] = dgot[i] = (uint8_t)(rng_u32() & 0xffu); }
+            fn_scalar(dref, src, a, n);
+            fn_simd(dgot, src, a, n);
+            for (size_t i = 0; i < n * 4; i++) {
+                int d = (int)dref[i] - (int)dgot[i];
+                if (d < 0) d = -d;
+                if (d > max_lsb) max_lsb = d;
+                if (d != 0) errs++;
+            }
+        }
+    }
+    if (errs) fprintf(stderr, "FAIL %s: errs=%d max_lsb=%d\n", name, errs, max_lsb);
+    *out_max_lsb = max_lsb;
+    return errs;
+}
+
+static void bench_w51_pair(const char *name,
+                           void (*fn_scalar)(uint8_t *, const uint8_t *, uint8_t, size_t),
+                           void (*fn_simd)(uint8_t *, const uint8_t *, uint8_t, size_t)) {
+    static const size_t sizes[3] = {1024u, 16384u, 65536u};
+    uint8_t *src = (uint8_t *)malloc(65536u * 4u);
+    uint8_t *dst = (uint8_t *)malloc(65536u * 4u);
+    if (!src || !dst) { free(src); free(dst); return; }
+    for (size_t i = 0; i < 65536u * 4u; i++) { src[i] = (uint8_t)(i * 37u + 11u); dst[i] = (uint8_t)(i * 19u + 73u); }
+    for (size_t si = 0; si < 3; si++) {
+        size_t n = sizes[si];
+        int iters = (n <= 1024u) ? 50000 : (n <= 16384u) ? 4000 : 1000;
+        double t0 = now_ns();
+        for (int it = 0; it < iters; it++) fn_scalar(dst, src, 180u, n);
+        double ts = (now_ns() - t0) / ((double)iters * (double)n);
+        uint32_t sink = dst[0] + dst[n * 2u] + dst[n * 4u - 1u];
+        t0 = now_ns();
+        for (int it = 0; it < iters; it++) fn_simd(dst, src, 180u, n);
+        double tv = (now_ns() - t0) / ((double)iters * (double)n);
+        sink += dst[0] + dst[n * 2u] + dst[n * 4u - 1u];
+        printf("bench %-30s %5zu px (%3zu KiB): scalar=%.3f ns/px simd=%.3f ns/px speedup=%.2fx sink=%u\n",
+               name, n, (n * 4u) >> 10, ts, tv, ts / tv, sink);
+    }
+    free(src); free(dst);
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -15500,6 +15554,16 @@ int main(void) {
     printf("kn_client_asm_test W48_PASS (rgba_lla_lsb=%d rgba_pla_lsb=%d)\n", lla_lsb, pla_lsb);
     printf("kn_client_asm_test W49_PASS (rgba_hma_lsb=%d rgba_pha_lsb=%d)\n", hma_lsb, pha_lsb);
     printf("kn_client_asm_test W50_PASS (rgba_gea_lsb=%d rgba_gma_lsb=%d)\n", gea_lsb, gma_lsb);
+    int mca_lsb = 0, sca_lsb = 0;
+    errors += test_w51_const_pair("rgba_blend_multiply_const_alpha", kn_rgba_blend_multiply_const_alpha_scalar, kn_rgba_blend_multiply_const_alpha, &mca_lsb);
+    errors += test_w51_const_pair("rgba_blend_screen_const_alpha", kn_rgba_blend_screen_const_alpha_scalar, kn_rgba_blend_screen_const_alpha, &sca_lsb);
+    bench_w51_pair("rgba_blend_multiply_const_alpha", kn_rgba_blend_multiply_const_alpha_scalar, kn_rgba_blend_multiply_const_alpha);
+    bench_w51_pair("rgba_blend_screen_const_alpha", kn_rgba_blend_screen_const_alpha_scalar, kn_rgba_blend_screen_const_alpha);
+    if (errors != 0) {
+        fprintf(stderr, "kn_client_asm_test FAILED W51 with %d errors\n", errors);
+        return 1;
+    }
+    printf("kn_client_asm_test W51_PASS (rgba_mca_lsb=%d rgba_sca_lsb=%d)\n", mca_lsb, sca_lsb);
     printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g vec3_cross_err=%g mat4_t4_err=0 mat4_trs_err=%g aabb_merge_err=0 vec4_dot_rel=%g vec3_sa_rel=%g ray_sph4_rel=%g rgba_over_lsb=%d rgba_swz_lsb=%d rgba_fill_lsb=%d rgba_unpm_lsb=%d rgba_bil_lsb=%d rgba_over_pm_lsb=%d rgba_blur3_lsb=%d rgba_luma_lsb=%d rgba_gamma_lsb=%d rgba_blurv3_lsb=%d rgba_addsat_lsb=%d rgba_lerpu8_lsb=%d rgba_mtint_lsb=%d vec2_dot_rel=%g rgba_ascale_lsb=%d vec2_lsq_rel=%g rgba_invrgb_lsb=%d vec2_norm_rel=%g rgba_talpha_lsb=%d vec2_lerp_rel=%g rgba_salpha_lsb=%d vec3_scale_rel=%g rgba_bbias_lsb=%d vec3_add_rel=%g rgba_cmrgb_lsb=%d vec3_sub_rel=%g rgba_cminrgb_lsb=%d rgba_subsat_lsb=%d rgba_absdiff_lsb=%d rgba_avgu8_lsb=%d rgba_bmax_lsb=%d rgba_bmin_lsb=%d rgba_mul8_lsb=%d rgba_scr8_lsb=%d rgba_ovl8_lsb=%d rgba_hlt8_lsb=%d rgba_excl8_lsb=%d rgba_clmp8_lsb=%d rgba_poca_lsb=%d rgba_perm_lsb=%d rgba_crka_lsb=%d rgba_inva_lsb=%d rgba_cao_lsb=%d rgba_frka_lsb=%d rgba_smask_lsb=%d rgba_pacon_lsb=%d rgba_baa_lsb=%d rgba_lerpa_lsb=%d rgba_baca_lsb=%d rgba_lrka_lsb=%d rgba_bsa_lsb=%d rgba_bsca_lsb=%d rgba_bma_lsb=%d rgba_bsra_lsb=%d rgba_bda_lsb=%d rgba_bla_lsb=%d rgba_bdfa_lsb=%d rgba_bea_lsb=%d rgba_boa_lsb=%d rgba_bha_lsb=%d rgba_bava_lsb=%d rgba_bna_lsb=%d)\n",
            max_err, aabb_err, slab_err, tri4_err, mat34_err, skin_err, vfx_err, gltf_err,
            pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err, vcross_err, trs_err, vdot_rel, vsa_rel, sph4_rel, over_lsb, swz_lsb, fill_lsb, unpm_lsb, bil_lsb, over_pm_lsb, blur3_lsb, luma_lsb, gamma_lsb, blurv3_lsb, addsat_lsb, lerpu8_lsb, mtint_lsb, v2dot_rel, ascale_lsb, v2lsq_rel, invrgb_lsb, v2norm_rel, talpha_lsb, v2lerp_rel, salpha_lsb, v3scale_rel, bbias_lsb, v3add_rel, cmrgb_lsb, v3sub_rel, cminrgb_lsb, subsat_lsb, absdiff_lsb, avgu8_lsb, bmax_lsb, bmin_lsb, mul8_lsb, scr8_lsb, ovl8_lsb, hlt8_lsb, excl8_lsb, clmp8_lsb, poca_lsb, perm_lsb, crka_lsb, inva_lsb, cao_lsb, frka_lsb, smask_lsb, pacon_lsb, baa_lsb, lerpa_lsb, baca_lsb, lrka_lsb, bsa_lsb, bsca_lsb, bma_lsb, bsra_lsb, bda_lsb, bla_lsb, bdfa_lsb, bea_lsb, boa_lsb, bha_lsb, bava_lsb, bna_lsb);

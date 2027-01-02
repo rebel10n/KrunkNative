@@ -6408,6 +6408,178 @@ kn_u32_find_gt_avx2:
     ret
 .size kn_u32_find_gt_avx2, .-kn_u32_find_gt_avx2
 
+/* size_t kn_u32_find_lt_avx2(const uint32_t *buf, size_t n, uint32_t threshold) */
+.globl kn_u32_find_lt_avx2
+.type kn_u32_find_lt_avx2, @function
+.p2align 4
+kn_u32_find_lt_avx2:
+    movq  %rsi, %rax
+    testq %rdi, %rdi
+    jz    .Lu32fl_ret
+    testq %rsi, %rsi
+    jz    .Lu32fl_ret
+    testl %edx, %edx
+    jz    .Lu32fl_ret
+
+    movq  %rdi, %r8
+    movq  %rsi, %r9
+    movl  $0x80000000, %ecx
+    xorl  %ecx, %edx
+    vmovd %edx, %xmm0
+    vpbroadcastd %xmm0, %ymm0
+    vmovd %ecx, %xmm2
+    vpbroadcastd %xmm2, %ymm2
+    xorl  %ecx, %edx
+
+    cmpq  $8, %rsi
+    jb    .Lu32fl_xmm_chk
+
+.p2align 4
+.Lu32fl_ymm:
+    vmovdqu   (%rdi), %ymm1
+    vpxor     %ymm2, %ymm1, %ymm1
+    vpcmpgtd  %ymm1, %ymm0, %ymm1
+    vmovmskps %ymm1, %ecx
+    testl     %ecx, %ecx
+    jnz       .Lu32fl_hit_vec
+    addq      $32, %rdi
+    subq      $8, %rsi
+    cmpq      $8, %rsi
+    jae       .Lu32fl_ymm
+
+.Lu32fl_xmm_chk:
+    cmpq  $4, %rsi
+    jb    .Lu32fl_vzu
+    vmovdqu   (%rdi), %xmm1
+    vpxor     %xmm2, %xmm1, %xmm1
+    vpcmpgtd  %xmm1, %xmm0, %xmm1
+    vmovmskps %xmm1, %ecx
+    testl     %ecx, %ecx
+    jnz       .Lu32fl_hit_vec
+    addq      $16, %rdi
+    subq      $4, %rsi
+
+.Lu32fl_vzu:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lu32fl_miss
+
+.p2align 4
+.Lu32fl_tail:
+    movl (%rdi), %ecx
+    cmpl %edx, %ecx
+    jb   .Lu32fl_hit_tail
+    addq $4, %rdi
+    decq %rsi
+    jnz  .Lu32fl_tail
+
+.Lu32fl_miss:
+    movq %r9, %rax
+.Lu32fl_ret:
+    ret
+
+.Lu32fl_hit_vec:
+    vzeroupper
+    bsfl %ecx, %eax
+    subq %r8, %rdi
+    shrq $2, %rdi
+    addq %rdi, %rax
+    ret
+
+.Lu32fl_hit_tail:
+    movq %rdi, %rax
+    subq %r8, %rax
+    shrq $2, %rax
+    ret
+.size kn_u32_find_lt_avx2, .-kn_u32_find_lt_avx2
+
+/* size_t kn_u16_find_gt_avx2(const uint16_t *buf, size_t n, uint16_t threshold) */
+.globl kn_u16_find_gt_avx2
+.type kn_u16_find_gt_avx2, @function
+.p2align 4
+kn_u16_find_gt_avx2:
+    movq  %rsi, %rax
+    testq %rdi, %rdi
+    jz    .Lu16fg_ret
+    testq %rsi, %rsi
+    jz    .Lu16fg_ret
+    movzwl %dx, %edx
+    cmpl  $0xffff, %edx
+    je    .Lu16fg_ret
+
+    movq  %rdi, %r8
+    movq  %rsi, %r9
+    xorl  $0x8000, %edx
+    vmovd %edx, %xmm0
+    vpbroadcastw %xmm0, %ymm0
+    movl  $0x8000, %ecx
+    vmovd %ecx, %xmm2
+    vpbroadcastw %xmm2, %ymm2
+    xorl  $0x8000, %edx
+
+    cmpq  $16, %rsi
+    jb    .Lu16fg_xmm_chk
+
+.p2align 4
+.Lu16fg_ymm:
+    vmovdqu   (%rdi), %ymm1
+    vpxor     %ymm2, %ymm1, %ymm1
+    vpcmpgtw  %ymm0, %ymm1, %ymm1
+    vpmovmskb %ymm1, %ecx
+    testl     %ecx, %ecx
+    jnz       .Lu16fg_hit_vec
+    addq      $32, %rdi
+    subq      $16, %rsi
+    cmpq      $16, %rsi
+    jae       .Lu16fg_ymm
+
+.Lu16fg_xmm_chk:
+    cmpq  $8, %rsi
+    jb    .Lu16fg_vzu
+    vmovdqu   (%rdi), %xmm1
+    vpxor     %xmm2, %xmm1, %xmm1
+    vpcmpgtw  %xmm0, %xmm1, %xmm1
+    vpmovmskb %xmm1, %ecx
+    testl     %ecx, %ecx
+    jnz       .Lu16fg_hit_vec
+    addq      $16, %rdi
+    subq      $8, %rsi
+
+.Lu16fg_vzu:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lu16fg_miss
+
+.p2align 4
+.Lu16fg_tail:
+    movzwl (%rdi), %ecx
+    cmpl   %edx, %ecx
+    ja     .Lu16fg_hit_tail
+    addq   $2, %rdi
+    decq   %rsi
+    jnz    .Lu16fg_tail
+
+.Lu16fg_miss:
+    movq %r9, %rax
+.Lu16fg_ret:
+    ret
+
+.Lu16fg_hit_vec:
+    vzeroupper
+    bsfl %ecx, %eax
+    shrl $1, %eax
+    subq %r8, %rdi
+    shrq $1, %rdi
+    addq %rdi, %rax
+    ret
+
+.Lu16fg_hit_tail:
+    movq %rdi, %rax
+    subq %r8, %rax
+    shrq $1, %rax
+    ret
+.size kn_u16_find_gt_avx2, .-kn_u16_find_gt_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits

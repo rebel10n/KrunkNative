@@ -12510,6 +12510,354 @@ kn_rgba_blend_grain_merge_alpha_avx2:
     ret
     .size kn_rgba_blend_grain_merge_alpha_avx2, .-kn_rgba_blend_grain_merge_alpha_avx2
 
+/*
+ * void kn_rgba_blend_multiply_const_alpha_avx2(
+ *     uint8_t *dst_rgba, const uint8_t *src_rgba, uint8_t alpha, size_t pixel_count)
+ *   m = div255(src * dst)
+ *   dst.rgb = div255(m * alpha + dst * (255 - alpha)), dst.a untouched
+ */
+    .globl kn_rgba_blend_multiply_const_alpha_avx2
+    .type  kn_rgba_blend_multiply_const_alpha_avx2, @function
+    .p2align 4
+kn_rgba_blend_multiply_const_alpha_avx2:
+    testq           %rcx, %rcx
+    jz              .Lmca_ret
+
+    movzbl          %dl, %eax
+    vmovd           %eax, %xmm3
+    vpbroadcastw    %xmm3, %ymm3                /* alpha */
+    movl            $255, %eax
+    subl            %edx, %eax
+    movzbl          %al, %eax
+    vmovd           %eax, %xmm4
+    vpbroadcastw    %xmm4, %ymm4                /* 255 - alpha */
+    movl            $128, %eax
+    vmovd           %eax, %xmm5
+    vpbroadcastw    %xmm5, %ymm5                /* 128 */
+    movl            $0x00ffffff, %eax
+    vmovd           %eax, %xmm6
+    vpbroadcastd    %xmm6, %ymm6                /* RGB mask */
+    vpxor           %ymm14, %ymm14, %ymm14
+
+    cmpq            $8, %rcx
+    jb              .Lmca_tail4
+
+    .p2align 4
+.Lmca_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vmovdqu         0(%rdi), %ymm8
+
+    vpunpcklbw      %ymm14, %ymm0, %ymm9
+    vpunpcklbw      %ymm14, %ymm8, %ymm11
+    vpmullw         %ymm11, %ymm9, %ymm10
+    vpaddw          %ymm5, %ymm10, %ymm10
+    vpsrlw          $8, %ymm10, %ymm12
+    vpaddw          %ymm12, %ymm10, %ymm10
+    vpsrlw          $8, %ymm10, %ymm10
+    vpmullw         %ymm3, %ymm10, %ymm10
+    vpmullw         %ymm4, %ymm11, %ymm11
+    vpaddw          %ymm11, %ymm10, %ymm10
+    vpaddw          %ymm5, %ymm10, %ymm10
+    vpsrlw          $8, %ymm10, %ymm12
+    vpaddw          %ymm12, %ymm10, %ymm10
+    vpsrlw          $8, %ymm10, %ymm10
+
+    vpunpckhbw      %ymm14, %ymm0, %ymm9
+    vpunpckhbw      %ymm14, %ymm8, %ymm11
+    vpmullw         %ymm11, %ymm9, %ymm1
+    vpaddw          %ymm5, %ymm1, %ymm1
+    vpsrlw          $8, %ymm1, %ymm12
+    vpaddw          %ymm12, %ymm1, %ymm1
+    vpsrlw          $8, %ymm1, %ymm1
+    vpmullw         %ymm3, %ymm1, %ymm1
+    vpmullw         %ymm4, %ymm11, %ymm11
+    vpaddw          %ymm11, %ymm1, %ymm1
+    vpaddw          %ymm5, %ymm1, %ymm1
+    vpsrlw          $8, %ymm1, %ymm12
+    vpaddw          %ymm12, %ymm1, %ymm1
+    vpsrlw          $8, %ymm1, %ymm1
+
+    vpackuswb       %ymm1, %ymm10, %ymm1
+    vpand           %ymm6, %ymm1, %ymm1
+    vpandn          %ymm8, %ymm6, %ymm8
+    vpor            %ymm8, %ymm1, %ymm1
+    vmovdqu         %ymm1, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lmca_loop8
+
+.Lmca_tail4:
+    cmpq            $4, %rcx
+    jb              .Lmca_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vmovdqu         0(%rdi), %xmm8
+
+    vpunpcklbw      %xmm14, %xmm0, %xmm9
+    vpunpcklbw      %xmm14, %xmm8, %xmm11
+    vpmullw         %xmm11, %xmm9, %xmm10
+    vpaddw          %xmm5, %xmm10, %xmm10
+    vpsrlw          $8, %xmm10, %xmm12
+    vpaddw          %xmm12, %xmm10, %xmm10
+    vpsrlw          $8, %xmm10, %xmm10
+    vpmullw         %xmm3, %xmm10, %xmm10
+    vpmullw         %xmm4, %xmm11, %xmm11
+    vpaddw          %xmm11, %xmm10, %xmm10
+    vpaddw          %xmm5, %xmm10, %xmm10
+    vpsrlw          $8, %xmm10, %xmm12
+    vpaddw          %xmm12, %xmm10, %xmm10
+    vpsrlw          $8, %xmm10, %xmm10
+
+    vpunpckhbw      %xmm14, %xmm0, %xmm9
+    vpunpckhbw      %xmm14, %xmm8, %xmm11
+    vpmullw         %xmm11, %xmm9, %xmm1
+    vpaddw          %xmm5, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm12
+    vpaddw          %xmm12, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+    vpmullw         %xmm3, %xmm1, %xmm1
+    vpmullw         %xmm4, %xmm11, %xmm11
+    vpaddw          %xmm11, %xmm1, %xmm1
+    vpaddw          %xmm5, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm12
+    vpaddw          %xmm12, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+
+    vpackuswb       %xmm1, %xmm10, %xmm1
+    vpand           %xmm6, %xmm1, %xmm1
+    vpandn          %xmm8, %xmm6, %xmm8
+    vpor            %xmm8, %xmm1, %xmm1
+    vmovdqu         %xmm1, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    subq            $4, %rcx
+
+.Lmca_tail1:
+    testq           %rcx, %rcx
+    jz              .Lmca_done
+
+    .p2align 4
+.Lmca_tloop:
+    vmovd           0(%rsi), %xmm0
+    vmovd           0(%rdi), %xmm8
+    vpmovzxbw       %xmm0, %xmm9
+    vpmovzxbw       %xmm8, %xmm11
+    vpmullw         %xmm11, %xmm9, %xmm1
+    vpaddw          %xmm5, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm12
+    vpaddw          %xmm12, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+    vpmullw         %xmm3, %xmm1, %xmm1
+    vpmullw         %xmm4, %xmm11, %xmm11
+    vpaddw          %xmm11, %xmm1, %xmm1
+    vpaddw          %xmm5, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm12
+    vpaddw          %xmm12, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+    vpackuswb       %xmm1, %xmm1, %xmm1
+    vpand           %xmm6, %xmm1, %xmm1
+    vpandn          %xmm8, %xmm6, %xmm8
+    vpor            %xmm8, %xmm1, %xmm1
+    vmovd           %xmm1, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    decq            %rcx
+    jnz             .Lmca_tloop
+
+.Lmca_done:
+    vzeroupper
+.Lmca_ret:
+    ret
+    .size kn_rgba_blend_multiply_const_alpha_avx2, .-kn_rgba_blend_multiply_const_alpha_avx2
+
+/*
+ * void kn_rgba_blend_screen_const_alpha_avx2(
+ *     uint8_t *dst_rgba, const uint8_t *src_rgba, uint8_t alpha, size_t pixel_count)
+ *   sc = 255 - div255((255 - src) * (255 - dst))
+ *   dst.rgb = div255(sc * alpha + dst * (255 - alpha)), dst.a untouched
+ */
+    .globl kn_rgba_blend_screen_const_alpha_avx2
+    .type  kn_rgba_blend_screen_const_alpha_avx2, @function
+    .p2align 4
+kn_rgba_blend_screen_const_alpha_avx2:
+    testq           %rcx, %rcx
+    jz              .Lsca_ret
+
+    movzbl          %dl, %eax
+    vmovd           %eax, %xmm3
+    vpbroadcastw    %xmm3, %ymm3                /* alpha */
+    movl            $255, %eax
+    subl            %edx, %eax
+    movzbl          %al, %eax
+    vmovd           %eax, %xmm4
+    vpbroadcastw    %xmm4, %ymm4                /* 255 - alpha */
+    movl            $128, %eax
+    vmovd           %eax, %xmm5
+    vpbroadcastw    %xmm5, %ymm5                /* 128 */
+    movl            $0x00ffffff, %eax
+    vmovd           %eax, %xmm6
+    vpbroadcastd    %xmm6, %ymm6                /* RGB mask */
+    movl            $255, %eax
+    vmovd           %eax, %xmm7
+    vpbroadcastw    %xmm7, %ymm7                /* 255 */
+    vpxor           %ymm14, %ymm14, %ymm14
+
+    cmpq            $8, %rcx
+    jb              .Lsca_tail4
+
+    .p2align 4
+.Lsca_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vmovdqu         0(%rdi), %ymm8
+
+    vpunpcklbw      %ymm14, %ymm0, %ymm9
+    vpunpcklbw      %ymm14, %ymm8, %ymm11
+    vpsubw          %ymm9, %ymm7, %ymm10
+    vpsubw          %ymm11, %ymm7, %ymm12
+    vpmullw         %ymm12, %ymm10, %ymm10
+    vpaddw          %ymm5, %ymm10, %ymm10
+    vpsrlw          $8, %ymm10, %ymm12
+    vpaddw          %ymm12, %ymm10, %ymm10
+    vpsrlw          $8, %ymm10, %ymm10
+    vpsubw          %ymm10, %ymm7, %ymm10
+    vpmullw         %ymm3, %ymm10, %ymm10
+    vpmullw         %ymm4, %ymm11, %ymm11
+    vpaddw          %ymm11, %ymm10, %ymm10
+    vpaddw          %ymm5, %ymm10, %ymm10
+    vpsrlw          $8, %ymm10, %ymm12
+    vpaddw          %ymm12, %ymm10, %ymm10
+    vpsrlw          $8, %ymm10, %ymm10
+
+    vpunpckhbw      %ymm14, %ymm0, %ymm9
+    vpunpckhbw      %ymm14, %ymm8, %ymm11
+    vpsubw          %ymm9, %ymm7, %ymm1
+    vpsubw          %ymm11, %ymm7, %ymm12
+    vpmullw         %ymm12, %ymm1, %ymm1
+    vpaddw          %ymm5, %ymm1, %ymm1
+    vpsrlw          $8, %ymm1, %ymm12
+    vpaddw          %ymm12, %ymm1, %ymm1
+    vpsrlw          $8, %ymm1, %ymm1
+    vpsubw          %ymm1, %ymm7, %ymm1
+    vpmullw         %ymm3, %ymm1, %ymm1
+    vpmullw         %ymm4, %ymm11, %ymm11
+    vpaddw          %ymm11, %ymm1, %ymm1
+    vpaddw          %ymm5, %ymm1, %ymm1
+    vpsrlw          $8, %ymm1, %ymm12
+    vpaddw          %ymm12, %ymm1, %ymm1
+    vpsrlw          $8, %ymm1, %ymm1
+
+    vpackuswb       %ymm1, %ymm10, %ymm1
+    vpand           %ymm6, %ymm1, %ymm1
+    vpandn          %ymm8, %ymm6, %ymm8
+    vpor            %ymm8, %ymm1, %ymm1
+    vmovdqu         %ymm1, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lsca_loop8
+
+.Lsca_tail4:
+    cmpq            $4, %rcx
+    jb              .Lsca_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vmovdqu         0(%rdi), %xmm8
+
+    vpunpcklbw      %xmm14, %xmm0, %xmm9
+    vpunpcklbw      %xmm14, %xmm8, %xmm11
+    vpsubw          %xmm9, %xmm7, %xmm10
+    vpsubw          %xmm11, %xmm7, %xmm12
+    vpmullw         %xmm12, %xmm10, %xmm10
+    vpaddw          %xmm5, %xmm10, %xmm10
+    vpsrlw          $8, %xmm10, %xmm12
+    vpaddw          %xmm12, %xmm10, %xmm10
+    vpsrlw          $8, %xmm10, %xmm10
+    vpsubw          %xmm10, %xmm7, %xmm10
+    vpmullw         %xmm3, %xmm10, %xmm10
+    vpmullw         %xmm4, %xmm11, %xmm11
+    vpaddw          %xmm11, %xmm10, %xmm10
+    vpaddw          %xmm5, %xmm10, %xmm10
+    vpsrlw          $8, %xmm10, %xmm12
+    vpaddw          %xmm12, %xmm10, %xmm10
+    vpsrlw          $8, %xmm10, %xmm10
+
+    vpunpckhbw      %xmm14, %xmm0, %xmm9
+    vpunpckhbw      %xmm14, %xmm8, %xmm11
+    vpsubw          %xmm9, %xmm7, %xmm1
+    vpsubw          %xmm11, %xmm7, %xmm12
+    vpmullw         %xmm12, %xmm1, %xmm1
+    vpaddw          %xmm5, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm12
+    vpaddw          %xmm12, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+    vpsubw          %xmm1, %xmm7, %xmm1
+    vpmullw         %xmm3, %xmm1, %xmm1
+    vpmullw         %xmm4, %xmm11, %xmm11
+    vpaddw          %xmm11, %xmm1, %xmm1
+    vpaddw          %xmm5, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm12
+    vpaddw          %xmm12, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+
+    vpackuswb       %xmm1, %xmm10, %xmm1
+    vpand           %xmm6, %xmm1, %xmm1
+    vpandn          %xmm8, %xmm6, %xmm8
+    vpor            %xmm8, %xmm1, %xmm1
+    vmovdqu         %xmm1, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    subq            $4, %rcx
+
+.Lsca_tail1:
+    testq           %rcx, %rcx
+    jz              .Lsca_done
+
+    .p2align 4
+.Lsca_tloop:
+    vmovd           0(%rsi), %xmm0
+    vmovd           0(%rdi), %xmm8
+    vpmovzxbw       %xmm0, %xmm9
+    vpmovzxbw       %xmm8, %xmm11
+    vpsubw          %xmm9, %xmm7, %xmm1
+    vpsubw          %xmm11, %xmm7, %xmm12
+    vpmullw         %xmm12, %xmm1, %xmm1
+    vpaddw          %xmm5, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm12
+    vpaddw          %xmm12, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+    vpsubw          %xmm1, %xmm7, %xmm1
+    vpmullw         %xmm3, %xmm1, %xmm1
+    vpmullw         %xmm4, %xmm11, %xmm11
+    vpaddw          %xmm11, %xmm1, %xmm1
+    vpaddw          %xmm5, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm12
+    vpaddw          %xmm12, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+    vpackuswb       %xmm1, %xmm1, %xmm1
+    vpand           %xmm6, %xmm1, %xmm1
+    vpandn          %xmm8, %xmm6, %xmm8
+    vpor            %xmm8, %xmm1, %xmm1
+    vmovd           %xmm1, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    decq            %rcx
+    jnz             .Lsca_tloop
+
+.Lsca_done:
+    vzeroupper
+.Lsca_ret:
+    ret
+    .size kn_rgba_blend_screen_const_alpha_avx2, .-kn_rgba_blend_screen_const_alpha_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:

@@ -766,6 +766,15 @@ extern "C" {
  * gm = clamp(dst.rgb + src.rgb - 128, 0, 255)
  * and blends onto destination RGB using src.a with exact div255 rounding while
  * leaving destination alpha untouched.
+ *
+ * kn_rgba_blend_multiply_const_alpha* computes per-pixel multiply
+ * m = div255(src.rgb * dst.rgb) and blends onto destination RGB using constant
+ * alpha with exact div255 rounding while leaving destination alpha untouched.
+ *
+ * kn_rgba_blend_screen_const_alpha* computes per-pixel screen
+ * sc = 255 - div255((255 - src.rgb) * (255 - dst.rgb)) and blends onto
+ * destination RGB using constant alpha with exact div255 rounding while
+ * leaving destination alpha untouched.
  */
 
 enum {
@@ -1264,6 +1273,16 @@ void kn_rgba_blend_grain_merge_alpha_scalar(uint8_t *dst_rgba,
                                             const uint8_t *src_rgba,
                                             size_t pixel_count);
 
+void kn_rgba_blend_multiply_const_alpha_scalar(uint8_t *dst_rgba,
+                                               const uint8_t *src_rgba,
+                                               uint8_t alpha,
+                                               size_t pixel_count);
+
+void kn_rgba_blend_screen_const_alpha_scalar(uint8_t *dst_rgba,
+                                             const uint8_t *src_rgba,
+                                             uint8_t alpha,
+                                             size_t pixel_count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -1753,6 +1772,16 @@ void kn_rgba_blend_grain_extract_alpha(uint8_t *dst_rgba,
 void kn_rgba_blend_grain_merge_alpha(uint8_t *dst_rgba,
                                      const uint8_t *src_rgba,
                                      size_t pixel_count);
+
+void kn_rgba_blend_multiply_const_alpha(uint8_t *dst_rgba,
+                                        const uint8_t *src_rgba,
+                                        uint8_t alpha,
+                                        size_t pixel_count);
+
+void kn_rgba_blend_screen_const_alpha(uint8_t *dst_rgba,
+                                      const uint8_t *src_rgba,
+                                      uint8_t alpha,
+                                      size_t pixel_count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -2247,6 +2276,16 @@ void kn_rgba_blend_grain_extract_alpha_avx2(uint8_t *dst_rgba,
 void kn_rgba_blend_grain_merge_alpha_avx2(uint8_t *dst_rgba,
                                           const uint8_t *src_rgba,
                                           size_t pixel_count);
+
+void kn_rgba_blend_multiply_const_alpha_avx2(uint8_t *dst_rgba,
+                                             const uint8_t *src_rgba,
+                                             uint8_t alpha,
+                                             size_t pixel_count);
+
+void kn_rgba_blend_screen_const_alpha_avx2(uint8_t *dst_rgba,
+                                           const uint8_t *src_rgba,
+                                           uint8_t alpha,
+                                           size_t pixel_count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -2739,6 +2778,16 @@ void kn_rgba_blend_grain_extract_alpha_wasm_simd(uint8_t *dst_rgba,
 void kn_rgba_blend_grain_merge_alpha_wasm_simd(uint8_t *dst_rgba,
                                                const uint8_t *src_rgba,
                                                size_t pixel_count);
+
+void kn_rgba_blend_multiply_const_alpha_wasm_simd(uint8_t *dst_rgba,
+                                                  const uint8_t *src_rgba,
+                                                  uint8_t alpha,
+                                                  size_t pixel_count);
+
+void kn_rgba_blend_screen_const_alpha_wasm_simd(uint8_t *dst_rgba,
+                                                const uint8_t *src_rgba,
+                                                uint8_t alpha,
+                                                size_t pixel_count);
 #endif
 
 #ifdef __cplusplus
