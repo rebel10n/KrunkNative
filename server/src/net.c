@@ -29,6 +29,7 @@
 #include <comp_lobby.h>     // v7 comp lobby (lobbyPlayers): ranked matches and comp hosts
 #include <net_ext.h>         // NET_PACKET_EXT (254): the v10+ envelope
 #include <net_input_delta.h>
+#include <kn_server_asm.h>
 #include <knwp2.h>
 #include <bot_path_net.h>    // KrunkNative: NET_EXT_KN_BOT_PATH for a spectator following a bot (net_broadcast_bot_paths)
 #include <object_manager.h>  // KrunkNative Object Manager (spawn menu): ids 250-254
@@ -3025,9 +3026,220 @@ static NetStateBaseline *net_find_or_alloc_baseline(ClientConnection *client, co
     return free_slot;
 }
 
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+// server_bin links kn_server_asm_dispatch.c + kn_server_x86_64.S; kn_server_core
+// standalone consumers (client_bin, sandbox_test, etc.) do not, so resolve weakly.
+#pragma weak kn_asm_srv_quantize_i16_sym4
+#endif
+
+static int16_t net_sd_quant_i16_fallback(const float v, const float scale) {
+    if (!isfinite(v)) return 0;
+    const float s = roundf(v * scale);
+    if (s <= -32767.0f) return -32767;
+    if (s >= 32767.0f) return 32767;
+    return (int16_t) s;
+}
+
+static inline void net_sd_quant4(int16_t out[4], const float vals[4], const float scales[4]) {
+#if defined(__EMSCRIPTEN__) && defined(KRUNKNATIVE_SERVER)
+    kn_asm_srv_quantize_i16_sym4(out, vals, scales);
+#elif defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+    if (kn_asm_srv_quantize_i16_sym4) {
+        kn_asm_srv_quantize_i16_sym4(out, vals, scales);
+        return;
+    }
+    for (int i = 0; i < 4; i++) out[i] = net_sd_quant_i16_fallback(vals[i], scales[i]);
+#else
+    for (int i = 0; i < 4; i++) out[i] = net_sd_quant_i16_fallback(vals[i], scales[i]);
+#endif
+}
+
+static uint8_t net_sd_quant_u8_unit(const float v) {
+    if (!isfinite(v) || v <= 0.0f) return 0;
+    if (v >= 1.0f) return 255;
+    return (uint8_t) roundf(v * 255.0f);
+}
+
+static uint16_t net_sd_quant_ping(const float v) {
+    if (!isfinite(v) || v <= 0.0f) return 0;
+    if (v >= 65535.0f) return 65535;
+    return (uint16_t) roundf(v);
+}
+
+static int net_sd_pos_fits_q(const float pos[3]) {
+    for (int i = 0; i < 3; i++) {
+        if (!isfinite(pos[i]) || fabsf(pos[i]) > 2040.0f) return 0;
+    }
+    return 1;
+}
+
+static float net_sd_wrap_yaw_pi(float yaw) {
+    yaw = player_wrap_yaw(yaw);
+    if (yaw > (float) M_PI) yaw -= 2.0f * (float) M_PI;
+    else if (yaw < -(float) M_PI) yaw += 2.0f * (float) M_PI;
+    return yaw;
+}
+
+typedef struct {
+    int32_t uid;
+    uint8_t pos_q_ok;
+    uint8_t loadout;
+    uint8_t aim_q;
+    uint8_t crouch_q;
+    uint8_t on_ground;
+    uint8_t grapple_active;
+    int16_t pos_q[3];
+    int16_t vel_q[3];
+    int16_t dir_q[2];
+    int16_t health_q;
+    int16_t step_q;
+    uint16_t ping_q;
+} NetStateDeltaQuant;
+
+// Pre-quantize all active players once per broadcast tick using kn_asm_srv_quantize_i16_sym4
+// (bit-exact parity with shared/src/net.c sd_quant_i16: roundf half-away-from-zero, [-32767, 32767]).
+static void net_sd_prequantize_states(NetStateDeltaQuant *dst_arr, const NetStatePacket *states,
+                                      const size_t state_count) {
+    static const float k_pos_hp_scales[4] = {16.0f, 16.0f, 16.0f, 4.0f};
+    static const float k_vel_step_scales[4] = {64.0f, 64.0f, 64.0f, 256.0f};
+    const float ang_scale = 32767.0f / (float) M_PI;
+    const float ang_scales[4] = {ang_scale, ang_scale, ang_scale, ang_scale};
+
+    for (size_t j = 0; j < state_count; j++) {
+        const NetStatePacket *s = &states[j];
+        NetStateDeltaQuant *q = &dst_arr[j];
+        q->uid = s->uid;
+        q->pos_q_ok = (uint8_t) net_sd_pos_fits_q(s->position);
+
+        const float pos_hp[4] = {s->position[0], s->position[1], s->position[2], s->health};
+        int16_t pos_hp_q[4];
+        net_sd_quant4(pos_hp_q, pos_hp, k_pos_hp_scales);
+        if (q->pos_q_ok) {
+            q->pos_q[0] = pos_hp_q[0];
+            q->pos_q[1] = pos_hp_q[1];
+            q->pos_q[2] = pos_hp_q[2];
+        } else {
+            q->pos_q[0] = q->pos_q[1] = q->pos_q[2] = 0;
+        }
+        q->health_q = pos_hp_q[3];
+
+        const float vel_step[4] = {s->velocity[0], s->velocity[1], s->velocity[2], s->step_val};
+        int16_t vel_step_q[4];
+        net_sd_quant4(vel_step_q, vel_step, k_vel_step_scales);
+        q->vel_q[0] = vel_step_q[0];
+        q->vel_q[1] = vel_step_q[1];
+        q->vel_q[2] = vel_step_q[2];
+        q->step_q = vel_step_q[3];
+
+        q->loadout = (uint8_t) (s->loadout_index >= 0 && s->loadout_index < 255 ? s->loadout_index : 0);
+        q->aim_q = net_sd_quant_u8_unit(s->aim_val);
+        q->crouch_q = net_sd_quant_u8_unit(s->crouch_val);
+        q->on_ground = s->on_ground ? 1 : 0;
+        q->grapple_active = s->grapple_active ? 1 : 0;
+        q->ping_q = net_sd_quant_ping(s->ping);
+    }
+
+    size_t j = 0;
+    for (; j + 1 < state_count; j += 2) {
+        const float angles[4] = {
+            player_clamp_pitch(states[j].direction[0]),
+            net_sd_wrap_yaw_pi(states[j].direction[1]),
+            player_clamp_pitch(states[j + 1].direction[0]),
+            net_sd_wrap_yaw_pi(states[j + 1].direction[1]),
+        };
+        int16_t dir_q[4];
+        net_sd_quant4(dir_q, angles, ang_scales);
+        dst_arr[j].dir_q[0] = dir_q[0];
+        dst_arr[j].dir_q[1] = dir_q[1];
+        dst_arr[j + 1].dir_q[0] = dir_q[2];
+        dst_arr[j + 1].dir_q[1] = dir_q[3];
+    }
+    if (j < state_count) {
+        const float angles[4] = {
+            player_clamp_pitch(states[j].direction[0]),
+            net_sd_wrap_yaw_pi(states[j].direction[1]),
+            0.0f,
+            0.0f,
+        };
+        int16_t dir_q[4];
+        net_sd_quant4(dir_q, angles, ang_scales);
+        dst_arr[j].dir_q[0] = dir_q[0];
+        dst_arr[j].dir_q[1] = dir_q[1];
+    }
+}
+
+static size_t net_sd_encode_prequant(uint8_t *out, const size_t cap, const NetStatePacket *state,
+                                     const NetStateDeltaQuant *q, NetStateBaseline *base,
+                                     const int force_full) {
+    if (!out || !state || !q || cap < NET_STATE_DELTA_ENTRY_MAX) return 0;
+
+    const int full = force_full || !base || !base->valid || base->uid != state->uid;
+    uint16_t mask = 0;
+    if (q->on_ground) mask |= NET_SD_ON_GROUND;
+    if (q->grapple_active) mask |= NET_SD_GRAPPLE_ACTIVE;
+    if (state->uid < 0 || state->uid > 65535) mask |= NET_SD_UID_32;
+
+    if (q->pos_q_ok) {
+        if (full || base->pos_is_f || memcmp(q->pos_q, base->pos_q, sizeof(q->pos_q)) != 0) mask |= NET_SD_POS_Q;
+    } else {
+        if (full || !base->pos_is_f || memcmp(state->position, base->pos_f, sizeof(state->position)) != 0) mask |= NET_SD_POS_F;
+    }
+    if (full || memcmp(q->vel_q, base->vel_q, sizeof(q->vel_q)) != 0) mask |= NET_SD_VEL;
+    if (full || memcmp(q->dir_q, base->dir_q, sizeof(q->dir_q)) != 0) mask |= NET_SD_DIR;
+    if (full || q->health_q != base->health_q) mask |= NET_SD_HEALTH;
+    if (full || q->loadout != base->loadout) mask |= NET_SD_LOADOUT;
+    if (full || q->aim_q != base->aim_q) mask |= NET_SD_AIM;
+    if (full || q->crouch_q != base->crouch_q) mask |= NET_SD_CROUCH;
+    if (full || q->step_q != base->step_q) mask |= NET_SD_STEP;
+    if (q->grapple_active && (full || !base->grapple_active || memcmp(state->grapple, base->grapple, sizeof(state->grapple)) != 0))
+        mask |= NET_SD_GRAPPLE;
+    if (full || q->ping_q != base->ping_q) mask |= NET_SD_PING;
+
+    size_t n = 0;
+    memcpy(out + n, &mask, sizeof(mask)); n += sizeof(mask);
+    if (mask & NET_SD_UID_32) {
+        memcpy(out + n, &state->uid, sizeof(state->uid)); n += sizeof(state->uid);
+    } else {
+        const uint16_t uid16 = (uint16_t) state->uid;
+        memcpy(out + n, &uid16, sizeof(uid16)); n += sizeof(uid16);
+    }
+    if (mask & NET_SD_POS_Q) { memcpy(out + n, q->pos_q, sizeof(q->pos_q)); n += sizeof(q->pos_q); }
+    if (mask & NET_SD_POS_F) { memcpy(out + n, state->position, sizeof(state->position)); n += sizeof(state->position); }
+    if (mask & NET_SD_VEL) { memcpy(out + n, q->vel_q, sizeof(q->vel_q)); n += sizeof(q->vel_q); }
+    if (mask & NET_SD_DIR) { memcpy(out + n, q->dir_q, sizeof(q->dir_q)); n += sizeof(q->dir_q); }
+    if (mask & NET_SD_HEALTH) { memcpy(out + n, &q->health_q, sizeof(q->health_q)); n += sizeof(q->health_q); }
+    if (mask & NET_SD_LOADOUT) { out[n++] = q->loadout; }
+    if (mask & NET_SD_AIM) { out[n++] = q->aim_q; }
+    if (mask & NET_SD_CROUCH) { out[n++] = q->crouch_q; }
+    if (mask & NET_SD_STEP) { memcpy(out + n, &q->step_q, sizeof(q->step_q)); n += sizeof(q->step_q); }
+    if (mask & NET_SD_GRAPPLE) { memcpy(out + n, state->grapple, sizeof(state->grapple)); n += sizeof(state->grapple); }
+    if (mask & NET_SD_PING) { memcpy(out + n, &q->ping_q, sizeof(q->ping_q)); n += sizeof(q->ping_q); }
+
+    if (base) {
+        base->uid = state->uid;
+        base->valid = 1;
+        base->seen = 1;
+        base->pos_is_f = (uint8_t) (!q->pos_q_ok);
+        memcpy(base->pos_q, q->pos_q, sizeof(q->pos_q));
+        memcpy(base->pos_f, state->position, sizeof(state->position));
+        memcpy(base->vel_q, q->vel_q, sizeof(q->vel_q));
+        memcpy(base->dir_q, q->dir_q, sizeof(q->dir_q));
+        base->health_q = q->health_q;
+        base->loadout = q->loadout;
+        base->aim_q = q->aim_q;
+        base->crouch_q = q->crouch_q;
+        base->step_q = q->step_q;
+        base->on_ground = q->on_ground;
+        base->grapple_active = q->grapple_active;
+        memcpy(base->grapple, state->grapple, sizeof(state->grapple));
+        base->ping_q = q->ping_q;
+    }
+    return n;
+}
+
 static void net_broadcast_states_delta(ClientConnection *client, NetSendBatch *batch, const NetStatePacket *states,
-                                       const Player *const *state_players, const size_t state_count,
-                                       const Player *viewer) {
+                                       const NetStateDeltaQuant *sd_quant, const Player *const *state_players,
+                                       const size_t state_count, const Player *viewer) {
     client->state_sync_tick++;
     for (int i = 0; i < NET_STATE_BASELINE_MAX; i++) client->state_baselines[i].seen = 0;
 
@@ -3042,7 +3254,7 @@ static void net_broadcast_states_delta(ClientConnection *client, NetSendBatch *b
         NetStateBaseline *base = net_find_or_alloc_baseline(client, states[j].uid);
         const int keyframe = ((client->state_sync_tick + (uint32_t) states[j].uid) % NET_STATE_DELTA_KEYFRAME_TICKS) == 0;
         uint8_t entry[NET_STATE_DELTA_ENTRY_MAX];
-        const size_t elen = net_state_delta_encode_entry(entry, sizeof(entry), &states[j], base, keyframe);
+        const size_t elen = net_sd_encode_prequant(entry, sizeof(entry), &states[j], &sd_quant[j], base, keyframe);
         if (!elen) continue;
 
         if (len + elen > sizeof(pkt) || count == 255) {
@@ -3204,6 +3416,8 @@ static void net_broadcast_states_tick(void) {
     const uint16_t marker_len = net_ext_pack(marker, sizeof(marker), NET_EXT_PLAYER_SYNC, NULL, 0);
 
     static KN_SERVER_TLS NetSendBatch batch; // main thread only
+    static KN_SERVER_TLS NetStateDeltaQuant sd_quant[256];
+    int sd_quant_ready = 0;
     knwp2_player_state_t knwp2_states[KNWP2_MAX_PLAYERS];
     int knwp2_packed = 0;
     for (size_t i = 0; i < g_server->client_count; i++) {
@@ -3220,7 +3434,11 @@ static void net_broadcast_states_tick(void) {
             continue;
         }
         if (net_peer_has_state_delta(client->peer_minor, client->peer_patch)) {
-            net_broadcast_states_delta(client, &batch, states, state_players, state_count, viewer);
+            if (!sd_quant_ready) {
+                net_sd_prequantize_states(sd_quant, states, state_count);
+                sd_quant_ready = 1;
+            }
+            net_broadcast_states_delta(client, &batch, states, sd_quant, state_players, state_count, viewer);
             continue;
         }
         // a peer before 1.4.5 checks the 57-byte STATE exactly: it gets V1 (no step / ground / grapple / ping)

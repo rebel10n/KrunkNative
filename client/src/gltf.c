@@ -33,6 +33,11 @@ extern void kn_gltf_skin_verts(float *out_pos,
                                const float *joint_mats,
                                size_t joint_count,
                                size_t vertex_count) __attribute__((weak));
+
+extern void kn_rgba_flip_y(uint8_t *out_rgba,
+                           const uint8_t *in_rgba,
+                           size_t width,
+                           size_t height) __attribute__((weak));
 #endif
 
 #define GLTF_MAX_JOINT_INFLUENCES 4
@@ -298,15 +303,25 @@ static unsigned char *gltf_decode_image(const unsigned char *bytes, const size_t
     if (webp_is_webp(bytes, size)) {
         unsigned char *rgba = webp_decode_rgba(bytes, size, width, height);
         if (!rgba) return NULL;
-        const size_t row = (size_t) *width * 4;
-        unsigned char *tmp = malloc(row);
-        for (int y = 0; tmp && y < *height / 2; y++) { // top row first -> bottom row first
-            unsigned char *a = rgba + (size_t) y * row, *b = rgba + (size_t) (*height - 1 - y) * row;
-            memcpy(tmp, a, row);
-            memcpy(a, b, row);
-            memcpy(b, tmp, row);
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+        if (kn_rgba_flip_y != NULL) {
+            kn_rgba_flip_y(rgba, rgba, (size_t) *width, (size_t) *height);
+        } else
+#elif defined(__EMSCRIPTEN__)
+        kn_rgba_flip_y(rgba, rgba, (size_t) *width, (size_t) *height);
+        if (0)
+#endif
+        {
+            const size_t row = (size_t) *width * 4;
+            unsigned char *tmp = malloc(row);
+            for (int y = 0; tmp && y < *height / 2; y++) { // top row first -> bottom row first
+                unsigned char *a = rgba + (size_t) y * row, *b = rgba + (size_t) (*height - 1 - y) * row;
+                memcpy(tmp, a, row);
+                memcpy(a, b, row);
+                memcpy(b, tmp, row);
+            }
+            free(tmp);
         }
-        free(tmp);
         *channels = 4;
         return rgba;
     }
@@ -1969,9 +1984,19 @@ int gltf_update_material_texture(const char *mat_name, const unsigned char *rgba
     const size_t row_bytes = (size_t) width * 4;
     unsigned char *flipped = malloc(row_bytes * (size_t) height);
     if (!flipped) return 0;
-    for (int y = 0; y < height; y++) {
-        // Match gltf_decode_image() bottom-row-first upload for GLTF top-left UVs (1.0f - uv[1]).
-        memcpy(flipped + (size_t) (height - 1 - y) * row_bytes, rgba + (size_t) y * row_bytes, row_bytes);
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+    if (kn_rgba_flip_y != NULL) {
+        kn_rgba_flip_y(flipped, rgba, (size_t) width, (size_t) height);
+    } else
+#elif defined(__EMSCRIPTEN__)
+    kn_rgba_flip_y(flipped, rgba, (size_t) width, (size_t) height);
+    if (0)
+#endif
+    {
+        for (int y = 0; y < height; y++) {
+            // Match gltf_decode_image() bottom-row-first upload for GLTF top-left UVs (1.0f - uv[1]).
+            memcpy(flipped + (size_t) (height - 1 - y) * row_bytes, rgba + (size_t) y * row_bytes, row_bytes);
+        }
     }
 
     const unsigned int checker = texture_checker();

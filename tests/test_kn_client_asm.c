@@ -2031,6 +2031,190 @@ static void bench_rgba_box_downsample2x(void) {
     free(out);
 }
 
+static void test_image_premul_exact_65536(int *out_errors, int *out_max_lsb_err) {
+    enum { N = 65536 };
+    uint8_t *in = (uint8_t *)malloc((size_t)N * 4u);
+    uint8_t *got = (uint8_t *)malloc((size_t)N * 4u);
+    if (!in || !got) {
+        free(in);
+        free(got);
+        (*out_errors)++;
+        return;
+    }
+    for (int a = 0; a < 256; a++) {
+        for (int c = 0; c < 256; c++) {
+            const size_t idx = (size_t)(a * 256 + c) * 4u;
+            in[idx + 0] = (uint8_t)c;
+            in[idx + 1] = (uint8_t)c;
+            in[idx + 2] = (uint8_t)c;
+            in[idx + 3] = (uint8_t)a;
+        }
+    }
+    kn_rgba_premul_tonemap(got, in, N, 1.0f, KN_RGBA_MODE_PREMUL);
+    int errors = 0;
+    int max_err = 0;
+    for (int a = 0; a < 256; a++) {
+        for (int c = 0; c < 256; c++) {
+            const size_t idx = (size_t)(a * 256 + c) * 4u;
+            uint8_t exp_rgb;
+            if (a == 255) {
+                exp_rgb = (uint8_t)c;
+            } else if (a == 0) {
+                exp_rgb = 0;
+            } else {
+                const unsigned t = (unsigned)c * (unsigned)a + 128u;
+                exp_rgb = (uint8_t)((t + (t >> 8)) >> 8);
+            }
+            for (int k = 0; k < 3; k++) {
+                int diff = abs((int)got[idx + k] - (int)exp_rgb);
+                if (diff > max_err) max_err = diff;
+                if (diff != 0) {
+                    if (errors < 8) {
+                        fprintf(stderr, "image_premul65k diff c=%d a=%d ch=%d got=%u exp=%u\n",
+                                c, a, k, (unsigned)got[idx + k], (unsigned)exp_rgb);
+                    }
+                    errors++;
+                }
+            }
+            if (got[idx + 3] != (uint8_t)a) {
+                errors++;
+            }
+        }
+    }
+    printf("image_premul_65k: backend=%s checks=%d max_lsb_err=%d parity_errors=%d\n",
+           kn_client_asm_backend_name(), N, max_err, errors);
+    *out_errors += errors;
+    *out_max_lsb_err = max_err;
+    free(in);
+    free(got);
+}
+
+static int test_rgba_flip_y(int *out_errors) {
+    int errors = 0;
+    int checks = 0;
+    const uint8_t SENT = 0xA5u;
+    for (size_t w = 0; w <= 33; w++) {
+        for (size_t h = 0; h <= 17; h++) {
+            const size_t bytes = w * h * 4u;
+            const size_t alloc = bytes + 3u;
+            uint8_t *in_raw = (uint8_t *)malloc(alloc);
+            uint8_t *ref_raw = (uint8_t *)malloc(alloc);
+            uint8_t *got_raw = (uint8_t *)malloc(alloc);
+            uint8_t *ip_raw = (uint8_t *)malloc(alloc);
+            if (!in_raw || !ref_raw || !got_raw || !ip_raw) {
+                free(in_raw); free(ref_raw); free(got_raw); free(ip_raw);
+                *out_errors += 1;
+                return 1;
+            }
+            for (int off = 0; off <= 1; off++) {
+                uint8_t *in_p = in_raw + off;
+                uint8_t *ref_p = ref_raw + off;
+                uint8_t *got_p = got_raw + off;
+                uint8_t *ip_p = ip_raw + off;
+                memset(ref_raw, SENT, alloc);
+                memset(got_raw, SENT, alloc);
+                memset(ip_raw, SENT, alloc);
+                for (size_t i = 0; i < bytes; i++) {
+                    const uint8_t v = (uint8_t)(rng_u32() & 0xffu);
+                    in_p[i] = v;
+                    ip_p[i] = v;
+                }
+                if (off == 1) {
+                    in_raw[0] = SENT;
+                    in_raw[1 + bytes] = SENT;
+                }
+                kn_rgba_flip_y_scalar(ref_p, in_p, w, h);
+                kn_rgba_flip_y(got_p, in_p, w, h);
+                kn_rgba_flip_y(ip_p, ip_p, w, h);
+                if (bytes > 0 && (memcmp(ref_p, got_p, bytes) != 0 || memcmp(ref_p, ip_p, bytes) != 0)) {
+                    if (errors < 8) {
+                        fprintf(stderr, "rgba_flip_y mismatch w=%zu h=%zu off=%d\n", w, h, off);
+                    }
+                    errors++;
+                }
+                if (off == 1) {
+                    if (got_raw[0] != SENT || got_raw[1 + bytes] != SENT ||
+                        ip_raw[0] != SENT || ip_raw[1 + bytes] != SENT ||
+                        ref_raw[0] != SENT || ref_raw[1 + bytes] != SENT) {
+                        if (errors < 8) {
+                            fprintf(stderr, "rgba_flip_y sentinel overwrite w=%zu h=%zu\n", w, h);
+                        }
+                        errors++;
+                    }
+                }
+                checks++;
+            }
+            free(in_raw);
+            free(ref_raw);
+            free(got_raw);
+            free(ip_raw);
+        }
+    }
+    printf("rgba_flip_y:      backend=%s checks=%d parity_errors=%d\n",
+           kn_client_asm_backend_name(), checks, errors);
+    *out_errors += errors;
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_rgba_flip_y(void) {
+    enum { FW = 1280, FH = 720, TW = 512, TH = 512 };
+    const size_t fbytes = (size_t)FW * FH * 4u;
+    const size_t tbytes = (size_t)TW * TH * 4u;
+    uint8_t *in_f = (uint8_t *)malloc(fbytes);
+    uint8_t *out_f = (uint8_t *)malloc(fbytes);
+    uint8_t *ip_t = (uint8_t *)malloc(tbytes);
+    if (!in_f || !out_f || !ip_t) { free(in_f); free(out_f); free(ip_t); return; }
+    for (size_t i = 0; i < fbytes; i++) in_f[i] = (uint8_t)(rng_u32() & 0xffu);
+    for (size_t i = 0; i < tbytes; i++) ip_t[i] = (uint8_t)(rng_u32() & 0xffu);
+    const int iters_f = 200;
+    const int iters_t = 400;
+    volatile uint32_t sink = 0;
+
+    for (int i = 0; i < 20; i++) {
+        kn_rgba_flip_y_scalar(out_f, in_f, FW, FH);
+        kn_rgba_flip_y(out_f, in_f, FW, FH);
+    }
+    double t0 = now_ns();
+    for (int i = 0; i < iters_f; i++) {
+        kn_rgba_flip_y_scalar(out_f, in_f, FW, FH);
+        sink += out_f[i & 1023];
+    }
+    double t1 = now_ns();
+    for (int i = 0; i < iters_f; i++) {
+        kn_rgba_flip_y(out_f, in_f, FW, FH);
+        sink += out_f[i & 1023];
+    }
+    double t2 = now_ns();
+    double f_scalar_ns = (t1 - t0) / (double)iters_f;
+    double f_simd_ns = (t2 - t1) / (double)iters_f;
+    printf("bench rgba_flip_y oop 1280x720: scalar=%.1f us simd=%.1f us speedup=%.2fx sink=%u\n",
+           f_scalar_ns / 1000.0, f_simd_ns / 1000.0, f_scalar_ns / f_simd_ns, (unsigned)sink);
+
+    for (int i = 0; i < 20; i++) {
+        kn_rgba_flip_y_scalar(ip_t, ip_t, TW, TH);
+        kn_rgba_flip_y(ip_t, ip_t, TW, TH);
+    }
+    double t3 = now_ns();
+    for (int i = 0; i < iters_t; i++) {
+        kn_rgba_flip_y_scalar(ip_t, ip_t, TW, TH);
+        sink += ip_t[i & 1023];
+    }
+    double t4 = now_ns();
+    for (int i = 0; i < iters_t; i++) {
+        kn_rgba_flip_y(ip_t, ip_t, TW, TH);
+        sink += ip_t[i & 1023];
+    }
+    double t5 = now_ns();
+    double t_scalar_ns = (t4 - t3) / (double)iters_t;
+    double t_simd_ns = (t5 - t4) / (double)iters_t;
+    printf("bench rgba_flip_y ip  512x512:  scalar=%.1f us simd=%.1f us speedup=%.2fx sink=%u\n",
+           t_scalar_ns / 1000.0, t_simd_ns / 1000.0, t_scalar_ns / t_simd_ns, (unsigned)sink);
+
+    free(in_f);
+    free(out_f);
+    free(ip_t);
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -2047,6 +2231,7 @@ int main(void) {
     int pcm_err = 0;
     int rgba_tm_err = 0;
     int rgba_ds_err = 0;
+    int img_pm_err = 0;
     test_frustum_cull(&errors);
     test_frustum_cull_sphere(&errors);
     test_xform_vec4(&errors, &max_err);
@@ -2060,6 +2245,8 @@ int main(void) {
     test_pcm_gain_pan_s16(&errors, &pcm_err);
     test_rgba_premul_tonemap(&errors, &rgba_tm_err);
     test_rgba_box_downsample2x(&errors, &rgba_ds_err);
+    test_image_premul_exact_65536(&errors, &img_pm_err);
+    test_rgba_flip_y(&errors);
     bench_kernels();
     bench_bvh_ray_slab4();
     bench_bvh_ray_tri4();
@@ -2070,14 +2257,15 @@ int main(void) {
     bench_pcm_gain_pan_s16();
     bench_rgba_premul_tonemap();
     bench_rgba_box_downsample2x();
+    bench_rgba_flip_y();
 
     if (errors != 0) {
         fprintf(stderr, "kn_client_asm_test FAILED with %d errors\n", errors);
         return 1;
     }
-    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d)\n",
+    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d)\n",
            max_err, aabb_err, slab_err, tri4_err, mat34_err, skin_err, vfx_err, gltf_err,
-           pcm_err, rgba_tm_err, rgba_ds_err);
+           pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err);
     return 0;
 }
 

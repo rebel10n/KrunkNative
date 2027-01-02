@@ -1,3 +1,4 @@
+#include <kn_asm.h>
 #include <map_spatial.h>
 #include <math.h>
 #include <stdlib.h>
@@ -393,4 +394,54 @@ size_t map_spatial_cell_collect(const MapSpatial *sp, const int32_t cx, const in
     while (map_spatial_cell_next(&it, &idx)) dst[k++] = idx;
     *out_ptr = dst;
     return k;
+}
+
+// Batched 4-wide ray vs MapShootableBox (rotated Y-OBB or axis-aligned) using kn_asm_ray_obb4.
+// Matches map_spatial_ray_box() hit filtering: active lanes hit iff 0 < t <= t_max (misses write -1.0f).
+uint32_t map_spatial_ray_obb4(const MapShootableBox *const boxes[4], const int count,
+                              const vec3 origin, const vec3 dir, const float t_max,
+                              float out_tmin[4]) {
+    if (!boxes || count <= 0 || t_max <= 0.0f) {
+        if (out_tmin) {
+            out_tmin[0] = out_tmin[1] = out_tmin[2] = out_tmin[3] = -1.0f;
+        }
+        return 0;
+    }
+    const int n = count > 4 ? 4 : count;
+    KnObb4Soa soa;
+    memset(&soa, 0, sizeof(soa));
+    uint32_t valid_mask = 0;
+    for (int i = 0; i < n; i++) {
+        const MapShootableBox *b = boxes[i];
+        if (!b) continue;
+        soa.center_x[i] = b->center_x;
+        soa.center_z[i] = b->center_z;
+        soa.cos_y[i] = b->rotated ? b->cos_y : 1.0f;
+        soa.sin_y[i] = b->rotated ? b->sin_y : 0.0f;
+        soa.half_x[i] = b->half_x;
+        soa.half_z[i] = b->half_z;
+        soa.min_y[i] = b->min_y;
+        soa.max_y[i] = b->max_y;
+        valid_mask |= (1u << i);
+    }
+    if (!valid_mask) {
+        if (out_tmin) {
+            out_tmin[0] = out_tmin[1] = out_tmin[2] = out_tmin[3] = -1.0f;
+        }
+        return 0;
+    }
+    const float ray_o[3] = {origin.x, origin.y, origin.z};
+    const float ray_d[3] = {dir.x, dir.y, dir.z};
+    float tmin[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+    const uint32_t raw_mask = kn_asm_ray_obb4(ray_o, ray_d, &soa, t_max, tmin) & valid_mask;
+    uint32_t hit_mask = 0;
+    for (int i = 0; i < 4; i++) {
+        if ((raw_mask & (1u << i)) && tmin[i] > 0.0f && tmin[i] <= t_max) {
+            hit_mask |= (1u << i);
+            if (out_tmin) out_tmin[i] = tmin[i];
+        } else if (out_tmin) {
+            out_tmin[i] = -1.0f;
+        }
+    }
+    return hit_mask;
 }

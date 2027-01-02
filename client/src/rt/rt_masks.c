@@ -29,6 +29,7 @@
 // KRUNKNATIVE_RT_MASK_DUMP=<dir> (every built mask also goes to <dir>/<base>_mr.png, top row first, to diff
 // against the Python tool's: `weapon_masks.py --only <base> --max-size 0`).
 #include <gl.h>
+#include <kn_client_asm.h>
 #include <rt.h>
 #include <render_settings.h>
 #include <cosmetics.h>   // cosmetic_asset_path: "textures/<key>.png" (user-asset keys stay as they are)
@@ -383,10 +384,8 @@ static unsigned char *texture_read_back(const unsigned int texture, const int w,
 }
 
 static void flip_rows(unsigned char *rgba, const int w, const int h) {
-    for (int y = 0; y < h / 2; y++) {
-        unsigned char *a = rgba + (size_t) y * (size_t) w * 4, *b = rgba + (size_t) (h - 1 - y) * (size_t) w * 4;
-        for (int i = 0; i < w * 4; i++) { const unsigned char t = a[i]; a[i] = b[i]; b[i] = t; }
-    }
+    if (!rgba || w <= 0 || h <= 1) return;
+    kn_rgba_flip_y(rgba, rgba, (size_t) w, (size_t) h);
 }
 
 // Builds the mask of `model_key` from "textures/<model_key>.png"; 0 when the texture is missing. The

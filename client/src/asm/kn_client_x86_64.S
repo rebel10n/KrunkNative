@@ -1918,6 +1918,159 @@ kn_rgba_box_downsample2x_avx2:
     ret
     .size kn_rgba_box_downsample2x_avx2, .-kn_rgba_box_downsample2x_avx2
 
+/*
+ * void kn_rgba_flip_y_avx2(
+ *     uint8_t       *out_rgba,  // %rdi
+ *     const uint8_t *in_rgba,   // %rsi
+ *     size_t         width,     // %rdx
+ *     size_t         height)    // %rcx
+ */
+    .globl kn_rgba_flip_y_avx2
+    .type  kn_rgba_flip_y_avx2, @function
+    .p2align 4
+kn_rgba_flip_y_avx2:
+    testq       %rdx, %rdx
+    jz          .Lfy_ret
+    testq       %rcx, %rcx
+    jz          .Lfy_ret
+
+    shlq        $2, %rdx            /* row_bytes = width * 4 */
+    cmpq        %rsi, %rdi
+    je          .Lfy_inplace
+
+    /* Out-of-place: dst = out_rgba, src = in_rgba + (height - 1) * row_bytes */
+    leaq        -1(%rcx), %rax
+    imulq       %rdx, %rax
+    addq        %rax, %rsi
+
+.Lfy_oop_row:
+    movq        %rdi, %r8
+    movq        %rsi, %r9
+    movq        %rdx, %r10
+
+    cmpq        $64, %r10
+    jb          .Lfy_oop_chk32
+.Lfy_oop_64:
+    vmovdqu     0(%r9), %ymm0
+    vmovdqu     32(%r9), %ymm1
+    vmovdqu     %ymm0, 0(%r8)
+    vmovdqu     %ymm1, 32(%r8)
+    addq        $64, %r9
+    addq        $64, %r8
+    subq        $64, %r10
+    cmpq        $64, %r10
+    jae         .Lfy_oop_64
+
+.Lfy_oop_chk32:
+    cmpq        $32, %r10
+    jb          .Lfy_oop_chk16
+    vmovdqu     0(%r9), %ymm0
+    vmovdqu     %ymm0, 0(%r8)
+    addq        $32, %r9
+    addq        $32, %r8
+    subq        $32, %r10
+
+.Lfy_oop_chk16:
+    cmpq        $16, %r10
+    jb          .Lfy_oop_chk8
+    vmovdqu     0(%r9), %xmm0
+    vmovdqu     %xmm0, 0(%r8)
+    addq        $16, %r9
+    addq        $16, %r8
+    subq        $16, %r10
+
+.Lfy_oop_chk8:
+    cmpq        $8, %r10
+    jb          .Lfy_oop_chk4
+    movq        0(%r9), %r11
+    movq        %r11, 0(%r8)
+    addq        $8, %r9
+    addq        $8, %r8
+    subq        $8, %r10
+
+.Lfy_oop_chk4:
+    testq       %r10, %r10
+    jz          .Lfy_oop_next
+    movl        0(%r9), %r11d
+    movl        %r11d, 0(%r8)
+
+.Lfy_oop_next:
+    addq        %rdx, %rdi
+    subq        %rdx, %rsi
+    decq        %rcx
+    jnz         .Lfy_oop_row
+
+    vzeroupper
+    ret
+
+    .p2align 4
+.Lfy_inplace:
+    movq        %rcx, %rax
+    shrq        $1, %rcx            /* height / 2 row pairs */
+    jz          .Lfy_ret
+    decq        %rax
+    imulq       %rdx, %rax
+    leaq        (%rdi,%rax,1), %rsi /* bot_row = out_rgba + (height - 1) * row_bytes */
+
+.Lfy_ip_row:
+    movq        %rdi, %r8
+    movq        %rsi, %r9
+    movq        %rdx, %r10
+
+    cmpq        $32, %r10
+    jb          .Lfy_ip_chk16
+.Lfy_ip_32:
+    vmovdqu     0(%r8), %ymm0
+    vmovdqu     0(%r9), %ymm1
+    vmovdqu     %ymm1, 0(%r8)
+    vmovdqu     %ymm0, 0(%r9)
+    addq        $32, %r8
+    addq        $32, %r9
+    subq        $32, %r10
+    cmpq        $32, %r10
+    jae         .Lfy_ip_32
+
+.Lfy_ip_chk16:
+    cmpq        $16, %r10
+    jb          .Lfy_ip_chk8
+    vmovdqu     0(%r8), %xmm0
+    vmovdqu     0(%r9), %xmm1
+    vmovdqu     %xmm1, 0(%r8)
+    vmovdqu     %xmm0, 0(%r9)
+    addq        $16, %r8
+    addq        $16, %r9
+    subq        $16, %r10
+
+.Lfy_ip_chk8:
+    cmpq        $8, %r10
+    jb          .Lfy_ip_chk4
+    movq        0(%r8), %rax
+    movq        0(%r9), %r11
+    movq        %r11, 0(%r8)
+    movq        %rax, 0(%r9)
+    addq        $8, %r8
+    addq        $8, %r9
+    subq        $8, %r10
+
+.Lfy_ip_chk4:
+    testq       %r10, %r10
+    jz          .Lfy_ip_next
+    movl        0(%r8), %eax
+    movl        0(%r9), %r11d
+    movl        %r11d, 0(%r8)
+    movl        %eax, 0(%r9)
+
+.Lfy_ip_next:
+    addq        %rdx, %rdi
+    subq        %rdx, %rsi
+    decq        %rcx
+    jnz         .Lfy_ip_row
+
+    vzeroupper
+.Lfy_ret:
+    ret
+    .size kn_rgba_flip_y_avx2, .-kn_rgba_flip_y_avx2
+
 #endif
 
 .section .note.GNU-stack,"",@progbits

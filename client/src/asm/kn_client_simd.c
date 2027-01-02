@@ -1,6 +1,7 @@
 #include "kn_client_asm.h"
 #include <float.h>
 #include <math.h>
+#include <string.h>
 
 #if defined(__wasm_simd128__)
 #include <wasm_simd128.h>
@@ -433,6 +434,33 @@ void kn_rgba_box_downsample2x_scalar(uint8_t *out_rgba,
                                      (uint32_t)r1[sx + c] + (uint32_t)r1[sx + 4 + c] + 2u;
                 dst[dx + c] = (uint8_t)(sum >> 2);
             }
+        }
+    }
+}
+
+void kn_rgba_flip_y_scalar(uint8_t *out_rgba,
+                           const uint8_t *in_rgba,
+                           size_t width,
+                           size_t height) {
+    if (width == 0 || height == 0) return;
+    const size_t row_bytes = width * 4u;
+    if (out_rgba == in_rgba) {
+        if (height < 2) return;
+        const size_t pairs = height >> 1;
+        for (size_t y = 0; y < pairs; y++) {
+            uint8_t *a = out_rgba + y * row_bytes;
+            uint8_t *b = out_rgba + (height - 1u - y) * row_bytes;
+            for (size_t x = 0; x < row_bytes; x++) {
+                const uint8_t t = a[x];
+                a[x] = b[x];
+                b[x] = t;
+            }
+        }
+    } else {
+        for (size_t y = 0; y < height; y++) {
+            memcpy(out_rgba + y * row_bytes,
+                   in_rgba + (height - 1u - y) * row_bytes,
+                   row_bytes);
         }
     }
 }
@@ -1130,6 +1158,70 @@ void kn_rgba_box_downsample2x_wasm_simd(uint8_t *out_rgba,
     }
 }
 
+void kn_rgba_flip_y_wasm_simd(uint8_t *out_rgba,
+                              const uint8_t *in_rgba,
+                              size_t width,
+                              size_t height) {
+    if (width == 0 || height == 0) return;
+    const size_t row_bytes = width * 4u;
+    if (out_rgba == in_rgba) {
+        if (height < 2) return;
+        const size_t pairs = height >> 1;
+        uint8_t *top = out_rgba;
+        uint8_t *bot = out_rgba + (height - 1u) * row_bytes;
+        for (size_t y = 0; y < pairs; y++) {
+            size_t i = 0;
+            for (; i + 32 <= row_bytes; i += 32) {
+                const v128_t a0 = wasm_v128_load(top + i);
+                const v128_t a1 = wasm_v128_load(top + i + 16);
+                const v128_t b0 = wasm_v128_load(bot + i);
+                const v128_t b1 = wasm_v128_load(bot + i + 16);
+                wasm_v128_store(top + i, b0);
+                wasm_v128_store(top + i + 16, b1);
+                wasm_v128_store(bot + i, a0);
+                wasm_v128_store(bot + i + 16, a1);
+            }
+            for (; i + 16 <= row_bytes; i += 16) {
+                const v128_t a0 = wasm_v128_load(top + i);
+                const v128_t b0 = wasm_v128_load(bot + i);
+                wasm_v128_store(top + i, b0);
+                wasm_v128_store(bot + i, a0);
+            }
+            for (; i < row_bytes; i += 4) {
+                uint32_t ta, tb;
+                memcpy(&ta, top + i, 4);
+                memcpy(&tb, bot + i, 4);
+                memcpy(top + i, &tb, 4);
+                memcpy(bot + i, &ta, 4);
+            }
+            top += row_bytes;
+            bot -= row_bytes;
+        }
+    } else {
+        uint8_t *dst = out_rgba;
+        const uint8_t *src = in_rgba + (height - 1u) * row_bytes;
+        for (size_t y = 0; y < height; y++) {
+            size_t i = 0;
+            for (; i + 32 <= row_bytes; i += 32) {
+                const v128_t v0 = wasm_v128_load(src + i);
+                const v128_t v1 = wasm_v128_load(src + i + 16);
+                wasm_v128_store(dst + i, v0);
+                wasm_v128_store(dst + i + 16, v1);
+            }
+            for (; i + 16 <= row_bytes; i += 16) {
+                wasm_v128_store(dst + i, wasm_v128_load(src + i));
+            }
+            for (; i < row_bytes; i += 4) {
+                uint32_t v;
+                memcpy(&v, src + i, 4);
+                memcpy(dst + i, &v, 4);
+            }
+            dst += row_bytes;
+            src -= row_bytes;
+        }
+    }
+}
+
 #endif /* __wasm_simd128__ */
 
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
@@ -1241,6 +1333,11 @@ extern void kn_rgba_box_downsample2x_avx2(uint8_t *out_rgba,
                                           size_t in_width,
                                           size_t in_height) __attribute__((weak));
 
+extern void kn_rgba_flip_y_avx2(uint8_t *out_rgba,
+                                const uint8_t *in_rgba,
+                                size_t width,
+                                size_t height) __attribute__((weak));
+
 int kn_client_asm_has_avx2_fma(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -1306,6 +1403,10 @@ static int kn_client_asm_use_avx2_rgba_downsample(void) {
     return kn_rgba_box_downsample2x_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
+static int kn_client_asm_use_avx2_rgba_flip_y(void) {
+    return kn_rgba_flip_y_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
 #else
 
 int kn_client_asm_has_avx2_fma(void) {
@@ -1322,7 +1423,7 @@ const char *kn_client_asm_backend_name(void) {
         kn_client_asm_use_avx2_mat34_pts4() && kn_client_asm_use_avx2_skin_blend() &&
         kn_client_asm_use_avx2_vfx_step() && kn_client_asm_use_avx2_gltf_skin() &&
         kn_client_asm_use_avx2_pcm_gain_pan() && kn_client_asm_use_avx2_rgba_tonemap() &&
-        kn_client_asm_use_avx2_rgba_downsample()) {
+        kn_client_asm_use_avx2_rgba_downsample() && kn_client_asm_use_avx2_rgba_flip_y()) {
         return "x86_64-avx2-fma";
     }
     return "scalar-c11";
@@ -1605,5 +1706,22 @@ void kn_rgba_box_downsample2x(uint8_t *out_rgba,
     kn_rgba_box_downsample2x_scalar(out_rgba, out_stride_bytes,
                                     in_rgba, in_stride_bytes,
                                     in_width, in_height);
+#endif
+}
+
+void kn_rgba_flip_y(uint8_t *out_rgba,
+                    const uint8_t *in_rgba,
+                    size_t width,
+                    size_t height) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_flip_y()) {
+        kn_rgba_flip_y_avx2(out_rgba, in_rgba, width, height);
+        return;
+    }
+    kn_rgba_flip_y_scalar(out_rgba, in_rgba, width, height);
+#elif defined(__wasm_simd128__)
+    kn_rgba_flip_y_wasm_simd(out_rgba, in_rgba, width, height);
+#else
+    kn_rgba_flip_y_scalar(out_rgba, in_rgba, width, height);
 #endif
 }

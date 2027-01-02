@@ -111,6 +111,11 @@ extern "C" {
  *   out[c] = (p0[c] + p1[c] + q0[c] + q1[c] + 2) >> 2
  * Trailing odd width/height pixels are ignored; no-op when in_width < 2 or
  * in_height < 2. Supports arbitrary row strides and unaligned pointers.
+ *
+ * kn_rgba_flip_y* flips an RGBA8 image vertically (row y <-> height - 1 - y).
+ * Supports arbitrary width/height, unaligned pointers, out-of-place distinct
+ * buffers, and exact in-place aliasing (out_rgba == in_rgba). No-op when
+ * width == 0 or height == 0 (or in-place with height < 2).
  */
 
 enum {
@@ -222,6 +227,11 @@ void kn_rgba_box_downsample2x_scalar(uint8_t *out_rgba,
                                      size_t in_width,
                                      size_t in_height);
 
+void kn_rgba_flip_y_scalar(uint8_t *out_rgba,
+                           const uint8_t *in_rgba,
+                           size_t width,
+                           size_t height);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -324,6 +334,11 @@ void kn_rgba_box_downsample2x(uint8_t *out_rgba,
                               size_t in_stride_bytes,
                               size_t in_width,
                               size_t in_height);
+
+void kn_rgba_flip_y(uint8_t *out_rgba,
+                    const uint8_t *in_rgba,
+                    size_t width,
+                    size_t height);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -431,6 +446,11 @@ void kn_rgba_box_downsample2x_avx2(uint8_t *out_rgba,
                                    size_t in_stride_bytes,
                                    size_t in_width,
                                    size_t in_height);
+
+void kn_rgba_flip_y_avx2(uint8_t *out_rgba,
+                         const uint8_t *in_rgba,
+                         size_t width,
+                         size_t height);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -536,6 +556,11 @@ void kn_rgba_box_downsample2x_wasm_simd(uint8_t *out_rgba,
                                         size_t in_stride_bytes,
                                         size_t in_width,
                                         size_t in_height);
+
+void kn_rgba_flip_y_wasm_simd(uint8_t *out_rgba,
+                              const uint8_t *in_rgba,
+                              size_t width,
+                              size_t height);
 #endif
 
 #ifdef __cplusplus

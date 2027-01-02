@@ -2,6 +2,7 @@
 // doc/ref/krunker-v3.1.1/world/README.md). Driven only by environment variables so the
 // normal client is untouched when they are absent.
 #include <gl.h>
+#include <kn_client_asm.h>
 #include <GLFW/glfw3.h>
 #include <debug_capture.h>
 #include <app_mode.h>
@@ -132,9 +133,7 @@ static void debug_capture_write(Client *client) {
         glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 
         const size_t row = (size_t) width * 4;
-        for (int y = 0; y < height; y++) {
-            memcpy(flipped + (size_t) y * row, pixels + (size_t) (height - 1 - y) * row, row);
-        }
+        kn_rgba_flip_y(flipped, pixels, (size_t) width, (size_t) height);
 
         // the default framebuffer may carry translucent alpha from blended draws
         for (size_t i = 3; i < row * (size_t) height; i += 4) flipped[i] = 255;

@@ -13,6 +13,7 @@
 // lights until the renderer's runtime light list exists, BASIC_HAVE_LIGHT_LIST): placeholder
 // objects whose members all work, one warning per process. FBX models load nothing (warned).
 #include <gl.h>
+#include <kn_client_asm.h>
 #include "ks_client_internal.h"
 #include <ks_client.h>
 #include <ks_overlay.h>
@@ -884,7 +885,7 @@ static unsigned int sign_texture(const char *text, int w, int h, const int font_
     // upload, rows bottom-up (three.js flipY)
     const size_t row = (size_t) w * 4;
     unsigned char *flipped = malloc(row * (size_t) h);
-    if (flipped) for (int y = 0; y < h; y++) memcpy(flipped + (size_t) y * row, rgba + (size_t) (h - 1 - y) * row, row);
+    if (flipped) kn_rgba_flip_y(flipped, rgba, (size_t) w, (size_t) h);
     unsigned int tex = 0;
     glGenTextures(1, &tex);
     glActiveTexture(GL_TEXTURE0);

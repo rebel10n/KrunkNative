@@ -18,7 +18,12 @@
 .section .rodata
 .p2align 2
 .Lkn_srv_abs_mask:    .long 0x7fffffff
+.Lkn_srv_sign_mask:   .long 0x80000000
 .Lkn_srv_inf:         .long 0x7f800000
+.Lkn_srv_half:        .float 0.5
+.Lkn_srv_one:         .float 1.0
+.Lkn_srv_f32_min_sym: .float -32767.0
+.Lkn_srv_f32_max_sym: .float  32767.0
 .Lkn_srv_inv_2pi:     .float 0.15915494309189535
 .Lkn_srv_two_pi:      .float 6.28318530717958647
 .Lkn_srv_neg_half_pi: .float -1.57079632679489662
@@ -65,6 +70,51 @@ kn_srv_unquantize_pos4_avx2:
     vmovups      %xmm1, (%rdi)
     ret
 .size kn_srv_unquantize_pos4_avx2, .-kn_srv_unquantize_pos4_avx2
+
+/*
+ * void kn_srv_quantize_i16_sym4_avx2(int16_t out[4], const float vals[4], const float scales[4])
+ *   %rdi = out (4 signed int16 values, saturated to [-32767, 32767])
+ *   %rsi = vals (4 float32 values; NaN/Inf map to 0)
+ *   %rdx = scales (4 float32 per-lane scales)
+ *
+ * Exact IEEE-754 parity with shared/src/net.c sd_quant_i16() (roundf half-away-from-zero).
+ */
+.globl kn_srv_quantize_i16_sym4_avx2
+.type kn_srv_quantize_i16_sym4_avx2, @function
+.p2align 4
+kn_srv_quantize_i16_sym4_avx2:
+    vmovups      (%rsi), %xmm0
+    vbroadcastss .Lkn_srv_abs_mask(%rip), %xmm2
+    vbroadcastss .Lkn_srv_inf(%rip), %xmm3
+    vandps       %xmm2, %xmm0, %xmm4                /* |v| */
+    vcmpps       $1, %xmm3, %xmm4, %xmm4            /* LT_OS: finite mask */
+    vandps       %xmm4, %xmm0, %xmm0                /* non-finite -> +0.0f */
+
+    vmulps       (%rdx), %xmm0, %xmm0               /* s = v_fin * scale */
+    vbroadcastss .Lkn_srv_f32_min_sym(%rip), %xmm2
+    vbroadcastss .Lkn_srv_f32_max_sym(%rip), %xmm3
+    vmaxps       %xmm2, %xmm0, %xmm0                /* clamp >= -32767.0f */
+    vminps       %xmm3, %xmm0, %xmm0                /* clamp <=  32767.0f */
+
+    vroundps     $0x0b, %xmm0, %xmm1                /* t = trunc(s), suppress exc */
+    vsubps       %xmm1, %xmm0, %xmm4                /* diff = s - t */
+    vbroadcastss .Lkn_srv_abs_mask(%rip), %xmm2
+    vandps       %xmm2, %xmm4, %xmm4                /* |s - t| */
+    vbroadcastss .Lkn_srv_half(%rip), %xmm3
+    vcmpleps     %xmm4, %xmm3, %xmm4                /* 0.5f <= |s - t| */
+
+    vbroadcastss .Lkn_srv_sign_mask(%rip), %xmm2
+    vandps       %xmm2, %xmm0, %xmm2                /* sign(s) */
+    vbroadcastss .Lkn_srv_one(%rip), %xmm3
+    vorps        %xmm3, %xmm2, %xmm2                /* copysign(1.0f, s) */
+    vandps       %xmm4, %xmm2, %xmm2                /* bump */
+
+    vaddps       %xmm2, %xmm1, %xmm1                /* rounded integer in [-32767, 32767] */
+    vcvttps2dq   %xmm1, %xmm1
+    vpackssdw    %xmm1, %xmm1, %xmm1
+    vmovq        %xmm1, (%rdi)
+    ret
+.size kn_srv_quantize_i16_sym4_avx2, .-kn_srv_quantize_i16_sym4_avx2
 
 /*
  * void kn_srv_quantize_dir4_avx2(int16_t out_q[8], const float yaw[4], const float pitch[4])

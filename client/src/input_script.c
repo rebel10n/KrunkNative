@@ -280,6 +280,7 @@
 #include "viewer/viewer_store.h" // `skindef`: viewer_skin_define
 #include <GLFW/glfw3.h>
 #include <png_write.h>
+#include <kn_client_asm.h>
 #include <frame_target.h>
 #include <math.h>
 #include <stdio.h>
@@ -1762,7 +1763,7 @@ static void write_frame_png(Client *client, const char *path) {
         glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 
         const size_t row = (size_t) width * 4;
-        for (int y = 0; y < height; y++) memcpy(flipped + (size_t) y * row, pixels + (size_t) (height - 1 - y) * row, row);
+        kn_rgba_flip_y(flipped, pixels, (size_t) width, (size_t) height);
         for (size_t i = 3; i < row * (size_t) height; i += 4) flipped[i] = 255;
         png_write_rgba(path, flipped, width, height);
     }

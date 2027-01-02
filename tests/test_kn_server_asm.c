@@ -186,6 +186,88 @@ static int test_unquantize_pos4(void) {
     return 0;
 }
 
+static int16_t ref_sd_quant_i16(float v, float scale) {
+    if (!isfinite(v)) return 0;
+    float s = roundf(v * scale);
+    if (s <= -32767.0f) return -32767;
+    if (s >= 32767.0f) return 32767;
+    return (int16_t)s;
+}
+
+static int test_quantize_i16_sym4(void) {
+    const float pi = 3.14159265358979323846f;
+    const float ang_scale = 32767.0f / pi;
+    const float vals_cases[][4] = {
+        {0.0f, -0.0f, 0.5f, -0.5f},
+        {0.49999997f, -0.49999997f, 1.5f, -1.5f},
+        {2.5f, -2.5f, 32766.5f, -32766.5f},
+        {32767.4f, -32767.4f, 32768.0f, -32768.0f},
+        {1e38f, -1e38f, NAN, INFINITY},
+        {-INFINITY, 123.5f / 16.0f, -123.5f / 16.0f, 2040.0f},
+    };
+    const float scales_cases[][4] = {
+        {1.0f, 1.0f, 1.0f, 1.0f},
+        {16.0f, 16.0f, 16.0f, 4.0f},
+        {64.0f, 64.0f, 64.0f, 256.0f},
+        {ang_scale, ang_scale, ang_scale, ang_scale},
+    };
+    int fails = 0;
+    int printed = 0;
+    for (size_t ci = 0; ci < sizeof(vals_cases) / sizeof(vals_cases[0]); ci++) {
+        for (size_t si = 0; si < sizeof(scales_cases) / sizeof(scales_cases[0]); si++) {
+            int16_t got[4] = {0}, exp[4] = {0}, ref[4] = {0};
+            kn_asm_srv_quantize_i16_sym4(got, vals_cases[ci], scales_cases[si]);
+            kn_srv_quantize_i16_sym4_scalar(exp, vals_cases[ci], scales_cases[si]);
+            for (int k = 0; k < 4; k++) ref[k] = ref_sd_quant_i16(vals_cases[ci][k], scales_cases[si][k]);
+            if (memcmp(got, exp, sizeof(got)) != 0 || memcmp(got, ref, sizeof(got)) != 0) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL quantize_i16_sym4 ci=%zu si=%zu got=[%d,%d,%d,%d] exp=[%d,%d,%d,%d]\n",
+                            ci, si, got[0], got[1], got[2], got[3], exp[0], exp[1], exp[2], exp[3]);
+                    printed++;
+                }
+                fails++;
+            }
+        }
+    }
+
+    /* Unaligned (+1 float / +1 int16) with sentinels (N+2). */
+    float raw_v[6] = {999.0f, 0.5f, -0.5f, 12.25f, -12.25f, -999.0f};
+    float raw_s[6] = {1.0f, 1.0f, 1.0f, 16.0f, 64.0f, 1.0f};
+    int16_t raw_got[6] = {-21111, 0, 0, 0, 0, 21111};
+    int16_t raw_exp[6] = {-21111, 0, 0, 0, 0, 21111};
+    kn_asm_srv_quantize_i16_sym4(raw_got + 1, raw_v + 1, raw_s + 1);
+    kn_srv_quantize_i16_sym4_scalar(raw_exp + 1, raw_v + 1, raw_s + 1);
+    if (raw_got[0] != -21111 || raw_got[5] != 21111 || memcmp(raw_got + 1, raw_exp + 1, 8) != 0) {
+        fprintf(stderr, "FAIL quantize_i16_sym4 unaligned/sentinel\n");
+        fails++;
+    }
+
+    /* 100,000 random floats including half-integers and wire overflow. */
+    uint32_t rng = 0x9e3779b9u;
+    const float wire_scales[4] = {16.0f, 64.0f, 4.0f, 256.0f};
+    for (int iter = 0; iter < 100000; iter++) {
+        float v[4];
+        for (int i = 0; i < 4; i++) {
+            v[i] = (iter & 7) == 0 ? rng_f32(&rng, -3000.0f, 3000.0f)
+                 : (float)((int32_t)(xorshift32(&rng) % 2001u) - 1000) * 0.5f / wire_scales[i];
+        }
+        int16_t got[4], exp[4];
+        kn_asm_srv_quantize_i16_sym4(got, v, wire_scales);
+        kn_srv_quantize_i16_sym4_scalar(exp, v, wire_scales);
+        if (memcmp(got, exp, sizeof(got)) != 0) {
+            if (printed < 8) {
+                fprintf(stderr, "FAIL quantize_i16_sym4 rand iter=%d got=[%d,%d,%d,%d] exp=[%d,%d,%d,%d]\n",
+                        iter, got[0], got[1], got[2], got[3], exp[0], exp[1], exp[2], exp[3]);
+                printed++;
+            }
+            fails++;
+        }
+    }
+    if (fails) return 1;
+    printf("PASS kn_srv_quantize_i16_sym4_avx2 (roundf/finite/sym-clamp/unaligned + 100k random, mismatches=0)\n");
+    return 0;
+}
+
 static int test_quantize_dir4(void) {
     const float pi = 3.14159265358979323846f;
     const float yaw_cases[][4] = {
@@ -390,6 +472,11 @@ static void bench_ref_quantize_dir4(int16_t out_q[8], const float yaw[4], const 
     kn_srv_quantize_dir4_scalar(out_q, yaw, pitch);
 }
 
+__attribute__((noinline))
+static void bench_ref_quantize_i16_sym4(int16_t out[4], const float vals[4], const float scales[4]) {
+    kn_srv_quantize_i16_sym4_scalar(out, vals, scales);
+}
+
 static void bench_all(void) {
     volatile int64_t sink_i = 0;
     volatile float sink_f = 0.0f;
@@ -467,6 +554,31 @@ static void bench_all(void) {
                iters, t_ref, t_asm, t_ref / (t_asm > 0.0 ? t_asm : 1e-9));
     }
 
+    /* 3b. quantize_i16_sym4 */
+    {
+        const int iters = 5000000;
+        float vals[4] = {12.34f, -56.78f, 90.12f, 100.5f};
+        const float scales[4] = {16.0f, 16.0f, 16.0f, 4.0f};
+        int16_t out[4] = {0};
+        double t0 = now_sec();
+        for (int i = 0; i < iters; i++) {
+            vals[0] = (float)(i & 1023) * 0.25f;
+            bench_ref_quantize_i16_sym4(out, vals, scales);
+            sink_i += out[0] + out[1] + out[2] + out[3];
+        }
+        double t_ref = now_sec() - t0;
+
+        t0 = now_sec();
+        for (int i = 0; i < iters; i++) {
+            vals[0] = (float)(i & 1023) * 0.25f;
+            kn_asm_srv_quantize_i16_sym4(out, vals, scales);
+            sink_i += out[0] + out[1] + out[2] + out[3];
+        }
+        double t_asm = now_sec() - t0;
+        printf("BENCH quantize_i16_sym4 (%d ops): ref=%.4fs asm=%.4fs speedup=%.2fx\n",
+               iters, t_ref, t_asm, t_ref / (t_asm > 0.0 ? t_asm : 1e-9));
+    }
+
     /* 4. diff_u32_mask (256 and 1024 fields) */
     {
         const size_t sizes[2] = {256, 1024};
@@ -509,6 +621,7 @@ int main(void) {
     fails += test_shared_ws_unmask();
     fails += test_quantize_pos4();
     fails += test_unquantize_pos4();
+    fails += test_quantize_i16_sym4();
     fails += test_quantize_dir4();
     fails += test_diff_u32_mask();
     if (fails) return 1;

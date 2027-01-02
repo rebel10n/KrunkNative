@@ -16,8 +16,18 @@
 #include <strings.h>
 
 #include <gl.h>
+#include <kn_client_asm.h>
 #include <shared.h>
 #include <stb_image.h>
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+/* Weak link keeps standalone html_image_test/html_video_test/ui_test linking cleanly without kn_client_simd.c. */
+extern void kn_rgba_premul_tonemap(uint8_t *out_rgba,
+                                   const uint8_t *in_rgba,
+                                   size_t pixel_count,
+                                   float gain,
+                                   int mode) __attribute__((weak));
+#endif
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -450,6 +460,16 @@ static int image_read(const ImageCache *cache, const char *key, unsigned char **
 
 /* Straight -> premultiplied, rounding to nearest (matches round(c * a / 255)). */
 static void image_premultiply(unsigned char *px, const size_t count) {
+    if (!px || count == 0) return;
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+    if (kn_rgba_premul_tonemap != NULL) {
+        kn_rgba_premul_tonemap(px, px, count, 1.0f, KN_RGBA_MODE_PREMUL);
+        return;
+    }
+#elif defined(__EMSCRIPTEN__)
+    kn_rgba_premul_tonemap(px, px, count, 1.0f, KN_RGBA_MODE_PREMUL);
+    return;
+#endif
     for (size_t i = 0; i < count; i++, px += 4) {
         const unsigned a = px[3];
         if (a == 255) continue;

@@ -40,6 +40,26 @@ void kn_srv_unquantize_pos4_scalar(float out[4], const int16_t in_q[4], float in
     }
 }
 
+void kn_srv_quantize_i16_sym4_scalar(int16_t out[4], const float vals[4], const float scales[4]) {
+    if (!out || !vals || !scales) {
+        return;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (!isfinite(vals[i])) {
+            out[i] = 0;
+            continue;
+        }
+        const float s = roundf(vals[i] * scales[i]);
+        if (s <= -32767.0f) {
+            out[i] = -32767;
+        } else if (s >= 32767.0f) {
+            out[i] = 32767;
+        } else {
+            out[i] = (int16_t)s;
+        }
+    }
+}
+
 void kn_srv_quantize_dir4_scalar(int16_t out_q[8], const float yaw[4], const float pitch[4]) {
     if (!out_q || !yaw || !pitch) {
         return;
@@ -128,6 +148,35 @@ void kn_srv_unquantize_pos4_wasm_simd128(float out[4], const int16_t in_q[4], fl
     wasm_v128_store(out, f);
 }
 
+void kn_srv_quantize_i16_sym4_wasm_simd128(int16_t out[4], const float vals[4], const float scales[4]) {
+    if (!out || !vals || !scales) {
+        return;
+    }
+    const v128_t abs_mask = wasm_i32x4_splat(0x7fffffff);
+    const v128_t sign_mask = wasm_i32x4_splat((int32_t)0x80000000u);
+    const v128_t vinf = wasm_f32x4_splat(INFINITY);
+    const v128_t vmin = wasm_f32x4_splat(-32767.0f);
+    const v128_t vmax = wasm_f32x4_splat(32767.0f);
+    const v128_t vhalf = wasm_f32x4_splat(0.5f);
+    const v128_t vone = wasm_f32x4_splat(1.0f);
+
+    v128_t v = wasm_v128_load(vals);
+    v128_t fin = wasm_f32x4_lt(wasm_v128_and(v, abs_mask), vinf);
+    v = wasm_v128_and(v, fin);
+
+    v128_t s = wasm_f32x4_mul(v, wasm_v128_load(scales));
+    s = wasm_f32x4_min(wasm_f32x4_max(s, vmin), vmax);
+
+    /* Exact round-half-away-from-zero matching roundf() on [-32767, 32767]. */
+    v128_t t = wasm_f32x4_trunc(s);
+    v128_t frac = wasm_f32x4_abs(wasm_f32x4_sub(s, t));
+    v128_t ge_half = wasm_f32x4_ge(frac, vhalf);
+    v128_t bump = wasm_v128_and(ge_half, wasm_v128_or(wasm_v128_and(s, sign_mask), vone));
+    v128_t q32 = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_add(t, bump));
+    v128_t q16 = wasm_i16x8_narrow_i32x4(q32, q32);
+    wasm_v128_store64_lane(out, q16, 0);
+}
+
 void kn_srv_quantize_dir4_wasm_simd128(int16_t out_q[8], const float yaw[4], const float pitch[4]) {
     if (!out_q || !yaw || !pitch) {
         return;
@@ -205,6 +254,7 @@ size_t kn_srv_diff_u32_mask_wasm_simd128(
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__EMSCRIPTEN__)
 #pragma weak kn_srv_quantize_pos4_avx2
 #pragma weak kn_srv_unquantize_pos4_avx2
+#pragma weak kn_srv_quantize_i16_sym4_avx2
 #pragma weak kn_srv_quantize_dir4_avx2
 #pragma weak kn_srv_diff_u32_mask_avx2
 
@@ -241,6 +291,19 @@ void kn_asm_srv_unquantize_pos4(float out[4], const int16_t in_q[4], float inv_s
     return;
 #endif
     kn_srv_unquantize_pos4_scalar(out, in_q, inv_scale);
+}
+
+void kn_asm_srv_quantize_i16_sym4(int16_t out[4], const float vals[4], const float scales[4]) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_srv_quantize_i16_sym4_avx2 && kn_srv_use_avx2()) {
+        kn_srv_quantize_i16_sym4_avx2(out, vals, scales);
+        return;
+    }
+#elif defined(__wasm_simd128__)
+    kn_srv_quantize_i16_sym4_wasm_simd128(out, vals, scales);
+    return;
+#endif
+    kn_srv_quantize_i16_sym4_scalar(out, vals, scales);
 }
 
 void kn_asm_srv_quantize_dir4(int16_t out_q[8], const float yaw[4], const float pitch[4]) {

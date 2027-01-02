@@ -24,6 +24,14 @@ void kn_srv_unquantize_pos4_scalar(float out[4], const int16_t in_q[4], float in
 void kn_asm_srv_unquantize_pos4(float out[4], const int16_t in_q[4], float inv_scale);
 
 /*
+ * Quantize 4 float32 values with per-lane scales to signed int16 using
+ * round-half-away-from-zero (roundf), non-finite -> 0, and symmetric clamp
+ * to [-32767, 32767]. Matches shared/src/net.c sd_quant_i16() bit-for-bit.
+ */
+void kn_srv_quantize_i16_sym4_scalar(int16_t out[4], const float vals[4], const float scales[4]);
+void kn_asm_srv_quantize_i16_sym4(int16_t out[4], const float vals[4], const float scales[4]);
+
+/*
  * Batch-quantize 4 yaw/pitch radian pairs into interleaved int16[8]:
  *   out_q[2*i + 0] = quantize_i16(wrap_pi(yaw[i]) * (32767.0f / pi))
  *   out_q[2*i + 1] = quantize_i16(clamp(pitch[i], -pi/2, pi/2) * (32767.0f / pi))
@@ -53,6 +61,7 @@ size_t kn_asm_srv_diff_u32_mask(
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_srv_quantize_pos4_avx2(int16_t out[4], const float pos[4], float scale);
 void kn_srv_unquantize_pos4_avx2(float out[4], const int16_t in_q[4], float inv_scale);
+void kn_srv_quantize_i16_sym4_avx2(int16_t out[4], const float vals[4], const float scales[4]);
 void kn_srv_quantize_dir4_avx2(int16_t out_q[8], const float yaw[4], const float pitch[4]);
 size_t kn_srv_diff_u32_mask_avx2(
     const uint32_t *cur,
@@ -64,6 +73,7 @@ size_t kn_srv_diff_u32_mask_avx2(
 #if defined(__wasm_simd128__)
 void kn_srv_quantize_pos4_wasm_simd128(int16_t out[4], const float pos[4], float scale);
 void kn_srv_unquantize_pos4_wasm_simd128(float out[4], const int16_t in_q[4], float inv_scale);
+void kn_srv_quantize_i16_sym4_wasm_simd128(int16_t out[4], const float vals[4], const float scales[4]);
 void kn_srv_quantize_dir4_wasm_simd128(int16_t out_q[8], const float yaw[4], const float pitch[4]);
 size_t kn_srv_diff_u32_mask_wasm_simd128(
     const uint32_t *cur,

@@ -3,6 +3,9 @@
 #include "kn_asm.h"
 #include "map_spatial.h"
 
+extern uint32_t map_spatial_ray_obb4(const MapShootableBox *const boxes[4], int count,
+                                     vec3 origin, vec3 dir, float t_max, float out_tmin[4]);
+
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2249,9 +2252,60 @@ int main(void) {
     printf("PARITY quat_slerp4: err=%.8g  mismatches=%u  status=%s\n",
            (double)slerp_err, slerp_mm, rc_slerp == 0 ? "PASS" : "FAIL");
 
+    /* Integration check: map_spatial_ray_obb4 vs map_spatial_ray_box on MapShootableBox (rotated + unrotated). */
+    uint32_t ms_obb_mm = 0;
+    {
+        MapShootableBox boxes[4];
+        memset(boxes, 0, sizeof(boxes));
+        const float angles[4] = {0.0f, 0.55f, -1.1f, 0.78539816f};
+        for (int i = 0; i < 4; i++) {
+            const float cx = (float)(i * 8 - 12);
+            const float cz = (float)(i * 3 - 4);
+            const float hx = 2.0f + (float)i * 0.5f;
+            const float hz = 3.0f;
+            boxes[i].center_x = cx;
+            boxes[i].center_z = cz;
+            boxes[i].half_x = hx;
+            boxes[i].half_z = hz;
+            boxes[i].min_y = 0.0f;
+            boxes[i].max_y = 10.0f;
+            boxes[i].min_x = cx - hx;
+            boxes[i].max_x = cx + hx;
+            boxes[i].min_z = cz - hz;
+            boxes[i].max_z = cz + hz;
+            boxes[i].rotated = (uint8_t)(i > 0);
+            boxes[i].cos_y = cosf(angles[i]);
+            boxes[i].sin_y = sinf(angles[i]);
+            boxes[i].object_index = i;
+        }
+        const MapShootableBox *ptrs[4] = {&boxes[0], &boxes[1], &boxes[2], &boxes[3]};
+        const MapShootableBox *ptrs_hole[4] = {&boxes[0], NULL, &boxes[2], NULL};
+        const vec3 origins[3] = {{-20.0f, 5.0f, -10.0f}, {-12.0f, 5.0f, -4.0f}, {0.0f, 20.0f, 0.0f}};
+        const vec3 dirs[3] = {{45.0f, 0.0f, 18.0f}, {20.0f, 0.0f, 0.0f}, {0.0f, -40.0f, 0.0f}};
+        for (int r = 0; r < 3; r++) {
+            float got_t[4] = {0};
+            uint32_t mask = map_spatial_ray_obb4(ptrs, 4, origins[r], dirs[r], 1.0f, got_t);
+            for (int i = 0; i < 4; i++) {
+                float ref_t = map_spatial_ray_box(origins[r], dirs[r], &boxes[i]);
+                int ref_hit = (ref_t > 0.0f && ref_t <= 1.0f);
+                int got_hit = ((mask & (1u << i)) != 0);
+                if (ref_hit != got_hit) ms_obb_mm++;
+                else if (ref_hit && fabsf(got_t[i] - ref_t) > 1e-4f) ms_obb_mm++;
+                else if (!ref_hit && got_t[i] != -1.0f) ms_obb_mm++;
+            }
+        }
+        float hole_t[4] = {0};
+        uint32_t hole_mask = map_spatial_ray_obb4(ptrs_hole, 4, origins[0], dirs[0], 1.0f, hole_t);
+        if ((hole_mask & ((1u << 1) | (1u << 3))) != 0 || hole_t[1] != -1.0f || hole_t[3] != -1.0f) ms_obb_mm++;
+        if (map_spatial_ray_obb4(ptrs, 0, origins[0], dirs[0], 1.0f, hole_t) != 0) ms_obb_mm++;
+    }
+    int rc_ms_obb = (ms_obb_mm != 0);
+    printf("PARITY map_spatial_ray_obb4: mismatches=%u  status=%s\n",
+           ms_obb_mm, rc_ms_obb == 0 ? "PASS" : "FAIL");
+
     if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_aabb || rc_dist || rc_vel ||
         rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp ||
-        rc_obb || rc_sw || rc_slerp) {
+        rc_obb || rc_sw || rc_slerp || rc_ms_obb) {
         return 1;
     }
 
