@@ -174,6 +174,10 @@
     .byte 0x60
 .Lkn_tu_c7b:
     .byte 0x7B
+.Lkn_dig_bias:
+    .byte 0xB0
+.Lkn_dig_lim:
+    .byte 0x89
 
 .text
 
@@ -3182,6 +3186,194 @@ kn_mem_is_zero_avx2:
     xorl %eax, %eax
     ret
 .size kn_mem_is_zero_avx2, .-kn_mem_is_zero_avx2
+
+/*
+ * int kn_ascii_all_digits_avx2(
+ *     const char *s,           %rdi
+ *     size_t len)              %rsi
+ *
+ * Returns 1 if len > 0, s != NULL, and every byte in s[0..len-1] is in
+ * ['0'..'9'] (0x30..0x39), else 0.
+ * Unsigned range check via biased signed compare:
+ *   t = (uint8_t)c - 0x30  -> in [0..9] iff (uint8_t)t < 10
+ *   (int8_t)(t - 0x80) > (int8_t)(10 - 1 - 0x80)  <=>  (int8_t)(c + 0xB0) > (int8_t)0x89
+ *   Wait: c - 0x30 - 0x80 = c - 0xB0 = c + 0x50 mod 256!
+ *   Verify:
+ *     c = 0x30 ('0'): 0x30 - 0xB0 = 0x80 (-128), > -119 (0x89) is false (valid)
+ *     c = 0x39 ('9'): 0x39 - 0xB0 = 0x89 (-119), > -119 (0x89) is false (valid)
+ *     c = 0x3A (':'): 0x3A - 0xB0 = 0x8A (-118), > -119 (0x89) is true  (invalid)
+ *     c = 0x2F ('/'): 0x2F - 0xB0 = 0x7F (+127), > -119 (0x89) is true  (invalid)
+ *     c = 0xFF      : 0xFF - 0xB0 = 0x4F (+79),  > -119 (0x89) is true  (invalid)
+ *     c = 0x00      : 0x00 - 0xB0 = 0x50 (+80),  > -119 (0x89) is true  (invalid)
+ *   AT&T vpcmpgtb src, dst_cmp, res computes (signed dst_cmp > signed src).
+ *   So vpcmpgtb %ymm2(0x89), %ymm0(c - 0xB0), %ymm0 gives 0xFF on non-digit bytes.
+ * 32B/iter AVX2 loop with early exit, 16B XMM step, byte tail. Zero stack usage.
+ */
+.p2align 4
+.globl kn_ascii_all_digits_avx2
+.type kn_ascii_all_digits_avx2, @function
+kn_ascii_all_digits_avx2:
+    testq %rsi, %rsi
+    jz    .Ldig_ret_zero
+    testq %rdi, %rdi
+    jz    .Ldig_ret_zero
+
+    cmpq $32, %rsi
+    jb   .Ldig_check16
+
+    vpbroadcastb .Lkn_dig_bias(%rip), %ymm1
+    vpbroadcastb .Lkn_dig_lim(%rip), %ymm2
+
+.p2align 4
+.Ldig_loop32:
+    vmovdqu   (%rdi), %ymm0
+    vpsubb    %ymm1, %ymm0, %ymm0
+    vpcmpgtb  %ymm2, %ymm0, %ymm0
+    vpmovmskb %ymm0, %eax
+    testl     %eax, %eax
+    jnz       .Ldig_ret_zero_vzero
+    addq      $32, %rdi
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Ldig_loop32
+
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Ldig_ret_one
+
+.Ldig_check16:
+    cmpq $16, %rsi
+    jb   .Ldig_tail
+
+    vpbroadcastb .Lkn_dig_bias(%rip), %xmm1
+    vpbroadcastb .Lkn_dig_lim(%rip), %xmm2
+    vmovdqu      (%rdi), %xmm0
+    vpsubb       %xmm1, %xmm0, %xmm0
+    vpcmpgtb     %xmm2, %xmm0, %xmm0
+    vpmovmskb    %xmm0, %eax
+    testl        %eax, %eax
+    jnz          .Ldig_ret_zero
+    addq         $16, %rdi
+    subq         $16, %rsi
+    jz           .Ldig_ret_one
+
+.p2align 4
+.Ldig_tail:
+    movzbl (%rdi), %eax
+    subl   $0x30, %eax
+    cmpl   $9, %eax
+    ja     .Ldig_ret_zero
+    incq   %rdi
+    decq   %rsi
+    jnz    .Ldig_tail
+
+.Ldig_ret_one:
+    movl $1, %eax
+    ret
+
+.Ldig_ret_zero_vzero:
+    vzeroupper
+.Ldig_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_ascii_all_digits_avx2, .-kn_ascii_all_digits_avx2
+
+/*
+ * uint32_t kn_u32_sum_avx2(
+ *     const uint32_t *data,    %rdi
+ *     size_t count)            %rsi
+ *
+ * Wrapping 32-bit unsigned sum over count uint32_t elements.
+ * 8x uint32_t/iter AVX2 vpaddd loop (16x unrolled dual-accumulator fast path),
+ * 4x XMM step, horizontal reduction, scalar tail. Zero stack usage.
+ * Returns 0 when count == 0 or data == NULL.
+ */
+.p2align 4
+.globl kn_u32_sum_avx2
+.type kn_u32_sum_avx2, @function
+kn_u32_sum_avx2:
+    testq %rsi, %rsi
+    jz    .Lu32s_ret_zero
+    testq %rdi, %rdi
+    jz    .Lu32s_ret_zero
+
+    cmpq $8, %rsi
+    jb   .Lu32s_check4
+
+    vpxor %ymm0, %ymm0, %ymm0
+    cmpq  $16, %rsi
+    jb    .Lu32s_loop8
+
+    vpxor %ymm1, %ymm1, %ymm1
+
+.p2align 4
+.Lu32s_loop16:
+    vpaddd  0(%rdi), %ymm0, %ymm0
+    vpaddd 32(%rdi), %ymm1, %ymm1
+    addq   $64, %rdi
+    subq   $16, %rsi
+    cmpq   $16, %rsi
+    jae    .Lu32s_loop16
+
+    vpaddd %ymm1, %ymm0, %ymm0
+    cmpq   $8, %rsi
+    jb     .Lu32s_fold_ymm
+
+.p2align 4
+.Lu32s_loop8:
+    vpaddd (%rdi), %ymm0, %ymm0
+    addq   $32, %rdi
+    subq   $8, %rsi
+    cmpq   $8, %rsi
+    jae    .Lu32s_loop8
+
+.Lu32s_fold_ymm:
+    vextracti128 $1, %ymm0, %xmm1
+    vpaddd       %xmm1, %xmm0, %xmm0
+    vzeroupper
+
+    cmpq $4, %rsi
+    jb   .Lu32s_reduce_xmm
+    vpaddd (%rdi), %xmm0, %xmm0
+    addq   $16, %rdi
+    subq   $4, %rsi
+    jmp    .Lu32s_reduce_xmm
+
+.Lu32s_check4:
+    cmpq $4, %rsi
+    jb   .Lu32s_small
+
+    vmovdqu (%rdi), %xmm0
+    addq    $16, %rdi
+    subq    $4, %rsi
+
+.Lu32s_reduce_xmm:
+    vpsrldq $8, %xmm0, %xmm1
+    vpaddd  %xmm1, %xmm0, %xmm0
+    vpsrldq $4, %xmm0, %xmm1
+    vpaddd  %xmm1, %xmm0, %xmm0
+    vmovd   %xmm0, %eax
+    testq   %rsi, %rsi
+    jz      .Lu32s_ret
+    jmp     .Lu32s_tail
+
+.Lu32s_small:
+    xorl %eax, %eax
+
+.p2align 4
+.Lu32s_tail:
+    addl (%rdi), %eax
+    addq $4, %rdi
+    decq %rsi
+    jnz  .Lu32s_tail
+
+.Lu32s_ret:
+    ret
+
+.Lu32s_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_u32_sum_avx2, .-kn_u32_sum_avx2
 
 #endif /* __x86_64__ */
 

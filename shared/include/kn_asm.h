@@ -495,6 +495,20 @@ int kn_asm_byte_minmax(const void *s, size_t len, uint8_t *out_min, uint8_t *out
 int kn_mem_is_zero_scalar(const void *s, size_t len);
 int kn_asm_mem_is_zero(const void *s, size_t len);
 
+/*
+ * Return 1 if len > 0, s != NULL, and every byte in s[0..len-1] is an ASCII
+ * decimal digit ('0'..'9', 0x30..0x39); return 0 otherwise.
+ */
+int kn_ascii_all_digits_scalar(const char *s, size_t len);
+int kn_asm_ascii_all_digits(const char *s, size_t len);
+
+/*
+ * Wrapping 32-bit unsigned sum over count uint32_t elements.
+ * Returns 0 when count == 0 or data == NULL.
+ */
+uint32_t kn_u32_sum_scalar(const uint32_t *data, size_t count);
+uint32_t kn_asm_u32_sum(const uint32_t *data, size_t count);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -557,6 +571,8 @@ size_t kn_memchr_not_avx2(const void *s, size_t len, uint8_t needle);
 void kn_xor_key_stream_avx2(uint8_t *out, const uint8_t *a, const uint8_t *b, size_t len);
 int kn_byte_minmax_avx2(const void *s, size_t len, uint8_t *out_min, uint8_t *out_max);
 int kn_mem_is_zero_avx2(const void *s, size_t len);
+int kn_ascii_all_digits_avx2(const char *s, size_t len);
+uint32_t kn_u32_sum_avx2(const uint32_t *data, size_t count);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -668,6 +684,8 @@ size_t kn_memchr_not_wasm_simd128(const void *s, size_t len, uint8_t needle);
 void kn_xor_key_stream_wasm_simd128(uint8_t *out, const uint8_t *a, const uint8_t *b, size_t len);
 int kn_byte_minmax_wasm_simd128(const void *s, size_t len, uint8_t *out_min, uint8_t *out_max);
 int kn_mem_is_zero_wasm_simd128(const void *s, size_t len);
+int kn_ascii_all_digits_wasm_simd128(const char *s, size_t len);
+uint32_t kn_u32_sum_wasm_simd128(const uint32_t *data, size_t count);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],

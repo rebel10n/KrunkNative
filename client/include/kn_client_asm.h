@@ -345,6 +345,21 @@ extern "C" {
  * No-op when count == 0. Handles unaligned pointers, NaN/Inf/subnormals/
  * -0.0/+0.0, and aliasing (out == a, out == b, or out == a == b). Bit-exact
  * IEEE-754 parity across scalar, x86_64 AVX2, and WASM SIMD128.
+ *
+ * kn_rgba_set_alpha* sets every pixel's alpha byte to constant alpha (0..255)
+ * while keeping R, G, B bytes untouched:
+ *   dst[4*i + 0..2] = src[4*i + 0..2]
+ *   dst[4*i + 3]    = alpha
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
+ * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
+ * WASM SIMD128.
+ *
+ * kn_vec3_scale_batch* scales count tightly packed 3D float vectors (3 * count
+ * floats):
+ *   out[i] = v[i] * s
+ * No-op when count == 0. Handles unaligned pointers, NaN/Inf/subnormals/
+ * -0.0/+0.0/overflow, and aliasing (out == v). Bit-exact IEEE-754 parity
+ * across scalar, x86_64 AVX2, and WASM SIMD128.
  */
 
 enum {
@@ -614,6 +629,16 @@ void kn_vec2_lerp_batch_scalar(float *out,
                                float t,
                                size_t count);
 
+void kn_rgba_set_alpha_scalar(uint8_t *dst_rgba,
+                              const uint8_t *src_rgba,
+                              uint8_t alpha,
+                              size_t pixel_count);
+
+void kn_vec3_scale_batch_scalar(float *out,
+                                const float *v,
+                                float s,
+                                size_t count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -874,6 +899,16 @@ void kn_vec2_lerp_batch(float *out,
                         const float *b,
                         float t,
                         size_t count);
+
+void kn_rgba_set_alpha(uint8_t *dst_rgba,
+                       const uint8_t *src_rgba,
+                       uint8_t alpha,
+                       size_t pixel_count);
+
+void kn_vec3_scale_batch(float *out,
+                         const float *v,
+                         float s,
+                         size_t count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -1139,6 +1174,16 @@ void kn_vec2_lerp_batch_avx2(float *out,
                              const float *b,
                              float t,
                              size_t count);
+
+void kn_rgba_set_alpha_avx2(uint8_t *dst_rgba,
+                            const uint8_t *src_rgba,
+                            uint8_t alpha,
+                            size_t pixel_count);
+
+void kn_vec3_scale_batch_avx2(float *out,
+                              const float *v,
+                              float s,
+                              size_t count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -1402,6 +1447,16 @@ void kn_vec2_lerp_batch_wasm_simd(float *out,
                                   const float *b,
                                   float t,
                                   size_t count);
+
+void kn_rgba_set_alpha_wasm_simd(uint8_t *dst_rgba,
+                                 const uint8_t *src_rgba,
+                                 uint8_t alpha,
+                                 size_t pixel_count);
+
+void kn_vec3_scale_batch_wasm_simd(float *out,
+                                   const float *v,
+                                   float s,
+                                   size_t count);
 #endif
 
 #ifdef __cplusplus

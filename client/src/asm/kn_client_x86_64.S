@@ -5893,6 +5893,157 @@ kn_vec2_lerp_batch_avx2:
     ret
     .size kn_vec2_lerp_batch_avx2, .-kn_vec2_lerp_batch_avx2
 
+
+/*
+ * void kn_rgba_set_alpha_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     uint8_t alpha,           // %dl
+ *     size_t pixel_count)      // %rcx
+ *
+ * Sets every pixel's alpha byte to constant alpha (0..255) while preserving
+ * R, G, B via vpand(0x00FFFFFF) | vpor(alpha << 24). Processes 8 px (32 B)
+ * per YMM iteration, 4 px (16 B) XMM tail, and 1 px (4 B) scalar tail.
+ * Zero stack usage; safe in-place dst == src; zero over-read; 0-LSB exact.
+ */
+    .globl kn_rgba_set_alpha_avx2
+    .type  kn_rgba_set_alpha_avx2, @function
+    .p2align 4
+kn_rgba_set_alpha_avx2:
+    testq           %rcx, %rcx
+    jz              .Lsa_ret
+
+    movzbl          %dl, %eax
+    shll            $24, %eax
+    vmovd           %eax, %xmm4
+    vpbroadcastd    %xmm4, %ymm4            /* alpha << 24 */
+
+    movl            $0x00ffffff, %eax
+    vmovd           %eax, %xmm5
+    vpbroadcastd    %xmm5, %ymm5            /* RGB keep mask */
+
+    cmpq            $8, %rcx
+    jb              .Lsa_tail4
+
+    .p2align 4
+.Lsa_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vpand           %ymm5, %ymm0, %ymm0
+    vpor            %ymm4, %ymm0, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rsi
+    addq            $32, %rdi
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lsa_loop8
+
+.Lsa_tail4:
+    cmpq            $4, %rcx
+    jb              .Lsa_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vpand           %xmm5, %xmm0, %xmm0
+    vpor            %xmm4, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rsi
+    addq            $16, %rdi
+    subq            $4, %rcx
+
+.Lsa_tail1:
+    testq           %rcx, %rcx
+    jz              .Lsa_done
+
+    .p2align 4
+.Lsa_tloop:
+    vmovd           0(%rsi), %xmm0
+    vpand           %xmm5, %xmm0, %xmm0
+    vpor            %xmm4, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rsi
+    addq            $4, %rdi
+    decq            %rcx
+    jnz             .Lsa_tloop
+
+.Lsa_done:
+    vzeroupper
+.Lsa_ret:
+    ret
+    .size kn_rgba_set_alpha_avx2, .-kn_rgba_set_alpha_avx2
+
+
+/*
+ * void kn_vec3_scale_batch_avx2(
+ *     float *out,         // %rdi (count * 3 floats)
+ *     const float *v,     // %rsi (count * 3 floats)
+ *     float s,            // %xmm0
+ *     size_t count)       // %rdx (number of 3D triples)
+ *
+ * Computes out[i] = v[i] * s over 3 * count floats. Processes 8 floats (32 B)
+ * per YMM iteration, 4 floats (16 B) XMM tail, and 1 float (4 B) scalar tail.
+ * Zero stack usage; safe in-place out == v; bit-exact IEEE-754 parity
+ * including NaN, Inf, -0.0, +0.0, subnormals, and overflow.
+ */
+    .globl kn_vec3_scale_batch_avx2
+    .type  kn_vec3_scale_batch_avx2, @function
+    .p2align 4
+kn_vec3_scale_batch_avx2:
+    testq           %rdx, %rdx
+    jz              .Lv3s_ret
+
+    leaq            (%rdx,%rdx,2), %rdx     /* n = count * 3 floats */
+    vbroadcastss    %xmm0, %ymm1            /* s x 8 */
+
+    cmpq            $8, %rdx
+    jb              .Lv3s_tail4
+
+    .p2align 4
+.Lv3s_loop8:
+    vmovups         0(%rsi), %ymm0
+    vmulps          %ymm1, %ymm0, %ymm0     /* v * s */
+    vmovups         %ymm0, 0(%rdi)
+
+    addq            $32, %rsi
+    addq            $32, %rdi
+    subq            $8, %rdx
+    cmpq            $8, %rdx
+    jae             .Lv3s_loop8
+
+.Lv3s_tail4:
+    cmpq            $4, %rdx
+    jb              .Lv3s_tail1
+
+    vmovups         0(%rsi), %xmm0
+    vmulps          %xmm1, %xmm0, %xmm0
+    vmovups         %xmm0, 0(%rdi)
+
+    addq            $16, %rsi
+    addq            $16, %rdi
+    subq            $4, %rdx
+
+.Lv3s_tail1:
+    testq           %rdx, %rdx
+    jz              .Lv3s_done
+
+    .p2align 4
+.Lv3s_tloop:
+    vmovss          0(%rsi), %xmm0
+    vmulss          %xmm1, %xmm0, %xmm0
+    vmovss          %xmm0, 0(%rdi)
+
+    addq            $4, %rsi
+    addq            $4, %rdi
+    decq            %rdx
+    jnz             .Lv3s_tloop
+
+.Lv3s_done:
+    vzeroupper
+.Lv3s_ret:
+    ret
+    .size kn_vec3_scale_batch_avx2, .-kn_vec3_scale_batch_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:
