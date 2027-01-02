@@ -5169,6 +5169,224 @@ kn_u16_eq_count_avx2:
     ret
 .size kn_u16_eq_count_avx2, .-kn_u16_eq_count_avx2
 
+/*
+ * int32_t kn_i16_sum_i32_avx2(
+ *     const int16_t *data,     %rdi
+ *     size_t count)            %rsi
+ *
+ * Wrapping 32-bit signed sum over count int16_t elements (exact when
+ * |sum| <= INT32_MAX). Uses vpmaddwd with all-1s int16_t and vpaddd in YMM.
+ * 32x int16_t/iter unrolled AVX2 loop, 16x YMM step, 8x XMM step, scalar tail.
+ * Zero stack usage, zero rodata. Returns 0 when count == 0 or data == NULL.
+ */
+.p2align 4
+.globl kn_i16_sum_i32_avx2
+.type kn_i16_sum_i32_avx2, @function
+kn_i16_sum_i32_avx2:
+    xorl  %eax, %eax
+    testq %rsi, %rsi
+    jz    .Li16s_ret
+    testq %rdi, %rdi
+    jz    .Li16s_ret
+
+    cmpq $8, %rsi
+    jb   .Li16s_tail
+
+    vpcmpeqw %ymm5, %ymm5, %ymm5
+    vpsrlw   $15, %ymm5, %ymm5
+
+    cmpq $16, %rsi
+    jb   .Li16s_only8
+
+    vpxor %ymm0, %ymm0, %ymm0
+
+    cmpq $32, %rsi
+    jb   .Li16s_check16
+
+    vpxor %ymm1, %ymm1, %ymm1
+
+.p2align 4
+.Li16s_loop32:
+    vpmaddwd  0(%rdi), %ymm5, %ymm2
+    vpmaddwd 32(%rdi), %ymm5, %ymm3
+    vpaddd   %ymm2, %ymm0, %ymm0
+    vpaddd   %ymm3, %ymm1, %ymm1
+    addq     $64, %rdi
+    subq     $32, %rsi
+    cmpq     $32, %rsi
+    jae      .Li16s_loop32
+
+    vpaddd %ymm1, %ymm0, %ymm0
+
+.Li16s_check16:
+    cmpq $16, %rsi
+    jb   .Li16s_check8_ymm
+    vpmaddwd (%rdi), %ymm5, %ymm2
+    vpaddd   %ymm2, %ymm0, %ymm0
+    addq     $32, %rdi
+    subq     $16, %rsi
+
+.Li16s_check8_ymm:
+    cmpq $8, %rsi
+    jb   .Li16s_fold_ymm
+    vpmaddwd     (%rdi), %xmm5, %xmm2
+    vextracti128 $1, %ymm0, %xmm1
+    vpaddd       %xmm1, %xmm0, %xmm0
+    vpaddd       %xmm2, %xmm0, %xmm0
+    addq         $16, %rdi
+    subq         $8, %rsi
+    jmp          .Li16s_vzero
+
+.Li16s_only8:
+    vpmaddwd (%rdi), %xmm5, %xmm0
+    addq     $16, %rdi
+    subq     $8, %rsi
+    jmp      .Li16s_vzero
+
+.Li16s_fold_ymm:
+    vextracti128 $1, %ymm0, %xmm1
+    vpaddd       %xmm1, %xmm0, %xmm0
+
+.Li16s_vzero:
+    vzeroupper
+    vpshufd $0xEE, %xmm0, %xmm1
+    vpaddd  %xmm1, %xmm0, %xmm0
+    vpshufd $0x55, %xmm0, %xmm1
+    vpaddd  %xmm1, %xmm0, %xmm0
+    vmovd   %xmm0, %eax
+
+    testq %rsi, %rsi
+    jz    .Li16s_ret
+
+.p2align 4
+.Li16s_tail:
+    movswl (%rdi), %ecx
+    addl   %ecx, %eax
+    addq   $2, %rdi
+    decq   %rsi
+    jnz    .Li16s_tail
+
+.Li16s_ret:
+    ret
+.size kn_i16_sum_i32_avx2, .-kn_i16_sum_i32_avx2
+
+/*
+ * size_t kn_byte_find_gt_avx2(
+ *     const void *buf,         %rdi
+ *     size_t n,                %rsi
+ *     uint8_t threshold)       %edx
+ *
+ * Returns index of the first uint8_t strictly greater than threshold in
+ * buf[0..n-1], or n if none is found (including n == 0 or buf == NULL).
+ * Unsigned compare via XOR 0x80 + vpcmpgtb + vpmovmskb + bsfl.
+ * 32B/iter YMM loop, 16B XMM step, scalar tail. Zero stack usage, zero rodata.
+ */
+.p2align 4
+.globl kn_byte_find_gt_avx2
+.type kn_byte_find_gt_avx2, @function
+kn_byte_find_gt_avx2:
+    movq   %rsi, %rax
+    testq  %rsi, %rsi
+    jz     .Lbfg_ret_n
+    testq  %rdi, %rdi
+    jz     .Lbfg_ret_n
+
+    movzbl %dl, %edx
+    cmpl   $255, %edx
+    je     .Lbfg_ret_n
+
+    movq   %rdi, %r8
+    cmpq   $32, %rsi
+    jb     .Lbfg_check16
+
+    movl         $0x80808080, %ecx
+    vmovd        %ecx, %xmm2
+    vpbroadcastd %xmm2, %ymm2
+    movl         %edx, %ecx
+    xorl         $0x80, %ecx
+    vmovd        %ecx, %xmm1
+    vpbroadcastb %xmm1, %ymm1
+
+.p2align 4
+.Lbfg_loop32:
+    vpxor     (%rdi), %ymm2, %ymm0
+    vpcmpgtb  %ymm1, %ymm0, %ymm0
+    vpmovmskb %ymm0, %ecx
+    testl     %ecx, %ecx
+    jnz       .Lbfg_hit_ymm
+    addq      $32, %rdi
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Lbfg_loop32
+
+    cmpq $16, %rsi
+    jb   .Lbfg_vzero
+
+    vpxor     (%rdi), %xmm2, %xmm0
+    vpcmpgtb  %xmm1, %xmm0, %xmm0
+    vpmovmskb %xmm0, %ecx
+    testl     %ecx, %ecx
+    jnz       .Lbfg_hit_ymm
+    addq      $16, %rdi
+    subq      $16, %rsi
+
+.Lbfg_vzero:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lbfg_ret_n
+    jmp   .Lbfg_tail
+
+.Lbfg_hit_ymm:
+    bsfl %ecx, %eax
+    subq %r8, %rdi
+    addq %rdi, %rax
+    vzeroupper
+    ret
+
+.Lbfg_check16:
+    cmpq $16, %rsi
+    jb   .Lbfg_tail
+
+    movl         $0x80808080, %ecx
+    vmovd        %ecx, %xmm2
+    vpbroadcastd %xmm2, %xmm2
+    movl         %edx, %ecx
+    xorl         $0x80, %ecx
+    vmovd        %ecx, %xmm1
+    vpbroadcastb %xmm1, %xmm1
+    vpxor        (%rdi), %xmm2, %xmm0
+    vpcmpgtb     %xmm1, %xmm0, %xmm0
+    vpmovmskb    %xmm0, %ecx
+    testl        %ecx, %ecx
+    jnz          .Lbfg_hit_xmm
+    addq         $16, %rdi
+    subq         $16, %rsi
+    jz           .Lbfg_ret_n
+
+.p2align 4
+.Lbfg_tail:
+    movzbl (%rdi), %ecx
+    cmpl   %edx, %ecx
+    ja     .Lbfg_hit_tail
+    incq   %rdi
+    decq   %rsi
+    jnz    .Lbfg_tail
+
+.Lbfg_ret_n:
+    ret
+
+.Lbfg_hit_xmm:
+    bsfl %ecx, %eax
+    subq %r8, %rdi
+    addq %rdi, %rax
+    ret
+
+.Lbfg_hit_tail:
+    movq %rdi, %rax
+    subq %r8, %rax
+    ret
+.size kn_byte_find_gt_avx2, .-kn_byte_find_gt_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits
