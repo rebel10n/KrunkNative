@@ -68,11 +68,13 @@ typedef struct {
 } NavClimbEntry;
 
 typedef struct {
-    uint32_t gen;                // 0 unset, open_gen open, open_gen + 1 closed
     float g;
-    int32_t parent;              // -1 none
-    uint32_t pkind;              // parent link kind (0 walk, 1 jump, 2 drop)
+    uint32_t parent_pk;          // UINT32_MAX none; else ((uint32_t)parent << 2) | (pkind & 3u)
 } NavAStarState;
+
+static inline uint32_t nav_pack_parent(const int parent, const uint32_t pkind) {
+    return parent < 0 ? UINT32_MAX : (((uint32_t) parent << 2) | (pkind & 3u));
+}
 
 static inline uint32_t nav_f32_bits(const float f) {
     uint32_t u;
@@ -101,7 +103,7 @@ typedef struct {
 } NavNode;
 
 _Static_assert(sizeof(NavNode) == 64, "NavNode must fit one 64-byte cache line");
-_Static_assert(sizeof(NavAStarState) == 16, "NavAStarState must be 16 bytes");
+_Static_assert(sizeof(NavAStarState) == 8, "NavAStarState must be 8 bytes");
 
 typedef struct {
     float x0, x1, y0, y1, z0, z1;
@@ -144,6 +146,7 @@ struct BotNav_t {
     int32_t *comp_nodes;         // non-void-edge node indices grouped by component
     float max_penalty_until;
     // A* scratch
+    uint32_t *state_gen;
     NavAStarState *state;
     uint32_t generation;
     uint64_t *heap;
@@ -607,6 +610,7 @@ void bot_nav_free(BotNav *nav) {
     free(nav->bucket_boxes);
     free(nav->comp_first);
     free(nav->comp_nodes);
+    free(nav->state_gen);
     free(nav->state);
     free(nav->heap);
     free(nav->raw);
@@ -1262,13 +1266,14 @@ static BotNav *nav_build(const Map *map, const float border_h) {
     }
 
     const size_t n_alloc = nav->node_count > 0 ? (size_t) nav->node_count : 1u;
+    nav->state_gen = calloc(n_alloc, sizeof(uint32_t));
     nav->state = calloc(n_alloc, sizeof(NavAStarState));
     nav->heap_cap = nav->node_count < 1024 ? (nav->node_count > 0 ? nav->node_count : 16) : 1024;
     nav->heap = malloc((size_t) nav->heap_cap * sizeof(uint64_t));
     nav->raw_cap = 4096;
     nav->raw = malloc((size_t) nav->raw_cap * sizeof(vec3));
     nav->raw_kind = malloc((size_t) nav->raw_cap * sizeof(uint8_t));
-    if (!nav->state || !nav->heap || !nav->raw || !nav->raw_kind) goto fail;
+    if (!nav->state_gen || !nav->state || !nav->heap || !nav->raw || !nav->raw_kind) goto fail;
     return nav;
 
 fail:
@@ -1461,7 +1466,7 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
     const float gx = node_xz[goal].x, gy = nodes[goal].y, gz = node_xz[goal].z;
 
     if (nav->generation >= 0xfffffffdU || nav->generation == 0) {
-        if (nav->generation != 0) memset(nav->state, 0, (size_t) nav->node_count * sizeof(NavAStarState));
+        if (nav->generation != 0) memset(nav->state_gen, 0, (size_t) nav->node_count * sizeof(uint32_t));
         nav->generation = 1;
     } else {
         nav->generation += 2;
@@ -1471,6 +1476,7 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
     const int has_penalty = nav->max_penalty_until > now_ms;
     const int max_heap = nav->node_count > 1 ? nav->node_count * 8 - 8 : 16;
 
+    uint32_t *state_gen = nav->state_gen;
     NavAStarState *state = nav->state;
     uint64_t *heap = nav->heap;
     int heap_cap = nav->heap_cap;
@@ -1479,7 +1485,8 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
     int size = 0, expanded = 0;
     int closest = start;
     float closest_h = 1e9f;
-    state[start] = (NavAStarState) {.gen = open_gen, .g = 0.0f, .parent = -1, .pkind = 0};
+    state_gen[start] = open_gen;
+    state[start] = (NavAStarState) {.g = 0.0f, .parent_pk = UINT32_MAX};
     if (!heap_push_fast(nav, &heap, &heap_cap, &size, start, 0.0f)) return 0;
 
     static const float k_step[8] = {
@@ -1518,11 +1525,11 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
         }
         if (size > 0) {
             const int peek = nav_heap_node(heap[0]);
-            __builtin_prefetch(&state[peek], 0, 3);
+            __builtin_prefetch(&state_gen[peek], 0, 3);
             __builtin_prefetch(&nodes[peek], 0, 3);
         }
-        if (state[n].gen == closed_gen) continue;
-        state[n].gen = closed_gen;
+        if (state_gen[n] == closed_gen) continue;
+        state_gen[n] = closed_gen;
         expanded++;
         if (n == goal) {
             found = 1;
@@ -1548,18 +1555,17 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
             for (int d = 0; d < 8; d++) {
                 const int m = nd->link[d];
                 if (m < 0) continue;
-                NavAStarState *sm = &state[m];
-                const uint32_t mgen = sm->gen;
+                const uint32_t mgen = state_gen[m];
                 if (mgen == closed_gen) continue;
                 const uint8_t pk = nd->kind[d];
                 const uint8_t kind = pk & 3u;
                 float cost = ((gn + k_step[d]) + k_kind_cost[kind]) + k_void_cost[(pk >> 2) & 1u];
                 if (__builtin_expect((pk & 8u) != 0, 0)) cost += NAV_TRAP_COST;
+                NavAStarState *sm = &state[m];
                 if (mgen == open_gen && sm->g <= cost) continue;
-                sm->gen = open_gen;
+                state_gen[m] = open_gen;
                 sm->g = cost;
-                sm->parent = n;
-                sm->pkind = kind;
+                sm->parent_pk = nav_pack_parent(n, kind);
                 const NavNodeXZ mxz = node_xz[m];
                 const float mdx = gx - mxz.x, mdz = gz - mxz.z;
                 if (!heap_push_fast(nav, &heap, &heap_cap, &size, m, cost + sqrtf(mdx * mdx + mdz * mdz)) || size >= max_heap) {
@@ -1571,8 +1577,7 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
             for (int d = 0; d < 8; d++) {
                 const int m = nd->link[d];
                 if (m < 0) continue;
-                NavAStarState *sm = &state[m];
-                const uint32_t mgen = sm->gen;
+                const uint32_t mgen = state_gen[m];
                 if (mgen == closed_gen) continue;
                 const uint8_t pk = nd->kind[d];
                 const uint8_t kind = pk & 3u;
@@ -1580,11 +1585,11 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
                 float cost = (((gn + k_step[d]) + k_kind_cost[kind]) + k_void_cost[(pk >> 2) & 1u]) +
                              (nm->penalty_until > now_ms ? NAV_BLOCK_COST : 0.0f);
                 if (__builtin_expect((pk & 8u) != 0, 0)) cost += NAV_TRAP_COST;
+                NavAStarState *sm = &state[m];
                 if (mgen == open_gen && sm->g <= cost) continue;
-                sm->gen = open_gen;
+                state_gen[m] = open_gen;
                 sm->g = cost;
-                sm->parent = n;
-                sm->pkind = kind;
+                sm->parent_pk = nav_pack_parent(n, kind);
                 const NavNodeXZ mxz = node_xz[m];
                 const float mdx = gx - mxz.x, mdz = gz - mxz.z;
                 if (!heap_push_fast(nav, &heap, &heap_cap, &size, m, cost + sqrtf(mdx * mdx + mdz * mdz)) || size >= max_heap) {
@@ -1597,17 +1602,16 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
             const int32_t *cl = climb_entries[nd->climb_idx].dst;
             for (int c = 0; c < nd->climbs; c++) {
                 const int m = cl[c];
-                NavAStarState *sm = &state[m];
-                const uint32_t mgen = sm->gen;
+                const uint32_t mgen = state_gen[m];
                 if (mgen == closed_gen) continue;
                 const NavNode *nm = &nodes[m];
                 const float cost = gn + NAV_CELL + NAV_JUMP_COST + k_void_cost[nm->void_edge & 1u] +
                                    (has_penalty && nm->penalty_until > now_ms ? NAV_BLOCK_COST : 0.0f);
+                NavAStarState *sm = &state[m];
                 if (mgen == open_gen && sm->g <= cost) continue;
-                sm->gen = open_gen;
+                state_gen[m] = open_gen;
                 sm->g = cost;
-                sm->parent = n;
-                sm->pkind = 1;
+                sm->parent_pk = nav_pack_parent(n, 1);
                 const NavNodeXZ mxz = node_xz[m];
                 const float mdx = gx - mxz.x, mdz = gz - mxz.z;
                 if (!heap_push_fast(nav, &heap, &heap_cap, &size, m, cost + sqrtf(mdx * mdx + mdz * mdz)) || size >= max_heap) break;
@@ -1619,12 +1623,14 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
     vec3 *raw = nav->raw;
     uint8_t *raw_kind = nav->raw_kind;
     int n = 0;
-    for (int at = end; at >= 0 && n < nav->raw_cap; at = state[at].parent) {
+    for (int at = end; at >= 0 && n < nav->raw_cap;) {
         const NavNode *na = &nodes[at];
+        const uint32_t ppk = state[at].parent_pk;
         raw[n] = (vec3) {na->x, na->y, na->z};
-        raw_kind[n] = (uint8_t) state[at].pkind;
+        raw_kind[n] = ppk == UINT32_MAX ? 0 : (uint8_t) (ppk & 3u);
         n++;
-        if (at == start) break;
+        if (at == start || ppk == UINT32_MAX) break;
+        at = (int) (ppk >> 2);
     }
     // reverse
     for (int i = 0; i < n / 2; i++) {
