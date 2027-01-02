@@ -14,10 +14,22 @@
 extern void kn_rgba_blend_over(uint8_t *dst_rgba,
                                const uint8_t *src_rgba,
                                size_t pixel_count) __attribute__((weak));
+extern void kn_rgba_blend_over_premul(uint8_t *dst_rgba,
+                                      const uint8_t *src_rgba,
+                                      size_t pixel_count) __attribute__((weak));
+extern void kn_rgba_unpremul(uint8_t *dst_rgba,
+                             const uint8_t *src_rgba,
+                             size_t pixel_count) __attribute__((weak));
 #elif defined(__EMSCRIPTEN__)
 extern void kn_rgba_blend_over(uint8_t *dst_rgba,
                                const uint8_t *src_rgba,
                                size_t pixel_count);
+extern void kn_rgba_blend_over_premul(uint8_t *dst_rgba,
+                                      const uint8_t *src_rgba,
+                                      size_t pixel_count);
+extern void kn_rgba_unpremul(uint8_t *dst_rgba,
+                             const uint8_t *src_rgba,
+                             size_t pixel_count);
 #endif
 
 /* nanosvg (client/lib/nanosvg, unmodified upstream 239e102, zlib licence):
@@ -987,6 +999,16 @@ static void svg_over(unsigned char *dst, const unsigned char *src, const size_t 
         kn_rgba_blend_over(dst, src, pixels);
         return;
 #endif
+    } else {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+        if (kn_rgba_blend_over_premul != NULL) {
+            kn_rgba_blend_over_premul(dst, src, pixels);
+            return;
+        }
+#elif defined(__EMSCRIPTEN__)
+        kn_rgba_blend_over_premul(dst, src, pixels);
+        return;
+#endif
     }
     for (size_t i = 0; i < pixels; i++, dst += 4, src += 4) {
         const unsigned sa = src[3];
@@ -998,6 +1020,15 @@ static void svg_over(unsigned char *dst, const unsigned char *src, const size_t 
 }
 
 static void svg_unpremultiply(unsigned char *px, const size_t pixels) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+    if (kn_rgba_unpremul != NULL) {
+        kn_rgba_unpremul(px, px, pixels);
+        return;
+    }
+#elif defined(__EMSCRIPTEN__)
+    kn_rgba_unpremul(px, px, pixels);
+    return;
+#endif
     for (size_t i = 0; i < pixels; i++, px += 4) {
         const unsigned a = px[3];
         if (!a || a == 255) continue;

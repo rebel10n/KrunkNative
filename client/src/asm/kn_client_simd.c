@@ -732,6 +732,26 @@ void kn_rgba_blend_over_scalar(uint8_t *dst_rgba,
     }
 }
 
+void kn_rgba_blend_over_premul_scalar(uint8_t *dst_rgba,
+                                      const uint8_t *src_rgba,
+                                      size_t pixel_count) {
+    for (size_t i = 0; i < pixel_count; i++) {
+        const uint8_t *s = src_rgba + i * 4u;
+        uint8_t *d = dst_rgba + i * 4u;
+        const unsigned sa = s[3];
+        if (sa == 0u) continue;
+        const unsigned inv = 255u - sa;
+        const unsigned r = (unsigned)s[0] + (unsigned)kn_mul255_round(d[0], inv);
+        const unsigned g = (unsigned)s[1] + (unsigned)kn_mul255_round(d[1], inv);
+        const unsigned b = (unsigned)s[2] + (unsigned)kn_mul255_round(d[2], inv);
+        const unsigned a = sa + (unsigned)kn_mul255_round(d[3], inv);
+        d[0] = (uint8_t)(r > 255u ? 255u : r);
+        d[1] = (uint8_t)(g > 255u ? 255u : g);
+        d[2] = (uint8_t)(b > 255u ? 255u : b);
+        d[3] = (uint8_t)(a > 255u ? 255u : a);
+    }
+}
+
 void kn_rgba_swizzle_bgra_scalar(uint8_t *dst_rgba,
                                  const uint8_t *src_rgba,
                                  size_t pixel_count) {
@@ -2210,6 +2230,45 @@ void kn_rgba_blend_over_wasm_simd(uint8_t *dst_rgba,
     }
 }
 
+void kn_rgba_blend_over_premul_wasm_simd(uint8_t *dst_rgba,
+                                         const uint8_t *src_rgba,
+                                         size_t pixel_count) {
+    const v128_t v255 = wasm_i16x8_splat(255);
+    const v128_t vzero = wasm_i16x8_splat(0);
+    size_t i = 0;
+    for (; i + 4u <= pixel_count; i += 4u) {
+        const uint8_t *sp = src_rgba + i * 4u;
+        uint8_t *dp = dst_rgba + i * 4u;
+        const v128_t s8 = wasm_v128_load(sp);
+        const v128_t d8 = wasm_v128_load(dp);
+
+        const v128_t s_lo = wasm_u16x8_extend_low_u8x16(s8);
+        const v128_t s_hi = wasm_u16x8_extend_high_u8x16(s8);
+        const v128_t d_lo = wasm_u16x8_extend_low_u8x16(d8);
+        const v128_t d_hi = wasm_u16x8_extend_high_u8x16(d8);
+
+        const v128_t sa_lo = wasm_i16x8_shuffle(s_lo, s_lo, 3, 3, 3, 3, 7, 7, 7, 7);
+        const v128_t sa_hi = wasm_i16x8_shuffle(s_hi, s_hi, 3, 3, 3, 3, 7, 7, 7, 7);
+        const v128_t nz_lo = wasm_i16x8_ne(sa_lo, vzero);
+        const v128_t nz_hi = wasm_i16x8_ne(sa_hi, vzero);
+        const v128_t inv_lo = wasm_i16x8_sub(v255, sa_lo);
+        const v128_t inv_hi = wasm_i16x8_sub(v255, sa_hi);
+
+        /* Zero src when sa == 0 so div255(dst * 255) preserves dst verbatim. */
+        const v128_t sm_lo = wasm_v128_and(s_lo, nz_lo);
+        const v128_t sm_hi = wasm_v128_and(s_hi, nz_hi);
+        const v128_t dr_lo = kn_div255_u16_wasm(wasm_i16x8_mul(d_lo, inv_lo));
+        const v128_t dr_hi = kn_div255_u16_wasm(wasm_i16x8_mul(d_hi, inv_hi));
+
+        const v128_t out_lo = wasm_i16x8_add(sm_lo, dr_lo);
+        const v128_t out_hi = wasm_i16x8_add(sm_hi, dr_hi);
+        wasm_v128_store(dp, wasm_u8x16_narrow_i16x8(out_lo, out_hi));
+    }
+    if (i < pixel_count) {
+        kn_rgba_blend_over_premul_scalar(dst_rgba + i * 4u, src_rgba + i * 4u, pixel_count - i);
+    }
+}
+
 void kn_rgba_swizzle_bgra_wasm_simd(uint8_t *dst_rgba,
                                     const uint8_t *src_rgba,
                                     size_t pixel_count) {
@@ -2519,6 +2578,10 @@ extern void kn_rgba_blend_over_avx2(uint8_t *dst_rgba,
                                     const uint8_t *src_rgba,
                                     size_t pixel_count) __attribute__((weak));
 
+extern void kn_rgba_blend_over_premul_avx2(uint8_t *dst_rgba,
+                                           const uint8_t *src_rgba,
+                                           size_t pixel_count) __attribute__((weak));
+
 extern void kn_rgba_swizzle_bgra_avx2(uint8_t *dst_rgba,
                                       const uint8_t *src_rgba,
                                       size_t pixel_count) __attribute__((weak));
@@ -2651,6 +2714,10 @@ static int kn_client_asm_use_avx2_rgba_blend_over(void) {
     return kn_rgba_blend_over_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
+static int kn_client_asm_use_avx2_rgba_blend_over_premul(void) {
+    return kn_rgba_blend_over_premul_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
 static int kn_client_asm_use_avx2_rgba_swizzle_bgra(void) {
     return kn_rgba_swizzle_bgra_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
@@ -2689,7 +2756,8 @@ const char *kn_client_asm_backend_name(void) {
         kn_client_asm_use_avx2_mat4_transpose4() && kn_client_asm_use_avx2_mat4_trs() &&
         kn_client_asm_use_avx2_aabb_merge() && kn_client_asm_use_avx2_vec4_dot() &&
         kn_client_asm_use_avx2_vec3_scale_add() && kn_client_asm_use_avx2_ray_sphere4() &&
-        kn_client_asm_use_avx2_rgba_blend_over() && kn_client_asm_use_avx2_rgba_swizzle_bgra() &&
+        kn_client_asm_use_avx2_rgba_blend_over() && kn_client_asm_use_avx2_rgba_blend_over_premul() &&
+        kn_client_asm_use_avx2_rgba_swizzle_bgra() &&
         kn_client_asm_use_avx2_rgba_fill_u32() && kn_client_asm_use_avx2_rgba_unpremul() &&
         kn_client_asm_use_avx2_rgba_bilinear_row()) {
         return "x86_64-avx2-fma";
@@ -3183,6 +3251,22 @@ void kn_rgba_blend_over(uint8_t *dst_rgba,
     kn_rgba_blend_over_wasm_simd(dst_rgba, src_rgba, pixel_count);
 #else
     kn_rgba_blend_over_scalar(dst_rgba, src_rgba, pixel_count);
+#endif
+}
+
+void kn_rgba_blend_over_premul(uint8_t *dst_rgba,
+                               const uint8_t *src_rgba,
+                               size_t pixel_count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_blend_over_premul()) {
+        kn_rgba_blend_over_premul_avx2(dst_rgba, src_rgba, pixel_count);
+        return;
+    }
+    kn_rgba_blend_over_premul_scalar(dst_rgba, src_rgba, pixel_count);
+#elif defined(__wasm_simd128__)
+    kn_rgba_blend_over_premul_wasm_simd(dst_rgba, src_rgba, pixel_count);
+#else
+    kn_rgba_blend_over_premul_scalar(dst_rgba, src_rgba, pixel_count);
 #endif
 }
 

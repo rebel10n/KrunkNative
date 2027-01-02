@@ -2325,6 +2325,227 @@ kn_memchr2_avx2:
     ret
 .size kn_memchr2_avx2, .-kn_memchr2_avx2
 
+/*
+ * size_t kn_memchr1_avx2(
+ *     const void *s,           %rdi
+ *     size_t len,              %rsi
+ *     uint8_t a)               %edx (%dl)
+ *
+ * Scans s[0..len-1] for the first occurrence of byte a.
+ * 32B/iter AVX2 vpcmpeqb + vpmovmskb + bsfl loop, 16B XMM step, byte tail.
+ * Returns index in [0, len), or len if not found (0 if s == NULL or len == 0).
+ */
+.p2align 4
+.globl kn_memchr1_avx2
+.type kn_memchr1_avx2, @function
+kn_memchr1_avx2:
+    testq %rsi, %rsi
+    jz    .Lmc1_ret_zero
+    testq %rdi, %rdi
+    jz    .Lmc1_ret_zero
+
+    xorl %r8d, %r8d
+
+    cmpq $32, %rsi
+    jb   .Lmc1_check16
+
+    vmovd        %edx, %xmm1
+    vpbroadcastb %xmm1, %ymm1
+
+.p2align 4
+.Lmc1_loop32:
+    vpcmpeqb  (%rdi, %r8), %ymm1, %ymm0
+    vpmovmskb %ymm0, %eax
+    testl     %eax, %eax
+    jnz       .Lmc1_found_vzero
+    addq      $32, %r8
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Lmc1_loop32
+
+    cmpq $16, %rsi
+    jb   .Lmc1_vzero
+
+    vpcmpeqb  (%rdi, %r8), %xmm1, %xmm0
+    vpmovmskb %xmm0, %eax
+    testl     %eax, %eax
+    jnz       .Lmc1_found_vzero
+    addq      $16, %r8
+    subq      $16, %rsi
+
+.Lmc1_vzero:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lmc1_ret_cur
+    jmp   .Lmc1_tail
+
+.Lmc1_check16:
+    cmpq $16, %rsi
+    jb   .Lmc1_tail
+
+    vmovd        %edx, %xmm1
+    vpbroadcastb %xmm1, %xmm1
+
+    vpcmpeqb  (%rdi, %r8), %xmm1, %xmm0
+    vpmovmskb %xmm0, %eax
+    testl     %eax, %eax
+    jnz       .Lmc1_found_xmm
+    addq      $16, %r8
+    subq      $16, %rsi
+    jz        .Lmc1_ret_cur
+
+.p2align 4
+.Lmc1_tail:
+    cmpb %dl, (%rdi, %r8)
+    je   .Lmc1_ret_cur
+    incq %r8
+    decq %rsi
+    jnz  .Lmc1_tail
+
+.Lmc1_ret_cur:
+    movq %r8, %rax
+    ret
+
+.Lmc1_found_vzero:
+    vzeroupper
+.Lmc1_found_xmm:
+    bsfl %eax, %eax
+    addq %r8, %rax
+    ret
+
+.Lmc1_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_memchr1_avx2, .-kn_memchr1_avx2
+
+/*
+ * int kn_ascii_eq_ci_avx2(
+ *     const char *a,           %rdi
+ *     const char *b,           %rsi
+ *     size_t len)              %rdx
+ *
+ * Case-insensitive ASCII byte equality check over len bytes using exact
+ * ['A'..'Z'] | 0x20 folding (does not stop at NUL).
+ * Bytes differ only if (a ^ b) has bits outside (is_alpha(a | 0x20) ? 0x20 : 0).
+ * 32B/iter AVX2 loop, 16B XMM step, byte tail.
+ * Returns 1 if equal, 0 otherwise (1 if len == 0; 0 if len > 0 and NULL ptr).
+ */
+.p2align 4
+.globl kn_ascii_eq_ci_avx2
+.type kn_ascii_eq_ci_avx2, @function
+kn_ascii_eq_ci_avx2:
+    testq %rdx, %rdx
+    jz    .Laec_ret_true
+    testq %rdi, %rdi
+    jz    .Laec_ret_false
+    testq %rsi, %rsi
+    jz    .Laec_ret_false
+    cmpq  %rsi, %rdi
+    je    .Laec_ret_true
+
+    cmpq $32, %rdx
+    jb   .Laec_check16
+
+    vpbroadcastb .Lkn_tl_c20(%rip), %ymm5
+    vpbroadcastb .Lkn_tu_c60(%rip), %ymm6
+    vpbroadcastb .Lkn_tu_c7b(%rip), %ymm7
+
+.p2align 4
+.Laec_loop32:
+    vmovdqu  (%rdi), %ymm0
+    vpxor    (%rsi), %ymm0, %ymm2
+    vpor     %ymm5, %ymm0, %ymm3
+    vpcmpgtb %ymm6, %ymm3, %ymm4
+    vpcmpgtb %ymm3, %ymm7, %ymm3
+    vpand    %ymm3, %ymm4, %ymm4
+    vpand    %ymm5, %ymm4, %ymm4
+    vpandn   %ymm2, %ymm4, %ymm2
+    vptest   %ymm2, %ymm2
+    jnz      .Laec_ret_false_vzero
+    addq     $32, %rdi
+    addq     $32, %rsi
+    subq     $32, %rdx
+    cmpq     $32, %rdx
+    jae      .Laec_loop32
+
+    cmpq $16, %rdx
+    jb   .Laec_vzero
+
+    vmovdqu  (%rdi), %xmm0
+    vpxor    (%rsi), %xmm0, %xmm2
+    vpor     %xmm5, %xmm0, %xmm3
+    vpcmpgtb %xmm6, %xmm3, %xmm4
+    vpcmpgtb %xmm3, %xmm7, %xmm3
+    vpand    %xmm3, %xmm4, %xmm4
+    vpand    %xmm5, %xmm4, %xmm4
+    vpandn   %xmm2, %xmm4, %xmm2
+    vptest   %xmm2, %xmm2
+    jnz      .Laec_ret_false_vzero
+    addq     $16, %rdi
+    addq     $16, %rsi
+    subq     $16, %rdx
+
+.Laec_vzero:
+    vzeroupper
+    testq %rdx, %rdx
+    jz    .Laec_ret_true
+    jmp   .Laec_tail
+
+.Laec_check16:
+    cmpq $16, %rdx
+    jb   .Laec_tail
+
+    vpbroadcastb .Lkn_tl_c20(%rip), %xmm5
+    vpbroadcastb .Lkn_tu_c60(%rip), %xmm6
+    vpbroadcastb .Lkn_tu_c7b(%rip), %xmm7
+
+    vmovdqu  (%rdi), %xmm0
+    vpxor    (%rsi), %xmm0, %xmm2
+    vpor     %xmm5, %xmm0, %xmm3
+    vpcmpgtb %xmm6, %xmm3, %xmm4
+    vpcmpgtb %xmm3, %xmm7, %xmm3
+    vpand    %xmm3, %xmm4, %xmm4
+    vpand    %xmm5, %xmm4, %xmm4
+    vpandn   %xmm2, %xmm4, %xmm2
+    vptest   %xmm2, %xmm2
+    jnz      .Laec_ret_false
+    addq     $16, %rdi
+    addq     $16, %rsi
+    subq     $16, %rdx
+    jz       .Laec_ret_true
+
+.p2align 4
+.Laec_tail:
+    movzbl (%rdi), %eax
+    movzbl (%rsi), %ecx
+    leal   -'A'(%rax), %r8d
+    cmpb   $26, %r8b
+    jae    .Laec_ta_done
+    orl    $0x20, %eax
+.Laec_ta_done:
+    leal   -'A'(%rcx), %r8d
+    cmpb   $26, %r8b
+    jae    .Laec_tb_done
+    orl    $0x20, %ecx
+.Laec_tb_done:
+    cmpl   %ecx, %eax
+    jne    .Laec_ret_false
+    incq   %rdi
+    incq   %rsi
+    decq   %rdx
+    jnz    .Laec_tail
+
+.Laec_ret_true:
+    movl $1, %eax
+    ret
+
+.Laec_ret_false_vzero:
+    vzeroupper
+.Laec_ret_false:
+    xorl %eax, %eax
+    ret
+.size kn_ascii_eq_ci_avx2, .-kn_ascii_eq_ci_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits

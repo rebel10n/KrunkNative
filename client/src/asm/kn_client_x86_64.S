@@ -3575,6 +3575,148 @@ kn_rgba_blend_over_avx2:
 
 
 /*
+ * void kn_rgba_blend_over_premul_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     size_t pixel_count)      // %rdx
+ *
+ * Exact integer Porter-Duff src-over compositing for premultiplied RGBA8 src
+ * over premultiplied RGBA8 dst, matching client/src/html/engine/svg.c
+ * svg_over(..., premul=1):
+ *   sa = src[3]
+ *   if sa == 0: leave dst[0..3] untouched (even if src[0..2] != 0)
+ *   else: dst[c] = min(255, src[c] + (dst[c] * (255 - sa) + 127) / 255)
+ * Uses exact uint16_t division ((x + 128) + ((x + 128) >> 8)) >> 8 (exact for
+ * all x in [0, 65025], and div255(d * 255) == d for all d in [0, 255]).
+ * Masking src to 0 when sa == 0 preserves dst verbatim without a blend.
+ * Processes 8 pixels (32 bytes) per YMM iteration, then 4px, then 1px tail.
+ * Zero stack usage; zero over-read; safe for dst == src and unaligned ptrs.
+ */
+    .globl kn_rgba_blend_over_premul_avx2
+    .type  kn_rgba_blend_over_premul_avx2, @function
+    .p2align 4
+kn_rgba_blend_over_premul_avx2:
+    testq           %rdx, %rdx
+    jz              .Loverpm_ret
+
+    movl            $0x00ff00ff, %eax
+    vmovd           %eax, %xmm7
+    vpbroadcastd    %xmm7, %ymm7            /* 255 (u16x16) */
+
+    movl            $0x00800080, %eax
+    vmovd           %eax, %xmm6
+    vpbroadcastd    %xmm6, %ymm6            /* 128 (u16x16) */
+
+    vpxor           %ymm10, %ymm10, %ymm10  /* 0 (u16x16) */
+    vmovdqa         .Lover_ashuf(%rip), %ymm8
+
+    cmpq            $8, %rdx
+    jb              .Loverpm_tail4
+
+    .p2align 4
+.Loverpm_loop8:
+    /* Load all 8 src and 8 dst pixels before storing (safe for dst == src). */
+    vpmovzxbw       0(%rsi),  %ymm0         /* s[0..3] u16 */
+    vpmovzxbw       16(%rsi), %ymm1         /* s[4..7] u16 */
+    vpmovzxbw       0(%rdi),  %ymm2         /* d[0..3] u16 */
+    vpmovzxbw       16(%rdi), %ymm3         /* d[4..7] u16 */
+
+    vpshufb         %ymm8, %ymm0, %ymm4     /* sa0 */
+    vpcmpeqw        %ymm10, %ymm4, %ymm5    /* sa0 == 0 */
+    vpandn          %ymm0, %ymm5, %ymm0     /* s0 = (sa0 == 0) ? 0 : s0 */
+    vpsubw          %ymm4, %ymm7, %ymm4     /* inv0 = 255 - sa0 */
+    vpmullw         %ymm4, %ymm2, %ymm2     /* d0 * inv0 */
+    vpaddw          %ymm6, %ymm2, %ymm2
+    vpsrlw          $8, %ymm2, %ymm5
+    vpaddw          %ymm5, %ymm2, %ymm2
+    vpsrlw          $8, %ymm2, %ymm2        /* div255(d0 * inv0) */
+    vpaddw          %ymm2, %ymm0, %ymm0     /* s0 + dst_term0 (0..510) */
+
+    vpshufb         %ymm8, %ymm1, %ymm4     /* sa1 */
+    vpcmpeqw        %ymm10, %ymm4, %ymm5    /* sa1 == 0 */
+    vpandn          %ymm1, %ymm5, %ymm1     /* s1 = (sa1 == 0) ? 0 : s1 */
+    vpsubw          %ymm4, %ymm7, %ymm4     /* inv1 = 255 - sa1 */
+    vpmullw         %ymm4, %ymm3, %ymm3     /* d1 * inv1 */
+    vpaddw          %ymm6, %ymm3, %ymm3
+    vpsrlw          $8, %ymm3, %ymm5
+    vpaddw          %ymm5, %ymm3, %ymm3
+    vpsrlw          $8, %ymm3, %ymm3        /* div255(d1 * inv1) */
+    vpaddw          %ymm3, %ymm1, %ymm1     /* s1 + dst_term1 (0..510) */
+
+    vpackuswb       %ymm1, %ymm0, %ymm0     /* [p0p1, p4p5 | p2p3, p6p7] */
+    vpermq          $0xd8, %ymm0, %ymm0     /* [p0p1, p2p3 | p4p5, p6p7] */
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rsi
+    addq            $32, %rdi
+    subq            $8, %rdx
+    cmpq            $8, %rdx
+    jae             .Loverpm_loop8
+
+.Loverpm_tail4:
+    cmpq            $4, %rdx
+    jb              .Loverpm_tail1
+
+    vpmovzxbw       0(%rsi), %ymm0
+    vpmovzxbw       0(%rdi), %ymm2
+
+    vpshufb         %ymm8, %ymm0, %ymm4
+    vpcmpeqw        %ymm10, %ymm4, %ymm5
+    vpandn          %ymm0, %ymm5, %ymm0
+    vpsubw          %ymm4, %ymm7, %ymm4
+    vpmullw         %ymm4, %ymm2, %ymm2
+    vpaddw          %ymm6, %ymm2, %ymm2
+    vpsrlw          $8, %ymm2, %ymm5
+    vpaddw          %ymm5, %ymm2, %ymm2
+    vpsrlw          $8, %ymm2, %ymm2
+    vpaddw          %ymm2, %ymm0, %ymm0
+
+    vextracti128    $1, %ymm0, %xmm1
+    vpackuswb       %xmm1, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rsi
+    addq            $16, %rdi
+    subq            $4, %rdx
+
+.Loverpm_tail1:
+    testq           %rdx, %rdx
+    jz              .Loverpm_done
+
+    .p2align 4
+.Loverpm_tloop:
+    vmovd           0(%rsi), %xmm0
+    vpmovzxbw       %xmm0, %xmm0
+    vmovd           0(%rdi), %xmm2
+    vpmovzxbw       %xmm2, %xmm2
+
+    vpshufb         %xmm8, %xmm0, %xmm4
+    vpcmpeqw        %xmm10, %xmm4, %xmm5
+    vpandn          %xmm0, %xmm5, %xmm0
+    vpsubw          %xmm4, %xmm7, %xmm4
+    vpmullw         %xmm4, %xmm2, %xmm2
+    vpaddw          %xmm6, %xmm2, %xmm2
+    vpsrlw          $8, %xmm2, %xmm5
+    vpaddw          %xmm5, %xmm2, %xmm2
+    vpsrlw          $8, %xmm2, %xmm2
+    vpaddw          %xmm2, %xmm0, %xmm0
+
+    vpackuswb       %xmm0, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rsi
+    addq            $4, %rdi
+    decq            %rdx
+    jnz             .Loverpm_tloop
+
+.Loverpm_done:
+    vzeroupper
+.Loverpm_ret:
+    ret
+    .size kn_rgba_blend_over_premul_avx2, .-kn_rgba_blend_over_premul_avx2
+
+
+/*
  * void kn_rgba_swizzle_bgra_avx2(
  *     uint8_t *dst_rgba,       // %rdi
  *     const uint8_t *src_rgba, // %rsi

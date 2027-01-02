@@ -201,6 +201,18 @@ extern "C" {
  * Handles arbitrary pixel_count, unaligned pointers, and exact in-place
  * aliasing (dst_rgba == src_rgba or distinct buffers).
  *
+ * kn_rgba_blend_over_premul* performs exact integer Porter-Duff src-over
+ * compositing for premultiplied RGBA8 src over premultiplied RGBA8 dst,
+ * matching client/src/html/engine/svg.c svg_over(..., premul=1):
+ *   sa = src[i*4 + 3]
+ *   if sa == 0: leave dst[i*4..i*4+3] untouched (even if src[0..2] != 0)
+ *   else:
+ *     inv = 255 - sa
+ *     dst[c] = clamp255(src[c] + (dst[c] * inv + 127) / 255)
+ * Handles arbitrary pixel_count, unaligned pointers, and exact in-place
+ * aliasing (dst_rgba == src_rgba or distinct buffers). 0-LSB exact parity
+ * across scalar, x86_64 AVX2, and WASM SIMD128.
+ *
  * kn_rgba_swizzle_bgra* swaps red and blue channels (RGBA <-> BGRA) for count
  * 4-byte pixels while preserving G and A:
  *   dst[0] = src[2], dst[1] = src[1], dst[2] = src[0], dst[3] = src[3].
@@ -406,6 +418,10 @@ void kn_rgba_blend_over_scalar(uint8_t *dst_rgba,
                                const uint8_t *src_rgba,
                                size_t pixel_count);
 
+void kn_rgba_blend_over_premul_scalar(uint8_t *dst_rgba,
+                                      const uint8_t *src_rgba,
+                                      size_t pixel_count);
+
 void kn_rgba_swizzle_bgra_scalar(uint8_t *dst_rgba,
                                  const uint8_t *src_rgba,
                                  size_t pixel_count);
@@ -593,6 +609,10 @@ uint32_t kn_ray_sphere4(const float orig[3],
 void kn_rgba_blend_over(uint8_t *dst_rgba,
                         const uint8_t *src_rgba,
                         size_t pixel_count);
+
+void kn_rgba_blend_over_premul(uint8_t *dst_rgba,
+                               const uint8_t *src_rgba,
+                               size_t pixel_count);
 
 void kn_rgba_swizzle_bgra(uint8_t *dst_rgba,
                           const uint8_t *src_rgba,
@@ -786,6 +806,10 @@ void kn_rgba_blend_over_avx2(uint8_t *dst_rgba,
                              const uint8_t *src_rgba,
                              size_t pixel_count);
 
+void kn_rgba_blend_over_premul_avx2(uint8_t *dst_rgba,
+                                    const uint8_t *src_rgba,
+                                    size_t pixel_count);
+
 void kn_rgba_swizzle_bgra_avx2(uint8_t *dst_rgba,
                                const uint8_t *src_rgba,
                                size_t pixel_count);
@@ -975,6 +999,10 @@ uint32_t kn_ray_sphere4_wasm_simd(const float orig[3],
 void kn_rgba_blend_over_wasm_simd(uint8_t *dst_rgba,
                                   const uint8_t *src_rgba,
                                   size_t pixel_count);
+
+void kn_rgba_blend_over_premul_wasm_simd(uint8_t *dst_rgba,
+                                         const uint8_t *src_rgba,
+                                         size_t pixel_count);
 
 void kn_rgba_swizzle_bgra_wasm_simd(uint8_t *dst_rgba,
                                     const uint8_t *src_rgba,

@@ -2918,6 +2918,267 @@ static int test_memchr2(uint32_t *out_mismatches) {
     return mismatches != 0 ? 1 : 0;
 }
 
+static int test_memchr1(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    int printed = 0;
+    const size_t cap = 65536 + 64;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return 1;
+
+    /* NULL and zero-length guards. */
+    if (kn_memchr1_scalar(NULL, 0, 'a') != 0 ||
+        kn_asm_memchr1(NULL, 0, 'a') != 0 ||
+        kn_memchr1_scalar(NULL, 16, 'a') != 0 ||
+        kn_asm_memchr1(NULL, 16, 'a') != 0 ||
+        kn_memchr1_scalar(buf, 0, 'a') != 0 ||
+        kn_asm_memchr1(buf, 0, 'a') != 0) {
+        mismatches++;
+    }
+
+    /* Clean buffers (lengths 0..131, unaligned +1 offsets, sentinel hits outside range). */
+    memset(buf, 'X', 200);
+    for (size_t len = 0; len <= 131; len++) {
+        for (size_t off = 0; off < 4; off++) {
+            uint8_t saved_l = buf[off];
+            uint8_t saved_r = buf[off + 1 + len];
+            buf[off] = '\n';
+            buf[off + 1 + len] = '\n';
+            size_t r = kn_memchr1_scalar(buf + off + 1, len, '\n');
+            size_t g = kn_asm_memchr1(buf + off + 1, len, '\n');
+            if (r != len || g != len) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL memchr1 clean len=%zu off=%zu r=%zu g=%zu\n",
+                            len, off, r, g);
+                    printed++;
+                }
+                mismatches++;
+            }
+            buf[off] = saved_l;
+            buf[off + 1 + len] = saved_r;
+        }
+    }
+
+    /* Exhaustive 0x00..0xFF target sweep across lengths 1..131 (unaligned +1). */
+    const size_t test_lens[] = {1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 64, 65, 131};
+    for (size_t li = 0; li < sizeof(test_lens) / sizeof(test_lens[0]); li++) {
+        size_t len = test_lens[li];
+        uint8_t fill = 0x55u;
+        memset(buf + 1, fill, len);
+        buf[0] = 0x00u;
+        buf[1 + len] = 0xFFu;
+        for (int b = 0; b < 256; b++) {
+            uint8_t target = (uint8_t)b;
+            size_t pos = ((size_t)b * 13u) % len;
+            buf[1 + pos] = target;
+            size_t r = kn_memchr1_scalar(buf + 1, len, target);
+            size_t g = kn_asm_memchr1(buf + 1, len, target);
+            size_t exp = (target == fill) ? 0u : pos;
+            if (r != exp || g != exp) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL memchr1 sweep byte=0x%02x len=%zu pos=%zu exp=%zu r=%zu g=%zu\n",
+                            b, len, pos, exp, r, g);
+                    printed++;
+                }
+                mismatches++;
+            }
+            buf[1 + pos] = fill;
+        }
+    }
+
+    /* First-match position sweep 0..131 with trailing duplicate (unaligned +1). */
+    memset(buf + 1, 'A', 135);
+    buf[0] = '\n';
+    buf[1 + 132] = '\n';
+    for (size_t pos = 0; pos <= 131; pos++) {
+        buf[1 + pos] = '\n';
+        if (pos + 1 <= 131) buf[1 + pos + 1] = '\n';
+        size_t r = kn_memchr1_scalar(buf + 1, 132, '\n');
+        size_t g = kn_asm_memchr1(buf + 1, 132, '\n');
+        if (r != pos || g != pos) {
+            if (printed < 8) {
+                fprintf(stderr, "FAIL memchr1 first pos=%zu r=%zu g=%zu\n", pos, r, g);
+                printed++;
+            }
+            mismatches++;
+        }
+        buf[1 + pos] = 'A';
+        if (pos + 1 <= 131) buf[1 + pos + 1] = 'A';
+    }
+
+    /* 64 KiB miss and late hit (unaligned +1 offset and outside sentinels). */
+    memset(buf + 1, 'Z', 65536);
+    buf[0] = ':';
+    buf[65537] = ':';
+    if (kn_memchr1_scalar(buf + 1, 65536, ':') != 65536 ||
+        kn_asm_memchr1(buf + 1, 65536, ':') != 65536) {
+        mismatches++;
+    }
+    buf[1 + 65500] = ':';
+    buf[1 + 65510] = ':';
+    if (kn_memchr1_scalar(buf + 1, 65536, ':') != 65500 ||
+        kn_asm_memchr1(buf + 1, 65536, ':') != 65500) {
+        mismatches++;
+    }
+
+    free(buf);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
+static int test_ascii_eq_ci(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    int printed = 0;
+    const size_t cap = 65536 + 64;
+    char *a = (char *)malloc(cap);
+    char *b = (char *)malloc(cap);
+    if (!a || !b) {
+        free(a);
+        free(b);
+        return 1;
+    }
+
+    /* NULL and zero-length guards. */
+    if (kn_ascii_eq_ci_scalar(NULL, NULL, 0) != 1 ||
+        kn_asm_ascii_eq_ci(NULL, NULL, 0) != 1 ||
+        kn_ascii_eq_ci_scalar(NULL, b, 0) != 1 ||
+        kn_asm_ascii_eq_ci(NULL, b, 0) != 1 ||
+        kn_ascii_eq_ci_scalar(a, NULL, 0) != 1 ||
+        kn_asm_ascii_eq_ci(a, NULL, 0) != 1 ||
+        kn_ascii_eq_ci_scalar(NULL, b, 1) != 0 ||
+        kn_asm_ascii_eq_ci(NULL, b, 1) != 0 ||
+        kn_ascii_eq_ci_scalar(a, NULL, 32) != 0 ||
+        kn_asm_ascii_eq_ci(a, NULL, 32) != 0) {
+        mismatches++;
+    }
+
+    /* Exhaustive 0x00..0xFF x 0x00..0xFF single-byte pair sweep at lengths 1, 16, 17, 32, 33. */
+    {
+        const size_t lens[] = {1, 16, 17, 32, 33};
+        for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+            size_t len = lens[li];
+            memset(a + 1, 'm', len);
+            memset(b + 1, 'M', len);
+            a[0] = 'X'; b[0] = 'Y';
+            a[1 + len] = 'X'; b[1 + len] = 'Y';
+            size_t pos = len - 1;
+            for (int x = 0; x < 256; x++) {
+                for (int y = 0; y < 256; y++) {
+                    a[1 + pos] = (char)(uint8_t)x;
+                    b[1 + pos] = (char)(uint8_t)y;
+                    int r = kn_ascii_eq_ci_scalar(a + 1, b + 1, len);
+                    int g = kn_asm_ascii_eq_ci(a + 1, b + 1, len);
+                    int cx = (x >= 'A' && x <= 'Z') ? (x | 0x20) : x;
+                    int cy = (y >= 'A' && y <= 'Z') ? (y | 0x20) : y;
+                    int exp = (cx == cy) ? 1 : 0;
+                    if (r != exp || g != exp) {
+                        if (printed < 8) {
+                            fprintf(stderr, "FAIL ascii_eq_ci pair len=%zu x=0x%02x y=0x%02x exp=%d r=%d g=%d\n",
+                                    len, x, y, exp, r, g);
+                            printed++;
+                        }
+                        mismatches++;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Length sweep 0..131 with unaligned +1 offsets, embedded NUL, and outside mismatch sentinels. */
+    for (size_t len = 0; len <= 131; len++) {
+        for (size_t off = 0; off < 4; off++) {
+            for (size_t i = 0; i < len; i++) {
+                uint8_t c = (uint8_t)((i * 37u + 13u) & 0xFFu);
+                if (i == len / 2) c = 0; /* embedded NUL must be compared, not terminate */
+                a[off + 1 + i] = (char)c;
+                if (c >= 'A' && c <= 'Z') c |= 0x20u;
+                else if (c >= 'a' && c <= 'z') c &= (uint8_t)~0x20u;
+                b[off + 1 + i] = (char)c;
+            }
+            a[off] = 0x01; b[off] = 0x02;
+            a[off + 1 + len] = 0x03; b[off + 1 + len] = 0x04;
+            int r = kn_ascii_eq_ci_scalar(a + off + 1, b + off + 1, len);
+            int g = kn_asm_ascii_eq_ci(a + off + 1, b + off + 1, len);
+            if (r != 1 || g != 1) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL ascii_eq_ci eq len=%zu off=%zu r=%d g=%d\n", len, off, r, g);
+                    printed++;
+                }
+                mismatches++;
+            }
+            if (len > 0) {
+                size_t mp = (len * 3u) / 4u;
+                uint8_t orig = (uint8_t)b[off + 1 + mp];
+                b[off + 1 + mp] = (char)(uint8_t)(orig ^ 0x01u);
+                int r2 = kn_ascii_eq_ci_scalar(a + off + 1, b + off + 1, len);
+                int g2 = kn_asm_ascii_eq_ci(a + off + 1, b + off + 1, len);
+                if (r2 != 0 || g2 != 0) {
+                    if (printed < 8) {
+                        fprintf(stderr, "FAIL ascii_eq_ci neq len=%zu off=%zu mp=%zu r=%d g=%d\n",
+                                len, off, mp, r2, g2);
+                        printed++;
+                    }
+                    mismatches++;
+                }
+                b[off + 1 + mp] = (char)orig;
+            }
+        }
+    }
+
+    /* Position-by-position mismatch sweep 0..131 (unaligned +1, incl. '@' vs '`' and '[' vs '{'). */
+    for (size_t i = 0; i < 132; i++) {
+        uint8_t c = (uint8_t)('A' + (i % 26u));
+        a[1 + i] = (char)c;
+        b[1 + i] = (char)(c | 0x20u);
+    }
+    a[0] = '!'; b[0] = '?';
+    a[133] = '!'; b[133] = '?';
+    for (size_t pos = 0; pos < 132; pos++) {
+        char sa = a[1 + pos], sb = b[1 + pos];
+        a[1 + pos] = '@';
+        b[1 + pos] = '`';
+        if (kn_ascii_eq_ci_scalar(a + 1, b + 1, 132) != 0 ||
+            kn_asm_ascii_eq_ci(a + 1, b + 1, 132) != 0) {
+            mismatches++;
+        }
+        a[1 + pos] = '[';
+        b[1 + pos] = '{';
+        if (kn_ascii_eq_ci_scalar(a + 1, b + 1, 132) != 0 ||
+            kn_asm_ascii_eq_ci(a + 1, b + 1, 132) != 0) {
+            mismatches++;
+        }
+        a[1 + pos] = sa;
+        b[1 + pos] = sb;
+    }
+
+    /* Same-pointer aliasing check. */
+    if (kn_asm_ascii_eq_ci(a + 1, a + 1, 132) != 1) {
+        mismatches++;
+    }
+
+    /* 64 KiB equal (mixed case) and late mismatch (unaligned +1). */
+    for (size_t i = 0; i < 65536; i++) {
+        uint8_t c = (uint8_t)(0x20u + (i % 95u));
+        a[1 + i] = (char)c;
+        b[1 + i] = (char)((c >= 'A' && c <= 'Z') ? (c | 0x20u) : c);
+    }
+    a[0] = 0x11; b[0] = 0x22;
+    a[65537] = 0x33; b[65537] = 0x44;
+    if (kn_ascii_eq_ci_scalar(a + 1, b + 1, 65536) != 1 ||
+        kn_asm_ascii_eq_ci(a + 1, b + 1, 65536) != 1) {
+        mismatches++;
+    }
+    b[1 + 65535] = (char)(uint8_t)(b[1 + 65535] ^ 0x01u);
+    if (kn_ascii_eq_ci_scalar(a + 1, b + 1, 65536) != 0 ||
+        kn_asm_ascii_eq_ci(a + 1, b + 1, 65536) != 0) {
+        mismatches++;
+    }
+
+    free(a);
+    free(b);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -3904,6 +4165,80 @@ static void bench_all(void) {
         }
         free(mbuf);
     }
+
+    /* 28. memchr1 (4 KiB and 64 KiB miss scan) */
+    {
+        const size_t msizes[2] = {4096, 65536};
+        const int miters[2] = {100000, 10000};
+        uint8_t *mbuf = (uint8_t *)malloc(65536);
+        if (mbuf) {
+            for (size_t i = 0; i < 65536; i++) {
+                uint8_t c = (uint8_t)(0x20u + (i % 95u));
+                if (c == '\n') c = 'z';
+                mbuf[i] = c;
+            }
+            for (int s = 0; s < 2; s++) {
+                size_t sz = msizes[s];
+                int iters = miters[s];
+                size_t acc = 0;
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_memchr1_scalar(mbuf, sz, '\n');
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc;
+
+                acc = 0;
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_asm_memchr1(mbuf, sz, '\n');
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc;
+                printf("BENCH memchr1_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, (double)sz / t_scalar, t_asm, (double)sz / t_asm, t_scalar / t_asm);
+            }
+        }
+        free(mbuf);
+    }
+
+    /* 29. ascii_eq_ci (4 KiB and 64 KiB mixed-case equal compare) */
+    {
+        const size_t esizes[2] = {4096, 65536};
+        const int eiters[2] = {100000, 10000};
+        char *ea = (char *)malloc(65536);
+        char *eb = (char *)malloc(65536);
+        if (ea && eb) {
+            for (size_t i = 0; i < 65536; i++) {
+                uint8_t c = (uint8_t)(0x20u + (i % 95u));
+                ea[i] = (char)c;
+                eb[i] = (char)((c >= 'A' && c <= 'Z') ? (c | 0x20u) : c);
+            }
+            for (int s = 0; s < 2; s++) {
+                size_t sz = esizes[s];
+                int iters = eiters[s];
+                int acc = 0;
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_ascii_eq_ci_scalar(ea, eb, sz);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc;
+
+                acc = 0;
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_asm_ascii_eq_ci(ea, eb, sz);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc;
+                printf("BENCH ascii_eq_ci_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, (double)sz / t_scalar, t_asm, (double)sz / t_asm, t_scalar / t_asm);
+            }
+        }
+        free(ea);
+        free(eb);
+    }
 }
 
 int main(void) {
@@ -3970,6 +4305,14 @@ int main(void) {
     uint32_t mc2_mm = 0;
     int rc_mc2 = test_memchr2(&mc2_mm);
     printf("PARITY memchr2:    mismatches=%u  status=%s\n", mc2_mm, rc_mc2 == 0 ? "PASS" : "FAIL");
+
+    uint32_t mc1_mm = 0;
+    int rc_mc1 = test_memchr1(&mc1_mm);
+    printf("PARITY memchr1:    mismatches=%u  status=%s\n", mc1_mm, rc_mc1 == 0 ? "PASS" : "FAIL");
+
+    uint32_t aec_mm = 0;
+    int rc_aec = test_ascii_eq_ci(&aec_mm);
+    printf("PARITY ascii_eq_ci: mismatches=%u  status=%s\n", aec_mm, rc_aec == 0 ? "PASS" : "FAIL");
 
     uint32_t aabb_mm = 0;
     int rc_aabb = test_aabb_overlap4(&aabb_mm);
@@ -4090,7 +4433,7 @@ int main(void) {
     printf("PARITY map_spatial_ray_obb4: mismatches=%u  status=%s\n",
            ms_obb_mm, rc_ms_obb == 0 ? "PASS" : "FAIL");
 
-    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_hdec || rc_b64 || rc_b64d || rc_b64ud || rc_jes || rc_tl || rc_tu || rc_mc2 || rc_aabb || rc_dist || rc_vel ||
+    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_hdec || rc_b64 || rc_b64d || rc_b64ud || rc_jes || rc_tl || rc_tu || rc_mc2 || rc_mc1 || rc_aec || rc_aabb || rc_dist || rc_vel ||
         rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp ||
         rc_obb || rc_sw || rc_slerp || rc_ms_obb) {
         return 1;

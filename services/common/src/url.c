@@ -7,10 +7,12 @@
 #include <string.h>
 
 #if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
-/* Targets that link kn_shared override this weak ref with the AVX2 kernel;
- * standalone knsvc consumers use the inline tolower loop below. */
+/* Targets that link kn_shared override these weak refs with AVX2 kernels;
+ * standalone knsvc consumers use the inline scalar loops below. */
 extern void kn_asm_ascii_tolower(char *dst, const char *src, size_t len);
+extern size_t kn_asm_memchr2(const void *s, size_t len, uint8_t a, uint8_t b);
 #pragma weak kn_asm_ascii_tolower
+#pragma weak kn_asm_memchr2
 #endif
 
 static int hexv(int c) {
@@ -22,6 +24,37 @@ static int hexv(int c) {
 int kn_url_decode(const char *in, size_t len, char *out, size_t cap, int form) {
     size_t o = 0;
     if (!cap) return -1;
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+    if (kn_asm_memchr2) {
+        uint8_t alt = (uint8_t)(form ? '+' : '%');
+        size_t i = 0;
+        while (i < len) {
+            size_t clean = kn_asm_memchr2(in + i, len - i, '%', alt);
+            if (clean > 0) {
+                if (clean > cap - 1 - o) return -1;
+                if (out + o != in + i) memmove(out + o, in + i, clean);
+                o += clean;
+                i += clean;
+                if (i >= len) break;
+            }
+            char c = in[i];
+            if (c == '%') {
+                int hi = i + 1 < len ? hexv((unsigned char)in[i + 1]) : -1;
+                int lo = i + 2 < len ? hexv((unsigned char)in[i + 2]) : -1;
+                if (hi < 0 || lo < 0) return -1;
+                c = (char)(hi << 4 | lo);
+                i += 2;
+            } else {
+                c = ' ';
+            }
+            if (o + 1 >= cap) return -1;
+            out[o++] = c;
+            i++;
+        }
+        out[o] = 0;
+        return (int)o;
+    }
+#endif
     for (size_t i = 0; i < len; i++) {
         char c = in[i];
         if (c == '%') {

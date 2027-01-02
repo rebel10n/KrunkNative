@@ -4616,6 +4616,213 @@ static void bench_w17_rgba_u8(void) {
     }
 }
 
+static void svg_over_premul_ref(uint8_t *dst, const uint8_t *src, size_t pixels) {
+    for (size_t i = 0; i < pixels; i++, dst += 4u, src += 4u) {
+        const unsigned sa = src[3];
+        if (!sa) continue;
+        const unsigned inv = 255u - sa;
+        for (int c = 0; c < 3; c++) {
+            dst[c] = (uint8_t)((unsigned)src[c] + ((unsigned)dst[c] * inv + 127u) / 255u);
+        }
+        dst[3] = (uint8_t)(sa + ((unsigned)dst[3] * inv + 127u) / 255u);
+    }
+}
+
+static int test_rgba_blend_over_premul(int *out_errors, int *out_max_lsb) {
+    static const uint8_t key_alphas[5] = {0u, 1u, 127u, 128u, 255u};
+    static const uint8_t sent[4] = {0xa5u, 0x5au, 0x3cu, 0xc3u};
+    int errors = 0;
+    int max_lsb = 0;
+
+    /* Full 65,536 (v, a) sweep: includes sa==0 with non-zero RGB, valid premul (v<=a) vs svg_over, and saturating v>a. */
+    {
+        const size_t n = 65536u;
+        uint8_t *src = (uint8_t *)malloc(n * 4u);
+        uint8_t *src_valid = (uint8_t *)malloc(n * 4u);
+        uint8_t *dref = (uint8_t *)malloc(n * 4u);
+        uint8_t *dgot = (uint8_t *)malloc(n * 4u);
+        uint8_t *dsvg = (uint8_t *)malloc(n * 4u);
+        uint8_t *dvgot = (uint8_t *)malloc(n * 4u);
+        if (!src || !src_valid || !dref || !dgot || !dsvg || !dvgot) {
+            free(src); free(src_valid); free(dref); free(dgot); free(dsvg); free(dvgot);
+            *out_errors += 1;
+            return 1;
+        }
+        for (size_t i = 0; i < n; i++) {
+            const uint8_t v = (uint8_t)(i & 255u);
+            const uint8_t a = (uint8_t)((i >> 8) & 255u);
+            src[i * 4u + 0] = v;
+            src[i * 4u + 1] = (uint8_t)(255u - v);
+            src[i * 4u + 2] = (uint8_t)((v * 3u + a) & 255u);
+            src[i * 4u + 3] = a;
+
+            src_valid[i * 4u + 0] = (uint8_t)(v <= a ? v : a);
+            src_valid[i * 4u + 1] = (uint8_t)((255u - v) <= a ? (255u - v) : a);
+            src_valid[i * 4u + 2] = (uint8_t)(((v * 3u) % (a + 1u)));
+            src_valid[i * 4u + 3] = a;
+
+            dref[i * 4u + 0] = (uint8_t)((v * 5u + 17u) & 255u);
+            dref[i * 4u + 1] = a;
+            dref[i * 4u + 2] = (uint8_t)(255u - a);
+            dref[i * 4u + 3] = (uint8_t)((v + a) & 255u);
+        }
+        memcpy(dgot, dref, n * 4u);
+        memcpy(dsvg, dref, n * 4u);
+        memcpy(dvgot, dref, n * 4u);
+
+        kn_rgba_blend_over_premul_scalar(dref, src, n);
+        kn_rgba_blend_over_premul(dgot, src, n);
+        svg_over_premul_ref(dsvg, src_valid, n);
+        kn_rgba_blend_over_premul(dvgot, src_valid, n);
+
+        for (size_t i = 0; i < n * 4u; i++) {
+            const int d1 = abs((int)dgot[i] - (int)dref[i]);
+            const int d2 = abs((int)dvgot[i] - (int)dsvg[i]);
+            if (d1 > max_lsb) max_lsb = d1;
+            if (d2 > max_lsb) max_lsb = d2;
+            if (d1 != 0 || d2 != 0) {
+                if (errors < 8) {
+                    const size_t px = i >> 2;
+                    fprintf(stderr, "FAIL rgba_blend_over_premul sweep px=%zu ch=%zu a=%u d1=%d d2=%d ref=%u got=%u svg=%u vgot=%u\n",
+                            px, i & 3u, src[px * 4u + 3], d1, d2, dref[i], dgot[i], dsvg[i], dvgot[i]);
+                }
+                errors++;
+            }
+        }
+        free(src); free(src_valid); free(dref); free(dgot); free(dsvg); free(dvgot);
+    }
+
+    /* Counts 0..33, unaligned +1 offsets, 4-byte sentinels, and dst == src aliasing. */
+    for (size_t n = 0; n <= 33; n++) {
+        for (int off = 0; off <= 1; off++) {
+            const size_t bytes = n * 4u;
+            const size_t alloc = bytes + 12u;
+            uint8_t *raw_src  = (uint8_t *)malloc(alloc);
+            uint8_t *raw_dref = (uint8_t *)malloc(alloc);
+            uint8_t *raw_dgot = (uint8_t *)malloc(alloc);
+            uint8_t *raw_aref = (uint8_t *)malloc(alloc);
+            uint8_t *raw_agot = (uint8_t *)malloc(alloc);
+            if (!raw_src || !raw_dref || !raw_dgot || !raw_aref || !raw_agot) {
+                free(raw_src); free(raw_dref); free(raw_dgot); free(raw_aref); free(raw_agot);
+                errors++;
+                continue;
+            }
+            const size_t base = (size_t)off;
+            uint8_t *src  = raw_src + base + 4u;
+            uint8_t *dref = raw_dref + base + 4u;
+            uint8_t *dgot = raw_dgot + base + 4u;
+            uint8_t *aref = raw_aref + base + 4u;
+            uint8_t *agot = raw_agot + base + 4u;
+
+            memcpy(raw_dgot + base, sent, 4u);
+            memcpy(raw_dgot + base + 4u + bytes, sent, 4u);
+            memcpy(raw_agot + base, sent, 4u);
+            memcpy(raw_agot + base + 4u + bytes, sent, 4u);
+
+            for (size_t i = 0; i < n; i++) {
+                const uint8_t sa = (i < 5u) ? key_alphas[i] : (uint8_t)(rng_u32() & 255u);
+                const uint8_t da = (i < 5u) ? key_alphas[4u - i] : (uint8_t)(rng_u32() & 255u);
+                /* Include non-zero RGB when sa == 0 to verify mask guard. */
+                src[i * 4u + 0] = (sa == 0u) ? 200u : (uint8_t)(rng_u32() & 255u);
+                src[i * 4u + 1] = (sa == 0u) ? 100u : (uint8_t)(rng_u32() & 255u);
+                src[i * 4u + 2] = (sa == 0u) ? 50u  : (uint8_t)(rng_u32() & 255u);
+                src[i * 4u + 3] = sa;
+                dref[i * 4u + 0] = (uint8_t)(rng_u32() & 255u);
+                dref[i * 4u + 1] = (uint8_t)(rng_u32() & 255u);
+                dref[i * 4u + 2] = (uint8_t)(rng_u32() & 255u);
+                dref[i * 4u + 3] = da;
+            }
+            if (bytes > 0u) {
+                memcpy(dgot, dref, bytes);
+                memcpy(aref, src, bytes);
+                memcpy(agot, src, bytes);
+            }
+
+            kn_rgba_blend_over_premul_scalar(dref, src, n);
+            kn_rgba_blend_over_premul(dgot, src, n);
+            kn_rgba_blend_over_premul_scalar(aref, aref, n);
+            kn_rgba_blend_over_premul(agot, agot, n);
+
+            for (size_t i = 0; i < bytes; i++) {
+                const int d1 = abs((int)dgot[i] - (int)dref[i]);
+                const int d2 = abs((int)agot[i] - (int)aref[i]);
+                if (d1 > max_lsb) max_lsb = d1;
+                if (d2 > max_lsb) max_lsb = d2;
+                if (d1 != 0 || d2 != 0) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL rgba_blend_over_premul n=%zu off=%d idx=%zu d1=%d d2=%d\n",
+                                n, off, i, d1, d2);
+                    }
+                    errors++;
+                }
+            }
+            if (memcmp(raw_dgot + base, sent, 4u) != 0 ||
+                memcmp(raw_dgot + base + 4u + bytes, sent, 4u) != 0 ||
+                memcmp(raw_agot + base, sent, 4u) != 0 ||
+                memcmp(raw_agot + base + 4u + bytes, sent, 4u) != 0) {
+                if (errors < 8) fprintf(stderr, "FAIL rgba_blend_over_premul sentinel n=%zu off=%d\n", n, off);
+                errors++;
+            }
+            free(raw_src); free(raw_dref); free(raw_dgot); free(raw_aref); free(raw_agot);
+        }
+    }
+
+    printf("rgba_blend_over_pm: backend=%s max_lsb_err=%d parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_lsb, errors);
+    *out_errors += errors;
+    *out_max_lsb = max_lsb;
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_w18_over_premul(void) {
+    static const size_t sizes[] = {1024u, 16384u, 65536u};
+    static const int iters[] = {20000, 2000, 500};
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        const size_t npx = sizes[s];
+        const int it = iters[s];
+        const size_t kib = (npx * 4u) / 1024u;
+        uint8_t *src = (uint8_t *)malloc(npx * 4u);
+        uint8_t *dst = (uint8_t *)malloc(npx * 4u);
+        if (!src || !dst) {
+            free(src); free(dst);
+            continue;
+        }
+        for (size_t i = 0; i < npx; i++) {
+            const uint8_t sa = (uint8_t)(rng_u32() & 255u);
+            src[i * 4u + 0] = (uint8_t)((rng_u32() % (sa + 1u)));
+            src[i * 4u + 1] = (uint8_t)((rng_u32() % (sa + 1u)));
+            src[i * 4u + 2] = (uint8_t)((rng_u32() % (sa + 1u)));
+            src[i * 4u + 3] = sa;
+            dst[i * 4u + 0] = (uint8_t)(rng_u32() & 255u);
+            dst[i * 4u + 1] = (uint8_t)(rng_u32() & 255u);
+            dst[i * 4u + 2] = (uint8_t)(rng_u32() & 255u);
+            dst[i * 4u + 3] = (uint8_t)(rng_u32() & 255u);
+        }
+        volatile uint32_t sink = 0;
+        for (int i = 0; i < 10; i++) {
+            kn_rgba_blend_over_premul_scalar(dst, src, npx);
+            kn_rgba_blend_over_premul(dst, src, npx);
+        }
+        double t0 = now_ns();
+        for (int i = 0; i < it; i++) {
+            kn_rgba_blend_over_premul_scalar(dst, src, npx);
+            sink += dst[i & 255];
+        }
+        double t1 = now_ns();
+        for (int i = 0; i < it; i++) {
+            kn_rgba_blend_over_premul(dst, src, npx);
+            sink += dst[i & 255];
+        }
+        double t2 = now_ns();
+        printf("bench rgba_over_premul  %5zu px (%3zu KiB): scalar=%.3f ns/px simd=%.3f ns/px speedup=%.2fx sink=%u\n",
+               npx, kib,
+               (t1 - t0) / ((double)it * (double)npx),
+               (t2 - t1) / ((double)it * (double)npx),
+               (t1 - t0) / (t2 - t1), (unsigned)sink);
+        free(src); free(dst);
+    }
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -4646,6 +4853,7 @@ int main(void) {
     int fill_lsb = 0;
     int unpm_lsb = 0;
     int bil_lsb = 0;
+    int over_pm_lsb = 0;
     test_frustum_cull(&errors);
     test_frustum_cull_sphere(&errors);
     test_xform_vec4(&errors, &max_err);
@@ -4676,6 +4884,7 @@ int main(void) {
     test_rgba_fill_u32(&errors, &fill_lsb);
     test_rgba_unpremul(&errors, &unpm_lsb);
     test_rgba_bilinear_row(&errors, &bil_lsb);
+    test_rgba_blend_over_premul(&errors, &over_pm_lsb);
     bench_kernels();
     bench_bvh_ray_slab4();
     bench_bvh_ray_tri4();
@@ -4694,14 +4903,15 @@ int main(void) {
     bench_w15_sphere_over();
     bench_w16_swizzle_bgra();
     bench_w17_rgba_u8();
+    bench_w18_over_premul();
 
     if (errors != 0) {
         fprintf(stderr, "kn_client_asm_test FAILED with %d errors\n", errors);
         return 1;
     }
-    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g vec3_cross_err=%g mat4_t4_err=0 mat4_trs_err=%g aabb_merge_err=0 vec4_dot_rel=%g vec3_sa_rel=%g ray_sph4_rel=%g rgba_over_lsb=%d rgba_swz_lsb=%d rgba_fill_lsb=%d rgba_unpm_lsb=%d rgba_bil_lsb=%d)\n",
+    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g vec3_cross_err=%g mat4_t4_err=0 mat4_trs_err=%g aabb_merge_err=0 vec4_dot_rel=%g vec3_sa_rel=%g ray_sph4_rel=%g rgba_over_lsb=%d rgba_swz_lsb=%d rgba_fill_lsb=%d rgba_unpm_lsb=%d rgba_bil_lsb=%d rgba_over_pm_lsb=%d)\n",
            max_err, aabb_err, slab_err, tri4_err, mat34_err, skin_err, vfx_err, gltf_err,
-           pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err, vcross_err, trs_err, vdot_rel, vsa_rel, sph4_rel, over_lsb, swz_lsb, fill_lsb, unpm_lsb, bil_lsb);
+           pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err, vcross_err, trs_err, vdot_rel, vsa_rel, sph4_rel, over_lsb, swz_lsb, fill_lsb, unpm_lsb, bil_lsb, over_pm_lsb);
     return 0;
 }
 
