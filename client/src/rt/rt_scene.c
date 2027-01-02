@@ -14,6 +14,7 @@
 // are global instance indices.
 #include <rt.h>
 #include <shadow.h>
+#include <kn_client_asm.h>
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
@@ -688,6 +689,38 @@ static int half_place(RtScene *rt, const RtPrivate *priv, const int at) {
     return 1;
 }
 
+static void instances_compute_world_aabbs(RtScene *rt, const int base, const int count) {
+    if (count <= 0) return;
+    enum { CHUNK = 64 };
+    float mats[CHUNK * 16];
+    float lmin[CHUNK * 3];
+    float lmax[CHUNK * 3];
+    float wmin[CHUNK * 3];
+    float wmax[CHUNK * 3];
+
+    for (int off = 0; off < count; off += CHUNK) {
+        const int n = (count - off < CHUNK) ? (count - off) : CHUNK;
+        for (int k = 0; k < n; k++) {
+            const RtInstance *inst = &rt->instances[base + off + k];
+            float *m = mats + k * 16;
+            memcpy(m, inst->local_to_world, 12 * sizeof(float));
+            m[12] = 0.0f; m[13] = 0.0f; m[14] = 0.0f; m[15] = 1.0f;
+            if (inst->kind == RT_INST_TRIANGLES) {
+                memcpy(lmin + k * 3, rt->blas[inst->blas].nodes[0].aabb_min, 3 * sizeof(float));
+                memcpy(lmax + k * 3, rt->blas[inst->blas].nodes[0].aabb_max, 3 * sizeof(float));
+            } else {
+                unit_local_aabb(inst->kind, lmin + k * 3, lmax + k * 3);
+            }
+        }
+        kn_aabb_transform_batch(wmin, wmax, mats, lmin, lmax, (size_t) n);
+        for (int k = 0; k < n; k++) {
+            RtInstance *inst = &rt->instances[base + off + k];
+            memcpy(inst->aabb_min, wmin + k * 3, 3 * sizeof(float));
+            memcpy(inst->aabb_max, wmax + k * 3, 3 * sizeof(float));
+        }
+    }
+}
+
 // The static half: instances [0, n) from priv->stat, the BVH at nodes [1, 1 + static_tlas_count).
 static void static_rebuild(RtScene *rt, RtPrivate *priv) {
     for (int i = 0; i < priv->state_count; i++) if (priv->states[i].static_index >= 0) priv->states[i].static_index = -1;
@@ -699,6 +732,7 @@ static void static_rebuild(RtScene *rt, RtPrivate *priv) {
         st->static_index = instance_add(rt, priv, priv->stat[i], st->map_casts, 0, 0) ? 0 : -2; // 0: placed below
     }
     rt->static_instance_count = rt->instance_count;
+    instances_compute_world_aabbs(rt, 0, rt->static_instance_count);
     if (!half_build(rt, priv, 0, rt->static_instance_count) || !half_place(rt, priv, 1)) {
         rt->static_instance_count = rt->instance_count = 0;
         priv->seg.count = 0;
@@ -799,6 +833,7 @@ void rt_scene_build(RtScene *rt, const Scene *scene, const Scene *shadow_only) {
         const MeshState *st = mesh_state(priv, priv->dyn[i], &fresh);
         if (!instance_add(rt, priv, priv->dyn[i], st ? st->map_casts : -1, 1, 0)) rt->skipped++;
     }
+    instances_compute_world_aabbs(rt, dyn_base, rt->instance_count - dyn_base);
     const int dyn_at = 1 + rt->static_tlas_count;
     if (!half_build(rt, priv, dyn_base, rt->instance_count - dyn_base) || !half_place(rt, priv, dyn_at)) {
         rt->instance_count = dyn_base;
@@ -816,6 +851,7 @@ void rt_scene_build(RtScene *rt, const Scene *scene, const Scene *shadow_only) {
     for (int i = 0; i < priv->self_count; i++) {
         if (!instance_add(rt, priv, priv->self_list[i], -1, 1, RT_INST_SHADOW_ONLY)) rt->skipped++;
     }
+    instances_compute_world_aabbs(rt, self_base, rt->instance_count - self_base);
     if (rt->instance_count > self_base) {
         const int self_at = rt->tlas_count;
         if (half_build(rt, priv, self_base, rt->instance_count - self_base) && half_place(rt, priv, self_at)) {

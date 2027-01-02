@@ -19,10 +19,21 @@ extern "C" {
  * against all 6 planes using the positive-vertex test and returns a 4-bit
  * visibility mask: bit k is 1 if box k is potentially visible, 0 if culled.
  *
+ * kn_frustum_cull_sphere4* tests 4 bounding spheres (SoA layout: center cx/cy/cz
+ * and radius r) against all 6 planes and returns a 4-bit visibility mask:
+ * bit k is 1 if sphere k is potentially visible (a*cx + b*cy + c*cz + d >= -r
+ * for all 6 planes), 0 if culled.
+ *
  * kn_xform_vec4_batch* multiplies count packed (x, y, z, w) vertices by a
  * 4x4 column-major matrix mat[16] (col c in mat[c*4 + 0..3], matching GLSL
  * and client/src/scene.c instanced model matrices).
  * Aliasing out_xyzw == in_xyzw is supported.
+ *
+ * kn_aabb_transform_batch* recomputes count world-space AABBs from local bounds
+ * (in_lmin[i*3..i*3+2], in_lmax[i*3..i*3+2]) and row-major 4x4 affine matrices
+ * (mats[i*16..i*16+15], translation in m[3], m[7], m[11], matching
+ * client/src/scene.c mesh->transform_matrix and client/src/rt/rt_scene.c).
+ * Aliasing out_wmin == in_lmin and out_wmax == in_lmax is supported.
  */
 
 uint32_t kn_frustum_cull_aabb4_scalar(const float planes[24],
@@ -33,10 +44,23 @@ uint32_t kn_frustum_cull_aabb4_scalar(const float planes[24],
                                       const float maxy[4],
                                       const float maxz[4]);
 
+uint32_t kn_frustum_cull_sphere4_scalar(const float planes[24],
+                                        const float cx[4],
+                                        const float cy[4],
+                                        const float cz[4],
+                                        const float r[4]);
+
 void kn_xform_vec4_batch_scalar(float *out_xyzw,
                                 const float mat[16],
                                 const float *in_xyzw,
                                 size_t count);
+
+void kn_aabb_transform_batch_scalar(float *out_wmin,
+                                    float *out_wmax,
+                                    const float *mats,
+                                    const float *in_lmin,
+                                    const float *in_lmax,
+                                    size_t count);
 
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
@@ -46,10 +70,23 @@ uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float maxy[4],
                                const float maxz[4]);
 
+uint32_t kn_frustum_cull_sphere4(const float planes[24],
+                                 const float cx[4],
+                                 const float cy[4],
+                                 const float cz[4],
+                                 const float r[4]);
+
 void kn_xform_vec4_batch(float *out_xyzw,
                          const float mat[16],
                          const float *in_xyzw,
                          size_t count);
+
+void kn_aabb_transform_batch(float *out_wmin,
+                             float *out_wmax,
+                             const float *mats,
+                             const float *in_lmin,
+                             const float *in_lmax,
+                             size_t count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -63,10 +100,23 @@ uint32_t kn_frustum_cull_aabb4_avx2(const float planes[24],
                                     const float maxy[4],
                                     const float maxz[4]);
 
+uint32_t kn_frustum_cull_sphere4_avx2(const float planes[24],
+                                      const float cx[4],
+                                      const float cy[4],
+                                      const float cz[4],
+                                      const float r[4]);
+
 void kn_xform_vec4_batch_avx2(float *out_xyzw,
                               const float mat[16],
                               const float *in_xyzw,
                               size_t count);
+
+void kn_aabb_transform_batch_avx2(float *out_wmin,
+                                  float *out_wmax,
+                                  const float *mats,
+                                  const float *in_lmin,
+                                  const float *in_lmax,
+                                  size_t count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -78,10 +128,23 @@ uint32_t kn_frustum_cull_aabb4_wasm_simd(const float planes[24],
                                          const float maxy[4],
                                          const float maxz[4]);
 
+uint32_t kn_frustum_cull_sphere4_wasm_simd(const float planes[24],
+                                           const float cx[4],
+                                           const float cy[4],
+                                           const float cz[4],
+                                           const float r[4]);
+
 void kn_xform_vec4_batch_wasm_simd(float *out_xyzw,
                                    const float mat[16],
                                    const float *in_xyzw,
                                    size_t count);
+
+void kn_aabb_transform_batch_wasm_simd(float *out_wmin,
+                                       float *out_wmax,
+                                       const float *mats,
+                                       const float *in_lmin,
+                                       const float *in_lmax,
+                                       size_t count);
 #endif
 
 #ifdef __cplusplus

@@ -83,7 +83,10 @@ set(KN_X86_64_ASM_ENABLED OFF)
 if (NOT EMSCRIPTEN AND NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     enable_language(ASM)
     set(KN_X86_64_ASM_ENABLED ON)
-    list(APPEND SHARED_SOURCES ${CMAKE_SOURCE_DIR}/shared/src/asm/kn_math_x86_64.S)
+    list(APPEND SHARED_SOURCES
+        ${CMAKE_SOURCE_DIR}/shared/src/asm/kn_math_x86_64.S
+        ${CMAKE_SOURCE_DIR}/shared/src/asm/kn_physics_x86_64.S
+        ${CMAKE_SOURCE_DIR}/shared/src/asm/kn_net_dsp_x86_64.S)
 endif ()
 
 # Build version (shared/include/build_info.h): cmake/kn_version.cmake writes
@@ -844,7 +847,10 @@ else ()
     if (EXISTS ${CMAKE_SOURCE_DIR}/tests/test_kn_asm_shared.c)
         add_executable(test_kn_asm_shared tests/test_kn_asm_shared.c)
         if (KN_X86_64_ASM_ENABLED)
-            target_sources(test_kn_asm_shared PRIVATE shared/src/asm/kn_math_x86_64.S)
+            target_sources(test_kn_asm_shared PRIVATE
+                shared/src/asm/kn_math_x86_64.S
+                shared/src/asm/kn_physics_x86_64.S
+                shared/src/asm/kn_net_dsp_x86_64.S)
         endif ()
         target_link_libraries(test_kn_asm_shared PRIVATE kn_shared m)
         target_include_directories(test_kn_asm_shared PRIVATE shared/include)

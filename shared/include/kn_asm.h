@@ -69,6 +69,75 @@ uint32_t kn_asm_crc32c(uint32_t seed, const uint8_t *data, size_t len);
 void kn_ws_unmask_scalar(uint8_t *buf, size_t len, uint32_t mask);
 void kn_asm_ws_unmask(uint8_t *buf, size_t len, uint32_t mask);
 
+/*
+ * Test 1 query AABB (qmin[3], qmax[3]) against 4 AABBs in SoA layout.
+ * Inclusive overlap: qmin <= bmax && qmax >= bmin on all 3 axes.
+ * Returns a 4-bit overlap mask where bit i is 1 if box i overlaps the query box.
+ */
+uint32_t kn_aabb_overlap4_scalar(
+    const float qmin[3],
+    const float qmax[3],
+    const float minx[4],
+    const float miny[4],
+    const float minz[4],
+    const float maxx[4],
+    const float maxy[4],
+    const float maxz[4]);
+
+uint32_t kn_asm_aabb_overlap4(
+    const float qmin[3],
+    const float qmax[3],
+    const float minx[4],
+    const float miny[4],
+    const float minz[4],
+    const float maxx[4],
+    const float maxy[4],
+    const float maxz[4]);
+
+/*
+ * Compute squared 3D distance from point p[3] to 4 points in SoA layout:
+ *   d2[i] = (px[i]-p[0])^2 + (py[i]-p[1])^2 + (pz[i]-p[2])^2
+ * If out_dist_sq is non-NULL, writes all 4 squared distances.
+ * Returns a 4-bit mask where bit i is 1 if d2[i] <= max_dist_sq.
+ */
+uint32_t kn_vec3_dist_sq4_scalar(
+    const float p[3],
+    const float px[4],
+    const float py[4],
+    const float pz[4],
+    float max_dist_sq,
+    float out_dist_sq[4]);
+
+uint32_t kn_asm_vec3_dist_sq4(
+    const float p[3],
+    const float px[4],
+    const float py[4],
+    const float pz[4],
+    float max_dist_sq,
+    float out_dist_sq[4]);
+
+/*
+ * Batched SoA Euler integration with gravity and damping:
+ *   vy[i] += gravity * dt;
+ *   vx[i] *= damping; vy[i] *= damping; vz[i] *= damping;
+ *   px[i] += vx[i] * dt; py[i] += vy[i] * dt; pz[i] += vz[i] * dt;
+ */
+void kn_vel_integrate_batch_scalar(
+    float *px, float *py, float *pz,
+    float *vx, float *vy, float *vz,
+    size_t count,
+    float dt,
+    float gravity,
+    float damping);
+
+void kn_asm_vel_integrate_batch(
+    float *px, float *py, float *pz,
+    float *vx, float *vy, float *vz,
+    size_t count,
+    float dt,
+    float gravity,
+    float damping);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -86,6 +155,32 @@ uint32_t kn_ray_aabb4_avx2(
 
 uint32_t kn_crc32c_sse42(uint32_t seed, const uint8_t *data, size_t len);
 void kn_ws_unmask_avx2(uint8_t *buf, size_t len, uint32_t mask);
+
+uint32_t kn_aabb_overlap4_avx2(
+    const float qmin[3],
+    const float qmax[3],
+    const float minx[4],
+    const float miny[4],
+    const float minz[4],
+    const float maxx[4],
+    const float maxy[4],
+    const float maxz[4]);
+
+uint32_t kn_vec3_dist_sq4_avx2(
+    const float p[3],
+    const float px[4],
+    const float py[4],
+    const float pz[4],
+    float max_dist_sq,
+    float out_dist_sq[4]);
+
+void kn_vel_integrate_batch_avx2(
+    float *px, float *py, float *pz,
+    float *vx, float *vy, float *vz,
+    size_t count,
+    float dt,
+    float gravity,
+    float damping);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -104,6 +199,32 @@ uint32_t kn_ray_aabb4_wasm_simd128(
     float out_tmin[4]);
 
 void kn_ws_unmask_wasm_simd128(uint8_t *buf, size_t len, uint32_t mask);
+
+uint32_t kn_aabb_overlap4_wasm_simd128(
+    const float qmin[3],
+    const float qmax[3],
+    const float minx[4],
+    const float miny[4],
+    const float minz[4],
+    const float maxx[4],
+    const float maxy[4],
+    const float maxz[4]);
+
+uint32_t kn_vec3_dist_sq4_wasm_simd128(
+    const float p[3],
+    const float px[4],
+    const float py[4],
+    const float pz[4],
+    float max_dist_sq,
+    float out_dist_sq[4]);
+
+void kn_vel_integrate_batch_wasm_simd128(
+    float *px, float *py, float *pz,
+    float *vx, float *vy, float *vz,
+    size_t count,
+    float dt,
+    float gravity,
+    float damping);
 #endif
 
 #ifdef __cplusplus

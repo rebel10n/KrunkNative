@@ -1,4 +1,5 @@
 #include "kn_client_asm.h"
+#include <math.h>
 
 #if defined(__wasm_simd128__)
 #include <wasm_simd128.h>
@@ -30,6 +31,27 @@ uint32_t kn_frustum_cull_aabb4_scalar(const float planes[24],
     return visible;
 }
 
+uint32_t kn_frustum_cull_sphere4_scalar(const float planes[24],
+                                        const float cx[4],
+                                        const float cy[4],
+                                        const float cz[4],
+                                        const float r[4]) {
+    uint32_t visible = 0x0fu;
+    for (int i = 0; i < 6; i++) {
+        const float a = planes[i * 4 + 0];
+        const float b = planes[i * 4 + 1];
+        const float c = planes[i * 4 + 2];
+        const float d = planes[i * 4 + 3];
+        for (int k = 0; k < 4; k++) {
+            const float dist = a * cx[k] + b * cy[k] + c * cz[k] + d;
+            if (dist < -r[k]) {
+                visible &= ~(1u << (unsigned)k);
+            }
+        }
+    }
+    return visible;
+}
+
 void kn_xform_vec4_batch_scalar(float *out_xyzw,
                                 const float mat[16],
                                 const float *in_xyzw,
@@ -48,6 +70,37 @@ void kn_xform_vec4_batch_scalar(float *out_xyzw,
         out_xyzw[i * 4 + 1] = m1 * x + m5 * y + m9 * z + m13 * w;
         out_xyzw[i * 4 + 2] = m2 * x + m6 * y + m10 * z + m14 * w;
         out_xyzw[i * 4 + 3] = m3 * x + m7 * y + m11 * z + m15 * w;
+    }
+}
+
+void kn_aabb_transform_batch_scalar(float *out_wmin,
+                                    float *out_wmax,
+                                    const float *mats,
+                                    const float *in_lmin,
+                                    const float *in_lmax,
+                                    size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        const float *m = mats + i * 16;
+        const float *lmin = in_lmin + i * 3;
+        const float *lmax = in_lmax + i * 3;
+        const float cx = 0.5f * (lmin[0] + lmax[0]);
+        const float cy = 0.5f * (lmin[1] + lmax[1]);
+        const float cz = 0.5f * (lmin[2] + lmax[2]);
+        const float ex = 0.5f * (lmax[0] - lmin[0]);
+        const float ey = 0.5f * (lmax[1] - lmin[1]);
+        const float ez = 0.5f * (lmax[2] - lmin[2]);
+        float *wmin = out_wmin + i * 3;
+        float *wmax = out_wmax + i * 3;
+        for (int row = 0; row < 3; row++) {
+            const float m0 = m[row * 4 + 0];
+            const float m1 = m[row * 4 + 1];
+            const float m2 = m[row * 4 + 2];
+            const float mt = m[row * 4 + 3];
+            const float wc = m0 * cx + m1 * cy + m2 * cz + mt;
+            const float we = fabsf(m0) * ex + fabsf(m1) * ey + fabsf(m2) * ez;
+            wmin[row] = wc - we;
+            wmax[row] = wc + we;
+        }
     }
 }
 
@@ -88,6 +141,32 @@ uint32_t kn_frustum_cull_aabb4_wasm_simd(const float planes[24],
     return (uint32_t)(wasm_i32x4_bitmask(vculled) ^ 0x0f);
 }
 
+uint32_t kn_frustum_cull_sphere4_wasm_simd(const float planes[24],
+                                           const float cx[4],
+                                           const float cy[4],
+                                           const float cz[4],
+                                           const float r[4]) {
+    const v128_t vcx = wasm_v128_load(cx);
+    const v128_t vcy = wasm_v128_load(cy);
+    const v128_t vcz = wasm_v128_load(cz);
+    const v128_t vnegr = wasm_f32x4_neg(wasm_v128_load(r));
+    v128_t vculled = wasm_i32x4_splat(0);
+
+    for (int i = 0; i < 6; i++) {
+        const v128_t va = wasm_v128_load32_splat(&planes[i * 4 + 0]);
+        const v128_t vb = wasm_v128_load32_splat(&planes[i * 4 + 1]);
+        const v128_t vc = wasm_v128_load32_splat(&planes[i * 4 + 2]);
+        const v128_t vd = wasm_v128_load32_splat(&planes[i * 4 + 3]);
+
+        v128_t dist = wasm_f32x4_add(
+            wasm_f32x4_add(wasm_f32x4_mul(va, vcx), wasm_f32x4_mul(vb, vcy)),
+            wasm_f32x4_add(wasm_f32x4_mul(vc, vcz), vd));
+        vculled = wasm_v128_or(vculled, wasm_f32x4_lt(dist, vnegr));
+    }
+
+    return (uint32_t)(wasm_i32x4_bitmask(vculled) ^ 0x0f);
+}
+
 void kn_xform_vec4_batch_wasm_simd(float *out_xyzw,
                                    const float mat[16],
                                    const float *in_xyzw,
@@ -110,6 +189,64 @@ void kn_xform_vec4_batch_wasm_simd(float *out_xyzw,
     }
 }
 
+void kn_aabb_transform_batch_wasm_simd(float *out_wmin,
+                                       float *out_wmax,
+                                       const float *mats,
+                                       const float *in_lmin,
+                                       const float *in_lmax,
+                                       size_t count) {
+    const v128_t half = wasm_f32x4_splat(0.5f);
+    const v128_t zero = wasm_f32x4_splat(0.0f);
+
+    for (size_t i = 0; i < count; i++) {
+        const float *m = mats + i * 16;
+        const float *lmin_p = in_lmin + i * 3;
+        const float *lmax_p = in_lmax + i * 3;
+        const v128_t lmin = wasm_f32x4_make(lmin_p[0], lmin_p[1], lmin_p[2], 0.0f);
+        const v128_t lmax = wasm_f32x4_make(lmax_p[0], lmax_p[1], lmax_p[2], 0.0f);
+        const v128_t c = wasm_f32x4_mul(half, wasm_f32x4_add(lmin, lmax));
+        const v128_t e = wasm_f32x4_mul(half, wasm_f32x4_sub(lmax, lmin));
+
+        const v128_t r0 = wasm_v128_load(m + 0);
+        const v128_t r1 = wasm_v128_load(m + 4);
+        const v128_t r2 = wasm_v128_load(m + 8);
+        const v128_t t0 = wasm_i32x4_shuffle(r0, r1, 0, 4, 1, 5);
+        const v128_t t1 = wasm_i32x4_shuffle(r0, r1, 2, 6, 3, 7);
+        const v128_t t2 = wasm_i32x4_shuffle(r2, zero, 0, 4, 1, 5);
+        const v128_t t3 = wasm_i32x4_shuffle(r2, zero, 2, 6, 3, 7);
+        const v128_t col0 = wasm_i32x4_shuffle(t0, t2, 0, 1, 4, 5);
+        const v128_t col1 = wasm_i32x4_shuffle(t0, t2, 2, 3, 6, 7);
+        const v128_t col2 = wasm_i32x4_shuffle(t1, t3, 0, 1, 4, 5);
+        const v128_t col3 = wasm_i32x4_shuffle(t1, t3, 2, 3, 6, 7);
+
+        const v128_t cx = wasm_i32x4_shuffle(c, c, 0, 0, 0, 0);
+        const v128_t cy = wasm_i32x4_shuffle(c, c, 1, 1, 1, 1);
+        const v128_t cz = wasm_i32x4_shuffle(c, c, 2, 2, 2, 2);
+        const v128_t ex = wasm_i32x4_shuffle(e, e, 0, 0, 0, 0);
+        const v128_t ey = wasm_i32x4_shuffle(e, e, 1, 1, 1, 1);
+        const v128_t ez = wasm_i32x4_shuffle(e, e, 2, 2, 2, 2);
+
+        const v128_t wc = wasm_f32x4_add(
+            wasm_f32x4_add(col3, wasm_f32x4_mul(col0, cx)),
+            wasm_f32x4_add(wasm_f32x4_mul(col1, cy), wasm_f32x4_mul(col2, cz)));
+        const v128_t we = wasm_f32x4_add(
+            wasm_f32x4_add(wasm_f32x4_mul(wasm_f32x4_abs(col0), ex),
+                           wasm_f32x4_mul(wasm_f32x4_abs(col1), ey)),
+            wasm_f32x4_mul(wasm_f32x4_abs(col2), ez));
+        const v128_t wmin = wasm_f32x4_sub(wc, we);
+        const v128_t wmax = wasm_f32x4_add(wc, we);
+
+        float *wmin_p = out_wmin + i * 3;
+        float *wmax_p = out_wmax + i * 3;
+        wmin_p[0] = wasm_f32x4_extract_lane(wmin, 0);
+        wmin_p[1] = wasm_f32x4_extract_lane(wmin, 1);
+        wmin_p[2] = wasm_f32x4_extract_lane(wmin, 2);
+        wmax_p[0] = wasm_f32x4_extract_lane(wmax, 0);
+        wmax_p[1] = wasm_f32x4_extract_lane(wmax, 1);
+        wmax_p[2] = wasm_f32x4_extract_lane(wmax, 2);
+    }
+}
+
 #endif /* __wasm_simd128__ */
 
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
@@ -126,10 +263,23 @@ extern uint32_t kn_frustum_cull_aabb4_avx2(const float planes[24],
                                            const float maxy[4],
                                            const float maxz[4]) __attribute__((weak));
 
+extern uint32_t kn_frustum_cull_sphere4_avx2(const float planes[24],
+                                             const float cx[4],
+                                             const float cy[4],
+                                             const float cz[4],
+                                             const float r[4]) __attribute__((weak));
+
 extern void kn_xform_vec4_batch_avx2(float *out_xyzw,
                                      const float mat[16],
                                      const float *in_xyzw,
                                      size_t count) __attribute__((weak));
+
+extern void kn_aabb_transform_batch_avx2(float *out_wmin,
+                                         float *out_wmax,
+                                         const float *mats,
+                                         const float *in_lmin,
+                                         const float *in_lmax,
+                                         size_t count) __attribute__((weak));
 
 int kn_client_asm_has_avx2_fma(void) {
     static int cached = -1;
@@ -148,8 +298,16 @@ static int kn_client_asm_use_avx2_cull(void) {
     return kn_frustum_cull_aabb4_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
+static int kn_client_asm_use_avx2_sphere(void) {
+    return kn_frustum_cull_sphere4_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
 static int kn_client_asm_use_avx2_xform(void) {
     return kn_xform_vec4_batch_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
+static int kn_client_asm_use_avx2_aabb_xform(void) {
+    return kn_aabb_transform_batch_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
 #else
@@ -162,7 +320,8 @@ int kn_client_asm_has_avx2_fma(void) {
 
 const char *kn_client_asm_backend_name(void) {
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
-    if (kn_client_asm_use_avx2_cull() && kn_client_asm_use_avx2_xform()) {
+    if (kn_client_asm_use_avx2_cull() && kn_client_asm_use_avx2_sphere() &&
+        kn_client_asm_use_avx2_xform() && kn_client_asm_use_avx2_aabb_xform()) {
         return "x86_64-avx2-fma";
     }
     return "scalar-c11";
@@ -192,6 +351,23 @@ uint32_t kn_frustum_cull_aabb4(const float planes[24],
 #endif
 }
 
+uint32_t kn_frustum_cull_sphere4(const float planes[24],
+                                 const float cx[4],
+                                 const float cy[4],
+                                 const float cz[4],
+                                 const float r[4]) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_sphere()) {
+        return kn_frustum_cull_sphere4_avx2(planes, cx, cy, cz, r);
+    }
+    return kn_frustum_cull_sphere4_scalar(planes, cx, cy, cz, r);
+#elif defined(__wasm_simd128__)
+    return kn_frustum_cull_sphere4_wasm_simd(planes, cx, cy, cz, r);
+#else
+    return kn_frustum_cull_sphere4_scalar(planes, cx, cy, cz, r);
+#endif
+}
+
 void kn_xform_vec4_batch(float *out_xyzw,
                          const float mat[16],
                          const float *in_xyzw,
@@ -206,5 +382,24 @@ void kn_xform_vec4_batch(float *out_xyzw,
     kn_xform_vec4_batch_wasm_simd(out_xyzw, mat, in_xyzw, count);
 #else
     kn_xform_vec4_batch_scalar(out_xyzw, mat, in_xyzw, count);
+#endif
+}
+
+void kn_aabb_transform_batch(float *out_wmin,
+                             float *out_wmax,
+                             const float *mats,
+                             const float *in_lmin,
+                             const float *in_lmax,
+                             size_t count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_aabb_xform()) {
+        kn_aabb_transform_batch_avx2(out_wmin, out_wmax, mats, in_lmin, in_lmax, count);
+        return;
+    }
+    kn_aabb_transform_batch_scalar(out_wmin, out_wmax, mats, in_lmin, in_lmax, count);
+#elif defined(__wasm_simd128__)
+    kn_aabb_transform_batch_wasm_simd(out_wmin, out_wmax, mats, in_lmin, in_lmax, count);
+#else
+    kn_aabb_transform_batch_scalar(out_wmin, out_wmax, mats, in_lmin, in_lmax, count);
 #endif
 }

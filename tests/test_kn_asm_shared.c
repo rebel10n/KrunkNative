@@ -256,6 +256,168 @@ static int test_ws_unmask(uint32_t *out_mismatches) {
     return mismatches != 0 ? 1 : 0;
 }
 
+static int test_aabb_overlap4(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+
+    /* Deterministic cases: overlap, touching boundary, separated X/Y/Z, contained, NaN. */
+    {
+        float qmin[3] = {0.0f, 0.0f, 0.0f};
+        float qmax[3] = {2.0f, 2.0f, 2.0f};
+        float minx[4] = {1.0f, 2.0f, 2.001f, -3.0f};
+        float maxx[4] = {3.0f, 4.0f, 5.0f,   -1.0f};
+        float miny[4] = {1.0f, 0.0f, 0.0f,    0.0f};
+        float maxy[4] = {3.0f, 2.0f, 2.0f,    2.0f};
+        float minz[4] = {1.0f, 2.0f, 0.0f,    0.0f};
+        float maxz[4] = {3.0f, 4.0f, 2.0f,    2.0f};
+        uint32_t m_ref = kn_aabb_overlap4_scalar(qmin, qmax, minx, miny, minz, maxx, maxy, maxz);
+        uint32_t m_got = kn_asm_aabb_overlap4(qmin, qmax, minx, miny, minz, maxx, maxy, maxz);
+        if (m_ref != 0x3u || m_got != 0x3u) mismatches++;
+
+        minx[0] = NAN;
+        m_ref = kn_aabb_overlap4_scalar(qmin, qmax, minx, miny, minz, maxx, maxy, maxz);
+        m_got = kn_asm_aabb_overlap4(qmin, qmax, minx, miny, minz, maxx, maxy, maxz);
+        if (m_ref != 0x2u || m_got != 0x2u) mismatches++;
+    }
+
+    for (int iter = 0; iter < 100000; iter++) {
+        float qcx = rng_f32(-20.0f, 20.0f), qcy = rng_f32(-20.0f, 20.0f), qcz = rng_f32(-20.0f, 20.0f);
+        float qhx = rng_f32(0.0f, 5.0f), qhy = rng_f32(0.0f, 5.0f), qhz = rng_f32(0.0f, 5.0f);
+        float qmin[3] = {qcx - qhx, qcy - qhy, qcz - qhz};
+        float qmax[3] = {qcx + qhx, qcy + qhy, qcz + qhz};
+        float minx[4], miny[4], minz[4], maxx[4], maxy[4], maxz[4];
+        for (int i = 0; i < 4; i++) {
+            float cx = rng_f32(-20.0f, 20.0f), cy = rng_f32(-20.0f, 20.0f), cz = rng_f32(-20.0f, 20.0f);
+            float hx = rng_f32(0.0f, 5.0f), hy = rng_f32(0.0f, 5.0f), hz = rng_f32(0.0f, 5.0f);
+            minx[i] = cx - hx; maxx[i] = cx + hx;
+            miny[i] = cy - hy; maxy[i] = cy + hy;
+            minz[i] = cz - hz; maxz[i] = cz + hz;
+        }
+        uint32_t m_ref = kn_aabb_overlap4_scalar(qmin, qmax, minx, miny, minz, maxx, maxy, maxz);
+        uint32_t m_got = kn_asm_aabb_overlap4(qmin, qmax, minx, miny, minz, maxx, maxy, maxz);
+        if (m_got != m_ref) mismatches++;
+    }
+
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
+static int test_vec3_dist_sq4(float *out_max_err, uint32_t *out_mask_mismatches) {
+    float max_err = 0.0f;
+    uint32_t mismatches = 0;
+
+    {
+        float p[3] = {0.0f, 0.0f, 0.0f};
+        float px[4] = {0.0f, 3.0f, 5.0f, 1.0f};
+        float py[4] = {0.0f, 4.0f, 0.0f, 1.0f};
+        float pz[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        float d_ref[4], d_got[4];
+        uint32_t m_ref = kn_vec3_dist_sq4_scalar(p, px, py, pz, 25.0f, d_ref);
+        uint32_t m_got = kn_asm_vec3_dist_sq4(p, px, py, pz, 25.0f, d_got);
+        uint32_t m_null = kn_asm_vec3_dist_sq4(p, px, py, pz, 25.0f, NULL);
+        if (m_ref != 0xFu || m_got != 0xFu || m_null != 0xFu) mismatches++;
+        for (int i = 0; i < 4; i++) {
+            float err = fabsf(d_got[i] - d_ref[i]);
+            if (err > max_err) max_err = err;
+        }
+        uint32_t m_tight = kn_asm_vec3_dist_sq4(p, px, py, pz, 3.0f, d_got);
+        if (m_tight != 0x9u) mismatches++;
+    }
+
+    for (int iter = 0; iter < 100000; iter++) {
+        float p[3] = {rng_f32(-50.0f, 50.0f), rng_f32(-50.0f, 50.0f), rng_f32(-50.0f, 50.0f)};
+        float px[4], py[4], pz[4];
+        for (int i = 0; i < 4; i++) {
+            px[i] = rng_f32(-50.0f, 50.0f);
+            py[i] = rng_f32(-50.0f, 50.0f);
+            pz[i] = rng_f32(-50.0f, 50.0f);
+        }
+        float r2 = rng_f32(1.0f, 10000.0f);
+        float d_ref[4], d_got[4];
+        uint32_t m_ref = kn_vec3_dist_sq4_scalar(p, px, py, pz, r2, d_ref);
+        uint32_t m_got = kn_asm_vec3_dist_sq4(p, px, py, pz, r2, d_got);
+        for (int i = 0; i < 4; i++) {
+            float err = fabsf(d_got[i] - d_ref[i]);
+            if (err > max_err) max_err = err;
+            /* Allow <= 1e-3 relative slack for FMA rounding right on the boundary. */
+            if (fabsf(d_ref[i] - r2) > 1e-3f && (((m_got ^ m_ref) >> i) & 1u)) {
+                mismatches++;
+            }
+        }
+    }
+
+    *out_max_err = max_err;
+    *out_mask_mismatches = mismatches;
+    return (mismatches != 0 || max_err > 5e-3f) ? 1 : 0;
+}
+
+static int test_vel_integrate_batch(float *out_max_err) {
+    float max_err = 0.0f;
+    const size_t sizes[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 15, 16, 17, 31, 32, 33, 127, 256, 1029};
+    const size_t max_n = 1029 + 16;
+    float *buf_ref = (float *)malloc(max_n * 6 * sizeof(float));
+    float *buf_got = (float *)malloc(max_n * 6 * sizeof(float));
+    if (!buf_ref || !buf_got) {
+        free(buf_ref);
+        free(buf_got);
+        return 1;
+    }
+
+    /* NULL pointer safety. */
+    kn_asm_vel_integrate_batch(NULL, buf_got, buf_got, buf_got, buf_got, buf_got, 16, 0.016f, -9.81f, 0.99f);
+
+    for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+        size_t n = sizes[si];
+        size_t off = si & 7u; /* exercise unaligned offsets */
+        float *px_r = buf_ref + 0 * max_n + off;
+        float *py_r = buf_ref + 1 * max_n + off;
+        float *pz_r = buf_ref + 2 * max_n + off;
+        float *vx_r = buf_ref + 3 * max_n + off;
+        float *vy_r = buf_ref + 4 * max_n + off;
+        float *vz_r = buf_ref + 5 * max_n + off;
+        float *px_g = buf_got + 0 * max_n + off;
+        float *py_g = buf_got + 1 * max_n + off;
+        float *pz_g = buf_got + 2 * max_n + off;
+        float *vx_g = buf_got + 3 * max_n + off;
+        float *vy_g = buf_got + 4 * max_n + off;
+        float *vz_g = buf_got + 5 * max_n + off;
+
+        for (size_t i = 0; i < n; i++) {
+            px_r[i] = px_g[i] = rng_f32(-100.0f, 100.0f);
+            py_r[i] = py_g[i] = rng_f32(-100.0f, 100.0f);
+            pz_r[i] = pz_g[i] = rng_f32(-100.0f, 100.0f);
+            vx_r[i] = vx_g[i] = rng_f32(-20.0f, 20.0f);
+            vy_r[i] = vy_g[i] = rng_f32(-20.0f, 20.0f);
+            vz_r[i] = vz_g[i] = rng_f32(-20.0f, 20.0f);
+        }
+
+        const float dt = 1.0f / 60.0f;
+        const float gravity = -9.81f;
+        const float damping = 0.985f;
+        kn_vel_integrate_batch_scalar(px_r, py_r, pz_r, vx_r, vy_r, vz_r, n, dt, gravity, damping);
+        kn_asm_vel_integrate_batch(px_g, py_g, pz_g, vx_g, vy_g, vz_g, n, dt, gravity, damping);
+
+        for (size_t i = 0; i < n; i++) {
+            float e0 = fabsf(px_g[i] - px_r[i]);
+            float e1 = fabsf(py_g[i] - py_r[i]);
+            float e2 = fabsf(pz_g[i] - pz_r[i]);
+            float e3 = fabsf(vx_g[i] - vx_r[i]);
+            float e4 = fabsf(vy_g[i] - vy_r[i]);
+            float e5 = fabsf(vz_g[i] - vz_r[i]);
+            if (e0 > max_err) max_err = e0;
+            if (e1 > max_err) max_err = e1;
+            if (e2 > max_err) max_err = e2;
+            if (e3 > max_err) max_err = e3;
+            if (e4 > max_err) max_err = e4;
+            if (e5 > max_err) max_err = e5;
+        }
+    }
+
+    free(buf_ref);
+    free(buf_got);
+    *out_max_err = max_err;
+    return max_err > 1e-4f ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -390,6 +552,98 @@ static void bench_all(void) {
     }
 
     free(buf);
+
+    /* 5. aabb_overlap4 */
+    {
+        float qmin[3] = {0.5f, 0.0f, -1.5f};
+        float qmax[3] = {2.5f, 11.0f, 1.5f};
+        float minx[4] = {1.0f, 5.0f, -4.0f, 0.0f};
+        float maxx[4] = {3.0f, 7.0f, -2.0f, 1.0f};
+        float miny[4] = {-1.0f, 0.0f, 0.0f, 12.0f};
+        float maxy[4] = {5.0f, 10.0f, 10.0f, 15.0f};
+        float minz[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+        float maxz[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        uint32_t acc = 0;
+        const int iters = 4000000;
+        double t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            qmin[0] = (float)(i & 7) * 0.25f;
+            acc ^= kn_aabb_overlap4_scalar(qmin, qmax, minx, miny, minz, maxx, maxy, maxz);
+        }
+        double t_scalar = (now_ns() - t0) / (double)iters;
+        g_sink_u32 ^= acc;
+
+        acc = 0;
+        t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            qmin[0] = (float)(i & 7) * 0.25f;
+            acc ^= kn_asm_aabb_overlap4(qmin, qmax, minx, miny, minz, maxx, maxy, maxz);
+        }
+        double t_asm = (now_ns() - t0) / (double)iters;
+        g_sink_u32 ^= acc;
+        printf("BENCH aabb_overlap4: scalar=%.2f ns/op  asm=%.2f ns/op  speedup=%.2fx\n",
+               t_scalar, t_asm, t_scalar / t_asm);
+    }
+
+    /* 6. vec3_dist_sq4 */
+    {
+        float p[3] = {1.0f, 2.0f, -3.0f};
+        float px[4] = {4.0f, 12.0f, -2.0f, 50.0f};
+        float py[4] = {5.0f, 2.0f, 1.0f, 10.0f};
+        float pz[4] = {-1.0f, -3.0f, -5.0f, 20.0f};
+        float d2[4];
+        uint32_t acc = 0;
+        const int iters = 4000000;
+        double t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            p[0] = (float)(i & 7) * 0.5f;
+            acc ^= kn_vec3_dist_sq4_scalar(p, px, py, pz, 100.0f, d2);
+        }
+        double t_scalar = (now_ns() - t0) / (double)iters;
+        g_sink_u32 ^= acc;
+        g_sink_f32 += d2[0];
+
+        acc = 0;
+        t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            p[0] = (float)(i & 7) * 0.5f;
+            acc ^= kn_asm_vec3_dist_sq4(p, px, py, pz, 100.0f, d2);
+        }
+        double t_asm = (now_ns() - t0) / (double)iters;
+        g_sink_u32 ^= acc;
+        g_sink_f32 += d2[0];
+        printf("BENCH vec3_dist_sq4: scalar=%.2f ns/op  asm=%.2f ns/op  speedup=%.2fx\n",
+               t_scalar, t_asm, t_scalar / t_asm);
+    }
+
+    /* 7. vel_integrate_batch (4096 entities) */
+    {
+        const size_t n = 4096;
+        float *vbuf = (float *)malloc(n * 6 * sizeof(float));
+        if (vbuf) {
+            float *px = vbuf + 0 * n, *py = vbuf + 1 * n, *pz = vbuf + 2 * n;
+            float *vx = vbuf + 3 * n, *vy = vbuf + 4 * n, *vz = vbuf + 5 * n;
+            for (size_t i = 0; i < n * 6; i++) vbuf[i] = rng_f32(-5.0f, 5.0f);
+            const int iters = 20000;
+            double t0 = now_ns();
+            for (int i = 0; i < iters; i++) {
+                kn_vel_integrate_batch_scalar(px, py, pz, vx, vy, vz, n, 1.0f / 60.0f, -9.81f, 0.99f);
+            }
+            double t_scalar = (now_ns() - t0) / (double)iters;
+            g_sink_f32 += py[0];
+
+            for (size_t i = 0; i < n * 6; i++) vbuf[i] = rng_f32(-5.0f, 5.0f);
+            t0 = now_ns();
+            for (int i = 0; i < iters; i++) {
+                kn_asm_vel_integrate_batch(px, py, pz, vx, vy, vz, n, 1.0f / 60.0f, -9.81f, 0.99f);
+            }
+            double t_asm = (now_ns() - t0) / (double)iters;
+            g_sink_f32 += py[0];
+            printf("BENCH vel_integrate_4096: scalar=%.2f ns/op  asm=%.2f ns/op  speedup=%.2fx\n",
+                   t_scalar, t_asm, t_scalar / t_asm);
+            free(vbuf);
+        }
+    }
 }
 
 int main(void) {
@@ -413,7 +667,22 @@ int main(void) {
     int rc_ws = test_ws_unmask(&ws_mm);
     printf("PARITY ws_unmask:  mismatches=%u  status=%s\n", ws_mm, rc_ws == 0 ? "PASS" : "FAIL");
 
-    if (rc_mat4 || rc_ray || rc_crc || rc_ws) {
+    uint32_t aabb_mm = 0;
+    int rc_aabb = test_aabb_overlap4(&aabb_mm);
+    printf("PARITY aabb_overlap4: mismatches=%u  status=%s\n", aabb_mm, rc_aabb == 0 ? "PASS" : "FAIL");
+
+    float dist_err = 0.0f;
+    uint32_t dist_mm = 0;
+    int rc_dist = test_vec3_dist_sq4(&dist_err, &dist_mm);
+    printf("PARITY vec3_dist_sq4: err=%.8g  mask_mismatches=%u  status=%s\n",
+           (double)dist_err, dist_mm, rc_dist == 0 ? "PASS" : "FAIL");
+
+    float vel_err = 0.0f;
+    int rc_vel = test_vel_integrate_batch(&vel_err);
+    printf("PARITY vel_integrate_batch: err=%.8g  status=%s\n",
+           (double)vel_err, rc_vel == 0 ? "PASS" : "FAIL");
+
+    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_aabb || rc_dist || rc_vel) {
         return 1;
     }
 

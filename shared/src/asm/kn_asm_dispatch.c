@@ -132,6 +132,74 @@ void kn_ws_unmask_scalar(uint8_t *buf, size_t len, uint32_t mask) {
     }
 }
 
+uint32_t kn_aabb_overlap4_scalar(
+    const float qmin[3],
+    const float qmax[3],
+    const float minx[4],
+    const float miny[4],
+    const float minz[4],
+    const float maxx[4],
+    const float maxy[4],
+    const float maxz[4]) {
+    uint32_t mask = 0;
+    const float qminx = qmin[0], qminy = qmin[1], qminz = qmin[2];
+    const float qmaxx = qmax[0], qmaxy = qmax[1], qmaxz = qmax[2];
+    for (int i = 0; i < 4; i++) {
+        if (qminx <= maxx[i] && minx[i] <= qmaxx &&
+            qminy <= maxy[i] && miny[i] <= qmaxy &&
+            qminz <= maxz[i] && minz[i] <= qmaxz) {
+            mask |= (1u << i);
+        }
+    }
+    return mask;
+}
+
+uint32_t kn_vec3_dist_sq4_scalar(
+    const float p[3],
+    const float px[4],
+    const float py[4],
+    const float pz[4],
+    float max_dist_sq,
+    float out_dist_sq[4]) {
+    uint32_t mask = 0;
+    const float ox = p[0], oy = p[1], oz = p[2];
+    for (int i = 0; i < 4; i++) {
+        const float dx = px[i] - ox;
+        const float dy = py[i] - oy;
+        const float dz = pz[i] - oz;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (out_dist_sq) {
+            out_dist_sq[i] = d2;
+        }
+        if (d2 <= max_dist_sq) {
+            mask |= (1u << i);
+        }
+    }
+    return mask;
+}
+
+void kn_vel_integrate_batch_scalar(
+    float *px, float *py, float *pz,
+    float *vx, float *vy, float *vz,
+    size_t count,
+    float dt,
+    float gravity,
+    float damping) {
+    if (!px || !py || !pz || !vx || !vy || !vz || count == 0) {
+        return;
+    }
+    const float g_dt = gravity * dt;
+    for (size_t i = 0; i < count; i++) {
+        vy[i] += g_dt;
+        vx[i] *= damping;
+        vy[i] *= damping;
+        vz[i] *= damping;
+        px[i] += vx[i] * dt;
+        py[i] += vy[i] * dt;
+        pz[i] += vz[i] * dt;
+    }
+}
+
 /* =========================================================================
  * WASM SIMD128 implementations
  * ========================================================================= */
@@ -223,6 +291,83 @@ void kn_ws_unmask_wasm_simd128(uint8_t *buf, size_t len, uint32_t mask) {
     }
 }
 
+uint32_t kn_aabb_overlap4_wasm_simd128(
+    const float qmin[3],
+    const float qmax[3],
+    const float minx[4],
+    const float miny[4],
+    const float minz[4],
+    const float maxx[4],
+    const float maxy[4],
+    const float maxz[4]) {
+    const v128_t ox0 = wasm_f32x4_le(wasm_f32x4_splat(qmin[0]), wasm_v128_load(maxx));
+    const v128_t ox1 = wasm_f32x4_le(wasm_v128_load(minx), wasm_f32x4_splat(qmax[0]));
+    const v128_t oy0 = wasm_f32x4_le(wasm_f32x4_splat(qmin[1]), wasm_v128_load(maxy));
+    const v128_t oy1 = wasm_f32x4_le(wasm_v128_load(miny), wasm_f32x4_splat(qmax[1]));
+    const v128_t oz0 = wasm_f32x4_le(wasm_f32x4_splat(qmin[2]), wasm_v128_load(maxz));
+    const v128_t oz1 = wasm_f32x4_le(wasm_v128_load(minz), wasm_f32x4_splat(qmax[2]));
+    const v128_t hit = wasm_v128_and(
+        wasm_v128_and(wasm_v128_and(ox0, ox1), wasm_v128_and(oy0, oy1)),
+        wasm_v128_and(oz0, oz1));
+    return (uint32_t)wasm_i32x4_bitmask(hit);
+}
+
+uint32_t kn_vec3_dist_sq4_wasm_simd128(
+    const float p[3],
+    const float px[4],
+    const float py[4],
+    const float pz[4],
+    float max_dist_sq,
+    float out_dist_sq[4]) {
+    const v128_t dx = wasm_f32x4_sub(wasm_v128_load(px), wasm_f32x4_splat(p[0]));
+    const v128_t dy = wasm_f32x4_sub(wasm_v128_load(py), wasm_f32x4_splat(p[1]));
+    const v128_t dz = wasm_f32x4_sub(wasm_v128_load(pz), wasm_f32x4_splat(p[2]));
+    const v128_t d2 = wasm_f32x4_add(
+        wasm_f32x4_add(wasm_f32x4_mul(dx, dx), wasm_f32x4_mul(dy, dy)),
+        wasm_f32x4_mul(dz, dz));
+    if (out_dist_sq) {
+        wasm_v128_store(out_dist_sq, d2);
+    }
+    return (uint32_t)wasm_i32x4_bitmask(wasm_f32x4_le(d2, wasm_f32x4_splat(max_dist_sq)));
+}
+
+void kn_vel_integrate_batch_wasm_simd128(
+    float *px, float *py, float *pz,
+    float *vx, float *vy, float *vz,
+    size_t count,
+    float dt,
+    float gravity,
+    float damping) {
+    if (!px || !py || !pz || !vx || !vy || !vz || count == 0) {
+        return;
+    }
+    const float g_dt = gravity * dt;
+    const v128_t vdt = wasm_f32x4_splat(dt);
+    const v128_t vdamp = wasm_f32x4_splat(damping);
+    const v128_t vgdt = wasm_f32x4_splat(g_dt);
+    size_t i = 0;
+    for (; i + 4 <= count; i += 4) {
+        v128_t nvx = wasm_f32x4_mul(wasm_v128_load(vx + i), vdamp);
+        v128_t nvy = wasm_f32x4_mul(wasm_f32x4_add(wasm_v128_load(vy + i), vgdt), vdamp);
+        v128_t nvz = wasm_f32x4_mul(wasm_v128_load(vz + i), vdamp);
+        wasm_v128_store(vx + i, nvx);
+        wasm_v128_store(vy + i, nvy);
+        wasm_v128_store(vz + i, nvz);
+        wasm_v128_store(px + i, wasm_f32x4_add(wasm_v128_load(px + i), wasm_f32x4_mul(nvx, vdt)));
+        wasm_v128_store(py + i, wasm_f32x4_add(wasm_v128_load(py + i), wasm_f32x4_mul(nvy, vdt)));
+        wasm_v128_store(pz + i, wasm_f32x4_add(wasm_v128_load(pz + i), wasm_f32x4_mul(nvz, vdt)));
+    }
+    for (; i < count; i++) {
+        vy[i] += g_dt;
+        vx[i] *= damping;
+        vy[i] *= damping;
+        vz[i] *= damping;
+        px[i] += vx[i] * dt;
+        py[i] += vy[i] * dt;
+        pz[i] += vz[i] * dt;
+    }
+}
+
 #endif /* __wasm_simd128__ */
 
 /* =========================================================================
@@ -285,6 +430,9 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_ray_aabb4_avx2
 #pragma weak kn_crc32c_sse42
 #pragma weak kn_ws_unmask_avx2
+#pragma weak kn_aabb_overlap4_avx2
+#pragma weak kn_vec3_dist_sq4_avx2
+#pragma weak kn_vel_integrate_batch_avx2
 #endif
 
 void kn_asm_mat4_mul(float out[16], const float a[16], const float b[16]) {
@@ -343,4 +491,63 @@ void kn_asm_ws_unmask(uint8_t *buf, size_t len, uint32_t mask) {
     return;
 #endif
     kn_ws_unmask_scalar(buf, len, mask);
+}
+
+uint32_t kn_asm_aabb_overlap4(
+    const float qmin[3],
+    const float qmax[3],
+    const float minx[4],
+    const float miny[4],
+    const float minz[4],
+    const float maxx[4],
+    const float maxy[4],
+    const float maxz[4]) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_aabb_overlap4_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_aabb_overlap4_avx2(qmin, qmax, minx, miny, minz, maxx, maxy, maxz);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_aabb_overlap4_wasm_simd128(qmin, qmax, minx, miny, minz, maxx, maxy, maxz);
+#endif
+    return kn_aabb_overlap4_scalar(qmin, qmax, minx, miny, minz, maxx, maxy, maxz);
+}
+
+uint32_t kn_asm_vec3_dist_sq4(
+    const float p[3],
+    const float px[4],
+    const float py[4],
+    const float pz[4],
+    float max_dist_sq,
+    float out_dist_sq[4]) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    const uint32_t caps = kn_asm_cpu_caps();
+    if (kn_vec3_dist_sq4_avx2 &&
+        (caps & (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) == (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) {
+        return kn_vec3_dist_sq4_avx2(p, px, py, pz, max_dist_sq, out_dist_sq);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_vec3_dist_sq4_wasm_simd128(p, px, py, pz, max_dist_sq, out_dist_sq);
+#endif
+    return kn_vec3_dist_sq4_scalar(p, px, py, pz, max_dist_sq, out_dist_sq);
+}
+
+void kn_asm_vel_integrate_batch(
+    float *px, float *py, float *pz,
+    float *vx, float *vy, float *vz,
+    size_t count,
+    float dt,
+    float gravity,
+    float damping) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    const uint32_t caps = kn_asm_cpu_caps();
+    if (kn_vel_integrate_batch_avx2 &&
+        (caps & (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) == (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) {
+        kn_vel_integrate_batch_avx2(px, py, pz, vx, vy, vz, count, dt, gravity, damping);
+        return;
+    }
+#elif defined(__wasm_simd128__)
+    kn_vel_integrate_batch_wasm_simd128(px, py, pz, vx, vy, vz, count, dt, gravity, damping);
+    return;
+#endif
+    kn_vel_integrate_batch_scalar(px, py, pz, vx, vy, vz, count, dt, gravity, damping);
 }

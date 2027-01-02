@@ -198,6 +198,220 @@ static int test_frustum_cull(int *out_errors) {
     return errors == 0 ? 0 : 1;
 }
 
+static int test_frustum_cull_sphere(int *out_errors) {
+    float persp[24];
+    make_perspective_frustum(persp);
+
+    /* Unaligned backing arrays (+1 float offset) verify vbroadcastf128 safety. */
+    float raw_planes[25];
+    float raw_cx[5], raw_cy[5], raw_cz[5], raw_r[5];
+    float *planes = raw_planes + 1;
+    float *cx = raw_cx + 1, *cy = raw_cy + 1, *cz = raw_cz + 1, *r = raw_r + 1;
+
+    int errors = 0;
+    const int batches = 100000;
+    int visible_hist[16] = {0};
+
+    /* Deterministic cases: 0 inside, 1 behind near, 2 past far, 3 far right. */
+    memcpy(planes, persp, sizeof(persp));
+    cx[0] = 0.0f;   cy[0] = 0.0f; cz[0] = -15.0f;   r[0] = 1.0f;
+    cx[1] = 0.0f;   cy[1] = 0.0f; cz[1] = 8.0f;     r[1] = 2.0f;
+    cx[2] = 0.0f;   cy[2] = 0.0f; cz[2] = -2200.0f; r[2] = 5.0f;
+    cx[3] = 500.0f; cy[3] = 0.0f; cz[3] = -15.0f;   r[3] = 1.0f;
+
+    uint32_t m_ref = kn_frustum_cull_sphere4_scalar(planes, cx, cy, cz, r);
+    uint32_t m_got = kn_frustum_cull_sphere4(planes, cx, cy, cz, r);
+    if (m_ref != 0x1u || m_got != m_ref) {
+        fprintf(stderr, "FAIL deterministic sphere frustum mask: expected 0x1 scalar=0x%x got=0x%x\n", m_ref, m_got);
+        errors++;
+    }
+
+    for (int i = 0; i < batches; i++) {
+        if ((i % 2) == 0) {
+            memcpy(planes, persp, sizeof(persp));
+            for (int k = 0; k < 4; k++) {
+                cx[k] = rng_f32(-120.0f, 120.0f);
+                cy[k] = rng_f32(-80.0f, 80.0f);
+                cz[k] = rng_f32(-2200.0f, 100.0f);
+                r[k] = rng_f32(0.0f, 30.0f);
+            }
+        } else {
+            make_random_planes(planes);
+            for (int k = 0; k < 4; k++) {
+                cx[k] = rng_f32(-80.0f, 80.0f);
+                cy[k] = rng_f32(-80.0f, 80.0f);
+                cz[k] = rng_f32(-80.0f, 80.0f);
+                r[k] = rng_f32(0.0f, 40.0f);
+            }
+        }
+
+        uint32_t ref = kn_frustum_cull_sphere4_scalar(planes, cx, cy, cz, r);
+        uint32_t got = kn_frustum_cull_sphere4(planes, cx, cy, cz, r);
+        visible_hist[ref & 0x0fu]++;
+        if (got != ref) {
+            int real_mismatch = 0;
+            for (int k = 0; k < 4; k++) {
+                uint32_t bit = 1u << (unsigned)k;
+                if ((got & bit) != (ref & bit)) {
+                    float min_margin = 1e30f;
+                    for (int p = 0; p < 6; p++) {
+                        float d = planes[p * 4 + 0] * cx[k] + planes[p * 4 + 1] * cy[k] +
+                                  planes[p * 4 + 2] * cz[k] + planes[p * 4 + 3] + r[k];
+                        if (fabsf(d) < min_margin) min_margin = fabsf(d);
+                    }
+                    if (min_margin > 1e-4f) real_mismatch = 1;
+                }
+            }
+            if (real_mismatch) {
+                if (errors < 8) {
+                    fprintf(stderr, "FAIL sphere frustum batch %d: scalar=0x%x got=0x%x\n", i, ref, got);
+                }
+                errors++;
+            }
+        }
+    }
+
+    int nonzero_buckets = 0;
+    for (int m = 0; m < 16; m++) {
+        if (visible_hist[m] > 0) nonzero_buckets++;
+    }
+    printf("frustum_cull_sphere4: backend=%s batches=%d mask_buckets=%d/16 parity_errors=%d\n",
+           kn_client_asm_backend_name(), batches, nonzero_buckets, errors);
+    *out_errors += errors;
+    return errors == 0 ? 0 : 1;
+}
+
+static void reference_aabb_8corner(const float m[16], const float lmin[3], const float lmax[3],
+                                   float wmin[3], float wmax[3]) {
+    for (int k = 0; k < 3; k++) { wmin[k] = 1e30f; wmax[k] = -1e30f; }
+    for (int c = 0; c < 8; c++) {
+        const float px = (c & 1) ? lmax[0] : lmin[0];
+        const float py = (c & 2) ? lmax[1] : lmin[1];
+        const float pz = (c & 4) ? lmax[2] : lmin[2];
+        for (int row = 0; row < 3; row++) {
+            const float w = m[row * 4 + 0] * px + m[row * 4 + 1] * py + m[row * 4 + 2] * pz + m[row * 4 + 3];
+            if (w < wmin[row]) wmin[row] = w;
+            if (w > wmax[row]) wmax[row] = w;
+        }
+    }
+}
+
+static int test_aabb_transform(int *out_errors, float *out_max_err) {
+    static const size_t counts[] = {0, 1, 2, 3, 4, 5, 7, 16, 17, 255, 1024};
+    const size_t max_count = 1024;
+    float *mats_buf = (float *)malloc((max_count * 16 + 4) * sizeof(float));
+    float *lmin_buf = (float *)malloc((max_count * 3 + 4) * sizeof(float));
+    float *lmax_buf = (float *)malloc((max_count * 3 + 4) * sizeof(float));
+    float *ref_min_buf = (float *)malloc((max_count * 3 + 4) * sizeof(float));
+    float *ref_max_buf = (float *)malloc((max_count * 3 + 4) * sizeof(float));
+    float *got_min_buf = (float *)malloc((max_count * 3 + 4) * sizeof(float));
+    float *got_max_buf = (float *)malloc((max_count * 3 + 4) * sizeof(float));
+    float *ali_min_buf = (float *)malloc((max_count * 3 + 4) * sizeof(float));
+    float *ali_max_buf = (float *)malloc((max_count * 3 + 4) * sizeof(float));
+    if (!mats_buf || !lmin_buf || !lmax_buf || !ref_min_buf || !ref_max_buf ||
+        !got_min_buf || !got_max_buf || !ali_min_buf || !ali_max_buf) {
+        fprintf(stderr, "FAIL OOM in test_aabb_transform\n");
+        free(mats_buf); free(lmin_buf); free(lmax_buf);
+        free(ref_min_buf); free(ref_max_buf);
+        free(got_min_buf); free(got_max_buf);
+        free(ali_min_buf); free(ali_max_buf);
+        *out_errors += 1;
+        return 1;
+    }
+
+    float *mats = mats_buf + 1;
+    float *lmin = lmin_buf + 1;
+    float *lmax = lmax_buf + 1;
+    float *ref_min = ref_min_buf + 1;
+    float *ref_max = ref_max_buf + 1;
+    float *got_min = got_min_buf + 1;
+    float *got_max = got_max_buf + 1;
+    float *ali_min = ali_min_buf + 1;
+    float *ali_max = ali_max_buf + 1;
+
+    for (size_t i = 0; i < max_count; i++) {
+        float *m = mats + i * 16;
+        for (int j = 0; j < 12; j++) m[j] = rng_f32(-5.0f, 5.0f);
+        m[3] = rng_f32(-200.0f, 200.0f);
+        m[7] = rng_f32(-200.0f, 200.0f);
+        m[11] = rng_f32(-200.0f, 200.0f);
+        m[12] = 0.0f; m[13] = 0.0f; m[14] = 0.0f; m[15] = 1.0f;
+        for (int k = 0; k < 3; k++) {
+            float a = rng_f32(-10.0f, 10.0f);
+            float b = rng_f32(-10.0f, 10.0f);
+            lmin[i * 3 + k] = fminf(a, b);
+            lmax[i * 3 + k] = fmaxf(a, b);
+        }
+    }
+
+    int errors = 0;
+    float max_abs_err = 0.0f;
+    float max_corner_err = 0.0f;
+    for (size_t ci = 0; ci < sizeof(counts) / sizeof(counts[0]); ci++) {
+        const size_t n = counts[ci];
+        memset(ref_min, 0xaa, (n * 3 + 1) * sizeof(float));
+        memset(ref_max, 0xaa, (n * 3 + 1) * sizeof(float));
+        memset(got_min, 0xbb, (n * 3 + 1) * sizeof(float));
+        memset(got_max, 0xbb, (n * 3 + 1) * sizeof(float));
+        memcpy(ali_min, lmin, n * 3 * sizeof(float));
+        memcpy(ali_max, lmax, n * 3 * sizeof(float));
+
+        kn_aabb_transform_batch_scalar(ref_min, ref_max, mats, lmin, lmax, n);
+        kn_aabb_transform_batch(got_min, got_max, mats, lmin, lmax, n);
+        kn_aabb_transform_batch(ali_min, ali_max, mats, ali_min, ali_max, n);
+
+        if (memcmp(&ref_min[n * 3], "\xaa\xaa\xaa\xaa", 4) != 0 ||
+            memcmp(&ref_max[n * 3], "\xaa\xaa\xaa\xaa", 4) != 0 ||
+            memcmp(&got_min[n * 3], "\xbb\xbb\xbb\xbb", 4) != 0 ||
+            memcmp(&got_max[n * 3], "\xbb\xbb\xbb\xbb", 4) != 0) {
+            fprintf(stderr, "FAIL aabb_transform sentinel overwrite for count=%zu\n", n);
+            errors++;
+        }
+
+        for (size_t i = 0; i < n; i++) {
+            float cmin[3], cmax[3];
+            reference_aabb_8corner(mats + i * 16, lmin + i * 3, lmax + i * 3, cmin, cmax);
+            for (int k = 0; k < 3; k++) {
+                const size_t idx = i * 3 + (size_t)k;
+                float e_min = fabsf(got_min[idx] - ref_min[idx]);
+                float e_max = fabsf(got_max[idx] - ref_max[idx]);
+                float ec_min = fabsf(got_min[idx] - cmin[k]);
+                float ec_max = fabsf(got_max[idx] - cmax[k]);
+                float denom = fmaxf(1.0f, fmaxf(fabsf(ref_min[idx]), fabsf(ref_max[idx])));
+                if (e_min > max_abs_err) max_abs_err = e_min;
+                if (e_max > max_abs_err) max_abs_err = e_max;
+                if (ec_min > max_corner_err) max_corner_err = ec_min;
+                if (ec_max > max_corner_err) max_corner_err = ec_max;
+                if (e_min / denom > 1e-5f || e_max / denom > 1e-5f ||
+                    ec_min / denom > 1e-4f || ec_max / denom > 1e-4f) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL aabb_transform n=%zu i=%zu k=%d ref=[%g,%g] got=[%g,%g] 8c=[%g,%g]\n",
+                                n, i, k, ref_min[idx], ref_max[idx], got_min[idx], got_max[idx], cmin[k], cmax[k]);
+                    }
+                    errors++;
+                }
+                if (got_min[idx] != ali_min[idx] || got_max[idx] != ali_max[idx]) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL aabb_transform aliasing n=%zu i=%zu k=%d\n", n, i, k);
+                    }
+                    errors++;
+                }
+            }
+        }
+    }
+
+    printf("aabb_transform_batch: backend=%s max_abs_err=%g max_8corner_err=%g parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_abs_err, max_corner_err, errors);
+    *out_errors += errors;
+    *out_max_err = max_abs_err;
+
+    free(mats_buf); free(lmin_buf); free(lmax_buf);
+    free(ref_min_buf); free(ref_max_buf);
+    free(got_min_buf); free(got_max_buf);
+    free(ali_min_buf); free(ali_max_buf);
+    return errors == 0 ? 0 : 1;
+}
+
 static int test_xform_vec4(int *out_errors, float *out_max_err) {
     static const size_t counts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 1024, 1025, 4096};
     const size_t max_count = 4096;
@@ -354,6 +568,75 @@ static void bench_kernels(void) {
 
     free(in_v);
     free(out_v);
+
+    /* Sphere frustum culling benchmark: 500,000 calls * 4 spheres = 2,000,000 spheres. */
+    float scx[4], scy[4], scz[4], sr[4];
+    for (int k = 0; k < 4; k++) {
+        scx[k] = rng_f32(-120.0f, 120.0f);
+        scy[k] = rng_f32(-80.0f, 80.0f);
+        scz[k] = rng_f32(-2200.0f, 100.0f);
+        sr[k] = rng_f32(1.0f, 20.0f);
+    }
+    volatile uint32_t ssink = 0;
+    for (int i = 0; i < 10000; i++) {
+        ssink ^= kn_frustum_cull_sphere4_scalar(planes, scx, scy, scz, sr);
+        ssink ^= kn_frustum_cull_sphere4(planes, scx, scy, scz, sr);
+    }
+    double s0 = now_ns();
+    for (int i = 0; i < cull_iters; i++) {
+        ssink ^= kn_frustum_cull_sphere4_scalar(planes, scx, scy, scz, sr);
+    }
+    double s1 = now_ns();
+    for (int i = 0; i < cull_iters; i++) {
+        ssink ^= kn_frustum_cull_sphere4(planes, scx, scy, scz, sr);
+    }
+    double s2 = now_ns();
+    double sph_scalar_ns = (s1 - s0) / (double)cull_iters;
+    double sph_simd_ns = (s2 - s1) / (double)cull_iters;
+    printf("bench frustum_cull_sph4:  scalar=%.2f ns/call (%.2f ns/sph) simd=%.2f ns/call (%.2f ns/sph) speedup=%.2fx sink=%u\n",
+           sph_scalar_ns, sph_scalar_ns * 0.25,
+           sph_simd_ns, sph_simd_ns * 0.25,
+           sph_scalar_ns / sph_simd_ns, (unsigned)ssink);
+
+    /* AABB transform batch benchmark: 1536 boxes * 5000 iterations. */
+    const size_t nboxes = 1536;
+    const int aabb_iters = 5000;
+    float *bmats = (float *)malloc(nboxes * 16 * sizeof(float));
+    float *blmin = (float *)malloc(nboxes * 3 * sizeof(float));
+    float *blmax = (float *)malloc(nboxes * 3 * sizeof(float));
+    float *bwmin = (float *)malloc(nboxes * 3 * sizeof(float));
+    float *bwmax = (float *)malloc(nboxes * 3 * sizeof(float));
+    for (size_t i = 0; i < nboxes; i++) {
+        for (int j = 0; j < 12; j++) bmats[i * 16 + j] = rng_f32(-4.0f, 4.0f);
+        bmats[i * 16 + 12] = 0.0f; bmats[i * 16 + 13] = 0.0f;
+        bmats[i * 16 + 14] = 0.0f; bmats[i * 16 + 15] = 1.0f;
+        for (int k = 0; k < 3; k++) {
+            blmin[i * 3 + k] = -0.5f;
+            blmax[i * 3 + k] = 0.5f;
+        }
+    }
+    volatile float asink = 0.0f;
+    for (int i = 0; i < 200; i++) {
+        kn_aabb_transform_batch_scalar(bwmin, bwmax, bmats, blmin, blmax, nboxes);
+        kn_aabb_transform_batch(bwmin, bwmax, bmats, blmin, blmax, nboxes);
+    }
+    double a0 = now_ns();
+    for (int i = 0; i < aabb_iters; i++) {
+        kn_aabb_transform_batch_scalar(bwmin, bwmax, bmats, blmin, blmax, nboxes);
+        asink += bwmin[i & 7];
+    }
+    double a1 = now_ns();
+    for (int i = 0; i < aabb_iters; i++) {
+        kn_aabb_transform_batch(bwmin, bwmax, bmats, blmin, blmax, nboxes);
+        asink += bwmin[i & 7];
+    }
+    double a2 = now_ns();
+    double aabb_scalar_ns = (a1 - a0) / ((double)aabb_iters * (double)nboxes);
+    double aabb_simd_ns = (a2 - a1) / ((double)aabb_iters * (double)nboxes);
+    printf("bench aabb_xform_batch:   scalar=%.3f ns/box simd=%.3f ns/box speedup=%.2fx sink=%g\n",
+           aabb_scalar_ns, aabb_simd_ns, aabb_scalar_ns / aabb_simd_ns, (double)asink);
+
+    free(bmats); free(blmin); free(blmax); free(bwmin); free(bwmax);
 }
 
 int main(void) {
@@ -362,15 +645,19 @@ int main(void) {
 
     int errors = 0;
     float max_err = 0.0f;
+    float aabb_err = 0.0f;
     test_frustum_cull(&errors);
+    test_frustum_cull_sphere(&errors);
     test_xform_vec4(&errors, &max_err);
+    test_aabb_transform(&errors, &aabb_err);
     bench_kernels();
 
     if (errors != 0) {
         fprintf(stderr, "kn_client_asm_test FAILED with %d errors\n", errors);
         return 1;
     }
-    printf("kn_client_asm_test PASSED (parity_errors=0 max_abs_err=%g)\n", max_err);
+    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g)\n",
+           max_err, aabb_err);
     return 0;
 }
 

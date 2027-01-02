@@ -226,6 +226,291 @@ kn_xform_vec4_batch_avx2:
     ret
     .size kn_xform_vec4_batch_avx2, .-kn_xform_vec4_batch_avx2
 
+
+/*
+ * uint32_t kn_frustum_cull_sphere4_avx2(
+ *     const float planes[24],  // %rdi
+ *     const float cx[4],       // %rsi
+ *     const float cy[4],       // %rdx
+ *     const float cz[4],       // %rcx
+ *     const float r[4])        // %r8
+ *
+ * Evaluates 2 frustum planes at a time across all 4 spheres in 256-bit YMM lanes.
+ * Matches client/src/scene.c scene_mesh_culled:
+ *   culled if a*cx + b*cy + c*cz + d < -r for any of the 6 planes.
+ * Returns 4-bit visibility mask in %eax (bit k = 1 if visible, 0 if culled).
+ */
+    .globl kn_frustum_cull_sphere4_avx2
+    .type  kn_frustum_cull_sphere4_avx2, @function
+    .p2align 4
+kn_frustum_cull_sphere4_avx2:
+    vbroadcastf128  (%rsi), %ymm0       /* cx */
+    vbroadcastf128  (%rdx), %ymm1       /* cy */
+    vbroadcastf128  (%rcx), %ymm2       /* cz */
+    vbroadcastf128  (%r8),  %ymm3       /* r */
+
+    vxorps  %ymm6, %ymm6, %ymm6         /* 0.0f */
+    vsubps  %ymm3, %ymm6, %ymm3         /* -r */
+    vxorps  %ymm15, %ymm15, %ymm15      /* culled mask accumulator */
+
+    /* Plane pair 0: planes[0] in low lane, planes[1] in high lane. */
+    vbroadcastss    0(%rdi),  %xmm7
+    vbroadcastss    16(%rdi), %xmm8
+    vinsertf128     $1, %xmm8, %ymm7, %ymm7     /* a0, a1 */
+
+    vbroadcastss    4(%rdi),  %xmm8
+    vbroadcastss    20(%rdi), %xmm9
+    vinsertf128     $1, %xmm9, %ymm8, %ymm8     /* b0, b1 */
+
+    vbroadcastss    8(%rdi),  %xmm9
+    vbroadcastss    24(%rdi), %xmm10
+    vinsertf128     $1, %xmm10, %ymm9, %ymm9    /* c0, c1 */
+
+    vbroadcastss    12(%rdi), %xmm10
+    vbroadcastss    28(%rdi), %xmm11
+    vinsertf128     $1, %xmm11, %ymm10, %ymm10  /* d0, d1 */
+
+    vfmadd231ps     %ymm0, %ymm7, %ymm10        /* a*cx + d */
+    vmulps          %ymm1, %ymm8, %ymm11        /* b*cy */
+    vfmadd231ps     %ymm2, %ymm9, %ymm11        /* b*cy + c*cz */
+    vaddps          %ymm11, %ymm10, %ymm10      /* dist */
+    vcmpltps        %ymm3, %ymm10, %ymm10       /* dist < -r */
+    vorps           %ymm10, %ymm15, %ymm15
+
+    /* Plane pair 1: planes[2] in low lane, planes[3] in high lane. */
+    vbroadcastss    32(%rdi), %xmm7
+    vbroadcastss    48(%rdi), %xmm8
+    vinsertf128     $1, %xmm8, %ymm7, %ymm7
+
+    vbroadcastss    36(%rdi), %xmm8
+    vbroadcastss    52(%rdi), %xmm9
+    vinsertf128     $1, %xmm9, %ymm8, %ymm8
+
+    vbroadcastss    40(%rdi), %xmm9
+    vbroadcastss    56(%rdi), %xmm10
+    vinsertf128     $1, %xmm10, %ymm9, %ymm9
+
+    vbroadcastss    44(%rdi), %xmm10
+    vbroadcastss    60(%rdi), %xmm11
+    vinsertf128     $1, %xmm11, %ymm10, %ymm10
+
+    vfmadd231ps     %ymm0, %ymm7, %ymm10
+    vmulps          %ymm1, %ymm8, %ymm11
+    vfmadd231ps     %ymm2, %ymm9, %ymm11
+    vaddps          %ymm11, %ymm10, %ymm10
+    vcmpltps        %ymm3, %ymm10, %ymm10
+    vorps           %ymm10, %ymm15, %ymm15
+
+    /* Plane pair 2: planes[4] in low lane, planes[5] in high lane. */
+    vbroadcastss    64(%rdi), %xmm7
+    vbroadcastss    80(%rdi), %xmm8
+    vinsertf128     $1, %xmm8, %ymm7, %ymm7
+
+    vbroadcastss    68(%rdi), %xmm8
+    vbroadcastss    84(%rdi), %xmm9
+    vinsertf128     $1, %xmm9, %ymm8, %ymm8
+
+    vbroadcastss    72(%rdi), %xmm9
+    vbroadcastss    88(%rdi), %xmm10
+    vinsertf128     $1, %xmm10, %ymm9, %ymm9
+
+    vbroadcastss    76(%rdi), %xmm10
+    vbroadcastss    92(%rdi), %xmm11
+    vinsertf128     $1, %xmm11, %ymm10, %ymm10
+
+    vfmadd231ps     %ymm0, %ymm7, %ymm10
+    vmulps          %ymm1, %ymm8, %ymm11
+    vfmadd231ps     %ymm2, %ymm9, %ymm11
+    vaddps          %ymm11, %ymm10, %ymm10
+    vcmpltps        %ymm3, %ymm10, %ymm10
+    vorps           %ymm10, %ymm15, %ymm15
+
+    /* Collapse both 128-bit lanes and invert culled mask into visible mask. */
+    vextractf128    $1, %ymm15, %xmm1
+    vorps           %xmm1, %xmm15, %xmm15
+    vmovmskps       %xmm15, %eax
+    xorl            $0x0f, %eax
+    vzeroupper
+    ret
+    .size kn_frustum_cull_sphere4_avx2, .-kn_frustum_cull_sphere4_avx2
+
+
+/*
+ * void kn_aabb_transform_batch_avx2(
+ *     float *out_wmin,      // %rdi (count * 3)
+ *     float *out_wmax,      // %rsi (count * 3)
+ *     const float *mats,    // %rdx (count * 16, row-major 4x4 affine)
+ *     const float *in_lmin, // %rcx (count * 3)
+ *     const float *in_lmax, // %r8  (count * 3)
+ *     size_t count)         // %r9
+ *
+ * Recomputes world-space AABBs using Arvo's center/extent transform:
+ *   c = 0.5*(lmin + lmax), e = 0.5*(lmax - lmin)
+ *   wc = M3x3 * c + t, we = |M3x3| * e
+ *   wmin = wc - we, wmax = wc + we
+ * Uses exact 3-float loads/stores so no past-the-end bytes are touched.
+ * Handles unaligned pointers, arbitrary count, and in-place aliasing.
+ */
+    .globl kn_aabb_transform_batch_avx2
+    .type  kn_aabb_transform_batch_avx2, @function
+    .p2align 4
+kn_aabb_transform_batch_avx2:
+    testq   %r9, %r9
+    jz      .Laabb_done
+
+    movl            $0x3f000000, %eax   /* 0.5f */
+    vmovd           %eax, %xmm14
+    vbroadcastss    %xmm14, %ymm14
+
+    movl            $0x7fffffff, %eax   /* abs mask */
+    vmovd           %eax, %xmm15
+    vbroadcastss    %xmm15, %ymm15
+
+    cmpq    $2, %r9
+    jb      .Laabb_tail
+
+    .p2align 4
+.Laabb_loop2:
+    /* Load lmin[0..1] into ymm0 and lmax[0..1] into ymm1 (3 floats each). */
+    vmovsd      0(%rcx), %xmm0
+    vinsertps   $0x20, 8(%rcx), %xmm0, %xmm0
+    vmovsd      12(%rcx), %xmm1
+    vinsertps   $0x20, 20(%rcx), %xmm1, %xmm1
+    vinsertf128 $1, %xmm1, %ymm0, %ymm0
+
+    vmovsd      0(%r8), %xmm2
+    vinsertps   $0x20, 8(%r8), %xmm2, %xmm2
+    vmovsd      12(%r8), %xmm3
+    vinsertps   $0x20, 20(%r8), %xmm3, %xmm3
+    vinsertf128 $1, %xmm3, %ymm2, %ymm1
+
+    /* Center c and half-extent e for both boxes. */
+    vaddps      %ymm1, %ymm0, %ymm2
+    vmulps      %ymm14, %ymm2, %ymm2
+    vsubps      %ymm0, %ymm1, %ymm3
+    vmulps      %ymm14, %ymm3, %ymm3
+
+    vpermilps   $0x00, %ymm2, %ymm4     /* cx */
+    vpermilps   $0x55, %ymm2, %ymm5     /* cy */
+    vpermilps   $0xAA, %ymm2, %ymm6     /* cz */
+    vpermilps   $0x00, %ymm3, %ymm7     /* ex */
+    vpermilps   $0x55, %ymm3, %ymm8     /* ey */
+    vpermilps   $0xAA, %ymm3, %ymm9     /* ez */
+
+    /* Load rows 0..2 of both row-major matrices and transpose to columns. */
+    vmovups     0(%rdx), %xmm0
+    vinsertf128 $1, 64(%rdx), %ymm0, %ymm0
+    vmovups     16(%rdx), %xmm1
+    vinsertf128 $1, 80(%rdx), %ymm1, %ymm1
+    vmovups     32(%rdx), %xmm2
+    vinsertf128 $1, 96(%rdx), %ymm2, %ymm2
+
+    vxorps      %ymm3, %ymm3, %ymm3
+    vunpcklps   %ymm1, %ymm0, %ymm10
+    vunpckhps   %ymm1, %ymm0, %ymm11
+    vunpcklps   %ymm3, %ymm2, %ymm12
+    vunpckhps   %ymm3, %ymm2, %ymm13
+    vshufps     $0x44, %ymm12, %ymm10, %ymm0    /* col0 */
+    vshufps     $0xEE, %ymm12, %ymm10, %ymm1    /* col1 */
+    vshufps     $0x44, %ymm13, %ymm11, %ymm2    /* col2 */
+    vshufps     $0xEE, %ymm13, %ymm11, %ymm3    /* col3 (translation) */
+
+    /* wc = col3 + col0*cx + col1*cy + col2*cz */
+    vfmadd231ps %ymm0, %ymm4, %ymm3
+    vfmadd231ps %ymm1, %ymm5, %ymm3
+    vfmadd231ps %ymm2, %ymm6, %ymm3
+
+    /* we = |col0|*ex + |col1|*ey + |col2|*ez */
+    vandps      %ymm15, %ymm0, %ymm0
+    vandps      %ymm15, %ymm1, %ymm1
+    vandps      %ymm15, %ymm2, %ymm2
+    vmulps      %ymm0, %ymm7, %ymm10
+    vfmadd231ps %ymm1, %ymm8, %ymm10
+    vfmadd231ps %ymm2, %ymm9, %ymm10
+
+    vsubps      %ymm10, %ymm3, %ymm11   /* wmin = wc - we */
+    vaddps      %ymm10, %ymm3, %ymm12   /* wmax = wc + we */
+
+    vmovsd      %xmm11, 0(%rdi)
+    vextractps  $2, %xmm11, 8(%rdi)
+    vextractf128 $1, %ymm11, %xmm11
+    vmovsd      %xmm11, 12(%rdi)
+    vextractps  $2, %xmm11, 20(%rdi)
+
+    vmovsd      %xmm12, 0(%rsi)
+    vextractps  $2, %xmm12, 8(%rsi)
+    vextractf128 $1, %ymm12, %xmm12
+    vmovsd      %xmm12, 12(%rsi)
+    vextractps  $2, %xmm12, 20(%rsi)
+
+    addq        $24, %rdi
+    addq        $24, %rsi
+    addq        $128, %rdx
+    addq        $24, %rcx
+    addq        $24, %r8
+    subq        $2, %r9
+    cmpq        $2, %r9
+    jae         .Laabb_loop2
+
+.Laabb_tail:
+    testq   %r9, %r9
+    jz      .Laabb_zero
+
+    vmovsd      0(%rcx), %xmm0
+    vinsertps   $0x20, 8(%rcx), %xmm0, %xmm0
+    vmovsd      0(%r8), %xmm1
+    vinsertps   $0x20, 8(%r8), %xmm1, %xmm1
+
+    vaddps      %xmm1, %xmm0, %xmm2
+    vmulps      %xmm14, %xmm2, %xmm2
+    vsubps      %xmm0, %xmm1, %xmm3
+    vmulps      %xmm14, %xmm3, %xmm3
+
+    vpermilps   $0x00, %xmm2, %xmm4
+    vpermilps   $0x55, %xmm2, %xmm5
+    vpermilps   $0xAA, %xmm2, %xmm6
+    vpermilps   $0x00, %xmm3, %xmm7
+    vpermilps   $0x55, %xmm3, %xmm8
+    vpermilps   $0xAA, %xmm3, %xmm9
+
+    vmovups     0(%rdx), %xmm0
+    vmovups     16(%rdx), %xmm1
+    vmovups     32(%rdx), %xmm2
+    vxorps      %xmm3, %xmm3, %xmm3
+    vunpcklps   %xmm1, %xmm0, %xmm10
+    vunpckhps   %xmm1, %xmm0, %xmm11
+    vunpcklps   %xmm3, %xmm2, %xmm12
+    vunpckhps   %xmm3, %xmm2, %xmm13
+    vshufps     $0x44, %xmm12, %xmm10, %xmm0
+    vshufps     $0xEE, %xmm12, %xmm10, %xmm1
+    vshufps     $0x44, %xmm13, %xmm11, %xmm2
+    vshufps     $0xEE, %xmm13, %xmm11, %xmm3
+
+    vfmadd231ps %xmm0, %xmm4, %xmm3
+    vfmadd231ps %xmm1, %xmm5, %xmm3
+    vfmadd231ps %xmm2, %xmm6, %xmm3
+
+    vandps      %xmm15, %xmm0, %xmm0
+    vandps      %xmm15, %xmm1, %xmm1
+    vandps      %xmm15, %xmm2, %xmm2
+    vmulps      %xmm0, %xmm7, %xmm10
+    vfmadd231ps %xmm1, %xmm8, %xmm10
+    vfmadd231ps %xmm2, %xmm9, %xmm10
+
+    vsubps      %xmm10, %xmm3, %xmm11
+    vaddps      %xmm10, %xmm3, %xmm12
+
+    vmovsd      %xmm11, 0(%rdi)
+    vextractps  $2, %xmm11, 8(%rdi)
+    vmovsd      %xmm12, 0(%rsi)
+    vextractps  $2, %xmm12, 8(%rsi)
+
+.Laabb_zero:
+    vzeroupper
+.Laabb_done:
+    ret
+    .size kn_aabb_transform_batch_avx2, .-kn_aabb_transform_batch_avx2
+
 #endif
 
 .section .note.GNU-stack,"",@progbits

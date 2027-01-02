@@ -16,6 +16,7 @@
 //   actions, no-ops without kn_brain (Decision 4): the kinds carry no trigger.
 #include <ai.h>
 #include <map_spatial.h>
+#include <kn_asm.h>
 #include <ai_parts.h> // v10.0.3 AI parts: preciseHits, ai.solid, the playAnim hold
 #include <ks_game.h> // v10.0.3 onAIDamage / onAIPartDamage / onAIDeath
 #include <net_ext.h>
@@ -967,26 +968,88 @@ static AICandidate ai_find_target(Game *game, GameAI *self, const vec3 point, co
     const int team = self->team;
     const int players = self->data.targets_players, ais = self->data.targets_ai;
     const float range = self->vision;
-    for (size_t i = 0; players && i < game->player_count; i++) {
-        Player *p = game->players[i];
-        if (!p || !p->active || p->notarget) continue; // /notarget
-        if (!furthest && ai_ignored(self, p->uid)) continue;
-        const float distance = ai_d3d(point, p->position);
-        if (!(distance <= range)) continue;
-        if ((best.player || best.ai) && (furthest ? !(best.distance < distance) : !(best.distance > distance))) continue;
-        if (!self->data.xray && !ai_can_see_from(game, p->position, p->height, point)) continue;
-        if (team && team == p->team) continue;
-        best = (AICandidate) {p, NULL, distance};
+    if (!(range >= 0.0f)) return best;
+    const int use_range_mask = isfinite(range) && range < 1e15f;
+    const float range_sq_slack = use_range_mask ? (range * range * 1.0001f + 1e-4f) : 0.0f;
+    const float pt[3] = {point.x, point.y, point.z};
+
+    if (players && game->player_count > 0) {
+        Player *p_batch[4];
+        float px[4], py[4], pz[4];
+        int fill = 0;
+        for (size_t i = 0; i <= game->player_count; i++) {
+            if (i < game->player_count) {
+                Player *p = game->players[i];
+                if (!p || !p->active || p->notarget) continue; // /notarget
+                if (!furthest && ai_ignored(self, p->uid)) continue;
+                p_batch[fill] = p;
+                px[fill] = p->position.x;
+                py[fill] = p->position.y;
+                pz[fill] = p->position.z;
+                fill++;
+                if (fill < 4) continue;
+            }
+            if (fill == 0) break;
+            uint32_t mask = 0xFu;
+            if (use_range_mask) {
+                for (int k = fill; k < 4; k++) {
+                    px[k] = px[0];
+                    py[k] = py[0];
+                    pz[k] = pz[0];
+                }
+                mask = kn_asm_vec3_dist_sq4(pt, px, py, pz, range_sq_slack, NULL);
+            }
+            for (int k = 0; k < fill; k++) {
+                if (!(mask & (1u << k))) continue;
+                Player *p = p_batch[k];
+                const float distance = ai_d3d(point, p->position);
+                if (!(distance <= range)) continue;
+                if ((best.player || best.ai) && (furthest ? !(best.distance < distance) : !(best.distance > distance))) continue;
+                if (!self->data.xray && !ai_can_see_from(game, p->position, p->height, point)) continue;
+                if (team && team == p->team) continue;
+                best = (AICandidate) {p, NULL, distance};
+            }
+            fill = 0;
+        }
     }
-    for (int i = 0; ais && game->ai && i < game->ai->count; i++) {
-        GameAI *a = &game->ai->ais[i];
-        if (!a->active || a->removed || a == self) continue;
-        const float distance = ai_d3d(point, a->position);
-        if (!(distance <= range)) continue;
-        if ((best.player || best.ai) && (furthest ? !(best.distance < distance) : !(best.distance > distance))) continue;
-        if (!self->data.xray && !ai_can_see_from(game, a->position, a->height, point)) continue;
-        if (team && team == a->team) continue;
-        best = (AICandidate) {NULL, a, distance};
+
+    if (ais && game->ai && game->ai->count > 0) {
+        GameAI *a_batch[4];
+        float ax[4], ay[4], az[4];
+        int fill = 0;
+        for (int i = 0; i <= game->ai->count; i++) {
+            if (i < game->ai->count) {
+                GameAI *a = &game->ai->ais[i];
+                if (!a->active || a->removed || a == self) continue;
+                a_batch[fill] = a;
+                ax[fill] = a->position.x;
+                ay[fill] = a->position.y;
+                az[fill] = a->position.z;
+                fill++;
+                if (fill < 4) continue;
+            }
+            if (fill == 0) break;
+            uint32_t mask = 0xFu;
+            if (use_range_mask) {
+                for (int k = fill; k < 4; k++) {
+                    ax[k] = ax[0];
+                    ay[k] = ay[0];
+                    az[k] = az[0];
+                }
+                mask = kn_asm_vec3_dist_sq4(pt, ax, ay, az, range_sq_slack, NULL);
+            }
+            for (int k = 0; k < fill; k++) {
+                if (!(mask & (1u << k))) continue;
+                GameAI *a = a_batch[k];
+                const float distance = ai_d3d(point, a->position);
+                if (!(distance <= range)) continue;
+                if ((best.player || best.ai) && (furthest ? !(best.distance < distance) : !(best.distance > distance))) continue;
+                if (!self->data.xray && !ai_can_see_from(game, a->position, a->height, point)) continue;
+                if (team && team == a->team) continue;
+                best = (AICandidate) {NULL, a, distance};
+            }
+            fill = 0;
+        }
     }
     return best;
 }
@@ -1678,6 +1741,67 @@ static int ai_object_collides(const Object *o) {
     return 1;
 }
 
+static void ai_collide_resolve_box(GameAI *ai, const Object *o, const float x, const float y, const float z,
+                                   const float w, const float h, const float l, const float q, const float mlt,
+                                   int *ramp_set, float *ramp_top) {
+    vec3 *p = &ai->position;
+    const float s = ai->scale;
+
+    if (o->ramp) {
+        if (p->y < y + h) {
+            const float dir = (float) AI_PI * 0.5f * (float) o->direction;
+            const vec2 at = {p->x + s * cosf(dir), p->z + s * sinf(dir)};
+            const float progress = fmaxf(0.0f, fminf(1.0f, progress_on_line(o->ramp->start, o->ramp->end, at)));
+            const float top = y - h + (h * 2.0f + 0.01f) * progress;
+            if (!*ramp_set) {
+                *ramp_set = 1;
+                *ramp_top = top;
+            }
+            if (p->y <= top && *ramp_top <= top) {
+                *ramp_top = top;
+                p->y = top;
+                ai->velocity.y = 0.0f;
+                ai->on_ground = 1;
+            }
+        }
+    } else if (o->redirection) {
+        // xVel / zVel along -dir + PI / 2 at cos(boostDr), boostDr = asin(sy / |(sy, sz)|)
+        const float dir = (float) AI_PI * 0.5f * (float) o->direction;
+        const float hyp = sqrtf(o->scale.y * o->scale.y + o->scale.z * o->scale.z);
+        const float boost_dr = hyp > 0.0f ? asinf(o->scale.y / hyp) : 0.0f;
+        const float v = ai->speed * mlt * q * 0.05f;
+        ai->velocity.x = v * sinf(-dir + (float) AI_PI / 2.0f) * cosf(boost_dr);
+        ai->velocity.z = v * cosf(-dir + (float) AI_PI / 2.0f) * cosf(boost_dr);
+    } else if (p->y < y + h && y + h - p->y <= 3.0f && ai->old.y < y + h) {
+        p->y = y + h;
+        ai->velocity.y = 0.0f;
+        ai->on_ground = 1;
+    } else if (ai->old.y >= y + h) {
+        p->y = y + h;
+        ai->velocity.y = 0.0f;
+        ai->on_ground = 1;
+    } else if (ai->old.x - s >= x + w - 0.00001f) {
+        p->x = x + w + s;
+        ai->velocity.x = 0.0f;
+    } else if (ai->old.x + s <= x - w + 0.00001f) {
+        p->x = x - w - s;
+        ai->velocity.x = 0.0f;
+    } else if (ai->old.z - s >= z + l - 0.00001f) {
+        p->z = z + l + s;
+        ai->velocity.z = 0.0f;
+    } else if (ai->old.z + s <= z - l + 0.00001f) {
+        p->z = z - l - s;
+        ai->velocity.z = 0.0f;
+    } else if (p->y < y + h && p->y > y - h && ai->old.y > y - h && ai->old.y < y + h) {
+        // embedded (fell into the object's footprint from below its top; the step-up above only
+        // lifts up to 3 units, and nothing else matched): the top is the way out, else the AI falls
+        // through the floor forever. KN fix for "walking AI falling through the floor" (v10.0.3)
+        p->y = y + h;
+        ai->velocity.y = 0.0f;
+        ai->on_ground = 1;
+    }
+}
+
 static void ai_collide_map(Game *game, GameAI *ai, const float q, const float mlt) {
     ai->on_ground = 0;
     if (!game->map) return;
@@ -1716,71 +1840,80 @@ static void ai_collide_map(Game *game, GameAI *ai, const float q, const float ml
     const size_t loop_count = use_cache ? s_col_count : map->object_count;
     int ramp_set = 0;
     float ramp_top = 0.0f;
-    for (size_t ci = 0; ci < loop_count; ci++) {
-        const size_t i = use_cache ? s_col_idx[ci] : ci;
-        const Object *o = game->map->objects[i];
-        if (!ai_object_collides(o)) continue;
-        // v7 boxes: centre x / y / z, half width / height / length
-        const vec3 size = object_box_size(o);
-        const float w = size.x * 0.5f, h = size.y * 0.5f, l = size.z * 0.5f;
-        const float x = o->position.x, y = o->position.y + h, z = o->position.z;
-        if (!ai_collides_acc(ai, x, y, z, w, h, l)) continue;
-        vec3 *p = &ai->position;
-        const float s = ai->scale;
 
-        if (o->ramp) {
-            if (p->y < y + h) {
-                const float dir = (float) AI_PI * 0.5f * (float) o->direction;
-                const vec2 at = {p->x + s * cosf(dir), p->z + s * sinf(dir)};
-                const float progress = fmaxf(0.0f, fminf(1.0f, progress_on_line(o->ramp->start, o->ramp->end, at)));
-                const float top = y - h + (h * 2.0f + 0.01f) * progress;
-                if (!ramp_set) {
-                    ramp_set = 1;
-                    ramp_top = top;
-                }
-                if (p->y <= top && ramp_top <= top) {
-                    ramp_top = top;
-                    p->y = top;
-                    ai->velocity.y = 0.0f;
-                    ai->on_ground = 1;
+    float qmin[3] = {
+        fminf(ai->position.x, ai->old.x) - ai->scale,
+        fminf(ai->position.y, ai->old.y),
+        fminf(ai->position.z, ai->old.z) - ai->scale,
+    };
+    float qmax[3] = {
+        fmaxf(ai->position.x, ai->old.x) + ai->scale,
+        fmaxf(ai->position.y, ai->old.y) + ai->height * 2.0f,
+        fmaxf(ai->position.z, ai->old.z) + ai->scale,
+    };
+
+    const Object *b_objs[4];
+    float b_x[4], b_y[4], b_z[4], b_w[4], b_h[4], b_l[4];
+    float b_minx[4], b_miny[4], b_minz[4], b_maxx[4], b_maxy[4], b_maxz[4];
+    int b_fill = 0;
+
+    for (size_t ci = 0; ci <= loop_count; ci++) {
+        if (ci < loop_count) {
+            const size_t i = use_cache ? s_col_idx[ci] : ci;
+            const Object *o = game->map->objects[i];
+            if (!ai_object_collides(o)) continue;
+            // v7 boxes: centre x / y / z, half width / height / length
+            const vec3 size = object_box_size(o);
+            const float w = size.x * 0.5f, h = size.y * 0.5f, l = size.z * 0.5f;
+            const float x = o->position.x, y = o->position.y + h, z = o->position.z;
+            b_objs[b_fill] = o;
+            b_x[b_fill] = x;
+            b_y[b_fill] = y;
+            b_z[b_fill] = z;
+            b_w[b_fill] = w;
+            b_h[b_fill] = h;
+            b_l[b_fill] = l;
+            b_minx[b_fill] = x - w;
+            b_maxx[b_fill] = x + w;
+            b_miny[b_fill] = y - h;
+            b_maxy[b_fill] = y + h;
+            b_minz[b_fill] = z - l;
+            b_maxz[b_fill] = z + l;
+            b_fill++;
+            if (b_fill < 4) continue;
+        }
+        if (b_fill == 0) break;
+
+        for (int k = b_fill; k < 4; k++) {
+            b_minx[k] = b_minx[0];
+            b_maxx[k] = b_maxx[0];
+            b_miny[k] = b_miny[0];
+            b_maxy[k] = b_maxy[0];
+            b_minz[k] = b_minz[0];
+            b_maxz[k] = b_maxz[0];
+        }
+        const uint32_t mask = kn_asm_aabb_overlap4(qmin, qmax, b_minx, b_miny, b_minz, b_maxx, b_maxy, b_maxz);
+        if (mask != 0) {
+            int pos_changed = 0;
+            for (int k = 0; k < b_fill; k++) {
+                /* If an earlier lane moved ai->position, re-test later lanes exactly. */
+                if (!(mask & (1u << k)) && !pos_changed) continue;
+                if (!ai_collides_acc(ai, b_x[k], b_y[k], b_z[k], b_w[k], b_h[k], b_l[k])) continue;
+                const vec3 before = ai->position;
+                ai_collide_resolve_box(ai, b_objs[k], b_x[k], b_y[k], b_z[k], b_w[k], b_h[k], b_l[k],
+                                       q, mlt, &ramp_set, &ramp_top);
+                if (ai->position.x != before.x || ai->position.y != before.y || ai->position.z != before.z) {
+                    pos_changed = 1;
+                    qmin[0] = fminf(ai->position.x, ai->old.x) - ai->scale;
+                    qmin[1] = fminf(ai->position.y, ai->old.y);
+                    qmin[2] = fminf(ai->position.z, ai->old.z) - ai->scale;
+                    qmax[0] = fmaxf(ai->position.x, ai->old.x) + ai->scale;
+                    qmax[1] = fmaxf(ai->position.y, ai->old.y) + ai->height * 2.0f;
+                    qmax[2] = fmaxf(ai->position.z, ai->old.z) + ai->scale;
                 }
             }
-        } else if (o->redirection) {
-            // xVel / zVel along -dir + PI / 2 at cos(boostDr), boostDr = asin(sy / |(sy, sz)|)
-            const float dir = (float) AI_PI * 0.5f * (float) o->direction;
-            const float hyp = sqrtf(o->scale.y * o->scale.y + o->scale.z * o->scale.z);
-            const float boost_dr = hyp > 0.0f ? asinf(o->scale.y / hyp) : 0.0f;
-            const float v = ai->speed * mlt * q * 0.05f;
-            ai->velocity.x = v * sinf(-dir + (float) AI_PI / 2.0f) * cosf(boost_dr);
-            ai->velocity.z = v * cosf(-dir + (float) AI_PI / 2.0f) * cosf(boost_dr);
-        } else if (p->y < y + h && y + h - p->y <= 3.0f && ai->old.y < y + h) {
-            p->y = y + h;
-            ai->velocity.y = 0.0f;
-            ai->on_ground = 1;
-        } else if (ai->old.y >= y + h) {
-            p->y = y + h;
-            ai->velocity.y = 0.0f;
-            ai->on_ground = 1;
-        } else if (ai->old.x - s >= x + w - 0.00001f) {
-            p->x = x + w + s;
-            ai->velocity.x = 0.0f;
-        } else if (ai->old.x + s <= x - w + 0.00001f) {
-            p->x = x - w - s;
-            ai->velocity.x = 0.0f;
-        } else if (ai->old.z - s >= z + l - 0.00001f) {
-            p->z = z + l + s;
-            ai->velocity.z = 0.0f;
-        } else if (ai->old.z + s <= z - l + 0.00001f) {
-            p->z = z - l - s;
-            ai->velocity.z = 0.0f;
-        } else if (p->y < y + h && p->y > y - h && ai->old.y > y - h && ai->old.y < y + h) {
-            // embedded (fell into the object's footprint from below its top; the step-up above only
-            // lifts up to 3 units, and nothing else matched): the top is the way out, else the AI falls
-            // through the floor forever. KN fix for "walking AI falling through the floor" (v10.0.3)
-            p->y = y + h;
-            ai->velocity.y = 0.0f;
-            ai->on_ground = 1;
         }
+        b_fill = 0;
     }
 }
 
@@ -2500,23 +2633,52 @@ void game_ai_sync(Game *game) {
         if (ai->sent_non_players) ai_parts_send(game, ai, NET_TARGET_NON_PLAYERS);
     }
 
+    const float sync_range_sq_slack = GAME_AI_SYNC_RANGE * GAME_AI_SYNC_RANGE * 1.0001f + 1e-4f;
     for (size_t p = 0; p < game->player_count; p++) {
         const Player *player = game->players[p];
         if (!player || !player->active) continue;
+        const float p_pos[3] = {player->position.x, player->position.y, player->position.z};
         int count = 0;
-        for (int i = 0; i < list->count; i++) {
-            GameAI *ai = &list->ais[i];
-            // alwaysSync (AI.spawn, v10.0.3) skips the range: the AI is synced to every player
-            if (!ai->active || ai->removed || (!ai->data.always_sync && ai_d3d(player->position, ai->position) > GAME_AI_SYNC_RANGE)) continue;
-            if (ai_sent_to(game, ai, player->uid)) {
-                ai_sync_entry(ai, &entries[count]);
-                ai_sync_entry_v7(ai, &entries7[count]);
-                count++;
-            } else {
-                ai_send_add(game, player->uid, ai);
-                // getData's pg / hn / hc / sp (v10.0.3 :205151-205152): KN's "aai" has no room, the "aip" follows it
-                if (ai_parts_has_state(game, ai)) ai_parts_send(game, ai, player->uid);
+        GameAI *a_batch[4];
+        float ax[4], ay[4], az[4];
+        uint32_t always_mask = 0;
+        int fill = 0;
+        for (int i = 0; i <= list->count; i++) {
+            if (i < list->count) {
+                GameAI *ai = &list->ais[i];
+                if (!ai->active || ai->removed) continue;
+                a_batch[fill] = ai;
+                ax[fill] = ai->position.x;
+                ay[fill] = ai->position.y;
+                az[fill] = ai->position.z;
+                if (ai->data.always_sync) always_mask |= (1u << fill);
+                fill++;
+                if (fill < 4) continue;
             }
+            if (fill == 0) break;
+            for (int k = fill; k < 4; k++) {
+                ax[k] = ax[0];
+                ay[k] = ay[0];
+                az[k] = az[0];
+            }
+            const uint32_t mask = kn_asm_vec3_dist_sq4(p_pos, ax, ay, az, sync_range_sq_slack, NULL) | always_mask;
+            for (int k = 0; k < fill; k++) {
+                if (!(mask & (1u << k))) continue;
+                GameAI *ai = a_batch[k];
+                // alwaysSync (AI.spawn, v10.0.3) skips the range: the AI is synced to every player
+                if (!ai->data.always_sync && ai_d3d(player->position, ai->position) > GAME_AI_SYNC_RANGE) continue;
+                if (ai_sent_to(game, ai, player->uid)) {
+                    ai_sync_entry(ai, &entries[count]);
+                    ai_sync_entry_v7(ai, &entries7[count]);
+                    count++;
+                } else {
+                    ai_send_add(game, player->uid, ai);
+                    // getData's pg / hn / hc / sp (v10.0.3 :205151-205152): KN's "aai" has no room, the "aip" follows it
+                    if (ai_parts_has_state(game, ai)) ai_parts_send(game, ai, player->uid);
+                }
+            }
+            always_mask = 0;
+            fill = 0;
         }
         ai_send_sync(game, player->uid, entries, count);
         ai_send_sync_v7(game, player->uid, entries7, count);
