@@ -354,7 +354,17 @@ void kn_ws_unmask_scalar(uint8_t *buf, size_t len, uint32_t mask) {
     }
     uint8_t key[4];
     memcpy(key, &mask, 4);
-    for (size_t i = 0; i < len; i++) {
+    size_t i = 0;
+    if (len >= 8) {
+        uint64_t m64 = (uint64_t)mask | ((uint64_t)mask << 32);
+        for (; i + 8 <= len; i += 8) {
+            uint64_t v;
+            memcpy(&v, buf + i, 8);
+            v ^= m64;
+            memcpy(buf + i, &v, 8);
+        }
+    }
+    for (; i < len; i++) {
         buf[i] ^= key[i & 3u];
     }
 }
@@ -365,7 +375,17 @@ void kn_ws_mask_copy_scalar(uint8_t *dst, const uint8_t *src, size_t len, uint32
     }
     uint8_t key[4];
     memcpy(key, &mask, 4);
-    for (size_t i = 0; i < len; i++) {
+    size_t i = 0;
+    if (len >= 8) {
+        uint64_t m64 = (uint64_t)mask | ((uint64_t)mask << 32);
+        for (; i + 8 <= len; i += 8) {
+            uint64_t v;
+            memcpy(&v, src + i, 8);
+            v ^= m64;
+            memcpy(dst + i, &v, 8);
+        }
+    }
+    for (; i < len; i++) {
         dst[i] = (uint8_t)(src[i] ^ key[i & 3u]);
     }
 }

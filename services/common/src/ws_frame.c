@@ -4,6 +4,62 @@
 
 #include <string.h>
 
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+/* Targets that link kn_shared (for example server_bin) override these weak refs;
+ * standalone knsvc consumers fall back to the portable 8-byte XOR loops below. */
+extern void kn_asm_ws_unmask(uint8_t *buf, size_t len, uint32_t mask);
+extern void kn_asm_ws_mask_copy(uint8_t *dst, const uint8_t *src, size_t len, uint32_t mask);
+#pragma weak kn_asm_ws_unmask
+#pragma weak kn_asm_ws_mask_copy
+#endif
+
+static inline uint32_t ws_mask_rotate(const uint8_t mask[4], size_t offset) {
+    size_t r = offset & 3u;
+    uint8_t rot[4] = {
+        mask[r],
+        mask[(r + 1u) & 3u],
+        mask[(r + 2u) & 3u],
+        mask[(r + 3u) & 3u],
+    };
+    uint32_t m32;
+    memcpy(&m32, rot, 4);
+    return m32;
+}
+
+static void ws_mask_scalar(uint8_t *data, size_t len, const uint8_t mask[4], size_t offset) {
+    size_t i = 0;
+    if (len >= 8) {
+        uint8_t m8[8];
+        for (size_t k = 0; k < 8; k++) m8[k] = mask[(offset + k) & 3];
+        uint64_t m64;
+        memcpy(&m64, m8, 8);
+        for (; i + 8 <= len; i += 8) {
+            uint64_t v;
+            memcpy(&v, data + i, 8);
+            v ^= m64;
+            memcpy(data + i, &v, 8);
+        }
+    }
+    for (; i < len; i++) data[i] ^= mask[(i + offset) & 3];
+}
+
+static void ws_mask_copy_scalar(uint8_t *dst, const uint8_t *src, size_t len, const uint8_t mask[4]) {
+    size_t i = 0;
+    if (len >= 8) {
+        uint8_t m8[8];
+        for (size_t k = 0; k < 8; k++) m8[k] = mask[k & 3];
+        uint64_t m64;
+        memcpy(&m64, m8, 8);
+        for (; i + 8 <= len; i += 8) {
+            uint64_t v;
+            memcpy(&v, src + i, 8);
+            v ^= m64;
+            memcpy(dst + i, &v, 8);
+        }
+    }
+    for (; i < len; i++) dst[i] = (uint8_t)(src[i] ^ mask[i & 3]);
+}
+
 int kn_ws_frame_parse(const uint8_t *d, size_t len, kn_ws_frame *f) {
     memset(f, 0, sizeof *f);
     if (len < 2) return 0;
@@ -40,20 +96,14 @@ int kn_ws_frame_parse(const uint8_t *d, size_t len, kn_ws_frame *f) {
 }
 
 void kn_ws_mask(uint8_t *data, size_t len, const uint8_t mask[4], size_t offset) {
-    size_t i = 0;
-    if (len >= 8) {
-        uint8_t m8[8];
-        for (size_t k = 0; k < 8; k++) m8[k] = mask[(offset + k) & 3];
-        uint64_t m64;
-        memcpy(&m64, m8, 8);
-        for (; i + 8 <= len; i += 8) {
-            uint64_t v;
-            memcpy(&v, data + i, 8);
-            v ^= m64;
-            memcpy(data + i, &v, 8);
-        }
+    if (!len) return;
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+    if (kn_asm_ws_unmask) {
+        kn_asm_ws_unmask(data, len, ws_mask_rotate(mask, offset));
+        return;
     }
-    for (; i < len; i++) data[i] ^= mask[(i + offset) & 3];
+#endif
+    ws_mask_scalar(data, len, mask, offset);
 }
 
 int kn_ws_frame_encode(kn_buf *out, int opcode, int fin, const void *payload, size_t len, const uint8_t mask[4]) {
@@ -80,9 +130,24 @@ int kn_ws_frame_encode(kn_buf *out, int opcode, int fin, const void *payload, si
     if (kn_buf_reserve(out, hl + len) != 0) return -1;
     kn_buf_append(out, h, hl);
     if (len) {
-        size_t at = out->len;
-        kn_buf_append(out, payload, len);
-        if (mask) kn_ws_mask((uint8_t *)out->data + at, len, mask, 0);
+        if (mask) {
+            uint8_t *dst = (uint8_t *)out->data + out->len;
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+            if (kn_asm_ws_mask_copy) {
+                uint32_t m32;
+                memcpy(&m32, mask, 4);
+                kn_asm_ws_mask_copy(dst, (const uint8_t *)payload, len, m32);
+                out->len += len;
+                out->data[out->len] = 0;
+                return 0;
+            }
+#endif
+            ws_mask_copy_scalar(dst, (const uint8_t *)payload, len, mask);
+            out->len += len;
+            out->data[out->len] = 0;
+        } else {
+            kn_buf_append(out, payload, len);
+        }
     }
     return 0;
 }

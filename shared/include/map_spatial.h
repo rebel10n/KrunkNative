@@ -136,4 +136,9 @@ static inline float map_spatial_ray_box(const vec3 origin, const vec3 dir, const
     return tmin <= tmax && tmin > 0.0f ? tmin : -1.0f;
 }
 
+// Batched 4-wide ray vs MapShootableBox (rotated Y-OBB or axis-aligned) using kn_asm_ray_obb4.
+// Matches map_spatial_ray_box() hit filtering: active lanes hit iff 0 < t <= t_max (misses write -1.0f).
+uint32_t map_spatial_ray_obb4(const MapShootableBox *const boxes[4], int count,
+                              vec3 origin, vec3 dir, float t_max, float out_tmin[4]);
+
 #endif

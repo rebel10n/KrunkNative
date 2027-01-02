@@ -3380,6 +3380,9 @@ static void combat_trace(Player *shooter, const vec3 origin, const vec3 dir, con
         float b_minx[4], b_miny[4], b_minz[4], b_maxx[4], b_maxy[4], b_maxz[4], b_tmin[4];
         const MapShootableBox *b_ptrs[4];
         int b_fill = 0;
+        const MapShootableBox *obb_ptrs[4];
+        float obb_tmin[4];
+        int obb_fill = 0;
         for (size_t i = 0; i < box_count; i++) {
             const MapShootableBox *b = &boxes[i];
             if (!(b->flags & MAP_SHOOT_COMBAT)) continue;
@@ -3396,11 +3399,17 @@ static void combat_trace(Player *shooter, const vec3 origin, const vec3 dir, con
                 b->max_y < rmin_y || b->min_y > rmax_y ||
                 b->max_z < rmin_z || b->min_z > rmax_z) continue;
             if (b->rotated) {
-                t = map_spatial_ray_box(origin, dir, b);
-                if (t <= 0.0f || t > 1.0f) continue;
-                const Object *object = game->map->objects[b->object_index];
-                if (!object->active) continue;
-                hit_list_push(hits, (Hit) {object, NULL, t});
+                obb_ptrs[obb_fill++] = b;
+                if (obb_fill == 4) {
+                    const uint32_t mask = map_spatial_ray_obb4(obb_ptrs, 4, origin, dir, 1.0f, obb_tmin);
+                    for (int k = 0; k < 4; k++) {
+                        if (!(mask & (1u << k))) continue;
+                        const Object *object = game->map->objects[obb_ptrs[k]->object_index];
+                        if (!object->active) continue;
+                        hit_list_push(hits, (Hit) {object, NULL, obb_tmin[k]});
+                    }
+                    obb_fill = 0;
+                }
                 continue;
             }
             b_minx[b_fill] = b->min_x;
@@ -3423,6 +3432,15 @@ static void combat_trace(Player *shooter, const vec3 origin, const vec3 dir, con
                     hit_list_push(hits, (Hit) {object, NULL, tk});
                 }
                 b_fill = 0;
+            }
+        }
+        if (obb_fill > 0) {
+            const uint32_t mask = map_spatial_ray_obb4(obb_ptrs, obb_fill, origin, dir, 1.0f, obb_tmin);
+            for (int k = 0; k < obb_fill; k++) {
+                if (!(mask & (1u << k))) continue;
+                const Object *object = game->map->objects[obb_ptrs[k]->object_index];
+                if (!object->active) continue;
+                hit_list_push(hits, (Hit) {object, NULL, obb_tmin[k]});
             }
         }
         if (b_fill > 0) {
@@ -3551,6 +3569,14 @@ int game_raycast(Game *game, const vec3 origin, vec3 dir, const float range, con
         const int allow_dyn = (flags & GAME_RAY_DYNAMIC) != 0;
         const MapShootableBox *boxes = spatial->shootables;
         const size_t box_count = spatial->shootable_count;
+        const float ray_o[3] = {origin.x, origin.y, origin.z};
+        const float ray_inv[3] = {inv_seg.x, inv_seg.y, inv_seg.z};
+        float b_minx[4], b_miny[4], b_minz[4], b_maxx[4], b_maxy[4], b_maxz[4], b_tmin[4];
+        const MapShootableBox *b_ptrs[4];
+        int b_fill = 0;
+        const MapShootableBox *obb_ptrs[4];
+        float obb_tmin[4];
+        int obb_fill = 0;
         for (size_t i = 0; i < box_count; i++) {
             const MapShootableBox *b = &boxes[i];
             if (!(b->flags & MAP_SHOOT_GAME_RAY)) continue;
@@ -3558,22 +3584,118 @@ int game_raycast(Game *game, const vec3 origin, vec3 dir, const float range, con
             if (b->max_x < rmin_x || b->min_x > rmax_x ||
                 b->max_y < rmin_y || b->min_y > rmax_y ||
                 b->max_z < rmin_z || b->min_z > rmax_z) continue;
-            const float t = combat_ray_box_fast(origin, seg, inv_seg, b);
-            if (t <= 0.0f || t > 1.0f || t >= best) continue;
-            const Object *object = game->map->objects[b->object_index];
-            if (!object->active) continue;
-            best = t;
-            kind = GAME_RAY_OBJECT;
-            object_index = b->object_index;
-            object_hit = object;
-            player_hit = NULL;
-            // Tighten ray AABB to [origin, origin + seg * best] to reject farther boxes early.
-            rmin_x = fminf(origin.x, origin.x + seg.x * best) - eps_x;
-            rmax_x = fmaxf(origin.x, origin.x + seg.x * best) + eps_x;
-            rmin_y = fminf(origin.y, origin.y + seg.y * best) - eps_y;
-            rmax_y = fmaxf(origin.y, origin.y + seg.y * best) + eps_y;
-            rmin_z = fminf(origin.z, origin.z + seg.z * best) - eps_z;
-            rmax_z = fmaxf(origin.z, origin.z + seg.z * best) + eps_z;
+            if (b->rotated) {
+                obb_ptrs[obb_fill++] = b;
+                if (obb_fill == 4) {
+                    const float t_max = best < 1.0f ? best : 1.0f;
+                    const uint32_t mask = map_spatial_ray_obb4(obb_ptrs, 4, origin, seg, t_max, obb_tmin);
+                    int improved = 0;
+                    for (int k = 0; k < 4; k++) {
+                        if (!(mask & (1u << k))) continue;
+                        const float tk = obb_tmin[k];
+                        const int idx = obb_ptrs[k]->object_index;
+                        if (!(tk < best || (tk == best && idx < object_index))) continue;
+                        const Object *object = game->map->objects[idx];
+                        if (!object->active) continue;
+                        best = tk;
+                        kind = GAME_RAY_OBJECT;
+                        object_index = idx;
+                        object_hit = object;
+                        player_hit = NULL;
+                        improved = 1;
+                    }
+                    if (improved) {
+                        rmin_x = fminf(origin.x, origin.x + seg.x * best) - eps_x;
+                        rmax_x = fmaxf(origin.x, origin.x + seg.x * best) + eps_x;
+                        rmin_y = fminf(origin.y, origin.y + seg.y * best) - eps_y;
+                        rmax_y = fmaxf(origin.y, origin.y + seg.y * best) + eps_y;
+                        rmin_z = fminf(origin.z, origin.z + seg.z * best) - eps_z;
+                        rmax_z = fmaxf(origin.z, origin.z + seg.z * best) + eps_z;
+                    }
+                    obb_fill = 0;
+                }
+                continue;
+            }
+            b_minx[b_fill] = b->min_x;
+            b_miny[b_fill] = b->min_y;
+            b_minz[b_fill] = b->min_z;
+            b_maxx[b_fill] = b->max_x;
+            b_maxy[b_fill] = b->max_y;
+            b_maxz[b_fill] = b->max_z;
+            b_ptrs[b_fill] = b;
+            b_fill++;
+            if (b_fill == 4) {
+                const float t_max = best < 1.0f ? best : 1.0f;
+                const uint32_t mask = kn_asm_ray_aabb4(ray_o, ray_inv, b_minx, b_miny, b_minz,
+                                                       b_maxx, b_maxy, b_maxz, t_max, b_tmin);
+                int improved = 0;
+                for (int k = 0; k < 4; k++) {
+                    if (!(mask & (1u << k))) continue;
+                    const float tk = b_tmin[k];
+                    const int idx = b_ptrs[k]->object_index;
+                    if (tk <= 0.0f || tk > 1.0f || !(tk < best || (tk == best && idx < object_index))) continue;
+                    const Object *object = game->map->objects[idx];
+                    if (!object->active) continue;
+                    best = tk;
+                    kind = GAME_RAY_OBJECT;
+                    object_index = idx;
+                    object_hit = object;
+                    player_hit = NULL;
+                    improved = 1;
+                }
+                if (improved) {
+                    rmin_x = fminf(origin.x, origin.x + seg.x * best) - eps_x;
+                    rmax_x = fmaxf(origin.x, origin.x + seg.x * best) + eps_x;
+                    rmin_y = fminf(origin.y, origin.y + seg.y * best) - eps_y;
+                    rmax_y = fmaxf(origin.y, origin.y + seg.y * best) + eps_y;
+                    rmin_z = fminf(origin.z, origin.z + seg.z * best) - eps_z;
+                    rmax_z = fmaxf(origin.z, origin.z + seg.z * best) + eps_z;
+                }
+                b_fill = 0;
+            }
+        }
+        if (obb_fill > 0) {
+            const float t_max = best < 1.0f ? best : 1.0f;
+            const uint32_t mask = map_spatial_ray_obb4(obb_ptrs, obb_fill, origin, seg, t_max, obb_tmin);
+            for (int k = 0; k < obb_fill; k++) {
+                if (!(mask & (1u << k))) continue;
+                const float tk = obb_tmin[k];
+                const int idx = obb_ptrs[k]->object_index;
+                if (!(tk < best || (tk == best && idx < object_index))) continue;
+                const Object *object = game->map->objects[idx];
+                if (!object->active) continue;
+                best = tk;
+                kind = GAME_RAY_OBJECT;
+                object_index = idx;
+                object_hit = object;
+                player_hit = NULL;
+            }
+        }
+        if (b_fill > 0) {
+            for (int k = b_fill; k < 4; k++) {
+                b_minx[k] = b_minx[0];
+                b_miny[k] = b_miny[0];
+                b_minz[k] = b_minz[0];
+                b_maxx[k] = b_maxx[0];
+                b_maxy[k] = b_maxy[0];
+                b_maxz[k] = b_maxz[0];
+            }
+            const float t_max = best < 1.0f ? best : 1.0f;
+            const uint32_t mask = kn_asm_ray_aabb4(ray_o, ray_inv, b_minx, b_miny, b_minz,
+                                                   b_maxx, b_maxy, b_maxz, t_max, b_tmin);
+            for (int k = 0; k < b_fill; k++) {
+                if (!(mask & (1u << k))) continue;
+                const float tk = b_tmin[k];
+                const int idx = b_ptrs[k]->object_index;
+                if (tk <= 0.0f || tk > 1.0f || !(tk < best || (tk == best && idx < object_index))) continue;
+                const Object *object = game->map->objects[idx];
+                if (!object->active) continue;
+                best = tk;
+                kind = GAME_RAY_OBJECT;
+                object_index = idx;
+                object_hit = object;
+                player_hit = NULL;
+            }
         }
     } else {
         for (size_t i = 0; i < game->map->object_count; i++) {
@@ -4485,21 +4607,103 @@ static void combat_try_grapple(Player *player, const int fire) {
         float rmax_z = fmaxf(origin.z, origin.z + dir.z) + eps_z;
         const MapShootableBox *boxes = spatial->shootables;
         const size_t box_count = spatial->shootable_count;
+        const float ray_o[3] = {origin.x, origin.y, origin.z};
+        const float ray_inv[3] = {inv_dir.x, inv_dir.y, inv_dir.z};
+        float b_minx[4], b_miny[4], b_minz[4], b_maxx[4], b_maxy[4], b_maxz[4], b_tmin[4];
+        const MapShootableBox *b_ptrs[4];
+        int b_fill = 0;
+        const MapShootableBox *obb_ptrs[4];
+        float obb_tmin[4];
+        int obb_fill = 0;
         for (size_t i = 0; i < box_count; i++) {
             const MapShootableBox *b = &boxes[i];
             if (!(b->flags & MAP_SHOOT_COMBAT) || (b->flags & MAP_SHOOT_NO_GRAPPLE)) continue;
             if (b->max_x < rmin_x || b->min_x > rmax_x ||
                 b->max_y < rmin_y || b->min_y > rmax_y ||
                 b->max_z < rmin_z || b->min_z > rmax_z) continue;
-            const float t = combat_ray_box_fast(origin, dir, inv_dir, b);
-            if (t > 0.0f && t <= 1.0f && t < best && game->map->objects[b->object_index]->active) {
-                best = t;
-                rmin_x = fminf(origin.x, origin.x + dir.x * best) - eps_x;
-                rmax_x = fmaxf(origin.x, origin.x + dir.x * best) + eps_x;
-                rmin_y = fminf(origin.y, origin.y + dir.y * best) - eps_y;
-                rmax_y = fmaxf(origin.y, origin.y + dir.y * best) + eps_y;
-                rmin_z = fminf(origin.z, origin.z + dir.z * best) - eps_z;
-                rmax_z = fmaxf(origin.z, origin.z + dir.z * best) + eps_z;
+            if (b->rotated) {
+                obb_ptrs[obb_fill++] = b;
+                if (obb_fill == 4) {
+                    const float t_max = best < 1.0f ? best : 1.0f;
+                    const uint32_t mask = map_spatial_ray_obb4(obb_ptrs, 4, origin, dir, t_max, obb_tmin);
+                    int improved = 0;
+                    for (int k = 0; k < 4; k++) {
+                        if (!(mask & (1u << k))) continue;
+                        const float tk = obb_tmin[k];
+                        if (tk < best && game->map->objects[obb_ptrs[k]->object_index]->active) {
+                            best = tk;
+                            improved = 1;
+                        }
+                    }
+                    if (improved) {
+                        rmin_x = fminf(origin.x, origin.x + dir.x * best) - eps_x;
+                        rmax_x = fmaxf(origin.x, origin.x + dir.x * best) + eps_x;
+                        rmin_y = fminf(origin.y, origin.y + dir.y * best) - eps_y;
+                        rmax_y = fmaxf(origin.y, origin.y + dir.y * best) + eps_y;
+                        rmin_z = fminf(origin.z, origin.z + dir.z * best) - eps_z;
+                        rmax_z = fmaxf(origin.z, origin.z + dir.z * best) + eps_z;
+                    }
+                    obb_fill = 0;
+                }
+                continue;
+            }
+            b_minx[b_fill] = b->min_x;
+            b_miny[b_fill] = b->min_y;
+            b_minz[b_fill] = b->min_z;
+            b_maxx[b_fill] = b->max_x;
+            b_maxy[b_fill] = b->max_y;
+            b_maxz[b_fill] = b->max_z;
+            b_ptrs[b_fill] = b;
+            b_fill++;
+            if (b_fill == 4) {
+                const float t_max = best < 1.0f ? best : 1.0f;
+                const uint32_t mask = kn_asm_ray_aabb4(ray_o, ray_inv, b_minx, b_miny, b_minz,
+                                                       b_maxx, b_maxy, b_maxz, t_max, b_tmin);
+                int improved = 0;
+                for (int k = 0; k < 4; k++) {
+                    if (!(mask & (1u << k))) continue;
+                    const float tk = b_tmin[k];
+                    if (tk > 0.0f && tk <= 1.0f && tk < best && game->map->objects[b_ptrs[k]->object_index]->active) {
+                        best = tk;
+                        improved = 1;
+                    }
+                }
+                if (improved) {
+                    rmin_x = fminf(origin.x, origin.x + dir.x * best) - eps_x;
+                    rmax_x = fmaxf(origin.x, origin.x + dir.x * best) + eps_x;
+                    rmin_y = fminf(origin.y, origin.y + dir.y * best) - eps_y;
+                    rmax_y = fmaxf(origin.y, origin.y + dir.y * best) + eps_y;
+                    rmin_z = fminf(origin.z, origin.z + dir.z * best) - eps_z;
+                    rmax_z = fmaxf(origin.z, origin.z + dir.z * best) + eps_z;
+                }
+                b_fill = 0;
+            }
+        }
+        if (obb_fill > 0) {
+            const float t_max = best < 1.0f ? best : 1.0f;
+            const uint32_t mask = map_spatial_ray_obb4(obb_ptrs, obb_fill, origin, dir, t_max, obb_tmin);
+            for (int k = 0; k < obb_fill; k++) {
+                if (!(mask & (1u << k))) continue;
+                const float tk = obb_tmin[k];
+                if (tk < best && game->map->objects[obb_ptrs[k]->object_index]->active) best = tk;
+            }
+        }
+        if (b_fill > 0) {
+            for (int k = b_fill; k < 4; k++) {
+                b_minx[k] = b_minx[0];
+                b_miny[k] = b_miny[0];
+                b_minz[k] = b_minz[0];
+                b_maxx[k] = b_maxx[0];
+                b_maxy[k] = b_maxy[0];
+                b_maxz[k] = b_maxz[0];
+            }
+            const float t_max = best < 1.0f ? best : 1.0f;
+            const uint32_t mask = kn_asm_ray_aabb4(ray_o, ray_inv, b_minx, b_miny, b_minz,
+                                                   b_maxx, b_maxy, b_maxz, t_max, b_tmin);
+            for (int k = 0; k < b_fill; k++) {
+                if (!(mask & (1u << k))) continue;
+                const float tk = b_tmin[k];
+                if (tk > 0.0f && tk <= 1.0f && tk < best && game->map->objects[b_ptrs[k]->object_index]->active) best = tk;
             }
         }
     } else {

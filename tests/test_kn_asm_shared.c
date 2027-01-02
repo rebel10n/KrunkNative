@@ -247,6 +247,40 @@ static int test_ws_unmask(uint32_t *out_mismatches) {
         }
     }
 
+    /* Offset-rotated ws_unmask across offsets 0..3, unaligned buffers, lengths 0..4099. */
+    for (size_t mi = 0; mi < sizeof(masks) / sizeof(masks[0]); mi++) {
+        uint8_t mbytes[4];
+        memcpy(mbytes, &masks[mi], 4);
+        for (size_t rot = 0; rot < 4; rot++) {
+            uint8_t rbytes[4] = {
+                mbytes[rot],
+                mbytes[(rot + 1u) & 3u],
+                mbytes[(rot + 2u) & 3u],
+                mbytes[(rot + 3u) & 3u],
+            };
+            uint32_t rmask = 0;
+            memcpy(&rmask, rbytes, 4);
+            size_t align = ((mi + rot) & 15u) + 1;
+            const size_t lens[] = {0, 1, 2, 3, 4, 7, 8, 15, 31, 32, 33, 127, 128, 129, 513, 4095, 4096, 4099};
+            for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+                size_t len = lens[li];
+                memcpy(ref + align, orig + align, len);
+                memcpy(got + align, orig + align, len);
+                for (size_t i = 0; i < len; i++) {
+                    ref[align + i] ^= mbytes[(i + rot) & 3u];
+                }
+                kn_asm_ws_unmask(got + align, len, rmask);
+                if (memcmp(ref + align, got + align, len) != 0) {
+                    mismatches++;
+                }
+                kn_asm_ws_unmask(got + align, len, rmask);
+                if (memcmp(orig + align, got + align, len) != 0) {
+                    mismatches++;
+                }
+            }
+        }
+    }
+
     memcpy(ref, orig, 65536);
     memcpy(got, orig, 65536);
     kn_ws_unmask_scalar(ref, 65536, 0x89abcdefu);

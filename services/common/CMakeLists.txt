@@ -104,7 +104,7 @@ if (KNSVC_REDIS)
 endif ()
 
 # ---- tests (ctest; DB tests skip with code 77 when PostgreSQL is unreachable)
-set(KNSVC_TESTS buf config crypto msgpack loop http ws forwarded)
+set(KNSVC_TESTS buf config crypto msgpack loop http ws ws_frame forwarded)
 foreach (t IN LISTS KNSVC_TESTS)
     if (NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${t}.c)
         continue()
