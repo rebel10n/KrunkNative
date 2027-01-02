@@ -873,6 +873,32 @@ int kn_u32_minmax_scalar(const uint32_t *data, size_t count, uint32_t *out_min, 
     return 1;
 }
 
+int kn_ascii_all_printable_scalar(const char *s, size_t len) {
+    if (!s || len == 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if ((unsigned char)(c - 0x20u) > 0x5Eu) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+size_t kn_u32_eq_count_scalar(const uint32_t *data, size_t count, uint32_t needle) {
+    if (!data || count == 0) {
+        return 0;
+    }
+    size_t hits = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (data[i] == needle) {
+            hits++;
+        }
+    }
+    return hits;
+}
+
 uint32_t kn_aabb_overlap4_scalar(
     const float qmin[3],
     const float qmax[3],
@@ -2212,6 +2238,62 @@ int kn_u32_minmax_wasm_simd128(const uint32_t *data, size_t count, uint32_t *out
     return 1;
 }
 
+int kn_ascii_all_printable_wasm_simd128(const char *s, size_t len) {
+    if (!s || len == 0) {
+        return 0;
+    }
+    const uint8_t *p = (const uint8_t *)s;
+    const v128_t bias = wasm_i8x16_splat((int8_t)0xA0);
+    const v128_t lim = wasm_i8x16_splat((int8_t)0xDE);
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const v128_t v = wasm_v128_load(p + i);
+        const v128_t bad = wasm_i8x16_gt(wasm_i8x16_sub(v, bias), lim);
+        if (wasm_i8x16_bitmask(bad) != 0) {
+            return 0;
+        }
+    }
+    for (; i < len; i++) {
+        unsigned char c = p[i];
+        if ((unsigned char)(c - 0x20u) > 0x5Eu) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+size_t kn_u32_eq_count_wasm_simd128(const uint32_t *data, size_t count, uint32_t needle) {
+    if (!data || count == 0) {
+        return 0;
+    }
+    const v128_t vn = wasm_i32x4_splat((int32_t)needle);
+    size_t hits = 0;
+    size_t i = 0;
+    /* Accumulate lane-wise -(-1) in bounded chunks so 32-bit lanes cannot overflow. */
+    while (i + 4 <= count) {
+        size_t chunk = (count - i) & ~(size_t)3u;
+        if (chunk > (1u << 28)) {
+            chunk = (1u << 28);
+        }
+        size_t end = i + chunk;
+        v128_t acc = wasm_i32x4_splat(0);
+        for (; i < end; i += 4) {
+            const v128_t v = wasm_v128_load(data + i);
+            acc = wasm_i32x4_sub(acc, wasm_i32x4_eq(v, vn));
+        }
+        hits += (size_t)(uint32_t)wasm_i32x4_extract_lane(acc, 0) +
+                (size_t)(uint32_t)wasm_i32x4_extract_lane(acc, 1) +
+                (size_t)(uint32_t)wasm_i32x4_extract_lane(acc, 2) +
+                (size_t)(uint32_t)wasm_i32x4_extract_lane(acc, 3);
+    }
+    for (; i < count; i++) {
+        if (data[i] == needle) {
+            hits++;
+        }
+    }
+    return hits;
+}
+
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
     const float qmax[3],
@@ -2547,6 +2629,8 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_u32_sum_avx2
 #pragma weak kn_ascii_all_hex_avx2
 #pragma weak kn_u32_minmax_avx2
+#pragma weak kn_ascii_all_printable_avx2
+#pragma weak kn_u32_eq_count_avx2
 #pragma weak kn_aabb_overlap4_avx2
 #pragma weak kn_vec3_dist_sq4_avx2
 #pragma weak kn_vel_integrate_batch_avx2
@@ -2940,6 +3024,30 @@ int kn_asm_u32_minmax(const uint32_t *data, size_t count, uint32_t *out_min, uin
     return kn_u32_minmax_wasm_simd128(data, count, out_min, out_max);
 #endif
     return kn_u32_minmax_scalar(data, count, out_min, out_max);
+}
+
+int kn_asm_ascii_all_printable(const char *s, size_t len) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_ascii_all_printable_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_ascii_all_printable_avx2(s, len);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_ascii_all_printable_wasm_simd128(s, len);
+#endif
+    return kn_ascii_all_printable_scalar(s, len);
+}
+
+size_t kn_asm_u32_eq_count(const uint32_t *data, size_t count, uint32_t needle) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    const uint32_t caps = kn_asm_cpu_caps();
+    if (kn_u32_eq_count_avx2 &&
+        (caps & (KN_ASM_CAP_AVX2 | KN_ASM_CAP_SSE42)) == (KN_ASM_CAP_AVX2 | KN_ASM_CAP_SSE42)) {
+        return kn_u32_eq_count_avx2(data, count, needle);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_u32_eq_count_wasm_simd128(data, count, needle);
+#endif
+    return kn_u32_eq_count_scalar(data, count, needle);
 }
 
 uint32_t kn_asm_aabb_overlap4(

@@ -1113,6 +1113,34 @@ void kn_vec3_add_batch_scalar(float *out,
     }
 }
 
+void kn_rgba_channel_max_rgb_scalar(uint8_t *dst_rgba,
+                                    const uint8_t *src_rgba,
+                                    size_t pixel_count) {
+    for (size_t i = 0; i < pixel_count; i++) {
+        const size_t off = i * 4u;
+        const uint8_t r = src_rgba[off + 0];
+        const uint8_t g = src_rgba[off + 1];
+        const uint8_t b = src_rgba[off + 2];
+        const uint8_t a = src_rgba[off + 3];
+        uint8_t m = r > g ? r : g;
+        if (b > m) m = b;
+        dst_rgba[off + 0] = m;
+        dst_rgba[off + 1] = m;
+        dst_rgba[off + 2] = m;
+        dst_rgba[off + 3] = a;
+    }
+}
+
+void kn_vec3_sub_batch_scalar(float *out,
+                              const float *a,
+                              const float *b,
+                              size_t count) {
+    const size_t n = count * 3u;
+    for (size_t i = 0; i < n; i++) {
+        out[i] = a[i] - b[i];
+    }
+}
+
 #if defined(__wasm_simd128__)
 
 uint32_t kn_frustum_cull_aabb4_wasm_simd(const float planes[24],
@@ -3171,6 +3199,42 @@ void kn_vec3_add_batch_wasm_simd(float *out,
     }
 }
 
+void kn_rgba_channel_max_rgb_wasm_simd(uint8_t *dst_rgba,
+                                       const uint8_t *src_rgba,
+                                       size_t pixel_count) {
+    size_t i = 0;
+    for (; i + 4u <= pixel_count; i += 4u) {
+        const size_t off = i * 4u;
+        const v128_t v = wasm_v128_load(src_rgba + off);
+        const v128_t r1 = wasm_i8x16_shuffle(v, v,
+            1, 2, 0, 3, 5, 6, 4, 7, 9, 10, 8, 11, 13, 14, 12, 15);
+        const v128_t r2 = wasm_i8x16_shuffle(v, v,
+            2, 0, 1, 3, 6, 4, 5, 7, 10, 8, 9, 11, 14, 12, 13, 15);
+        const v128_t m = wasm_u8x16_max(wasm_u8x16_max(v, r1), r2);
+        wasm_v128_store(dst_rgba + off, m);
+    }
+    if (i < pixel_count) {
+        const size_t off = i * 4u;
+        kn_rgba_channel_max_rgb_scalar(dst_rgba + off, src_rgba + off, pixel_count - i);
+    }
+}
+
+void kn_vec3_sub_batch_wasm_simd(float *out,
+                                 const float *a,
+                                 const float *b,
+                                 size_t count) {
+    const size_t n = count * 3u;
+    size_t i = 0;
+    for (; i + 4u <= n; i += 4u) {
+        const v128_t va = wasm_v128_load(a + i);
+        const v128_t vb = wasm_v128_load(b + i);
+        wasm_v128_store(out + i, wasm_f32x4_sub(va, vb));
+    }
+    for (; i < n; i++) {
+        out[i] = a[i] - b[i];
+    }
+}
+
 #endif /* __wasm_simd128__ */
 
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
@@ -3460,6 +3524,15 @@ extern void kn_vec3_add_batch_avx2(float *out,
                                    const float *b,
                                    size_t count) __attribute__((weak));
 
+extern void kn_rgba_channel_max_rgb_avx2(uint8_t *dst_rgba,
+                                         const uint8_t *src_rgba,
+                                         size_t pixel_count) __attribute__((weak));
+
+extern void kn_vec3_sub_batch_avx2(float *out,
+                                   const float *a,
+                                   const float *b,
+                                   size_t count) __attribute__((weak));
+
 int kn_client_asm_has_avx2_fma(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -3665,6 +3738,14 @@ static int kn_client_asm_use_avx2_vec3_add(void) {
     return kn_vec3_add_batch_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
+static int kn_client_asm_use_avx2_rgba_channel_max_rgb(void) {
+    return kn_rgba_channel_max_rgb_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
+static int kn_client_asm_use_avx2_vec3_sub(void) {
+    return kn_vec3_sub_batch_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
 #else
 
 int kn_client_asm_has_avx2_fma(void) {
@@ -3708,7 +3789,9 @@ const char *kn_client_asm_backend_name(void) {
         kn_client_asm_use_avx2_rgba_set_alpha() &&
         kn_client_asm_use_avx2_vec3_scale() &&
         kn_client_asm_use_avx2_rgba_brightness_bias() &&
-        kn_client_asm_use_avx2_vec3_add()) {
+        kn_client_asm_use_avx2_vec3_add() &&
+        kn_client_asm_use_avx2_rgba_channel_max_rgb() &&
+        kn_client_asm_use_avx2_vec3_sub()) {
         return "x86_64-avx2-fma";
     }
     return "scalar-c11";
@@ -4588,5 +4671,38 @@ void kn_vec3_add_batch(float *out,
     kn_vec3_add_batch_wasm_simd(out, a, b, count);
 #else
     kn_vec3_add_batch_scalar(out, a, b, count);
+#endif
+}
+
+void kn_rgba_channel_max_rgb(uint8_t *dst_rgba,
+                             const uint8_t *src_rgba,
+                             size_t pixel_count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_channel_max_rgb()) {
+        kn_rgba_channel_max_rgb_avx2(dst_rgba, src_rgba, pixel_count);
+        return;
+    }
+    kn_rgba_channel_max_rgb_scalar(dst_rgba, src_rgba, pixel_count);
+#elif defined(__wasm_simd128__)
+    kn_rgba_channel_max_rgb_wasm_simd(dst_rgba, src_rgba, pixel_count);
+#else
+    kn_rgba_channel_max_rgb_scalar(dst_rgba, src_rgba, pixel_count);
+#endif
+}
+
+void kn_vec3_sub_batch(float *out,
+                       const float *a,
+                       const float *b,
+                       size_t count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_vec3_sub()) {
+        kn_vec3_sub_batch_avx2(out, a, b, count);
+        return;
+    }
+    kn_vec3_sub_batch_scalar(out, a, b, count);
+#elif defined(__wasm_simd128__)
+    kn_vec3_sub_batch_wasm_simd(out, a, b, count);
+#else
+    kn_vec3_sub_batch_scalar(out, a, b, count);
 #endif
 }

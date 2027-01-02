@@ -6255,6 +6255,164 @@ kn_vec3_add_batch_avx2:
     ret
     .size kn_vec3_add_batch_avx2, .-kn_vec3_add_batch_avx2
 
+
+/*
+ * void kn_rgba_channel_max_rgb_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     size_t pixel_count)      // %rdx
+ *
+ * Computes per-pixel m = max(R, G, B) and writes {m, m, m, A} while keeping
+ * the alpha byte untouched. Uses two in-lane RGB rotations (vpshufb) and two
+ * unsigned byte max ops (vpmaxub). Processes 8 px (32 B) per YMM iteration,
+ * 4 px (16 B) XMM tail, and 1 px (4 B) scalar tail. Zero stack usage; safe
+ * in-place dst == src; zero over-read; 0-LSB exact parity across scalar,
+ * x86_64 AVX2, and WASM SIMD128.
+ */
+    .globl kn_rgba_channel_max_rgb_avx2
+    .type  kn_rgba_channel_max_rgb_avx2, @function
+    .p2align 4
+kn_rgba_channel_max_rgb_avx2:
+    testq           %rdx, %rdx
+    jz              .Lcmrgb_ret
+
+    vmovdqa         .Lcmrgb_rot1(%rip), %ymm4
+    vmovdqa         .Lcmrgb_rot2(%rip), %ymm5
+
+    cmpq            $8, %rdx
+    jb              .Lcmrgb_tail4
+
+    .p2align 4
+.Lcmrgb_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vpshufb         %ymm4, %ymm0, %ymm1     /* [G, B, R, A] */
+    vpshufb         %ymm5, %ymm0, %ymm2     /* [B, R, G, A] */
+    vpmaxub         %ymm1, %ymm0, %ymm0
+    vpmaxub         %ymm2, %ymm0, %ymm0     /* [m, m, m, A] */
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rsi
+    addq            $32, %rdi
+    subq            $8, %rdx
+    cmpq            $8, %rdx
+    jae             .Lcmrgb_loop8
+
+.Lcmrgb_tail4:
+    cmpq            $4, %rdx
+    jb              .Lcmrgb_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vpshufb         %xmm4, %xmm0, %xmm1
+    vpshufb         %xmm5, %xmm0, %xmm2
+    vpmaxub         %xmm1, %xmm0, %xmm0
+    vpmaxub         %xmm2, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rsi
+    addq            $16, %rdi
+    subq            $4, %rdx
+
+.Lcmrgb_tail1:
+    testq           %rdx, %rdx
+    jz              .Lcmrgb_done
+
+    .p2align 4
+.Lcmrgb_tloop:
+    vmovd           0(%rsi), %xmm0
+    vpshufb         %xmm4, %xmm0, %xmm1
+    vpshufb         %xmm5, %xmm0, %xmm2
+    vpmaxub         %xmm1, %xmm0, %xmm0
+    vpmaxub         %xmm2, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rsi
+    addq            $4, %rdi
+    decq            %rdx
+    jnz             .Lcmrgb_tloop
+
+.Lcmrgb_done:
+    vzeroupper
+.Lcmrgb_ret:
+    ret
+    .size kn_rgba_channel_max_rgb_avx2, .-kn_rgba_channel_max_rgb_avx2
+
+
+/*
+ * void kn_vec3_sub_batch_avx2(
+ *     float *out,         // %rdi (count * 3 floats)
+ *     const float *a,     // %rsi (count * 3 floats)
+ *     const float *b,     // %rdx (count * 3 floats)
+ *     size_t count)       // %rcx (number of 3D triples)
+ *
+ * Computes out[i] = a[i] - b[i] over 3 * count floats. Processes 8 floats
+ * (32 B) per YMM iteration, 4 floats (16 B) XMM tail, and 1 float (4 B)
+ * scalar tail. Zero stack usage; safe aliasing out == a, out == b, or
+ * a == b; bit-exact IEEE-754 parity including NaN, Inf, -0.0, +0.0,
+ * subnormals, and overflow.
+ */
+    .globl kn_vec3_sub_batch_avx2
+    .type  kn_vec3_sub_batch_avx2, @function
+    .p2align 4
+kn_vec3_sub_batch_avx2:
+    testq           %rcx, %rcx
+    jz              .Lv3sub_ret
+
+    leaq            (%rcx,%rcx,2), %rcx     /* n = count * 3 floats */
+
+    cmpq            $8, %rcx
+    jb              .Lv3sub_tail4
+
+    .p2align 4
+.Lv3sub_loop8:
+    vmovups         0(%rsi), %ymm0
+    vmovups         0(%rdx), %ymm1
+    vsubps          %ymm1, %ymm0, %ymm0     /* a - b */
+    vmovups         %ymm0, 0(%rdi)
+
+    addq            $32, %rsi
+    addq            $32, %rdx
+    addq            $32, %rdi
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lv3sub_loop8
+
+.Lv3sub_tail4:
+    cmpq            $4, %rcx
+    jb              .Lv3sub_tail1
+
+    vmovups         0(%rsi), %xmm0
+    vmovups         0(%rdx), %xmm1
+    vsubps          %xmm1, %xmm0, %xmm0
+    vmovups         %xmm0, 0(%rdi)
+
+    addq            $16, %rsi
+    addq            $16, %rdx
+    addq            $16, %rdi
+    subq            $4, %rcx
+
+.Lv3sub_tail1:
+    testq           %rcx, %rcx
+    jz              .Lv3sub_done
+
+    .p2align 4
+.Lv3sub_tloop:
+    vmovss          0(%rsi), %xmm0
+    vmovss          0(%rdx), %xmm1
+    vsubss          %xmm1, %xmm0, %xmm0
+    vmovss          %xmm0, 0(%rdi)
+
+    addq            $4, %rsi
+    addq            $4, %rdx
+    addq            $4, %rdi
+    decq            %rcx
+    jnz             .Lv3sub_tloop
+
+.Lv3sub_done:
+    vzeroupper
+.Lv3sub_ret:
+    ret
+    .size kn_vec3_sub_batch_avx2, .-kn_vec3_sub_batch_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:
@@ -6279,6 +6437,14 @@ kn_vec3_add_batch_avx2:
 .Lluma_shuf:
     .byte 0, 0, 0, 0x80, 4, 4, 4, 0x80, 8, 8, 8, 0x80, 12, 12, 12, 0x80
     .byte 0, 0, 0, 0x80, 4, 4, 4, 0x80, 8, 8, 8, 0x80, 12, 12, 12, 0x80
+    .p2align 5
+.Lcmrgb_rot1:
+    .byte 1, 2, 0, 3, 5, 6, 4, 7, 9, 10, 8, 11, 13, 14, 12, 15
+    .byte 1, 2, 0, 3, 5, 6, 4, 7, 9, 10, 8, 11, 13, 14, 12, 15
+    .p2align 5
+.Lcmrgb_rot2:
+    .byte 2, 0, 1, 3, 6, 4, 5, 7, 10, 8, 9, 11, 14, 12, 13, 15
+    .byte 2, 0, 1, 3, 6, 4, 5, 7, 10, 8, 9, 11, 14, 12, 13, 15
 
 #endif
 

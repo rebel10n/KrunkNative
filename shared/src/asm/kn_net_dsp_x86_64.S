@@ -182,6 +182,10 @@
     .byte 0xE1
 .Lkn_hex_lim:
     .byte 0x85
+.Lkn_prn_bias:
+    .byte 0xA0
+.Lkn_prn_lim:
+    .byte 0xDE
 
 .text
 
@@ -3598,6 +3602,171 @@ kn_u32_minmax_avx2:
     xorl %eax, %eax
     ret
 .size kn_u32_minmax_avx2, .-kn_u32_minmax_avx2
+
+/*
+ * int kn_ascii_all_printable_avx2(
+ *     const char *s,           %rdi
+ *     size_t len)              %rsi
+ *
+ * Returns 1 if len > 0, s != NULL, and every byte in s[0..len-1] is in
+ * [0x20..0x7E], else 0.
+ * Unsigned range check via biased signed compare:
+ *   t = (uint8_t)c - 0x20  -> in [0..0x5E] iff (uint8_t)t <= 0x5E
+ *   (int8_t)(c - 0xA0) > (int8_t)0xDE (-34) identifies non-printable bytes.
+ * 32B/iter AVX2 loop with early exit, 16B XMM step, byte tail. Zero stack.
+ */
+.p2align 4
+.globl kn_ascii_all_printable_avx2
+.type kn_ascii_all_printable_avx2, @function
+kn_ascii_all_printable_avx2:
+    testq %rsi, %rsi
+    jz    .Laprn_ret_zero
+    testq %rdi, %rdi
+    jz    .Laprn_ret_zero
+
+    cmpq $32, %rsi
+    jb   .Laprn_check16
+
+    vpbroadcastb .Lkn_prn_bias(%rip), %ymm1
+    vpbroadcastb .Lkn_prn_lim(%rip), %ymm2
+
+.p2align 4
+.Laprn_loop32:
+    vmovdqu   (%rdi), %ymm0
+    vpsubb    %ymm1, %ymm0, %ymm0
+    vpcmpgtb  %ymm2, %ymm0, %ymm0
+    vpmovmskb %ymm0, %eax
+    testl     %eax, %eax
+    jnz       .Laprn_ret_zero_vzero
+    addq      $32, %rdi
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Laprn_loop32
+
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Laprn_ret_one
+
+.Laprn_check16:
+    cmpq $16, %rsi
+    jb   .Laprn_tail
+
+    vpbroadcastb .Lkn_prn_bias(%rip), %xmm1
+    vpbroadcastb .Lkn_prn_lim(%rip), %xmm2
+    vmovdqu      (%rdi), %xmm0
+    vpsubb       %xmm1, %xmm0, %xmm0
+    vpcmpgtb     %xmm2, %xmm0, %xmm0
+    vpmovmskb    %xmm0, %eax
+    testl        %eax, %eax
+    jnz          .Laprn_ret_zero
+    addq         $16, %rdi
+    subq         $16, %rsi
+    jz           .Laprn_ret_one
+
+.p2align 4
+.Laprn_tail:
+    movzbl (%rdi), %eax
+    subl   $0x20, %eax
+    cmpl   $0x5E, %eax
+    ja     .Laprn_ret_zero
+    incq   %rdi
+    decq   %rsi
+    jnz    .Laprn_tail
+
+.Laprn_ret_one:
+    movl $1, %eax
+    ret
+
+.Laprn_ret_zero_vzero:
+    vzeroupper
+.Laprn_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_ascii_all_printable_avx2, .-kn_ascii_all_printable_avx2
+
+/*
+ * size_t kn_u32_eq_count_avx2(
+ *     const uint32_t *data,    %rdi
+ *     size_t count,            %rsi
+ *     uint32_t needle)         %edx
+ *
+ * Counts exact occurrences of needle in data[0..count-1].
+ * 8x uint32_t/iter AVX2 vpcmpeqd + vpmovmskb + popcntl (4 bits per matching
+ * lane, shifted right by 2 once after vector loops), 4x XMM step, scalar tail.
+ * Zero stack usage. Returns 0 when count == 0 or data == NULL.
+ */
+.p2align 4
+.globl kn_u32_eq_count_avx2
+.type kn_u32_eq_count_avx2, @function
+kn_u32_eq_count_avx2:
+    xorl  %eax, %eax
+    testq %rsi, %rsi
+    jz    .Lu32eq_ret
+    testq %rdi, %rdi
+    jz    .Lu32eq_ret
+
+    cmpq $8, %rsi
+    jb   .Lu32eq_check4
+
+    vmovd        %edx, %xmm0
+    vpbroadcastd %xmm0, %ymm0
+
+.p2align 4
+.Lu32eq_loop8:
+    vpcmpeqd  (%rdi), %ymm0, %ymm1
+    vpmovmskb %ymm1, %ecx
+    popcntl   %ecx, %ecx
+    addq      %rcx, %rax
+    addq      $32, %rdi
+    subq      $8, %rsi
+    cmpq      $8, %rsi
+    jae       .Lu32eq_loop8
+
+    cmpq $4, %rsi
+    jb   .Lu32eq_vzero
+
+    vpcmpeqd  (%rdi), %xmm0, %xmm1
+    vpmovmskb %xmm1, %ecx
+    popcntl   %ecx, %ecx
+    addq      %rcx, %rax
+    addq      $16, %rdi
+    subq      $4, %rsi
+
+.Lu32eq_vzero:
+    vzeroupper
+    shrq  $2, %rax
+    testq %rsi, %rsi
+    jz    .Lu32eq_ret
+    jmp   .Lu32eq_tail
+
+.Lu32eq_check4:
+    cmpq $4, %rsi
+    jb   .Lu32eq_tail
+
+    vmovd     %edx, %xmm0
+    vpshufd   $0x00, %xmm0, %xmm0
+    vpcmpeqd  (%rdi), %xmm0, %xmm1
+    vpmovmskb %xmm1, %ecx
+    popcntl   %ecx, %ecx
+    shrl      $2, %ecx
+    movq      %rcx, %rax
+    addq      $16, %rdi
+    subq      $4, %rsi
+    jz        .Lu32eq_ret
+
+.p2align 4
+.Lu32eq_tail:
+    cmpl   %edx, (%rdi)
+    sete   %cl
+    movzbl %cl, %ecx
+    addq   %rcx, %rax
+    addq   $4, %rdi
+    decq   %rsi
+    jnz    .Lu32eq_tail
+
+.Lu32eq_ret:
+    ret
+.size kn_u32_eq_count_avx2, .-kn_u32_eq_count_avx2
 
 #endif /* __x86_64__ */
 
