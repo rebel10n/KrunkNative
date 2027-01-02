@@ -200,6 +200,23 @@ void kn_vel_integrate_batch_scalar(
     }
 }
 
+void kn_quat_mul4_scalar(
+    float ox[4], float oy[4], float oz[4], float ow[4],
+    const float ax[4], const float ay[4], const float az[4], const float aw[4],
+    const float bx[4], const float by[4], const float bz[4], const float bw[4]) {
+    float rx[4], ry[4], rz[4], rw[4];
+    for (int i = 0; i < 4; i++) {
+        rx[i] = ax[i] * bw[i] + aw[i] * bx[i] + ay[i] * bz[i] - az[i] * by[i];
+        ry[i] = ay[i] * bw[i] + aw[i] * by[i] + az[i] * bx[i] - ax[i] * bz[i];
+        rz[i] = az[i] * bw[i] + aw[i] * bz[i] + ax[i] * by[i] - ay[i] * bx[i];
+        rw[i] = aw[i] * bw[i] - ax[i] * bx[i] - ay[i] * by[i] - az[i] * bz[i];
+    }
+    memcpy(ox, rx, sizeof(rx));
+    memcpy(oy, ry, sizeof(ry));
+    memcpy(oz, rz, sizeof(rz));
+    memcpy(ow, rw, sizeof(rw));
+}
+
 /* =========================================================================
  * WASM SIMD128 implementations
  * ========================================================================= */
@@ -368,6 +385,46 @@ void kn_vel_integrate_batch_wasm_simd128(
     }
 }
 
+void kn_quat_mul4_wasm_simd128(
+    float ox[4], float oy[4], float oz[4], float ow[4],
+    const float ax[4], const float ay[4], const float az[4], const float aw[4],
+    const float bx[4], const float by[4], const float bz[4], const float bw[4]) {
+    const v128_t vax = wasm_v128_load(ax);
+    const v128_t vay = wasm_v128_load(ay);
+    const v128_t vaz = wasm_v128_load(az);
+    const v128_t vaw = wasm_v128_load(aw);
+    const v128_t vbx = wasm_v128_load(bx);
+    const v128_t vby = wasm_v128_load(by);
+    const v128_t vbz = wasm_v128_load(bz);
+    const v128_t vbw = wasm_v128_load(bw);
+
+    const v128_t rx = wasm_f32x4_sub(
+        wasm_f32x4_add(
+            wasm_f32x4_add(wasm_f32x4_mul(vax, vbw), wasm_f32x4_mul(vaw, vbx)),
+            wasm_f32x4_mul(vay, vbz)),
+        wasm_f32x4_mul(vaz, vby));
+    const v128_t ry = wasm_f32x4_sub(
+        wasm_f32x4_add(
+            wasm_f32x4_add(wasm_f32x4_mul(vay, vbw), wasm_f32x4_mul(vaw, vby)),
+            wasm_f32x4_mul(vaz, vbx)),
+        wasm_f32x4_mul(vax, vbz));
+    const v128_t rz = wasm_f32x4_sub(
+        wasm_f32x4_add(
+            wasm_f32x4_add(wasm_f32x4_mul(vaz, vbw), wasm_f32x4_mul(vaw, vbz)),
+            wasm_f32x4_mul(vax, vby)),
+        wasm_f32x4_mul(vay, vbx));
+    const v128_t rw = wasm_f32x4_sub(
+        wasm_f32x4_sub(
+            wasm_f32x4_sub(wasm_f32x4_mul(vaw, vbw), wasm_f32x4_mul(vax, vbx)),
+            wasm_f32x4_mul(vay, vby)),
+        wasm_f32x4_mul(vaz, vbz));
+
+    wasm_v128_store(ox, rx);
+    wasm_v128_store(oy, ry);
+    wasm_v128_store(oz, rz);
+    wasm_v128_store(ow, rw);
+}
+
 #endif /* __wasm_simd128__ */
 
 /* =========================================================================
@@ -433,6 +490,7 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_aabb_overlap4_avx2
 #pragma weak kn_vec3_dist_sq4_avx2
 #pragma weak kn_vel_integrate_batch_avx2
+#pragma weak kn_quat_mul4_avx2
 #endif
 
 void kn_asm_mat4_mul(float out[16], const float a[16], const float b[16]) {
@@ -550,4 +608,22 @@ void kn_asm_vel_integrate_batch(
     return;
 #endif
     kn_vel_integrate_batch_scalar(px, py, pz, vx, vy, vz, count, dt, gravity, damping);
+}
+
+void kn_asm_quat_mul4(
+    float ox[4], float oy[4], float oz[4], float ow[4],
+    const float ax[4], const float ay[4], const float az[4], const float aw[4],
+    const float bx[4], const float by[4], const float bz[4], const float bw[4]) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    const uint32_t caps = kn_asm_cpu_caps();
+    if (kn_quat_mul4_avx2 &&
+        (caps & (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) == (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) {
+        kn_quat_mul4_avx2(ox, oy, oz, ow, ax, ay, az, aw, bx, by, bz, bw);
+        return;
+    }
+#elif defined(__wasm_simd128__)
+    kn_quat_mul4_wasm_simd128(ox, oy, oz, ow, ax, ay, az, aw, bx, by, bz, bw);
+    return;
+#endif
+    kn_quat_mul4_scalar(ox, oy, oz, ow, ax, ay, az, aw, bx, by, bz, bw);
 }

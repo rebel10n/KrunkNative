@@ -34,6 +34,13 @@ extern "C" {
  * (mats[i*16..i*16+15], translation in m[3], m[7], m[11], matching
  * client/src/scene.c mesh->transform_matrix and client/src/rt/rt_scene.c).
  * Aliasing out_wmin == in_lmin and out_wmax == in_lmax is supported.
+ *
+ * kn_bvh_ray_slab4* tests one ray (orig, inv_dir, t_max) against 4 SoA AABBs
+ * matching client/src/rt/rt_scene.c aabb_hit():
+ *   tmin starts at -FLT_MAX, tmax starts at t_max, per-axis slab intervals are
+ *   intersected, hit iff max(tmin, 0.0f) <= tmax. Returns a 4-bit hit mask
+ *   (bit k = 1 if box k is hit). If out_tmin is non-NULL, writes the signed
+ *   entry t (negative when the ray origin lies inside the box) for each lane.
  */
 
 uint32_t kn_frustum_cull_aabb4_scalar(const float planes[24],
@@ -62,6 +69,17 @@ void kn_aabb_transform_batch_scalar(float *out_wmin,
                                     const float *in_lmax,
                                     size_t count);
 
+uint32_t kn_bvh_ray_slab4_scalar(const float orig[3],
+                                 const float inv_dir[3],
+                                 float t_max,
+                                 const float minx[4],
+                                 const float miny[4],
+                                 const float minz[4],
+                                 const float maxx[4],
+                                 const float maxy[4],
+                                 const float maxz[4],
+                                 float out_tmin[4]);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -87,6 +105,17 @@ void kn_aabb_transform_batch(float *out_wmin,
                              const float *in_lmin,
                              const float *in_lmax,
                              size_t count);
+
+uint32_t kn_bvh_ray_slab4(const float orig[3],
+                          const float inv_dir[3],
+                          float t_max,
+                          const float minx[4],
+                          const float miny[4],
+                          const float minz[4],
+                          const float maxx[4],
+                          const float maxy[4],
+                          const float maxz[4],
+                          float out_tmin[4]);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -117,6 +146,17 @@ void kn_aabb_transform_batch_avx2(float *out_wmin,
                                   const float *in_lmin,
                                   const float *in_lmax,
                                   size_t count);
+
+uint32_t kn_bvh_ray_slab4_avx2(const float orig[3],
+                               const float inv_dir[3],
+                               float t_max,
+                               const float minx[4],
+                               const float miny[4],
+                               const float minz[4],
+                               const float maxx[4],
+                               const float maxy[4],
+                               const float maxz[4],
+                               float out_tmin[4]);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -145,6 +185,17 @@ void kn_aabb_transform_batch_wasm_simd(float *out_wmin,
                                        const float *in_lmin,
                                        const float *in_lmax,
                                        size_t count);
+
+uint32_t kn_bvh_ray_slab4_wasm_simd(const float orig[3],
+                                    const float inv_dir[3],
+                                    float t_max,
+                                    const float minx[4],
+                                    const float miny[4],
+                                    const float minz[4],
+                                    const float maxx[4],
+                                    const float maxy[4],
+                                    const float maxz[4],
+                                    float out_tmin[4]);
 #endif
 
 #ifdef __cplusplus

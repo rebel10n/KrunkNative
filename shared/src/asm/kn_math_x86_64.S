@@ -275,6 +275,72 @@ kn_ws_unmask_avx2:
     ret
 .size kn_ws_unmask_avx2, .-kn_ws_unmask_avx2
 
+/*
+ * void kn_quat_mul4_avx2(
+ *     float ox[4], float oy[4], float oz[4], float ow[4],
+ *     const float ax[4], const float ay[4], const float az[4], const float aw[4],
+ *     const float bx[4], const float by[4], const float bz[4], const float bw[4])
+ *   %rdi=ox, %rsi=oy, %rdx=oz, %rcx=ow
+ *   %r8=ax,  %r9=ay,  8(%rsp)=az,  16(%rsp)=aw
+ *   24(%rsp)=bx, 32(%rsp)=by, 40(%rsp)=bz, 48(%rsp)=bw
+ *
+ * 4-wide SoA Hamilton product in (x, y, z, w) layout using XMM AVX2/FMA
+ * (no YMM transition penalty). All inputs are loaded before storing, so
+ * aliasing between output and input arrays is safe.
+ */
+.p2align 4
+.globl kn_quat_mul4_avx2
+.type kn_quat_mul4_avx2, @function
+kn_quat_mul4_avx2:
+    movq  8(%rsp), %r10          /* az */
+    movq 16(%rsp), %r11          /* aw */
+    movq 24(%rsp), %rax          /* bx */
+
+    vmovups (%r8),  %xmm0        /* ax */
+    vmovups (%r9),  %xmm1        /* ay */
+    vmovups (%r10), %xmm2        /* az */
+    vmovups (%r11), %xmm3        /* aw */
+
+    movq 32(%rsp), %r10          /* by */
+    movq 40(%rsp), %r11          /* bz */
+    vmovups (%rax), %xmm4        /* bx */
+    movq 48(%rsp), %rax          /* bw */
+
+    vmovups (%r10), %xmm5        /* by */
+    vmovups (%r11), %xmm6        /* bz */
+    vmovups (%rax), %xmm7        /* bw */
+
+    /* ox = ax*bw + aw*bx + ay*bz - az*by */
+    vmulps       %xmm7, %xmm0, %xmm8
+    vfmadd231ps  %xmm4, %xmm3, %xmm8
+    vfmadd231ps  %xmm6, %xmm1, %xmm8
+    vfnmadd231ps %xmm5, %xmm2, %xmm8
+
+    /* oy = ay*bw + aw*by + az*bx - ax*bz */
+    vmulps       %xmm7, %xmm1, %xmm9
+    vfmadd231ps  %xmm5, %xmm3, %xmm9
+    vfmadd231ps  %xmm4, %xmm2, %xmm9
+    vfnmadd231ps %xmm6, %xmm0, %xmm9
+
+    /* oz = az*bw + aw*bz + ax*by - ay*bx */
+    vmulps       %xmm7, %xmm2, %xmm10
+    vfmadd231ps  %xmm6, %xmm3, %xmm10
+    vfmadd231ps  %xmm5, %xmm0, %xmm10
+    vfnmadd231ps %xmm4, %xmm1, %xmm10
+
+    /* ow = aw*bw - ax*bx - ay*by - az*bz */
+    vmulps       %xmm7, %xmm3, %xmm11
+    vfnmadd231ps %xmm4, %xmm0, %xmm11
+    vfnmadd231ps %xmm5, %xmm1, %xmm11
+    vfnmadd231ps %xmm6, %xmm2, %xmm11
+
+    vmovups %xmm8,  (%rdi)
+    vmovups %xmm9,  (%rsi)
+    vmovups %xmm10, (%rdx)
+    vmovups %xmm11, (%rcx)
+    ret
+.size kn_quat_mul4_avx2, .-kn_quat_mul4_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits

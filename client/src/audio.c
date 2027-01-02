@@ -19,6 +19,7 @@
 // through its own decoder instead.
 #include <audio.h>
 #include "klog.h"
+#include <kn_asm.h>
 #include <voice_chat.h> // voice_audio_fini
 #include <shared.h>
 #include "audio_miniaudio.h"
@@ -721,16 +722,20 @@ static void capture_process(void *user, float *frames, const ma_uint64 frame_cou
     if (!g_audio.capture) return;
 
     const ma_uint32 channels = ma_engine_get_channels(&g_audio.engine);
-    short out[2 * 512];
+    int16_t out[2 * 512];
 
     for (ma_uint64 done = 0; done < frame_count;) {
         const ma_uint64 n = frame_count - done < 512 ? frame_count - done : 512;
-        for (ma_uint64 i = 0; i < n; i++) {
-            const float *in = frames + (done + i) * channels;
-            const float l = in[0];
-            const float r = channels > 1 ? in[1] : in[0];
-            out[i * 2] = (short) (fmaxf(-1.0f, fminf(1.0f, l)) * 32767.0f);
-            out[i * 2 + 1] = (short) (fmaxf(-1.0f, fminf(1.0f, r)) * 32767.0f);
+        if (channels == 2) {
+            kn_asm_pcm_f32_to_s16(out, frames + done * 2, (size_t) (n * 2));
+        } else {
+            float tmp[2 * 512];
+            for (ma_uint64 i = 0; i < n; i++) {
+                const float *in = frames + (done + i) * channels;
+                tmp[i * 2] = in[0];
+                tmp[i * 2 + 1] = channels > 1 ? in[1] : in[0];
+            }
+            kn_asm_pcm_f32_to_s16(out, tmp, (size_t) (n * 2));
         }
         fwrite(out, 4, (size_t) n, g_audio.capture);
         done += n;

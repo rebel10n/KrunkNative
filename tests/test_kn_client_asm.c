@@ -639,6 +639,147 @@ static void bench_kernels(void) {
     free(bmats); free(blmin); free(blmax); free(bwmin); free(bwmax);
 }
 
+static int test_bvh_ray_slab4(int *out_errors, float *out_max_err) {
+    /* Unaligned backing buffers (+1 float offset) verify unaligned load/store safety. */
+    float raw_orig[4], raw_inv[4];
+    float raw_minx[5], raw_miny[5], raw_minz[5];
+    float raw_maxx[5], raw_maxy[5], raw_maxz[5];
+    float raw_tref[5], raw_tgot[5];
+    float *orig = raw_orig + 1;
+    float *inv = raw_inv + 1;
+    float *minx = raw_minx + 1, *miny = raw_miny + 1, *minz = raw_minz + 1;
+    float *maxx = raw_maxx + 1, *maxy = raw_maxy + 1, *maxz = raw_maxz + 1;
+    float *tref = raw_tref + 1, *tgot = raw_tgot + 1;
+
+    int errors = 0;
+    float max_err = 0.0f;
+    const int batches = 100000;
+    int hit_hist[16] = {0};
+
+    /* Deterministic cases:
+     *   box 0: origin inside -> hit, tmin < 0
+     *   box 1: directly ahead within t_max -> hit, tmin > 0
+     *   box 2: directly ahead beyond t_max -> miss
+     *   box 3: behind origin -> miss */
+    orig[0] = 0.0f; orig[1] = 0.0f; orig[2] = 0.0f;
+    inv[0] = 1e30f; inv[1] = 1e30f; inv[2] = -1.0f;
+    minx[0] = -1.0f; maxx[0] = 1.0f; miny[0] = -1.0f; maxy[0] = 1.0f; minz[0] = -2.0f;  maxz[0] = 2.0f;
+    minx[1] = -1.0f; maxx[1] = 1.0f; miny[1] = -1.0f; maxy[1] = 1.0f; minz[1] = -10.0f; maxz[1] = -5.0f;
+    minx[2] = -1.0f; maxx[2] = 1.0f; miny[2] = -1.0f; maxy[2] = 1.0f; minz[2] = -50.0f; maxz[2] = -40.0f;
+    minx[3] = -1.0f; maxx[3] = 1.0f; miny[3] = -1.0f; maxy[3] = 1.0f; minz[3] = 5.0f;   maxz[3] = 10.0f;
+
+    uint32_t m_ref = kn_bvh_ray_slab4_scalar(orig, inv, 25.0f, minx, miny, minz, maxx, maxy, maxz, tref);
+    uint32_t m_got = kn_bvh_ray_slab4(orig, inv, 25.0f, minx, miny, minz, maxx, maxy, maxz, tgot);
+    if (m_ref != 0x3u || m_got != m_ref || !(tgot[0] < 0.0f) || fabsf(tgot[1] - 5.0f) > 1e-5f) {
+        fprintf(stderr, "FAIL deterministic bvh_ray_slab4: expected 0x3 scalar=0x%x got=0x%x t=[%g,%g,%g,%g]\n",
+                m_ref, m_got, tgot[0], tgot[1], tgot[2], tgot[3]);
+        errors++;
+    }
+    /* Verify NULL out_tmin path matches. */
+    if (kn_bvh_ray_slab4(orig, inv, 25.0f, minx, miny, minz, maxx, maxy, maxz, NULL) != m_ref) {
+        fprintf(stderr, "FAIL deterministic bvh_ray_slab4 NULL out_tmin\n");
+        errors++;
+    }
+
+    for (int i = 0; i < batches; i++) {
+        orig[0] = rng_f32(-50.0f, 50.0f);
+        orig[1] = rng_f32(-50.0f, 50.0f);
+        orig[2] = rng_f32(-50.0f, 50.0f);
+        float dx = rng_f32(-1.0f, 1.0f);
+        float dy = rng_f32(-1.0f, 1.0f);
+        float dz = rng_f32(-1.0f, 1.0f);
+        /* Periodically test axis-aligned rays using rt_scene.c's 1e30f clamp convention. */
+        if ((i & 31) == 0) dx = 0.0f;
+        if ((i & 63) == 0) dy = 0.0f;
+        if (dx == 0.0f && dy == 0.0f && dz == 0.0f) dz = 1.0f;
+        float d[3] = {dx, dy, dz};
+        for (int a = 0; a < 3; a++) {
+            inv[a] = fabsf(d[a]) > 1e-20f ? 1.0f / d[a] : (d[a] < 0.0f ? -1e30f : 1e30f);
+        }
+        float t_max = rng_f32(10.0f, 120.0f);
+        for (int k = 0; k < 4; k++) {
+            float cx = rng_f32(-80.0f, 80.0f);
+            float cy = rng_f32(-80.0f, 80.0f);
+            float cz = rng_f32(-80.0f, 80.0f);
+            float ex = rng_f32(0.1f, 25.0f);
+            float ey = rng_f32(0.1f, 25.0f);
+            float ez = rng_f32(0.1f, 25.0f);
+            minx[k] = cx - ex; maxx[k] = cx + ex;
+            miny[k] = cy - ey; maxy[k] = cy + ey;
+            minz[k] = cz - ez; maxz[k] = cz + ez;
+        }
+        memset(tref, 0xaa, 4 * sizeof(float));
+        memset(tgot, 0xbb, 4 * sizeof(float));
+        uint32_t r = kn_bvh_ray_slab4_scalar(orig, inv, t_max, minx, miny, minz, maxx, maxy, maxz, tref);
+        uint32_t g = kn_bvh_ray_slab4(orig, inv, t_max, minx, miny, minz, maxx, maxy, maxz, tgot);
+        hit_hist[r & 0x0fu]++;
+        if (g != r) {
+            if (errors < 8) {
+                fprintf(stderr, "FAIL bvh_ray_slab4 batch %d: scalar=0x%x got=0x%x\n", i, r, g);
+            }
+            errors++;
+        }
+        for (int k = 0; k < 4; k++) {
+            float e = fabsf(tgot[k] - tref[k]);
+            if (e > max_err) max_err = e;
+            if (e > 0.0f) {
+                if (errors < 8) {
+                    fprintf(stderr, "FAIL bvh_ray_slab4 tmin batch %d k=%d ref=%g got=%g\n", i, k, tref[k], tgot[k]);
+                }
+                errors++;
+            }
+        }
+    }
+
+    int nonzero_buckets = 0;
+    for (int m = 0; m < 16; m++) {
+        if (hit_hist[m] > 0) nonzero_buckets++;
+    }
+    printf("bvh_ray_slab4: backend=%s batches=%d mask_buckets=%d/16 max_abs_err=%g parity_errors=%d\n",
+           kn_client_asm_backend_name(), batches, nonzero_buckets, max_err, errors);
+    *out_errors += errors;
+    *out_max_err = max_err;
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_bvh_ray_slab4(void) {
+    float orig[3] = {1.0f, 2.0f, 3.0f};
+    float d[3] = {0.5f, -0.25f, -0.8f};
+    float inv[3] = {1.0f / d[0], 1.0f / d[1], 1.0f / d[2]};
+    float minx[4] = {-5.0f, 2.0f, 10.0f, -20.0f};
+    float maxx[4] = {5.0f, 6.0f, 15.0f, -15.0f};
+    float miny[4] = {-5.0f, 0.0f, -2.0f, 0.0f};
+    float maxy[4] = {5.0f, 4.0f, 3.0f, 4.0f};
+    float minz[4] = {-10.0f, -20.0f, -15.0f, -30.0f};
+    float maxz[4] = {10.0f, -8.0f, -5.0f, -25.0f};
+    float tmin[4];
+    const int iters = 500000;
+    volatile uint32_t sink = 0;
+    volatile float tsink = 0.0f;
+
+    for (int i = 0; i < 10000; i++) {
+        sink ^= kn_bvh_ray_slab4_scalar(orig, inv, 100.0f, minx, miny, minz, maxx, maxy, maxz, tmin);
+        sink ^= kn_bvh_ray_slab4(orig, inv, 100.0f, minx, miny, minz, maxx, maxy, maxz, tmin);
+    }
+    double t0 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        sink ^= kn_bvh_ray_slab4_scalar(orig, inv, 100.0f, minx, miny, minz, maxx, maxy, maxz, tmin);
+        tsink += tmin[i & 3];
+    }
+    double t1 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        sink ^= kn_bvh_ray_slab4(orig, inv, 100.0f, minx, miny, minz, maxx, maxy, maxz, tmin);
+        tsink += tmin[i & 3];
+    }
+    double t2 = now_ns();
+    double scalar_ns = (t1 - t0) / (double)iters;
+    double simd_ns = (t2 - t1) / (double)iters;
+    printf("bench bvh_ray_slab4:      scalar=%.2f ns/call (%.2f ns/box) simd=%.2f ns/call (%.2f ns/box) speedup=%.2fx sink=%u/%g\n",
+           scalar_ns, scalar_ns * 0.25,
+           simd_ns, simd_ns * 0.25,
+           scalar_ns / simd_ns, (unsigned)sink, (double)tsink);
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -646,18 +787,21 @@ int main(void) {
     int errors = 0;
     float max_err = 0.0f;
     float aabb_err = 0.0f;
+    float slab_err = 0.0f;
     test_frustum_cull(&errors);
     test_frustum_cull_sphere(&errors);
     test_xform_vec4(&errors, &max_err);
     test_aabb_transform(&errors, &aabb_err);
+    test_bvh_ray_slab4(&errors, &slab_err);
     bench_kernels();
+    bench_bvh_ray_slab4();
 
     if (errors != 0) {
         fprintf(stderr, "kn_client_asm_test FAILED with %d errors\n", errors);
         return 1;
     }
-    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g)\n",
-           max_err, aabb_err);
+    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g)\n",
+           max_err, aabb_err, slab_err);
     return 0;
 }
 

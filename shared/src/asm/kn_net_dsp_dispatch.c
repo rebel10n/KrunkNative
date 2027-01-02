@@ -29,6 +29,18 @@ void kn_delta_xor_scalar(uint8_t *dst, const uint8_t *cur, const uint8_t *prev, 
     }
 }
 
+void kn_pcm_f32_to_s16_scalar(int16_t *dst, const float *src, size_t count) {
+    if (!dst || !src || count == 0) {
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        float x = src[i];
+        float c = (x < 1.0f) ? x : 1.0f;
+        c = (c > -1.0f) ? c : -1.0f;
+        dst[i] = (int16_t)(c * 32767.0f);
+    }
+}
+
 /* =========================================================================
  * WASM SIMD128 implementations
  * ========================================================================= */
@@ -74,6 +86,32 @@ void kn_delta_xor_wasm_simd128(uint8_t *dst, const uint8_t *cur, const uint8_t *
     }
 }
 
+void kn_pcm_f32_to_s16_wasm_simd128(int16_t *dst, const float *src, size_t count) {
+    if (!dst || !src || count == 0) {
+        return;
+    }
+    const v128_t vneg1 = wasm_f32x4_splat(-1.0f);
+    const v128_t vpos1 = wasm_f32x4_splat(1.0f);
+    const v128_t vscale = wasm_f32x4_splat(32767.0f);
+    size_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        v128_t lo = wasm_v128_load(src + i);
+        v128_t hi = wasm_v128_load(src + i + 4);
+        /* pmin(1.0f, x) returns 1.0f on NaN, matching fminf(1.0f, x). */
+        lo = wasm_f32x4_pmax(vneg1, wasm_f32x4_pmin(vpos1, lo));
+        hi = wasm_f32x4_pmax(vneg1, wasm_f32x4_pmin(vpos1, hi));
+        v128_t ilo = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_mul(lo, vscale));
+        v128_t ihi = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_mul(hi, vscale));
+        wasm_v128_store(dst + i, wasm_i16x8_narrow_i32x4(ilo, ihi));
+    }
+    for (; i < count; i++) {
+        float x = src[i];
+        float c = (x < 1.0f) ? x : 1.0f;
+        c = (c > -1.0f) ? c : -1.0f;
+        dst[i] = (int16_t)(c * 32767.0f);
+    }
+}
+
 #endif /* __wasm_simd128__ */
 
 /* =========================================================================
@@ -83,8 +121,10 @@ void kn_delta_xor_wasm_simd128(uint8_t *dst, const uint8_t *cur, const uint8_t *
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__EMSCRIPTEN__)
 extern void kn_pcm_mix_clamp_avx2(float *dst, const float *src, size_t count, float gain);
 extern void kn_delta_xor_avx2(uint8_t *dst, const uint8_t *cur, const uint8_t *prev, size_t len);
+extern void kn_pcm_f32_to_s16_avx2(int16_t *dst, const float *src, size_t count);
 #pragma weak kn_pcm_mix_clamp_avx2
 #pragma weak kn_delta_xor_avx2
+#pragma weak kn_pcm_f32_to_s16_avx2
 #endif
 
 void kn_asm_pcm_mix_clamp(float *dst, const float *src, size_t count, float gain) {
@@ -113,4 +153,17 @@ void kn_asm_delta_xor(uint8_t *dst, const uint8_t *cur, const uint8_t *prev, siz
     return;
 #endif
     kn_delta_xor_scalar(dst, cur, prev, len);
+}
+
+void kn_asm_pcm_f32_to_s16(int16_t *dst, const float *src, size_t count) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_pcm_f32_to_s16_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        kn_pcm_f32_to_s16_avx2(dst, src, count);
+        return;
+    }
+#elif defined(__wasm_simd128__)
+    kn_pcm_f32_to_s16_wasm_simd128(dst, src, count);
+    return;
+#endif
+    kn_pcm_f32_to_s16_scalar(dst, src, count);
 }

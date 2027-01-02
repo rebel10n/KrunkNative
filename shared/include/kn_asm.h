@@ -138,6 +138,42 @@ void kn_asm_vel_integrate_batch(
     float gravity,
     float damping);
 
+/*
+ * 4-wide SoA quaternion multiply (Hamilton product, x/y/z/w layout):
+ *   out = a * b
+ * Safe when output pointers alias a and/or b.
+ */
+void kn_quat_mul4_scalar(
+    float ox[4], float oy[4], float oz[4], float ow[4],
+    const float ax[4], const float ay[4], const float az[4], const float aw[4],
+    const float bx[4], const float by[4], const float bz[4], const float bw[4]);
+
+void kn_asm_quat_mul4(
+    float ox[4], float oy[4], float oz[4], float ow[4],
+    const float ax[4], const float ay[4], const float az[4], const float aw[4],
+    const float bx[4], const float by[4], const float bz[4], const float bw[4]);
+
+/*
+ * Batched float PCM gain + mix + clamp [-1.0f, 1.0f] in place on dst.
+ * NaN-preserving matching scalar comparisons.
+ */
+void kn_pcm_mix_clamp_scalar(float *dst, const float *src, size_t count, float gain);
+void kn_asm_pcm_mix_clamp(float *dst, const float *src, size_t count, float gain);
+
+/*
+ * Batched bytewise state delta XOR: dst[i] = cur[i] ^ prev[i].
+ */
+void kn_delta_xor_scalar(uint8_t *dst, const uint8_t *cur, const uint8_t *prev, size_t len);
+void kn_asm_delta_xor(uint8_t *dst, const uint8_t *cur, const uint8_t *prev, size_t len);
+
+/*
+ * Convert float PCM samples to signed 16-bit PCM with exact clamp and truncation:
+ *   dst[i] = (int16_t)(fmaxf(-1.0f, fminf(1.0f, src[i])) * 32767.0f)
+ * NaN maps to 32767 (matching fminf(1.0f, NAN) == 1.0f).
+ */
+void kn_pcm_f32_to_s16_scalar(int16_t *dst, const float *src, size_t count);
+void kn_asm_pcm_f32_to_s16(int16_t *dst, const float *src, size_t count);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -181,6 +217,15 @@ void kn_vel_integrate_batch_avx2(
     float dt,
     float gravity,
     float damping);
+
+void kn_quat_mul4_avx2(
+    float ox[4], float oy[4], float oz[4], float ow[4],
+    const float ax[4], const float ay[4], const float az[4], const float aw[4],
+    const float bx[4], const float by[4], const float bz[4], const float bw[4]);
+
+void kn_pcm_mix_clamp_avx2(float *dst, const float *src, size_t count, float gain);
+void kn_delta_xor_avx2(uint8_t *dst, const uint8_t *cur, const uint8_t *prev, size_t len);
+void kn_pcm_f32_to_s16_avx2(int16_t *dst, const float *src, size_t count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -225,6 +270,15 @@ void kn_vel_integrate_batch_wasm_simd128(
     float dt,
     float gravity,
     float damping);
+
+void kn_quat_mul4_wasm_simd128(
+    float ox[4], float oy[4], float oz[4], float ow[4],
+    const float ax[4], const float ay[4], const float az[4], const float aw[4],
+    const float bx[4], const float by[4], const float bz[4], const float bw[4]);
+
+void kn_pcm_mix_clamp_wasm_simd128(float *dst, const float *src, size_t count, float gain);
+void kn_delta_xor_wasm_simd128(uint8_t *dst, const uint8_t *cur, const uint8_t *prev, size_t len);
+void kn_pcm_f32_to_s16_wasm_simd128(int16_t *dst, const float *src, size_t count);
 #endif
 
 #ifdef __cplusplus

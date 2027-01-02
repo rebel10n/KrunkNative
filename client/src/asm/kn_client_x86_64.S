@@ -511,6 +511,94 @@ kn_aabb_transform_batch_avx2:
     ret
     .size kn_aabb_transform_batch_avx2, .-kn_aabb_transform_batch_avx2
 
+
+/*
+ * uint32_t kn_bvh_ray_slab4_avx2(
+ *     const float orig[3],     // %rdi
+ *     const float inv_dir[3],  // %rsi
+ *     float t_max,             // %xmm0
+ *     const float minx[4],     // %rdx
+ *     const float miny[4],     // %rcx
+ *     const float minz[4],     // %r8
+ *     const float maxx[4],     // %r9
+ *     const float maxy[4],     // 8(%rsp)
+ *     const float maxz[4],     // 16(%rsp)
+ *     float out_tmin[4])       // 24(%rsp)
+ *
+ * 4-wide SoA ray-AABB slab test matching client/src/rt/rt_scene.c aabb_hit().
+ * Packs [min, max] in low/high 128-bit lanes of YMM registers so each axis
+ * executes one vsubps + one vmulps across all 8 slab planes simultaneously.
+ * Returns 4-bit hit mask in %eax (bit k = 1 if max(tmin, 0.0f) <= tmax).
+ * Writes signed entry t (negative if origin inside) to out_tmin when non-NULL.
+ */
+    .globl kn_bvh_ray_slab4_avx2
+    .type  kn_bvh_ray_slab4_avx2, @function
+    .p2align 4
+kn_bvh_ray_slab4_avx2:
+    movq    8(%rsp), %r10       /* maxy */
+    movq    16(%rsp), %r11      /* maxz */
+
+    /* Initialize tmin = -FLT_MAX and tmax = t_max across 4 lanes. */
+    movl            $0xff7fffff, %eax
+    vmovd           %eax, %xmm1
+    vbroadcastss    %xmm1, %xmm1            /* tmin = -FLT_MAX */
+    vbroadcastss    %xmm0, %xmm2            /* tmax = t_max */
+
+    /* X slab: ymm3 = [minx, maxx] */
+    vbroadcastss    0(%rdi), %ymm4          /* ox */
+    vbroadcastss    0(%rsi), %ymm5          /* invx */
+    vmovups         (%rdx), %xmm3
+    vinsertf128     $1, (%r9), %ymm3, %ymm3
+    vsubps          %ymm4, %ymm3, %ymm3
+    vmulps          %ymm5, %ymm3, %ymm3     /* [t1x, t2x] */
+    vextractf128    $1, %ymm3, %xmm6        /* t2x */
+    vminps          %xmm6, %xmm3, %xmm7     /* min(t1x, t2x) */
+    vmaxps          %xmm6, %xmm3, %xmm8     /* max(t1x, t2x) */
+    vmaxps          %xmm7, %xmm1, %xmm1
+    vminps          %xmm8, %xmm2, %xmm2
+
+    /* Y slab: ymm3 = [miny, maxy] */
+    vbroadcastss    4(%rdi), %ymm4          /* oy */
+    vbroadcastss    4(%rsi), %ymm5          /* invy */
+    vmovups         (%rcx), %xmm3
+    vinsertf128     $1, (%r10), %ymm3, %ymm3
+    vsubps          %ymm4, %ymm3, %ymm3
+    vmulps          %ymm5, %ymm3, %ymm3     /* [t1y, t2y] */
+    vextractf128    $1, %ymm3, %xmm6        /* t2y */
+    vminps          %xmm6, %xmm3, %xmm7
+    vmaxps          %xmm6, %xmm3, %xmm8
+    vmaxps          %xmm7, %xmm1, %xmm1
+    vminps          %xmm8, %xmm2, %xmm2
+
+    /* Z slab: ymm3 = [minz, maxz] */
+    vbroadcastss    8(%rdi), %ymm4          /* oz */
+    vbroadcastss    8(%rsi), %ymm5          /* invz */
+    vmovups         (%r8), %xmm3
+    vinsertf128     $1, (%r11), %ymm3, %ymm3
+    vsubps          %ymm4, %ymm3, %ymm3
+    vmulps          %ymm5, %ymm3, %ymm3     /* [t1z, t2z] */
+    vextractf128    $1, %ymm3, %xmm6        /* t2z */
+    vminps          %xmm6, %xmm3, %xmm7
+    vmaxps          %xmm6, %xmm3, %xmm8
+    vmaxps          %xmm7, %xmm1, %xmm1
+    vminps          %xmm8, %xmm2, %xmm2
+
+    /* Optional store of signed entry t (negative when origin is inside box). */
+    movq    24(%rsp), %r10
+    testq   %r10, %r10
+    jz      .Lslab_no_store
+    vmovups %xmm1, (%r10)
+.Lslab_no_store:
+
+    /* Hit iff max(tmin, 0.0f) <= tmax (ordered comparison rejects NaN). */
+    vxorps      %xmm0, %xmm0, %xmm0
+    vmaxps      %xmm0, %xmm1, %xmm1
+    vcmpleps    %xmm2, %xmm1, %xmm1
+    vmovmskps   %xmm1, %eax
+    vzeroupper
+    ret
+    .size kn_bvh_ray_slab4_avx2, .-kn_bvh_ray_slab4_avx2
+
 #endif
 
 .section .note.GNU-stack,"",@progbits

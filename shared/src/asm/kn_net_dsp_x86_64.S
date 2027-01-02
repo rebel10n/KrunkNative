@@ -10,6 +10,8 @@
     .float -1.0
 .Lkn_dsp_pos1:
     .float  1.0
+.Lkn_dsp_s16_scale:
+    .float  32767.0
 
 .text
 
@@ -202,6 +204,119 @@ kn_delta_xor_avx2:
 .Ldxor_ret:
     ret
 .size kn_delta_xor_avx2, .-kn_delta_xor_avx2
+
+/*
+ * void kn_pcm_f32_to_s16_avx2(
+ *     int16_t *dst,            %rdi
+ *     const float *src,        %rsi
+ *     size_t count)            %rdx
+ *
+ * Exact 1:1 conversion matching:
+ *   dst[i] = (int16_t)(fmaxf(-1.0f, fminf(1.0f, src[i])) * 32767.0f)
+ *
+ * AT&T vminps/vmaxps return the 1st source operand on NaN or tie.
+ * Putting +1.0f first in vminps yields fminf(1.0f, x), so NaN becomes +1.0f;
+ * putting -1.0f first in vmaxps yields fmaxf(-1.0f, clamped).
+ */
+.p2align 4
+.globl kn_pcm_f32_to_s16_avx2
+.type kn_pcm_f32_to_s16_avx2, @function
+kn_pcm_f32_to_s16_avx2:
+    testq %rdx, %rdx
+    jz    .Lf2s_ret
+    testq %rdi, %rdi
+    jz    .Lf2s_ret
+    testq %rsi, %rsi
+    jz    .Lf2s_ret
+
+    cmpq $8, %rdx
+    jb   .Lf2s_check4
+
+    vbroadcastss .Lkn_dsp_neg1(%rip), %ymm0
+    vbroadcastss .Lkn_dsp_pos1(%rip), %ymm1
+    vbroadcastss .Lkn_dsp_s16_scale(%rip), %ymm2
+
+    cmpq $16, %rdx
+    jb   .Lf2s_loop8
+
+.p2align 4
+.Lf2s_loop16:
+    vmovups    0(%rsi), %ymm3
+    vmovups   32(%rsi), %ymm4
+    vminps     %ymm1, %ymm3, %ymm3
+    vminps     %ymm1, %ymm4, %ymm4
+    vmaxps     %ymm0, %ymm3, %ymm3
+    vmaxps     %ymm0, %ymm4, %ymm4
+    vmulps     %ymm2, %ymm3, %ymm3
+    vmulps     %ymm2, %ymm4, %ymm4
+    vcvttps2dq %ymm3, %ymm3
+    vcvttps2dq %ymm4, %ymm4
+    vpackssdw  %ymm4, %ymm3, %ymm3
+    vpermq     $0xD8, %ymm3, %ymm3
+    vmovdqu    %ymm3, (%rdi)
+    addq       $64, %rsi
+    addq       $32, %rdi
+    subq       $16, %rdx
+    cmpq       $16, %rdx
+    jae        .Lf2s_loop16
+
+    cmpq $8, %rdx
+    jb   .Lf2s_vzero
+
+.p2align 4
+.Lf2s_loop8:
+    vmovups       (%rsi), %ymm3
+    vminps        %ymm1, %ymm3, %ymm3
+    vmaxps        %ymm0, %ymm3, %ymm3
+    vmulps        %ymm2, %ymm3, %ymm3
+    vcvttps2dq    %ymm3, %ymm3
+    vextracti128  $1, %ymm3, %xmm4
+    vpackssdw     %xmm4, %xmm3, %xmm3
+    vmovdqu       %xmm3, (%rdi)
+    addq          $32, %rsi
+    addq          $16, %rdi
+    subq          $8, %rdx
+
+.Lf2s_vzero:
+    vzeroupper
+    testq %rdx, %rdx
+    jz    .Lf2s_ret
+
+.Lf2s_check4:
+    vbroadcastss .Lkn_dsp_neg1(%rip), %xmm0
+    vbroadcastss .Lkn_dsp_pos1(%rip), %xmm1
+    vbroadcastss .Lkn_dsp_s16_scale(%rip), %xmm2
+
+    cmpq $4, %rdx
+    jb   .Lf2s_tail1
+
+    vmovups    (%rsi), %xmm3
+    vminps     %xmm1, %xmm3, %xmm3
+    vmaxps     %xmm0, %xmm3, %xmm3
+    vmulps     %xmm2, %xmm3, %xmm3
+    vcvttps2dq %xmm3, %xmm3
+    vpackssdw  %xmm3, %xmm3, %xmm3
+    vmovq      %xmm3, (%rdi)
+    addq       $16, %rsi
+    addq       $8, %rdi
+    subq       $4, %rdx
+    jz         .Lf2s_ret
+
+.Lf2s_tail1:
+    vmovss     (%rsi), %xmm3
+    vminss     %xmm1, %xmm3, %xmm3
+    vmaxss     %xmm0, %xmm3, %xmm3
+    vmulss     %xmm2, %xmm3, %xmm3
+    vcvttss2si %xmm3, %eax
+    movw       %ax, (%rdi)
+    addq       $4, %rsi
+    addq       $2, %rdi
+    decq       %rdx
+    jnz        .Lf2s_tail1
+
+.Lf2s_ret:
+    ret
+.size kn_pcm_f32_to_s16_avx2, .-kn_pcm_f32_to_s16_avx2
 
 #endif /* __x86_64__ */
 

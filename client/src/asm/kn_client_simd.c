@@ -1,4 +1,5 @@
 #include "kn_client_asm.h"
+#include <float.h>
 #include <math.h>
 
 #if defined(__wasm_simd128__)
@@ -102,6 +103,51 @@ void kn_aabb_transform_batch_scalar(float *out_wmin,
             wmax[row] = wc + we;
         }
     }
+}
+
+uint32_t kn_bvh_ray_slab4_scalar(const float orig[3],
+                                 const float inv_dir[3],
+                                 float t_max,
+                                 const float minx[4],
+                                 const float miny[4],
+                                 const float minz[4],
+                                 const float maxx[4],
+                                 const float maxy[4],
+                                 const float maxz[4],
+                                 float out_tmin[4]) {
+    const float ox = orig[0], oy = orig[1], oz = orig[2];
+    const float ix = inv_dir[0], iy = inv_dir[1], iz = inv_dir[2];
+    uint32_t mask = 0u;
+    for (int k = 0; k < 4; k++) {
+        float tmin = -FLT_MAX;
+        float tmax = t_max;
+
+        float t1 = (minx[k] - ox) * ix;
+        float t2 = (maxx[k] - ox) * ix;
+        float lo = t1 < t2 ? t1 : t2;
+        float hi = t1 > t2 ? t1 : t2;
+        tmin = tmin > lo ? tmin : lo;
+        tmax = tmax < hi ? tmax : hi;
+
+        t1 = (miny[k] - oy) * iy;
+        t2 = (maxy[k] - oy) * iy;
+        lo = t1 < t2 ? t1 : t2;
+        hi = t1 > t2 ? t1 : t2;
+        tmin = tmin > lo ? tmin : lo;
+        tmax = tmax < hi ? tmax : hi;
+
+        t1 = (minz[k] - oz) * iz;
+        t2 = (maxz[k] - oz) * iz;
+        lo = t1 < t2 ? t1 : t2;
+        hi = t1 > t2 ? t1 : t2;
+        tmin = tmin > lo ? tmin : lo;
+        tmax = tmax < hi ? tmax : hi;
+
+        if (out_tmin) out_tmin[k] = tmin;
+        const float entry = tmin > 0.0f ? tmin : 0.0f;
+        if (entry <= tmax) mask |= (1u << (unsigned)k);
+    }
+    return mask;
 }
 
 #if defined(__wasm_simd128__)
@@ -247,6 +293,45 @@ void kn_aabb_transform_batch_wasm_simd(float *out_wmin,
     }
 }
 
+uint32_t kn_bvh_ray_slab4_wasm_simd(const float orig[3],
+                                    const float inv_dir[3],
+                                    float t_max,
+                                    const float minx[4],
+                                    const float miny[4],
+                                    const float minz[4],
+                                    const float maxx[4],
+                                    const float maxy[4],
+                                    const float maxz[4],
+                                    float out_tmin[4]) {
+    v128_t tmin = wasm_f32x4_splat(-FLT_MAX);
+    v128_t tmax = wasm_f32x4_splat(t_max);
+
+    const v128_t ox = wasm_v128_load32_splat(&orig[0]);
+    const v128_t ix = wasm_v128_load32_splat(&inv_dir[0]);
+    const v128_t t1x = wasm_f32x4_mul(wasm_f32x4_sub(wasm_v128_load(minx), ox), ix);
+    const v128_t t2x = wasm_f32x4_mul(wasm_f32x4_sub(wasm_v128_load(maxx), ox), ix);
+    tmin = wasm_f32x4_max(tmin, wasm_f32x4_min(t1x, t2x));
+    tmax = wasm_f32x4_min(tmax, wasm_f32x4_max(t1x, t2x));
+
+    const v128_t oy = wasm_v128_load32_splat(&orig[1]);
+    const v128_t iy = wasm_v128_load32_splat(&inv_dir[1]);
+    const v128_t t1y = wasm_f32x4_mul(wasm_f32x4_sub(wasm_v128_load(miny), oy), iy);
+    const v128_t t2y = wasm_f32x4_mul(wasm_f32x4_sub(wasm_v128_load(maxy), oy), iy);
+    tmin = wasm_f32x4_max(tmin, wasm_f32x4_min(t1y, t2y));
+    tmax = wasm_f32x4_min(tmax, wasm_f32x4_max(t1y, t2y));
+
+    const v128_t oz = wasm_v128_load32_splat(&orig[2]);
+    const v128_t iz = wasm_v128_load32_splat(&inv_dir[2]);
+    const v128_t t1z = wasm_f32x4_mul(wasm_f32x4_sub(wasm_v128_load(minz), oz), iz);
+    const v128_t t2z = wasm_f32x4_mul(wasm_f32x4_sub(wasm_v128_load(maxz), oz), iz);
+    tmin = wasm_f32x4_max(tmin, wasm_f32x4_min(t1z, t2z));
+    tmax = wasm_f32x4_min(tmax, wasm_f32x4_max(t1z, t2z));
+
+    if (out_tmin) wasm_v128_store(out_tmin, tmin);
+    const v128_t entry = wasm_f32x4_max(tmin, wasm_f32x4_splat(0.0f));
+    return (uint32_t)wasm_i32x4_bitmask(wasm_f32x4_le(entry, tmax));
+}
+
 #endif /* __wasm_simd128__ */
 
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
@@ -281,6 +366,17 @@ extern void kn_aabb_transform_batch_avx2(float *out_wmin,
                                          const float *in_lmax,
                                          size_t count) __attribute__((weak));
 
+extern uint32_t kn_bvh_ray_slab4_avx2(const float orig[3],
+                                      const float inv_dir[3],
+                                      float t_max,
+                                      const float minx[4],
+                                      const float miny[4],
+                                      const float minz[4],
+                                      const float maxx[4],
+                                      const float maxy[4],
+                                      const float maxz[4],
+                                      float out_tmin[4]) __attribute__((weak));
+
 int kn_client_asm_has_avx2_fma(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -310,6 +406,10 @@ static int kn_client_asm_use_avx2_aabb_xform(void) {
     return kn_aabb_transform_batch_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
+static int kn_client_asm_use_avx2_slab(void) {
+    return kn_bvh_ray_slab4_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
 #else
 
 int kn_client_asm_has_avx2_fma(void) {
@@ -321,7 +421,8 @@ int kn_client_asm_has_avx2_fma(void) {
 const char *kn_client_asm_backend_name(void) {
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
     if (kn_client_asm_use_avx2_cull() && kn_client_asm_use_avx2_sphere() &&
-        kn_client_asm_use_avx2_xform() && kn_client_asm_use_avx2_aabb_xform()) {
+        kn_client_asm_use_avx2_xform() && kn_client_asm_use_avx2_aabb_xform() &&
+        kn_client_asm_use_avx2_slab()) {
         return "x86_64-avx2-fma";
     }
     return "scalar-c11";
@@ -401,5 +502,27 @@ void kn_aabb_transform_batch(float *out_wmin,
     kn_aabb_transform_batch_wasm_simd(out_wmin, out_wmax, mats, in_lmin, in_lmax, count);
 #else
     kn_aabb_transform_batch_scalar(out_wmin, out_wmax, mats, in_lmin, in_lmax, count);
+#endif
+}
+
+uint32_t kn_bvh_ray_slab4(const float orig[3],
+                          const float inv_dir[3],
+                          float t_max,
+                          const float minx[4],
+                          const float miny[4],
+                          const float minz[4],
+                          const float maxx[4],
+                          const float maxy[4],
+                          const float maxz[4],
+                          float out_tmin[4]) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_slab()) {
+        return kn_bvh_ray_slab4_avx2(orig, inv_dir, t_max, minx, miny, minz, maxx, maxy, maxz, out_tmin);
+    }
+    return kn_bvh_ray_slab4_scalar(orig, inv_dir, t_max, minx, miny, minz, maxx, maxy, maxz, out_tmin);
+#elif defined(__wasm_simd128__)
+    return kn_bvh_ray_slab4_wasm_simd(orig, inv_dir, t_max, minx, miny, minz, maxx, maxy, maxz, out_tmin);
+#else
+    return kn_bvh_ray_slab4_scalar(orig, inv_dir, t_max, minx, miny, minz, maxx, maxy, maxz, out_tmin);
 #endif
 }

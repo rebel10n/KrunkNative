@@ -418,6 +418,317 @@ static int test_vel_integrate_batch(float *out_max_err) {
     return max_err > 1e-4f ? 1 : 0;
 }
 
+static int test_quat_mul4(float *out_max_err) {
+    float max_err = 0.0f;
+
+    /* Deterministic identity and Hamilton basis products: i*j=k, j*k=i, k*i=j, i*i=-1. */
+    {
+        float ax[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+        float ay[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+        float az[4] = {0.0f, 0.0f, 1.0f, 0.0f};
+        float aw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float bx[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        float by[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        float bz[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+        float bw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float ex[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+        float ey[4] = {0.0f, 0.0f, 1.0f, 0.0f};
+        float ez[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        float ew[4] = {0.0f, 0.0f, 0.0f, -1.0f};
+        float ox[4], oy[4], oz[4], ow[4];
+        kn_asm_quat_mul4(ox, oy, oz, ow, ax, ay, az, aw, bx, by, bz, bw);
+        for (int i = 0; i < 4; i++) {
+            float e0 = fabsf(ox[i] - ex[i]);
+            float e1 = fabsf(oy[i] - ey[i]);
+            float e2 = fabsf(oz[i] - ez[i]);
+            float e3 = fabsf(ow[i] - ew[i]);
+            if (e0 > max_err) max_err = e0;
+            if (e1 > max_err) max_err = e1;
+            if (e2 > max_err) max_err = e2;
+            if (e3 > max_err) max_err = e3;
+        }
+        /* Identity check. */
+        float ix[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float iy[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float iz[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float iw[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        kn_asm_quat_mul4(ox, oy, oz, ow, ax, ay, az, aw, ix, iy, iz, iw);
+        for (int i = 0; i < 4; i++) {
+            float e0 = fabsf(ox[i] - ax[i]);
+            float e1 = fabsf(oy[i] - ay[i]);
+            float e2 = fabsf(oz[i] - az[i]);
+            float e3 = fabsf(ow[i] - aw[i]);
+            if (e0 > max_err) max_err = e0;
+            if (e1 > max_err) max_err = e1;
+            if (e2 > max_err) max_err = e2;
+            if (e3 > max_err) max_err = e3;
+        }
+    }
+
+    for (int iter = 0; iter < 50000; iter++) {
+        float ax[4], ay[4], az[4], aw[4], bx[4], by[4], bz[4], bw[4];
+        float rx[4], ry[4], rz[4], rw[4], gx[4], gy[4], gz[4], gw[4];
+        for (int i = 0; i < 4; i++) {
+            ax[i] = rng_f32(-4.0f, 4.0f);
+            ay[i] = rng_f32(-4.0f, 4.0f);
+            az[i] = rng_f32(-4.0f, 4.0f);
+            aw[i] = rng_f32(-4.0f, 4.0f);
+            bx[i] = rng_f32(-4.0f, 4.0f);
+            by[i] = rng_f32(-4.0f, 4.0f);
+            bz[i] = rng_f32(-4.0f, 4.0f);
+            bw[i] = rng_f32(-4.0f, 4.0f);
+        }
+        kn_quat_mul4_scalar(rx, ry, rz, rw, ax, ay, az, aw, bx, by, bz, bw);
+        kn_asm_quat_mul4(gx, gy, gz, gw, ax, ay, az, aw, bx, by, bz, bw);
+        for (int i = 0; i < 4; i++) {
+            float e0 = fabsf(gx[i] - rx[i]);
+            float e1 = fabsf(gy[i] - ry[i]);
+            float e2 = fabsf(gz[i] - rz[i]);
+            float e3 = fabsf(gw[i] - rw[i]);
+            if (e0 > max_err) max_err = e0;
+            if (e1 > max_err) max_err = e1;
+            if (e2 > max_err) max_err = e2;
+            if (e3 > max_err) max_err = e3;
+        }
+        /* Aliasing checks: out == a, out == b, out == a == b. */
+        if (iter < 200) {
+            memcpy(gx, ax, sizeof(gx)); memcpy(gy, ay, sizeof(gy));
+            memcpy(gz, az, sizeof(gz)); memcpy(gw, aw, sizeof(gw));
+            kn_asm_quat_mul4(gx, gy, gz, gw, gx, gy, gz, gw, bx, by, bz, bw);
+            for (int i = 0; i < 4; i++) {
+                float e0 = fabsf(gx[i] - rx[i]);
+                float e1 = fabsf(gy[i] - ry[i]);
+                float e2 = fabsf(gz[i] - rz[i]);
+                float e3 = fabsf(gw[i] - rw[i]);
+                if (e0 > max_err) max_err = e0;
+                if (e1 > max_err) max_err = e1;
+                if (e2 > max_err) max_err = e2;
+                if (e3 > max_err) max_err = e3;
+            }
+            memcpy(gx, bx, sizeof(gx)); memcpy(gy, by, sizeof(gy));
+            memcpy(gz, bz, sizeof(gz)); memcpy(gw, bw, sizeof(gw));
+            kn_asm_quat_mul4(gx, gy, gz, gw, ax, ay, az, aw, gx, gy, gz, gw);
+            for (int i = 0; i < 4; i++) {
+                float e0 = fabsf(gx[i] - rx[i]);
+                float e1 = fabsf(gy[i] - ry[i]);
+                float e2 = fabsf(gz[i] - rz[i]);
+                float e3 = fabsf(gw[i] - rw[i]);
+                if (e0 > max_err) max_err = e0;
+                if (e1 > max_err) max_err = e1;
+                if (e2 > max_err) max_err = e2;
+                if (e3 > max_err) max_err = e3;
+            }
+            kn_quat_mul4_scalar(rx, ry, rz, rw, ax, ay, az, aw, ax, ay, az, aw);
+            memcpy(gx, ax, sizeof(gx)); memcpy(gy, ay, sizeof(gy));
+            memcpy(gz, az, sizeof(gz)); memcpy(gw, aw, sizeof(gw));
+            kn_asm_quat_mul4(gx, gy, gz, gw, gx, gy, gz, gw, gx, gy, gz, gw);
+            for (int i = 0; i < 4; i++) {
+                float e0 = fabsf(gx[i] - rx[i]);
+                float e1 = fabsf(gy[i] - ry[i]);
+                float e2 = fabsf(gz[i] - rz[i]);
+                float e3 = fabsf(gw[i] - rw[i]);
+                if (e0 > max_err) max_err = e0;
+                if (e1 > max_err) max_err = e1;
+                if (e2 > max_err) max_err = e2;
+                if (e3 > max_err) max_err = e3;
+            }
+        }
+    }
+
+    *out_max_err = max_err;
+    return max_err > 1e-4f ? 1 : 0;
+}
+
+static int test_pcm_mix_clamp(float *out_max_err, uint32_t *out_nan_mismatches) {
+    float max_err = 0.0f;
+    uint32_t nan_mm = 0;
+    const size_t sizes[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 31, 32, 33, 255, 1029};
+    const float gains[] = {0.0f, 0.25f, 0.5f, 1.0f, -0.75f, 2.5f};
+    const size_t max_n = 1029 + 16;
+
+    float *dst_r = (float *)malloc(max_n * sizeof(float));
+    float *dst_g = (float *)malloc(max_n * sizeof(float));
+    float *src = (float *)malloc(max_n * sizeof(float));
+    if (!dst_r || !dst_g || !src) {
+        free(dst_r); free(dst_g); free(src);
+        return 1;
+    }
+
+    /* NULL safety. */
+    kn_asm_pcm_mix_clamp(NULL, src, 16, 0.5f);
+    kn_asm_pcm_mix_clamp(dst_g, NULL, 16, 0.5f);
+
+    /* Special values: NaN, signed zero, clamp edges, in-place dst==src. */
+    {
+        float sp_r[12] = {NAN, -1.0f, 1.0f, -2.0f, 2.0f, -0.0f, 0.0f, 0.9f, -0.9f, 0.5f, -0.5f, NAN};
+        float sp_g[12];
+        float sp_s[12] = {0.1f, -0.5f, 0.5f, 0.1f, -0.1f, -0.0f, 0.0f, 0.5f, -0.5f, NAN, -1.0f, 0.0f};
+        memcpy(sp_g, sp_r, sizeof(sp_r));
+        kn_pcm_mix_clamp_scalar(sp_r, sp_s, 12, 1.0f);
+        kn_asm_pcm_mix_clamp(sp_g, sp_s, 12, 1.0f);
+        for (int i = 0; i < 12; i++) {
+            if (isnan(sp_r[i]) != isnan(sp_g[i])) {
+                nan_mm++;
+            } else if (!isnan(sp_r[i])) {
+                float e = fabsf(sp_g[i] - sp_r[i]);
+                if (e > max_err) max_err = e;
+            }
+        }
+        /* In-place dst == src. */
+        float ip_r[19], ip_g[19];
+        for (int i = 0; i < 19; i++) ip_r[i] = ip_g[i] = rng_f32(-1.5f, 1.5f);
+        kn_pcm_mix_clamp_scalar(ip_r, ip_r, 19, 0.6f);
+        kn_asm_pcm_mix_clamp(ip_g, ip_g, 19, 0.6f);
+        for (int i = 0; i < 19; i++) {
+            float e = fabsf(ip_g[i] - ip_r[i]);
+            if (e > max_err) max_err = e;
+        }
+    }
+
+    for (size_t gi = 0; gi < sizeof(gains) / sizeof(gains[0]); gi++) {
+        float gain = gains[gi];
+        for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+            size_t n = sizes[si];
+            size_t off = (si + gi) & 7u;
+            for (size_t i = 0; i < n; i++) {
+                dst_r[off + i] = dst_g[off + i] = rng_f32(-1.5f, 1.5f);
+                src[off + i] = rng_f32(-1.5f, 1.5f);
+            }
+            kn_pcm_mix_clamp_scalar(dst_r + off, src + off, n, gain);
+            kn_asm_pcm_mix_clamp(dst_g + off, src + off, n, gain);
+            for (size_t i = 0; i < n; i++) {
+                if (isnan(dst_r[off + i]) != isnan(dst_g[off + i])) {
+                    nan_mm++;
+                } else {
+                    float e = fabsf(dst_g[off + i] - dst_r[off + i]);
+                    if (e > max_err) max_err = e;
+                }
+            }
+        }
+    }
+
+    free(dst_r); free(dst_g); free(src);
+    *out_max_err = max_err;
+    *out_nan_mismatches = nan_mm;
+    return (nan_mm != 0 || max_err > 1e-6f) ? 1 : 0;
+}
+
+static int test_delta_xor(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    const size_t cap = 65536 + 64;
+    uint8_t *cur = (uint8_t *)malloc(cap);
+    uint8_t *prev = (uint8_t *)malloc(cap);
+    uint8_t *ref = (uint8_t *)malloc(cap);
+    uint8_t *got = (uint8_t *)malloc(cap);
+    if (!cur || !prev || !ref || !got) {
+        free(cur); free(prev); free(ref); free(got);
+        return 1;
+    }
+    for (size_t i = 0; i < cap; i++) {
+        cur[i] = (uint8_t)(rng_next() & 0xffu);
+        prev[i] = (uint8_t)(rng_next() & 0xffu);
+    }
+
+    kn_asm_delta_xor(NULL, cur, prev, 16);
+    kn_asm_delta_xor(got, NULL, prev, 16);
+    kn_asm_delta_xor(got, cur, NULL, 16);
+
+    for (size_t len = 0; len <= 300; len++) {
+        size_t off = len & 31u;
+        kn_delta_xor_scalar(ref + off, cur + off, prev + off, len);
+        kn_asm_delta_xor(got + off, cur + off, prev + off, len);
+        if (memcmp(ref + off, got + off, len) != 0) {
+            mismatches++;
+        }
+        /* Roundtrip: delta ^ prev == cur. */
+        kn_asm_delta_xor(got + off, got + off, prev + off, len);
+        if (memcmp(cur + off, got + off, len) != 0) {
+            mismatches++;
+        }
+    }
+
+    /* In-place dst == prev. */
+    memcpy(ref, prev, 513);
+    memcpy(got, prev, 513);
+    kn_delta_xor_scalar(ref, cur, ref, 513);
+    kn_asm_delta_xor(got, cur, got, 513);
+    if (memcmp(ref, got, 513) != 0) mismatches++;
+
+    /* 64 KiB. */
+    kn_delta_xor_scalar(ref, cur, prev, 65536);
+    kn_asm_delta_xor(got, cur, prev, 65536);
+    if (memcmp(ref, got, 65536) != 0) mismatches++;
+
+    free(cur); free(prev); free(ref); free(got);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
+static int test_pcm_f32_to_s16(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    const size_t sizes[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 31, 32, 33, 255, 512, 1029};
+    const size_t max_n = 1029 + 16;
+
+    float *src = (float *)malloc(max_n * sizeof(float));
+    int16_t *ref = (int16_t *)malloc(max_n * sizeof(int16_t));
+    int16_t *got = (int16_t *)malloc(max_n * sizeof(int16_t));
+    if (!src || !ref || !got) {
+        free(src); free(ref); free(got);
+        return 1;
+    }
+
+    kn_asm_pcm_f32_to_s16(NULL, src, 16);
+    kn_asm_pcm_f32_to_s16(got, NULL, 16);
+
+    /* Exact edge cases vs client/src/audio.c formula. */
+    {
+        const float edges[] = {
+            -2.0f, -1.0001f, -1.0f, -0.99999f, -0.5f, -1.5f / 32767.0f,
+            -1.0f / 32767.0f, -0.5f / 32767.0f, -0.0f, 0.0f,
+            0.5f / 32767.0f, 1.0f / 32767.0f, 1.5f / 32767.0f, 0.5f,
+            32766.9f / 32767.0f, 0.99999f, 1.0f, 1.0001f, 2.0f,
+            NAN, INFINITY, -INFINITY, 1e-30f, -1e-30f, 0.123456f, -0.765432f
+        };
+        const size_t ne = sizeof(edges) / sizeof(edges[0]);
+        int16_t er[32], eg[32];
+        for (size_t i = 0; i < ne; i++) {
+            er[i] = (int16_t)(fmaxf(-1.0f, fminf(1.0f, edges[i])) * 32767.0f);
+        }
+        kn_asm_pcm_f32_to_s16(eg, edges, ne);
+        for (size_t i = 0; i < ne; i++) {
+            if (er[i] != eg[i]) {
+                fprintf(stderr, "pcm_f32_to_s16 edge[%zu]=%.8g ref=%d got=%d\n",
+                        i, (double)edges[i], (int)er[i], (int)eg[i]);
+                mismatches++;
+            }
+        }
+        /* Check scalar helper matches audio.c formula too. */
+        kn_pcm_f32_to_s16_scalar(eg, edges, ne);
+        for (size_t i = 0; i < ne; i++) {
+            if (er[i] != eg[i]) mismatches++;
+        }
+    }
+
+    for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+        size_t n = sizes[si];
+        size_t off = si & 7u;
+        for (size_t i = 0; i < n; i++) {
+            src[off + i] = rng_f32(-1.5f, 1.5f);
+        }
+        for (size_t i = 0; i < n; i++) {
+            ref[off + i] = (int16_t)(fmaxf(-1.0f, fminf(1.0f, src[off + i])) * 32767.0f);
+        }
+        kn_asm_pcm_f32_to_s16(got + off, src + off, n);
+        for (size_t i = 0; i < n; i++) {
+            if (ref[off + i] != got[off + i]) mismatches++;
+        }
+    }
+
+    free(src); free(ref); free(got);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -644,6 +955,136 @@ static void bench_all(void) {
             free(vbuf);
         }
     }
+
+    /* 8. quat_mul4 */
+    {
+        float ax[4] = {0.1f, -0.3f, 0.5f, 0.2f}, ay[4] = {0.4f, 0.2f, -0.1f, -0.6f};
+        float az[4] = {-0.2f, 0.5f, 0.3f, 0.1f}, aw[4] = {0.8f, 0.7f, 0.6f, 0.9f};
+        float bx[4] = {-0.2f, 0.4f, 0.1f, -0.3f}, by[4] = {0.3f, -0.5f, 0.2f, 0.4f};
+        float bz[4] = {0.5f, 0.1f, -0.4f, 0.2f}, bw[4] = {0.7f, 0.8f, 0.9f, 0.6f};
+        float ox[4], oy[4], oz[4], ow[4];
+        const int iters = 4000000;
+        double t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            kn_quat_mul4_scalar(ox, oy, oz, ow, ax, ay, az, aw, bx, by, bz, bw);
+            ax[0] = ox[0] * 0.5f;
+        }
+        double t_scalar = (now_ns() - t0) / (double)iters;
+        g_sink_f32 += ow[0];
+
+        ax[0] = 0.1f;
+        t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            kn_asm_quat_mul4(ox, oy, oz, ow, ax, ay, az, aw, bx, by, bz, bw);
+            ax[0] = ox[0] * 0.5f;
+        }
+        double t_asm = (now_ns() - t0) / (double)iters;
+        g_sink_f32 += ow[0];
+        printf("BENCH quat_mul4:   scalar=%.2f ns/op  asm=%.2f ns/op  speedup=%.2fx\n",
+               t_scalar, t_asm, t_scalar / t_asm);
+    }
+
+    /* 9. pcm_mix_clamp (4096 and 16384 floats) */
+    {
+        const size_t psizes[2] = {4096, 16384};
+        const int piters[2] = {50000, 10000};
+        float *dst = (float *)malloc(16384 * sizeof(float));
+        float *src = (float *)malloc(16384 * sizeof(float));
+        if (dst && src) {
+            for (size_t i = 0; i < 16384; i++) {
+                dst[i] = rng_f32(-0.8f, 0.8f);
+                src[i] = rng_f32(-0.8f, 0.8f);
+            }
+            for (int s = 0; s < 2; s++) {
+                size_t sz = psizes[s];
+                int iters = piters[s];
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_pcm_mix_clamp_scalar(dst, src, sz, 0.5f);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_f32 += dst[0];
+
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_asm_pcm_mix_clamp(dst, src, sz, 0.5f);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_f32 += dst[0];
+                printf("BENCH pcm_mix_clamp_%zu: scalar=%.2f ns/op  asm=%.2f ns/op  speedup=%.2fx\n",
+                       sz, t_scalar, t_asm, t_scalar / t_asm);
+            }
+        }
+        free(dst); free(src);
+    }
+
+    /* 10. delta_xor (4 KiB and 64 KiB) */
+    {
+        const size_t xsizes[2] = {4096, 65536};
+        const int xiters[2] = {50000, 5000};
+        uint8_t *cur = (uint8_t *)malloc(65536);
+        uint8_t *prev = (uint8_t *)malloc(65536);
+        uint8_t *dst = (uint8_t *)malloc(65536);
+        if (cur && prev && dst) {
+            for (size_t i = 0; i < 65536; i++) {
+                cur[i] = (uint8_t)(rng_next() & 0xffu);
+                prev[i] = (uint8_t)(rng_next() & 0xffu);
+            }
+            for (int s = 0; s < 2; s++) {
+                size_t sz = xsizes[s];
+                int iters = xiters[s];
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_delta_xor_scalar(dst, cur, prev, sz);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= dst[0];
+
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_asm_delta_xor(dst, cur, prev, sz);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= dst[0];
+                printf("BENCH delta_xor_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, (double)sz / t_scalar, t_asm, (double)sz / t_asm, t_scalar / t_asm);
+            }
+        }
+        free(cur); free(prev); free(dst);
+    }
+
+    /* 11. pcm_f32_to_s16 (1024 and 16384 floats) */
+    {
+        const size_t fsizes[2] = {1024, 16384};
+        const int fiters[2] = {100000, 10000};
+        float *src = (float *)malloc(16384 * sizeof(float));
+        int16_t *dst = (int16_t *)malloc(16384 * sizeof(int16_t));
+        if (src && dst) {
+            for (size_t i = 0; i < 16384; i++) {
+                src[i] = rng_f32(-1.2f, 1.2f);
+            }
+            for (int s = 0; s < 2; s++) {
+                size_t sz = fsizes[s];
+                int iters = fiters[s];
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_pcm_f32_to_s16_scalar(dst, src, sz);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)(uint16_t)dst[0];
+
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_asm_pcm_f32_to_s16(dst, src, sz);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)(uint16_t)dst[0];
+                printf("BENCH pcm_f32_to_s16_%zu: scalar=%.2f ns/op  asm=%.2f ns/op  speedup=%.2fx\n",
+                       sz, t_scalar, t_asm, t_scalar / t_asm);
+            }
+        }
+        free(src); free(dst);
+    }
 }
 
 int main(void) {
@@ -682,7 +1123,27 @@ int main(void) {
     printf("PARITY vel_integrate_batch: err=%.8g  status=%s\n",
            (double)vel_err, rc_vel == 0 ? "PASS" : "FAIL");
 
-    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_aabb || rc_dist || rc_vel) {
+    float quat_err = 0.0f;
+    int rc_quat = test_quat_mul4(&quat_err);
+    printf("PARITY quat_mul4:  err=%.8g  status=%s\n",
+           (double)quat_err, rc_quat == 0 ? "PASS" : "FAIL");
+
+    float mix_err = 0.0f;
+    uint32_t mix_nan = 0;
+    int rc_mix = test_pcm_mix_clamp(&mix_err, &mix_nan);
+    printf("PARITY pcm_mix_clamp: err=%.8g  nan_mismatches=%u  status=%s\n",
+           (double)mix_err, mix_nan, rc_mix == 0 ? "PASS" : "FAIL");
+
+    uint32_t dxor_mm = 0;
+    int rc_dxor = test_delta_xor(&dxor_mm);
+    printf("PARITY delta_xor:  mismatches=%u  status=%s\n", dxor_mm, rc_dxor == 0 ? "PASS" : "FAIL");
+
+    uint32_t f2s_mm = 0;
+    int rc_f2s = test_pcm_f32_to_s16(&f2s_mm);
+    printf("PARITY pcm_f32_to_s16: mismatches=%u  status=%s\n", f2s_mm, rc_f2s == 0 ? "PASS" : "FAIL");
+
+    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_aabb || rc_dist || rc_vel ||
+        rc_quat || rc_mix || rc_dxor || rc_f2s) {
         return 1;
     }
 
