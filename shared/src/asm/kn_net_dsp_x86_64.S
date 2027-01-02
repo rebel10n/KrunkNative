@@ -6732,6 +6732,151 @@ kn_i16_count_gt_avx2:
     ret
 .size kn_i16_count_gt_avx2, .-kn_i16_count_gt_avx2
 
+/* size_t kn_i16_count_lt_avx2(const int16_t *buf, size_t n, int16_t threshold) */
+.globl kn_i16_count_lt_avx2
+.type kn_i16_count_lt_avx2, @function
+.p2align 4
+kn_i16_count_lt_avx2:
+    xorq  %rax, %rax
+    testq %rdi, %rdi
+    jz    .Li16cl_done
+    testq %rsi, %rsi
+    jz    .Li16cl_done
+    movswl %dx, %edx
+    cmpl  $-32768, %edx
+    je    .Li16cl_done
+
+    vmovd %edx, %xmm0
+    vpbroadcastw %xmm0, %ymm0
+
+    cmpq  $16, %rsi
+    jb    .Li16cl_xmm_chk
+
+.p2align 4
+.Li16cl_ymm:
+    vmovdqu   (%rdi), %ymm1
+    vpcmpgtw  %ymm1, %ymm0, %ymm1
+    vpmovmskb %ymm1, %ecx
+    popcntl   %ecx, %ecx
+    shrl      $1, %ecx
+    addq      %rcx, %rax
+    addq      $32, %rdi
+    subq      $16, %rsi
+    cmpq      $16, %rsi
+    jae       .Li16cl_ymm
+
+.Li16cl_xmm_chk:
+    cmpq  $8, %rsi
+    jb    .Li16cl_vzu
+    vmovdqu   (%rdi), %xmm1
+    vpcmpgtw  %xmm1, %xmm0, %xmm1
+    vpmovmskb %xmm1, %ecx
+    popcntl   %ecx, %ecx
+    shrl      $1, %ecx
+    addq      %rcx, %rax
+    addq      $16, %rdi
+    subq      $8, %rsi
+
+.Li16cl_vzu:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Li16cl_done
+
+.p2align 4
+.Li16cl_tail:
+    movswl (%rdi), %ecx
+    cmpl   %edx, %ecx
+    setl   %cl
+    movzbl %cl, %ecx
+    addq   %rcx, %rax
+    addq   $2, %rdi
+    decq   %rsi
+    jnz    .Li16cl_tail
+
+.Li16cl_done:
+    ret
+.size kn_i16_count_lt_avx2, .-kn_i16_count_lt_avx2
+
+/* size_t kn_i16_find_gt_avx2(const int16_t *buf, size_t n, int16_t threshold) */
+.globl kn_i16_find_gt_avx2
+.type kn_i16_find_gt_avx2, @function
+.p2align 4
+kn_i16_find_gt_avx2:
+    movq  %rsi, %rax
+    testq %rdi, %rdi
+    jz    .Li16fg_ret
+    testq %rsi, %rsi
+    jz    .Li16fg_ret
+    movswl %dx, %edx
+    cmpl  $0x7fff, %edx
+    je    .Li16fg_ret
+
+    movq  %rdi, %r8
+    movq  %rsi, %r9
+    vmovd %edx, %xmm0
+    vpbroadcastw %xmm0, %ymm0
+
+    cmpq  $16, %rsi
+    jb    .Li16fg_xmm_chk
+
+.p2align 4
+.Li16fg_ymm:
+    vmovdqu   (%rdi), %ymm1
+    vpcmpgtw  %ymm0, %ymm1, %ymm1
+    vpmovmskb %ymm1, %ecx
+    testl     %ecx, %ecx
+    jnz       .Li16fg_hit_vec
+    addq      $32, %rdi
+    subq      $16, %rsi
+    cmpq      $16, %rsi
+    jae       .Li16fg_ymm
+
+.Li16fg_xmm_chk:
+    cmpq  $8, %rsi
+    jb    .Li16fg_vzu
+    vmovdqu   (%rdi), %xmm1
+    vpcmpgtw  %xmm0, %xmm1, %xmm1
+    vpmovmskb %xmm1, %ecx
+    testl     %ecx, %ecx
+    jnz       .Li16fg_hit_vec
+    addq      $16, %rdi
+    subq      $8, %rsi
+
+.Li16fg_vzu:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Li16fg_miss
+
+.p2align 4
+.Li16fg_tail:
+    movswl (%rdi), %ecx
+    cmpl   %edx, %ecx
+    jg     .Li16fg_hit_tail
+    addq   $2, %rdi
+    decq   %rsi
+    jnz    .Li16fg_tail
+
+.Li16fg_miss:
+    movq %r9, %rax
+.Li16fg_ret:
+    ret
+
+.Li16fg_hit_vec:
+    vzeroupper
+    bsfl %ecx, %eax
+    shrl $1, %eax
+    subq %r8, %rdi
+    shrq $1, %rdi
+    addq %rdi, %rax
+    ret
+
+.Li16fg_hit_tail:
+    movq %rdi, %rax
+    subq %r8, %rax
+    shrq $1, %rax
+    ret
+.size kn_i16_find_gt_avx2, .-kn_i16_find_gt_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits
