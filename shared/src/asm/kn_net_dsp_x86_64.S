@@ -188,6 +188,14 @@
     .byte 0xDE
 .Lkn_alpha_lim:
     .byte 0x99
+.Lkn_alnum_dlim:
+    .byte 0x8A
+.Lkn_alnum_alim:
+    .byte 0x9A
+.p2align 4
+.Lkn_ws_lut:
+    .byte 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x00, 0x09, 0x0A, 0x00, 0x00, 0x0D, 0x00, 0x00
 
 .text
 
@@ -3943,6 +3951,204 @@ kn_byte_replace_avx2:
 .Lbrep_ret:
     ret
 .size kn_byte_replace_avx2, .-kn_byte_replace_avx2
+
+/*
+ * int kn_ascii_all_alnum_avx2(
+ *     const char *s,           %rdi
+ *     size_t len)              %rsi
+ *
+ * Returns 1 if len > 0, s != NULL, and every byte in s[0..len-1] is ASCII
+ * alphanumeric ('0'..'9', 'A'..'Z', or 'a'..'z'), else 0.
+ * Biased unsigned range checks:
+ *   is_digit: (int8_t)0x8A > (int8_t)(c - 0xB0)
+ *   is_alpha: (int8_t)0x9A > (int8_t)((c | 0x20) - 0xE1)
+ * Combined via vpor + vpmovmskb; early exit on first non-alnum chunk.
+ * 32B/iter AVX2 loop, 16B XMM step, byte tail. Zero stack.
+ */
+.p2align 4
+.globl kn_ascii_all_alnum_avx2
+.type kn_ascii_all_alnum_avx2, @function
+kn_ascii_all_alnum_avx2:
+    testq %rsi, %rsi
+    jz    .Laaln_ret_zero
+    testq %rdi, %rdi
+    jz    .Laaln_ret_zero
+
+    cmpq $32, %rsi
+    jb   .Laaln_check16
+
+    vpbroadcastb .Lkn_dig_bias(%rip), %ymm1
+    vpbroadcastb .Lkn_alnum_dlim(%rip), %ymm2
+    vpbroadcastb .Lkn_tl_c20(%rip), %ymm3
+    vpbroadcastb .Lkn_hex_bias(%rip), %ymm4
+    vpbroadcastb .Lkn_alnum_alim(%rip), %ymm7
+
+.p2align 4
+.Laaln_loop32:
+    vmovdqu   (%rdi), %ymm0
+    vpsubb    %ymm1, %ymm0, %ymm5
+    vpcmpgtb  %ymm5, %ymm2, %ymm5
+    vpor      %ymm3, %ymm0, %ymm6
+    vpsubb    %ymm4, %ymm6, %ymm6
+    vpcmpgtb  %ymm6, %ymm7, %ymm6
+    vpor      %ymm6, %ymm5, %ymm5
+    vpmovmskb %ymm5, %eax
+    cmpl      $-1, %eax
+    jne       .Laaln_ret_zero_vzero
+    addq      $32, %rdi
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Laaln_loop32
+
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Laaln_ret_one
+
+.Laaln_check16:
+    cmpq $16, %rsi
+    jb   .Laaln_tail
+
+    vpbroadcastb .Lkn_dig_bias(%rip), %xmm1
+    vpbroadcastb .Lkn_alnum_dlim(%rip), %xmm2
+    vpbroadcastb .Lkn_tl_c20(%rip), %xmm3
+    vpbroadcastb .Lkn_hex_bias(%rip), %xmm4
+    vpbroadcastb .Lkn_alnum_alim(%rip), %xmm7
+    vmovdqu      (%rdi), %xmm0
+    vpsubb       %xmm1, %xmm0, %xmm5
+    vpcmpgtb     %xmm5, %xmm2, %xmm5
+    vpor         %xmm3, %xmm0, %xmm6
+    vpsubb       %xmm4, %xmm6, %xmm6
+    vpcmpgtb     %xmm6, %xmm7, %xmm6
+    vpor         %xmm6, %xmm5, %xmm5
+    vpmovmskb    %xmm5, %eax
+    cmpl         $0xFFFF, %eax
+    jne          .Laaln_ret_zero
+    addq         $16, %rdi
+    subq         $16, %rsi
+    jz           .Laaln_ret_one
+
+.p2align 4
+.Laaln_tail:
+    movzbl (%rdi), %eax
+    leal   -0x30(%rax), %ecx
+    cmpl   $9, %ecx
+    jbe    .Laaln_tail_next
+    orl    $0x20, %eax
+    subl   $0x61, %eax
+    cmpl   $25, %eax
+    ja     .Laaln_ret_zero
+.Laaln_tail_next:
+    incq   %rdi
+    decq   %rsi
+    jnz    .Laaln_tail
+
+.Laaln_ret_one:
+    movl $1, %eax
+    ret
+
+.Laaln_ret_zero_vzero:
+    vzeroupper
+.Laaln_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_ascii_all_alnum_avx2, .-kn_ascii_all_alnum_avx2
+
+/*
+ * size_t kn_ascii_trim_left_avx2(
+ *     const char *s,           %rdi
+ *     size_t len)              %rsi
+ *
+ * Returns the index of the first byte not in {' ', '\t', '\n', '\r'}, or len
+ * if all bytes are ASCII whitespace. Returns 0 when len == 0 or s == NULL.
+ * Uses vpshufb 16-byte LUT indexed by low nibble (vpshufb zeroes lanes with
+ * bit 7 set and ignores bits 6..4) + vpcmpeqb; non-zero entries match only
+ * 0x20, 0x09, 0x0A, 0x0D and 0x00 cannot match any byte with low nibble != 0.
+ * 32B/iter AVX2 loop with early exit, 16B XMM step, byte tail. Zero stack.
+ */
+.p2align 4
+.globl kn_ascii_trim_left_avx2
+.type kn_ascii_trim_left_avx2, @function
+kn_ascii_trim_left_avx2:
+    testq %rsi, %rsi
+    jz    .Latrm_ret_zero
+    testq %rdi, %rdi
+    jz    .Latrm_ret_zero
+
+    movq %rdi, %r8
+
+    cmpq $32, %rsi
+    jb   .Latrm_check16
+
+    vbroadcasti128 .Lkn_ws_lut(%rip), %ymm1
+
+.p2align 4
+.Latrm_loop32:
+    vmovdqu   (%rdi), %ymm0
+    vpshufb   %ymm0, %ymm1, %ymm2
+    vpcmpeqb  %ymm0, %ymm2, %ymm2
+    vpmovmskb %ymm2, %eax
+    cmpl      $-1, %eax
+    jne       .Latrm_found_vzero
+    addq      $32, %rdi
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Latrm_loop32
+
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Latrm_done
+
+.Latrm_check16:
+    cmpq $16, %rsi
+    jb   .Latrm_tail
+
+    vmovdqa   .Lkn_ws_lut(%rip), %xmm1
+    vmovdqu   (%rdi), %xmm0
+    vpshufb   %xmm0, %xmm1, %xmm2
+    vpcmpeqb  %xmm0, %xmm2, %xmm2
+    vpmovmskb %xmm2, %eax
+    cmpl      $0xFFFF, %eax
+    jne       .Latrm_found_xmm
+    addq      $16, %rdi
+    subq      $16, %rsi
+    jz        .Latrm_done
+
+.p2align 4
+.Latrm_tail:
+    movl $0x13, %ecx
+.p2align 4
+.Latrm_tail_loop:
+    movzbl (%rdi), %eax
+    cmpl   $0x20, %eax
+    je     .Latrm_tail_next
+    subl   $0x09, %eax
+    cmpl   $0x04, %eax
+    ja     .Latrm_done
+    btl    %eax, %ecx
+    jnc    .Latrm_done
+.Latrm_tail_next:
+    incq   %rdi
+    decq   %rsi
+    jnz    .Latrm_tail_loop
+
+.Latrm_done:
+    subq %r8, %rdi
+    movq %rdi, %rax
+    ret
+
+.Latrm_found_vzero:
+    vzeroupper
+.Latrm_found_xmm:
+    notl %eax
+    bsfl %eax, %eax
+    subq %r8, %rdi
+    addq %rdi, %rax
+    ret
+
+.Latrm_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_ascii_trim_left_avx2, .-kn_ascii_trim_left_avx2
 
 #endif /* __x86_64__ */
 

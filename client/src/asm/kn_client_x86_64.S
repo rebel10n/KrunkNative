@@ -6567,6 +6567,160 @@ kn_rgba_sub_sat_avx2:
     ret
     .size kn_rgba_sub_sat_avx2, .-kn_rgba_sub_sat_avx2
 
+
+/*
+ * void kn_rgba_abs_diff_avx2(
+ *     uint8_t *dst_rgba,     // %rdi
+ *     const uint8_t *a_rgba, // %rsi
+ *     const uint8_t *b_rgba, // %rdx
+ *     size_t pixel_count)    // %rcx
+ *
+ * Computes exact per-byte absolute difference dst[i] = abs(a[i] - b[i])
+ * using branchless vpmaxub + vpminub + vpsubb. Processes 8 px (32 B) per
+ * YMM iteration, 4 px (16 B) XMM tail, and 1 px (4 B) scalar tail. Zero
+ * stack usage; safe aliasing dst == a, dst == b, or a == b; zero over-read;
+ * 0-LSB exact parity across scalar, x86_64 AVX2, and WASM SIMD128.
+ */
+    .globl kn_rgba_abs_diff_avx2
+    .type  kn_rgba_abs_diff_avx2, @function
+    .p2align 4
+kn_rgba_abs_diff_avx2:
+    testq           %rcx, %rcx
+    jz              .Labsd_ret
+
+    cmpq            $8, %rcx
+    jb              .Labsd_tail4
+
+    .p2align 4
+.Labsd_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vmovdqu         0(%rdx), %ymm1
+    vpmaxub         %ymm1, %ymm0, %ymm2
+    vpminub         %ymm1, %ymm0, %ymm3
+    vpsubb          %ymm3, %ymm2, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    addq            $32, %rdx
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Labsd_loop8
+
+.Labsd_tail4:
+    cmpq            $4, %rcx
+    jb              .Labsd_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vmovdqu         0(%rdx), %xmm1
+    vpmaxub         %xmm1, %xmm0, %xmm2
+    vpminub         %xmm1, %xmm0, %xmm3
+    vpsubb          %xmm3, %xmm2, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    addq            $16, %rdx
+    subq            $4, %rcx
+
+.Labsd_tail1:
+    testq           %rcx, %rcx
+    jz              .Labsd_done
+
+    .p2align 4
+.Labsd_tloop:
+    vmovd           0(%rsi), %xmm0
+    vmovd           0(%rdx), %xmm1
+    vpmaxub         %xmm1, %xmm0, %xmm2
+    vpminub         %xmm1, %xmm0, %xmm3
+    vpsubb          %xmm3, %xmm2, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    addq            $4, %rdx
+    decq            %rcx
+    jnz             .Labsd_tloop
+
+.Labsd_done:
+    vzeroupper
+.Labsd_ret:
+    ret
+    .size kn_rgba_abs_diff_avx2, .-kn_rgba_abs_diff_avx2
+
+
+/*
+ * void kn_rgba_avg_u8_avx2(
+ *     uint8_t *dst_rgba,     // %rdi
+ *     const uint8_t *a_rgba, // %rsi
+ *     const uint8_t *b_rgba, // %rdx
+ *     size_t pixel_count)    // %rcx
+ *
+ * Computes exact rounded per-byte average dst[i] = (a[i] + b[i] + 1) >> 1
+ * using single-instruction vpavgb. Processes 8 px (32 B) per YMM iteration,
+ * 4 px (16 B) XMM tail, and 1 px (4 B) scalar tail. Zero stack usage; safe
+ * aliasing dst == a, dst == b, or a == b; zero over-read; 0-LSB exact parity
+ * across scalar, x86_64 AVX2, and WASM SIMD128.
+ */
+    .globl kn_rgba_avg_u8_avx2
+    .type  kn_rgba_avg_u8_avx2, @function
+    .p2align 4
+kn_rgba_avg_u8_avx2:
+    testq           %rcx, %rcx
+    jz              .Lavgu8_ret
+
+    cmpq            $8, %rcx
+    jb              .Lavgu8_tail4
+
+    .p2align 4
+.Lavgu8_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vpavgb          0(%rdx), %ymm0, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    addq            $32, %rdx
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lavgu8_loop8
+
+.Lavgu8_tail4:
+    cmpq            $4, %rcx
+    jb              .Lavgu8_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vpavgb          0(%rdx), %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    addq            $16, %rdx
+    subq            $4, %rcx
+
+.Lavgu8_tail1:
+    testq           %rcx, %rcx
+    jz              .Lavgu8_done
+
+    .p2align 4
+.Lavgu8_tloop:
+    vmovd           0(%rsi), %xmm0
+    vmovd           0(%rdx), %xmm1
+    vpavgb          %xmm1, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    addq            $4, %rdx
+    decq            %rcx
+    jnz             .Lavgu8_tloop
+
+.Lavgu8_done:
+    vzeroupper
+.Lavgu8_ret:
+    ret
+    .size kn_rgba_avg_u8_avx2, .-kn_rgba_avg_u8_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:

@@ -4744,6 +4744,207 @@ static int test_byte_replace(uint32_t *out_mismatches) {
     return mismatches != 0 ? 1 : 0;
 }
 
+static int test_ascii_all_alnum(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    int printed = 0;
+    const size_t cap = 65536 + 64;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return 1;
+
+    /* NULL and len == 0 guards. */
+    if (kn_ascii_all_alnum_scalar(NULL, 0) != 0 || kn_asm_ascii_all_alnum(NULL, 0) != 0) mismatches++;
+    if (kn_ascii_all_alnum_scalar(NULL, 16) != 0 || kn_asm_ascii_all_alnum(NULL, 16) != 0) mismatches++;
+    buf[0] = 'a';
+    if (kn_ascii_all_alnum_scalar(buf, 0) != 0 || kn_asm_ascii_all_alnum(buf, 0) != 0) mismatches++;
+
+    /* Lengths 1..131 unaligned +1 with non-alnum sentinels and single non-alnum at every position. */
+    const unsigned char bad_chars[] = {
+        0x00u, 0x09u, 0x20u, '/', ':', '@', '[', '_', '`', '{', 0x7Fu, 0x80u, 0xC1u, 0xFFu
+    };
+    const size_t nbad = sizeof(bad_chars) / sizeof(bad_chars[0]);
+    for (size_t len = 1; len <= 131; len++) {
+        for (size_t i = 0; i < len; i++) {
+            uint32_t k = (uint32_t)((i + len) % 62u);
+            buf[1 + i] = (char)(k < 10u ? ('0' + k) : (k < 36u ? ('A' + (k - 10u)) : ('a' + (k - 36u))));
+        }
+        buf[0] = '/';
+        buf[1 + len] = ':';
+        int r_ok = kn_ascii_all_alnum_scalar(buf + 1, len);
+        int g_ok = kn_asm_ascii_all_alnum(buf + 1, len);
+        if (r_ok != 1 || g_ok != 1) {
+            if (printed < 8) {
+                fprintf(stderr, "FAIL ascii_all_alnum valid len=%zu r=%d g=%d\n", len, r_ok, g_ok);
+                printed++;
+            }
+            mismatches++;
+        }
+        buf[0] = 0x00u;
+        buf[1 + len] = (char)0xFFu;
+        for (size_t pos = 0; pos < len; pos++) {
+            char orig = buf[1 + pos];
+            unsigned char bc = bad_chars[(pos + len) % nbad];
+            buf[1 + pos] = (char)bc;
+            int r = kn_ascii_all_alnum_scalar(buf + 1, len);
+            int g = kn_asm_ascii_all_alnum(buf + 1, len);
+            if (r != 0 || g != 0) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL ascii_all_alnum len=%zu pos=%zu byte=0x%02x r=%d g=%d\n",
+                            len, pos, bc, r, g);
+                    printed++;
+                }
+                mismatches++;
+            }
+            buf[1 + pos] = orig;
+        }
+    }
+
+    /* Full 0x00..0xFF byte value sweep across representative lengths. */
+    const size_t test_lens[] = {1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 64, 65, 131};
+    for (size_t li = 0; li < sizeof(test_lens) / sizeof(test_lens[0]); li++) {
+        size_t len = test_lens[li];
+        memset(buf + 1, 'A', len);
+        buf[0] = '@';
+        buf[1 + len] = '[';
+        for (int b = 0; b < 256; b++) {
+            size_t pos = ((size_t)b * 13u) % len;
+            buf[1 + pos] = (char)(unsigned char)b;
+            int exp = ((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')) ? 1 : 0;
+            int r = kn_ascii_all_alnum_scalar(buf + 1, len);
+            int g = kn_asm_ascii_all_alnum(buf + 1, len);
+            if (r != exp || g != exp) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL ascii_all_alnum sweep len=%zu b=0x%02x exp=%d r=%d g=%d\n",
+                            len, b, exp, r, g);
+                    printed++;
+                }
+                mismatches++;
+            }
+            buf[1 + pos] = '9';
+        }
+    }
+
+    /* 64 KiB unaligned +1: all-alnum, early/mid/last non-alnum. */
+    for (size_t i = 0; i < 65536; i++) {
+        uint32_t k = (uint32_t)(i % 62u);
+        buf[1 + i] = (char)(k < 10u ? ('0' + k) : (k < 36u ? ('A' + (k - 10u)) : ('a' + (k - 36u))));
+    }
+    buf[0] = '_';
+    buf[65537] = '{';
+    if (kn_asm_ascii_all_alnum(buf + 1, 65536) != 1) mismatches++;
+    buf[1 + 0] = '/';
+    if (kn_asm_ascii_all_alnum(buf + 1, 65536) != 0) mismatches++;
+    buf[1 + 0] = '0';
+    buf[1 + 32768] = ':';
+    if (kn_asm_ascii_all_alnum(buf + 1, 65536) != 0) mismatches++;
+    buf[1 + 32768] = 'z';
+    buf[1 + 65535] = (char)0xE1u;
+    if (kn_asm_ascii_all_alnum(buf + 1, 65536) != 0) mismatches++;
+
+    free(buf);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
+static int test_ascii_trim_left(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    int printed = 0;
+    const size_t cap = 65536 + 64;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return 1;
+
+    /* NULL and len == 0 guards. */
+    if (kn_ascii_trim_left_scalar(NULL, 0) != 0 || kn_asm_ascii_trim_left(NULL, 0) != 0) mismatches++;
+    if (kn_ascii_trim_left_scalar(NULL, 16) != 0 || kn_asm_ascii_trim_left(NULL, 16) != 0) mismatches++;
+    buf[0] = ' ';
+    if (kn_ascii_trim_left_scalar(buf, 0) != 0 || kn_asm_ascii_trim_left(buf, 0) != 0) mismatches++;
+
+    /* Lengths 1..131 unaligned +1 with non-WS sentinels and single non-WS at every position. */
+    const unsigned char ws_chars[4] = {' ', '\t', '\n', '\r'};
+    const unsigned char stop_chars[] = {
+        0x00u, 0x08u, 0x0Bu, 0x0Cu, 0x0Eu, 0x10u, 0x19u, 0x1Au, 0x1Du, 0x1Fu,
+        '!', '0', 'A', 'a', 0x7Fu, 0x80u, 0x89u, 0x8Au, 0x8Du, 0xA0u, 0xFFu
+    };
+    const size_t nstop = sizeof(stop_chars) / sizeof(stop_chars[0]);
+    for (size_t len = 1; len <= 131; len++) {
+        for (size_t i = 0; i < len; i++) {
+            buf[1 + i] = (char)ws_chars[(i + len) & 3u];
+        }
+        buf[0] = 'X';
+        buf[1 + len] = 'Y';
+        size_t r_all = kn_ascii_trim_left_scalar(buf + 1, len);
+        size_t g_all = kn_asm_ascii_trim_left(buf + 1, len);
+        if (r_all != len || g_all != len) {
+            if (printed < 8) {
+                fprintf(stderr, "FAIL ascii_trim_left all-ws len=%zu r=%zu g=%zu\n", len, r_all, g_all);
+                printed++;
+            }
+            mismatches++;
+        }
+        for (size_t pos = 0; pos < len; pos++) {
+            char orig = buf[1 + pos];
+            unsigned char sc = stop_chars[(pos + len) % nstop];
+            buf[1 + pos] = (char)sc;
+            size_t r = kn_ascii_trim_left_scalar(buf + 1, len);
+            size_t g = kn_asm_ascii_trim_left(buf + 1, len);
+            if (r != pos || g != pos) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL ascii_trim_left len=%zu pos=%zu byte=0x%02x r=%zu g=%zu\n",
+                            len, pos, sc, r, g);
+                    printed++;
+                }
+                mismatches++;
+            }
+            buf[1 + pos] = orig;
+        }
+    }
+
+    /* Full 0x00..0xFF byte value sweep across representative lengths. */
+    const size_t test_lens[] = {1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 64, 65, 131};
+    for (size_t li = 0; li < sizeof(test_lens) / sizeof(test_lens[0]); li++) {
+        size_t len = test_lens[li];
+        memset(buf + 1, ' ', len);
+        buf[0] = '#';
+        buf[1 + len] = '#';
+        for (int b = 0; b < 256; b++) {
+            size_t pos = ((size_t)b * 13u) % len;
+            buf[1 + pos] = (char)(unsigned char)b;
+            int is_ws = (b == ' ' || b == '\t' || b == '\n' || b == '\r');
+            size_t exp = is_ws ? len : pos;
+            size_t r = kn_ascii_trim_left_scalar(buf + 1, len);
+            size_t g = kn_asm_ascii_trim_left(buf + 1, len);
+            if (r != exp || g != exp) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL ascii_trim_left sweep len=%zu b=0x%02x exp=%zu r=%zu g=%zu\n",
+                            len, b, exp, r, g);
+                    printed++;
+                }
+                mismatches++;
+            }
+            buf[1 + pos] = '\t';
+        }
+    }
+
+    /* 64 KiB unaligned +1: all-ws, early/mid/last non-ws. */
+    for (size_t i = 0; i < 65536; i++) {
+        buf[1 + i] = (char)ws_chars[i & 3u];
+    }
+    buf[0] = 'Z';
+    buf[65537] = 'Z';
+    if (kn_asm_ascii_trim_left(buf + 1, 65536) != 65536) mismatches++;
+    buf[1 + 0] = '!';
+    if (kn_asm_ascii_trim_left(buf + 1, 65536) != 0) mismatches++;
+    buf[1 + 0] = '\n';
+    buf[1 + 32768] = 0x0Cu;
+    if (kn_asm_ascii_trim_left(buf + 1, 65536) != 32768) mismatches++;
+    buf[1 + 32768] = '\r';
+    buf[1 + 65535] = (char)0xA0u;
+    if (kn_asm_ascii_trim_left(buf + 1, 65536) != 65535) mismatches++;
+
+    free(buf);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -6294,6 +6495,76 @@ static void bench_all(void) {
         free(rsrc);
         free(rdst);
     }
+
+    /* 44. ascii_all_alnum (4 KiB and 64 KiB all-alnum full scan) */
+    {
+        const size_t asizes[2] = {4096, 65536};
+        const int aiters[2] = {100000, 10000};
+        char *abuf = (char *)malloc(65536);
+        if (abuf) {
+            for (size_t i = 0; i < 65536; i++) {
+                uint32_t k = (uint32_t)(i % 62u);
+                abuf[i] = (char)(k < 10u ? ('0' + k) : (k < 36u ? ('A' + (k - 10u)) : ('a' + (k - 36u))));
+            }
+            for (int s = 0; s < 2; s++) {
+                size_t sz = asizes[s];
+                int iters = aiters[s];
+                int acc = 0;
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_ascii_all_alnum_scalar(abuf, sz);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc;
+
+                acc = 0;
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_asm_ascii_all_alnum(abuf, sz);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc;
+                printf("BENCH ascii_all_alnum_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, (double)sz / t_scalar, t_asm, (double)sz / t_asm, t_scalar / t_asm);
+            }
+        }
+        free(abuf);
+    }
+
+    /* 45. ascii_trim_left (4 KiB and 64 KiB all-whitespace full scan) */
+    {
+        const size_t wsizes[2] = {4096, 65536};
+        const int witers[2] = {100000, 10000};
+        const char wschars[4] = {' ', '\t', '\n', '\r'};
+        char *wbuf = (char *)malloc(65536);
+        if (wbuf) {
+            for (size_t i = 0; i < 65536; i++) {
+                wbuf[i] = wschars[i & 3u];
+            }
+            for (int s = 0; s < 2; s++) {
+                size_t sz = wsizes[s];
+                int iters = witers[s];
+                size_t acc = 0;
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_ascii_trim_left_scalar(wbuf, sz);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc;
+
+                acc = 0;
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_asm_ascii_trim_left(wbuf, sz);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc;
+                printf("BENCH ascii_trim_left_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, (double)sz / t_scalar, t_asm, (double)sz / t_asm, t_scalar / t_asm);
+            }
+        }
+        free(wbuf);
+    }
 }
 
 int main(void) {
@@ -6425,6 +6696,14 @@ int main(void) {
     int rc_brep = test_byte_replace(&brep_mm);
     printf("PARITY byte_replace: mismatches=%u  status=%s\n", brep_mm, rc_brep == 0 ? "PASS" : "FAIL");
 
+    uint32_t aaln_mm = 0;
+    int rc_aaln = test_ascii_all_alnum(&aaln_mm);
+    printf("PARITY ascii_all_alnum: mismatches=%u  status=%s\n", aaln_mm, rc_aaln == 0 ? "PASS" : "FAIL");
+
+    uint32_t atrm_mm = 0;
+    int rc_atrm = test_ascii_trim_left(&atrm_mm);
+    printf("PARITY ascii_trim_left: mismatches=%u  status=%s\n", atrm_mm, rc_atrm == 0 ? "PASS" : "FAIL");
+
     uint32_t aabb_mm = 0;
     int rc_aabb = test_aabb_overlap4(&aabb_mm);
     printf("PARITY aabb_overlap4: mismatches=%u  status=%s\n", aabb_mm, rc_aabb == 0 ? "PASS" : "FAIL");
@@ -6544,7 +6823,7 @@ int main(void) {
     printf("PARITY map_spatial_ray_obb4: mismatches=%u  status=%s\n",
            ms_obb_mm, rc_ms_obb == 0 ? "PASS" : "FAIL");
 
-    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_hdec || rc_b64 || rc_b64d || rc_b64ud || rc_jes || rc_tl || rc_tu || rc_mc2 || rc_mc1 || rc_aec || rc_meq || rc_bc || rc_mcn || rc_xks || rc_bmm || rc_miz || rc_dig || rc_u32s || rc_ahex || rc_u32mm || rc_aprn || rc_u32eq || rc_aalp || rc_brep || rc_aabb || rc_dist || rc_vel ||
+    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_hdec || rc_b64 || rc_b64d || rc_b64ud || rc_jes || rc_tl || rc_tu || rc_mc2 || rc_mc1 || rc_aec || rc_meq || rc_bc || rc_mcn || rc_xks || rc_bmm || rc_miz || rc_dig || rc_u32s || rc_ahex || rc_u32mm || rc_aprn || rc_u32eq || rc_aalp || rc_brep || rc_aaln || rc_atrm || rc_aabb || rc_dist || rc_vel ||
         rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp ||
         rc_obb || rc_sw || rc_slerp || rc_ms_obb) {
         return 1;

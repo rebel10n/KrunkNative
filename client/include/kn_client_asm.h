@@ -401,6 +401,18 @@ extern "C" {
  * No-op when pixel_count == 0. Safe in-place (dst_rgba == a_rgba,
  * dst_rgba == b_rgba, or a_rgba == b_rgba) and unaligned pointers. 0-LSB
  * exact parity across scalar, x86_64 AVX2, and WASM SIMD128.
+ *
+ * kn_rgba_abs_diff* computes exact per-byte absolute difference:
+ *   dst[c] = abs((int)a[c] - (int)b[c])
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == a_rgba,
+ * dst_rgba == b_rgba, or a_rgba == b_rgba) and unaligned pointers. 0-LSB
+ * exact parity across scalar, x86_64 AVX2, and WASM SIMD128.
+ *
+ * kn_rgba_avg_u8* computes exact rounded per-byte average:
+ *   dst[c] = (a[c] + b[c] + 1) >> 1
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == a_rgba,
+ * dst_rgba == b_rgba, or a_rgba == b_rgba) and unaligned pointers. 0-LSB
+ * exact parity across scalar, x86_64 AVX2, and WASM SIMD128.
  */
 
 enum {
@@ -708,6 +720,16 @@ void kn_rgba_sub_sat_scalar(uint8_t *dst_rgba,
                             const uint8_t *b_rgba,
                             size_t pixel_count);
 
+void kn_rgba_abs_diff_scalar(uint8_t *dst_rgba,
+                             const uint8_t *a_rgba,
+                             const uint8_t *b_rgba,
+                             size_t pixel_count);
+
+void kn_rgba_avg_u8_scalar(uint8_t *dst_rgba,
+                           const uint8_t *a_rgba,
+                           const uint8_t *b_rgba,
+                           size_t pixel_count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -1006,6 +1028,16 @@ void kn_rgba_sub_sat(uint8_t *dst_rgba,
                      const uint8_t *a_rgba,
                      const uint8_t *b_rgba,
                      size_t pixel_count);
+
+void kn_rgba_abs_diff(uint8_t *dst_rgba,
+                      const uint8_t *a_rgba,
+                      const uint8_t *b_rgba,
+                      size_t pixel_count);
+
+void kn_rgba_avg_u8(uint8_t *dst_rgba,
+                    const uint8_t *a_rgba,
+                    const uint8_t *b_rgba,
+                    size_t pixel_count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -1309,6 +1341,16 @@ void kn_rgba_sub_sat_avx2(uint8_t *dst_rgba,
                           const uint8_t *a_rgba,
                           const uint8_t *b_rgba,
                           size_t pixel_count);
+
+void kn_rgba_abs_diff_avx2(uint8_t *dst_rgba,
+                           const uint8_t *a_rgba,
+                           const uint8_t *b_rgba,
+                           size_t pixel_count);
+
+void kn_rgba_avg_u8_avx2(uint8_t *dst_rgba,
+                         const uint8_t *a_rgba,
+                         const uint8_t *b_rgba,
+                         size_t pixel_count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -1610,6 +1652,16 @@ void kn_rgba_sub_sat_wasm_simd(uint8_t *dst_rgba,
                                const uint8_t *a_rgba,
                                const uint8_t *b_rgba,
                                size_t pixel_count);
+
+void kn_rgba_abs_diff_wasm_simd(uint8_t *dst_rgba,
+                                const uint8_t *a_rgba,
+                                const uint8_t *b_rgba,
+                                size_t pixel_count);
+
+void kn_rgba_avg_u8_wasm_simd(uint8_t *dst_rgba,
+                              const uint8_t *a_rgba,
+                              const uint8_t *b_rgba,
+                              size_t pixel_count);
 #endif
 
 #ifdef __cplusplus

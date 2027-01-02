@@ -922,6 +922,33 @@ void kn_byte_replace_scalar(uint8_t *dst, const uint8_t *src, size_t len, uint8_
     }
 }
 
+int kn_ascii_all_alnum_scalar(const char *s, size_t len) {
+    if (!s || len == 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if ((unsigned char)(c - (unsigned char)'0') > 9u &&
+            (unsigned char)((c | 0x20u) - (unsigned char)'a') > 25u) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+size_t kn_ascii_trim_left_scalar(const char *s, size_t len) {
+    if (!s || len == 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+            return i;
+        }
+    }
+    return len;
+}
+
 uint32_t kn_aabb_overlap4_scalar(
     const float qmin[3],
     const float qmax[3],
@@ -2361,6 +2388,62 @@ void kn_byte_replace_wasm_simd128(uint8_t *dst, const uint8_t *src, size_t len, 
     }
 }
 
+int kn_ascii_all_alnum_wasm_simd128(const char *s, size_t len) {
+    if (!s || len == 0) {
+        return 0;
+    }
+    const uint8_t *p = (const uint8_t *)s;
+    const v128_t dbias = wasm_i8x16_splat((int8_t)0xB0);
+    const v128_t dlim = wasm_i8x16_splat((int8_t)0x8A);
+    const v128_t fold = wasm_i8x16_splat(0x20);
+    const v128_t abias = wasm_i8x16_splat((int8_t)0xE1);
+    const v128_t alim = wasm_i8x16_splat((int8_t)0x9A);
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const v128_t v = wasm_v128_load(p + i);
+        const v128_t is_dig = wasm_i8x16_lt(wasm_i8x16_sub(v, dbias), dlim);
+        const v128_t is_alp = wasm_i8x16_lt(wasm_i8x16_sub(wasm_v128_or(v, fold), abias), alim);
+        if (wasm_i8x16_bitmask(wasm_v128_or(is_dig, is_alp)) != 0xFFFF) {
+            return 0;
+        }
+    }
+    for (; i < len; i++) {
+        unsigned char c = p[i];
+        if ((unsigned char)(c - (unsigned char)'0') > 9u &&
+            (unsigned char)((c | 0x20u) - (unsigned char)'a') > 25u) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+size_t kn_ascii_trim_left_wasm_simd128(const char *s, size_t len) {
+    if (!s || len == 0) {
+        return 0;
+    }
+    const uint8_t *p = (const uint8_t *)s;
+    const v128_t lut = wasm_i8x16_make(
+        0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x09, 0x0A, 0x00, 0x00, 0x0D, 0x00, 0x00);
+    const v128_t mask0f = wasm_i8x16_splat(0x0F);
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const v128_t v = wasm_v128_load(p + i);
+        const v128_t eq = wasm_i8x16_eq(wasm_i8x16_swizzle(lut, wasm_v128_and(v, mask0f)), v);
+        const uint32_t m = (uint32_t)wasm_i8x16_bitmask(eq);
+        if (m != 0xFFFFu) {
+            return i + (size_t)__builtin_ctz(~m);
+        }
+    }
+    for (; i < len; i++) {
+        unsigned char c = p[i];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+            return i;
+        }
+    }
+    return len;
+}
+
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
     const float qmax[3],
@@ -2700,6 +2783,8 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_u32_eq_count_avx2
 #pragma weak kn_ascii_all_alpha_avx2
 #pragma weak kn_byte_replace_avx2
+#pragma weak kn_ascii_all_alnum_avx2
+#pragma weak kn_ascii_trim_left_avx2
 #pragma weak kn_aabb_overlap4_avx2
 #pragma weak kn_vec3_dist_sq4_avx2
 #pragma weak kn_vel_integrate_batch_avx2
@@ -3141,6 +3226,28 @@ void kn_asm_byte_replace(uint8_t *dst, const uint8_t *src, size_t len, uint8_t f
     return;
 #endif
     kn_byte_replace_scalar(dst, src, len, from, to);
+}
+
+int kn_asm_ascii_all_alnum(const char *s, size_t len) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_ascii_all_alnum_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_ascii_all_alnum_avx2(s, len);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_ascii_all_alnum_wasm_simd128(s, len);
+#endif
+    return kn_ascii_all_alnum_scalar(s, len);
+}
+
+size_t kn_asm_ascii_trim_left(const char *s, size_t len) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_ascii_trim_left_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_ascii_trim_left_avx2(s, len);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_ascii_trim_left_wasm_simd128(s, len);
+#endif
+    return kn_ascii_trim_left_scalar(s, len);
 }
 
 uint32_t kn_asm_aabb_overlap4(
