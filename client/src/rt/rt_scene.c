@@ -1051,15 +1051,103 @@ static int plane_hit(const Ray *ray, const float t_max, const int double_sided, 
     return 1;
 }
 
+// Tests an inner node's children (and grandchildren when either child is inner)
+// using one 4-wide kn_bvh_ray_slab4() call, pushing hits farthest-first so the
+// nearest node is popped next.
+static void bvh_push_children4(const RtNode *nodes, const RtNode *node, const Ray *ray,
+                               const float t_max, int stack[], float tstack[], int *sp) {
+    const RtNode *ca = &nodes[node->a];
+    const RtNode *cb = &nodes[node->b];
+    if (*sp + 4 <= RT_STACK && (ca->a >= 0 || cb->a >= 0)) {
+        int ids[4];
+        int n = 0;
+        if (ca->a >= 0) {
+            ids[n++] = ca->a;
+            ids[n++] = ca->b;
+        } else {
+            ids[n++] = node->a;
+        }
+        if (cb->a >= 0) {
+            ids[n++] = cb->a;
+            ids[n++] = cb->b;
+        } else {
+            ids[n++] = node->b;
+        }
+        float minx[4], miny[4], minz[4], maxx[4], maxy[4], maxz[4], tmin[4];
+        const RtNode *n0 = &nodes[ids[0]];
+        const RtNode *n1 = &nodes[ids[1]];
+        const RtNode *n2 = &nodes[ids[2]];
+        const RtNode *n3 = &nodes[ids[n == 4 ? 3 : 0]];
+        minx[0] = n0->aabb_min[0]; miny[0] = n0->aabb_min[1]; minz[0] = n0->aabb_min[2];
+        maxx[0] = n0->aabb_max[0]; maxy[0] = n0->aabb_max[1]; maxz[0] = n0->aabb_max[2];
+        minx[1] = n1->aabb_min[0]; miny[1] = n1->aabb_min[1]; minz[1] = n1->aabb_min[2];
+        maxx[1] = n1->aabb_max[0]; maxy[1] = n1->aabb_max[1]; maxz[1] = n1->aabb_max[2];
+        minx[2] = n2->aabb_min[0]; miny[2] = n2->aabb_min[1]; minz[2] = n2->aabb_min[2];
+        maxx[2] = n2->aabb_max[0]; maxy[2] = n2->aabb_max[1]; maxz[2] = n2->aabb_max[2];
+        minx[3] = n3->aabb_min[0]; miny[3] = n3->aabb_min[1]; minz[3] = n3->aabb_min[2];
+        maxx[3] = n3->aabb_max[0]; maxy[3] = n3->aabb_max[1]; maxz[3] = n3->aabb_max[2];
+
+        uint32_t mask = kn_bvh_ray_slab4(ray->o, ray->inv, t_max, minx, miny, minz, maxx, maxy, maxz, tmin);
+        mask &= (1u << (unsigned) n) - 1u;
+        if (!mask) return;
+        int hids[4];
+        float ht[4];
+        int hc = 0;
+        while (mask) {
+            const int k = __builtin_ctz(mask);
+            mask &= mask - 1u;
+            const int id = ids[k];
+            const float tk = tmin[k];
+            int pos = hc++;
+            while (pos > 0 && ht[pos - 1] > tk) {
+                hids[pos] = hids[pos - 1];
+                ht[pos] = ht[pos - 1];
+                pos--;
+            }
+            hids[pos] = id;
+            ht[pos] = tk;
+        }
+        for (int i = hc - 1; i >= 0; i--) {
+            stack[*sp] = hids[i];
+            tstack[*sp] = ht[i];
+            (*sp)++;
+        }
+        return;
+    }
+    if (*sp + 2 <= RT_STACK) {
+        float ta, tb;
+        const int ha = aabb_hit(ca->aabb_min, ca->aabb_max, ray, t_max, &ta);
+        const int hb = aabb_hit(cb->aabb_min, cb->aabb_max, ray, t_max, &tb);
+        if (ha && hb) {
+            if (ta < tb) {
+                stack[*sp] = node->b; tstack[*sp] = tb; (*sp)++;
+                stack[*sp] = node->a; tstack[*sp] = ta; (*sp)++;
+            } else {
+                stack[*sp] = node->a; tstack[*sp] = ta; (*sp)++;
+                stack[*sp] = node->b; tstack[*sp] = tb; (*sp)++;
+            }
+        } else if (ha) {
+            stack[*sp] = node->a; tstack[*sp] = ta; (*sp)++;
+        } else if (hb) {
+            stack[*sp] = node->b; tstack[*sp] = tb; (*sp)++;
+        }
+    }
+}
+
 static int blas_hit(const RtScene *rt, const RtBlas *blas, const Ray *ray, float t_max, const int double_sided, const int any, LocalHit *hit) {
     int stack[RT_STACK];
+    float tstack[RT_STACK];
     int sp = 0;
     int found = 0;
-    stack[sp++] = 0;
+    float root_t;
+    if (!aabb_hit(blas->nodes[0].aabb_min, blas->nodes[0].aabb_max, ray, t_max, &root_t)) return 0;
+    stack[sp] = 0;
+    tstack[sp] = root_t;
+    sp++;
     while (sp) {
-        const RtNode *node = &blas->nodes[stack[--sp]];
-        float t_enter;
-        if (!aabb_hit(node->aabb_min, node->aabb_max, ray, t_max, &t_enter)) continue;
+        sp--;
+        if (tstack[sp] > t_max) continue;
+        const RtNode *node = &blas->nodes[stack[sp]];
         if (node->a < 0) {
             const int first = -node->a - 1;
             for (int i = 0; i < node->b; i++) {
@@ -1071,16 +1159,8 @@ static int blas_hit(const RtScene *rt, const RtBlas *blas, const Ray *ray, float
                 found = 1;
                 if (any) return 1;
             }
-        } else if (sp + 2 <= RT_STACK) {
-            // nearer child first: push the farther one below it
-            float ta, tb;
-            const int ha = aabb_hit(blas->nodes[node->a].aabb_min, blas->nodes[node->a].aabb_max, ray, t_max, &ta);
-            const int hb = aabb_hit(blas->nodes[node->b].aabb_min, blas->nodes[node->b].aabb_max, ray, t_max, &tb);
-            if (ha && hb) {
-                if (ta < tb) { stack[sp++] = node->b; stack[sp++] = node->a; }
-                else { stack[sp++] = node->a; stack[sp++] = node->b; }
-            } else if (ha) stack[sp++] = node->a;
-            else if (hb) stack[sp++] = node->b;
+        } else {
+            bvh_push_children4(blas->nodes, node, ray, t_max, stack, tstack, &sp);
         }
     }
     return found;
@@ -1127,14 +1207,25 @@ static int occluder(const RtInstance *inst) {
 static int tlas_trace(const RtScene *rt, const Ray *ray, float t_max, const int any, RtHit *hit) {
     if (!rt->tlas_count) return 0;
     int stack[RT_STACK];
+    float tstack[RT_STACK];
     int sp = 0;
     int found = 0;
-    if (any && rt->self_tlas_root >= 0) stack[sp++] = rt->self_tlas_root; // the shadow puppet: occlusion only
-    stack[sp++] = 0;
+    float root_t;
+    if (any && rt->self_tlas_root >= 0 &&
+        aabb_hit(rt->tlas[rt->self_tlas_root].aabb_min, rt->tlas[rt->self_tlas_root].aabb_max, ray, t_max, &root_t)) {
+        stack[sp] = rt->self_tlas_root; // the shadow puppet: occlusion only
+        tstack[sp] = root_t;
+        sp++;
+    }
+    if (aabb_hit(rt->tlas[0].aabb_min, rt->tlas[0].aabb_max, ray, t_max, &root_t)) {
+        stack[sp] = 0;
+        tstack[sp] = root_t;
+        sp++;
+    }
     while (sp) {
-        const RtNode *node = &rt->tlas[stack[--sp]];
-        float t_enter;
-        if (!aabb_hit(node->aabb_min, node->aabb_max, ray, t_max, &t_enter)) continue;
+        sp--;
+        if (tstack[sp] > t_max) continue;
+        const RtNode *node = &rt->tlas[stack[sp]];
         if (node->a < 0) {
             const int first = -node->a - 1;
             for (int i = 0; i < node->b; i++) {
@@ -1144,15 +1235,8 @@ static int tlas_trace(const RtScene *rt, const Ray *ray, float t_max, const int 
                 found = 1;
                 if (any) return 1;
             }
-        } else if (sp + 2 <= RT_STACK) {
-            float ta, tb;
-            const int ha = aabb_hit(rt->tlas[node->a].aabb_min, rt->tlas[node->a].aabb_max, ray, t_max, &ta);
-            const int hb = aabb_hit(rt->tlas[node->b].aabb_min, rt->tlas[node->b].aabb_max, ray, t_max, &tb);
-            if (ha && hb) {
-                if (ta < tb) { stack[sp++] = node->b; stack[sp++] = node->a; }
-                else { stack[sp++] = node->a; stack[sp++] = node->b; }
-            } else if (ha) stack[sp++] = node->a;
-            else if (hb) stack[sp++] = node->b;
+        } else {
+            bvh_push_children4(rt->tlas, node, ray, t_max, stack, tstack, &sp);
         }
     }
     return found;

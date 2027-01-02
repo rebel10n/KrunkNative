@@ -41,6 +41,11 @@ extern "C" {
  *   intersected, hit iff max(tmin, 0.0f) <= tmax. Returns a 4-bit hit mask
  *   (bit k = 1 if box k is hit). If out_tmin is non-NULL, writes the signed
  *   entry t (negative when the ray origin lies inside the box) for each lane.
+ *
+ * kn_skin_mat4_blend4* computes a 4-bone weighted linear blend of four 4x4
+ * float matrices (layout-agnostic, 16 contiguous floats each):
+ *   out[i] = w[0]*m0[i] + w[1]*m1[i] + w[2]*m2[i] + w[3]*m3[i], i = 0..15.
+ * Aliasing out with any input matrix or weights array is supported.
  */
 
 uint32_t kn_frustum_cull_aabb4_scalar(const float planes[24],
@@ -80,6 +85,13 @@ uint32_t kn_bvh_ray_slab4_scalar(const float orig[3],
                                  const float maxz[4],
                                  float out_tmin[4]);
 
+void kn_skin_mat4_blend4_scalar(float out[16],
+                                const float m0[16],
+                                const float m1[16],
+                                const float m2[16],
+                                const float m3[16],
+                                const float weights[4]);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -116,6 +128,13 @@ uint32_t kn_bvh_ray_slab4(const float orig[3],
                           const float maxy[4],
                           const float maxz[4],
                           float out_tmin[4]);
+
+void kn_skin_mat4_blend4(float out[16],
+                         const float m0[16],
+                         const float m1[16],
+                         const float m2[16],
+                         const float m3[16],
+                         const float weights[4]);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -157,6 +176,13 @@ uint32_t kn_bvh_ray_slab4_avx2(const float orig[3],
                                const float maxy[4],
                                const float maxz[4],
                                float out_tmin[4]);
+
+void kn_skin_mat4_blend4_avx2(float out[16],
+                              const float m0[16],
+                              const float m1[16],
+                              const float m2[16],
+                              const float m3[16],
+                              const float weights[4]);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -196,6 +222,13 @@ uint32_t kn_bvh_ray_slab4_wasm_simd(const float orig[3],
                                     const float maxy[4],
                                     const float maxz[4],
                                     float out_tmin[4]);
+
+void kn_skin_mat4_blend4_wasm_simd(float out[16],
+                                   const float m0[16],
+                                   const float m1[16],
+                                   const float m2[16],
+                                   const float m3[16],
+                                   const float weights[4]);
 #endif
 
 #ifdef __cplusplus

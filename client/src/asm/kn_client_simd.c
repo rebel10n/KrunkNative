@@ -150,6 +150,21 @@ uint32_t kn_bvh_ray_slab4_scalar(const float orig[3],
     return mask;
 }
 
+void kn_skin_mat4_blend4_scalar(float out[16],
+                                const float m0[16],
+                                const float m1[16],
+                                const float m2[16],
+                                const float m3[16],
+                                const float weights[4]) {
+    const float w0 = weights[0];
+    const float w1 = weights[1];
+    const float w2 = weights[2];
+    const float w3 = weights[3];
+    for (int i = 0; i < 16; i++) {
+        out[i] = w0 * m0[i] + w1 * m1[i] + w2 * m2[i] + w3 * m3[i];
+    }
+}
+
 #if defined(__wasm_simd128__)
 
 uint32_t kn_frustum_cull_aabb4_wasm_simd(const float planes[24],
@@ -332,6 +347,45 @@ uint32_t kn_bvh_ray_slab4_wasm_simd(const float orig[3],
     return (uint32_t)wasm_i32x4_bitmask(wasm_f32x4_le(entry, tmax));
 }
 
+void kn_skin_mat4_blend4_wasm_simd(float out[16],
+                                   const float m0[16],
+                                   const float m1[16],
+                                   const float m2[16],
+                                   const float m3[16],
+                                   const float weights[4]) {
+    const v128_t w0 = wasm_v128_load32_splat(&weights[0]);
+    const v128_t w1 = wasm_v128_load32_splat(&weights[1]);
+    const v128_t w2 = wasm_v128_load32_splat(&weights[2]);
+    const v128_t w3 = wasm_v128_load32_splat(&weights[3]);
+
+    /* Compute all 4 rows before storing so out may alias any input. */
+    v128_t r0 = wasm_f32x4_add(
+        wasm_f32x4_add(wasm_f32x4_mul(w0, wasm_v128_load(m0 + 0)),
+                       wasm_f32x4_mul(w1, wasm_v128_load(m1 + 0))),
+        wasm_f32x4_add(wasm_f32x4_mul(w2, wasm_v128_load(m2 + 0)),
+                       wasm_f32x4_mul(w3, wasm_v128_load(m3 + 0))));
+    v128_t r1 = wasm_f32x4_add(
+        wasm_f32x4_add(wasm_f32x4_mul(w0, wasm_v128_load(m0 + 4)),
+                       wasm_f32x4_mul(w1, wasm_v128_load(m1 + 4))),
+        wasm_f32x4_add(wasm_f32x4_mul(w2, wasm_v128_load(m2 + 4)),
+                       wasm_f32x4_mul(w3, wasm_v128_load(m3 + 4))));
+    v128_t r2 = wasm_f32x4_add(
+        wasm_f32x4_add(wasm_f32x4_mul(w0, wasm_v128_load(m0 + 8)),
+                       wasm_f32x4_mul(w1, wasm_v128_load(m1 + 8))),
+        wasm_f32x4_add(wasm_f32x4_mul(w2, wasm_v128_load(m2 + 8)),
+                       wasm_f32x4_mul(w3, wasm_v128_load(m3 + 8))));
+    v128_t r3 = wasm_f32x4_add(
+        wasm_f32x4_add(wasm_f32x4_mul(w0, wasm_v128_load(m0 + 12)),
+                       wasm_f32x4_mul(w1, wasm_v128_load(m1 + 12))),
+        wasm_f32x4_add(wasm_f32x4_mul(w2, wasm_v128_load(m2 + 12)),
+                       wasm_f32x4_mul(w3, wasm_v128_load(m3 + 12))));
+
+    wasm_v128_store(out + 0, r0);
+    wasm_v128_store(out + 4, r1);
+    wasm_v128_store(out + 8, r2);
+    wasm_v128_store(out + 12, r3);
+}
+
 #endif /* __wasm_simd128__ */
 
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
@@ -377,6 +431,13 @@ extern uint32_t kn_bvh_ray_slab4_avx2(const float orig[3],
                                       const float maxz[4],
                                       float out_tmin[4]) __attribute__((weak));
 
+extern void kn_skin_mat4_blend4_avx2(float out[16],
+                                     const float m0[16],
+                                     const float m1[16],
+                                     const float m2[16],
+                                     const float m3[16],
+                                     const float weights[4]) __attribute__((weak));
+
 int kn_client_asm_has_avx2_fma(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -410,6 +471,10 @@ static int kn_client_asm_use_avx2_slab(void) {
     return kn_bvh_ray_slab4_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
+static int kn_client_asm_use_avx2_skin_blend(void) {
+    return kn_skin_mat4_blend4_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
 #else
 
 int kn_client_asm_has_avx2_fma(void) {
@@ -422,7 +487,7 @@ const char *kn_client_asm_backend_name(void) {
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
     if (kn_client_asm_use_avx2_cull() && kn_client_asm_use_avx2_sphere() &&
         kn_client_asm_use_avx2_xform() && kn_client_asm_use_avx2_aabb_xform() &&
-        kn_client_asm_use_avx2_slab()) {
+        kn_client_asm_use_avx2_slab() && kn_client_asm_use_avx2_skin_blend()) {
         return "x86_64-avx2-fma";
     }
     return "scalar-c11";
@@ -524,5 +589,24 @@ uint32_t kn_bvh_ray_slab4(const float orig[3],
     return kn_bvh_ray_slab4_wasm_simd(orig, inv_dir, t_max, minx, miny, minz, maxx, maxy, maxz, out_tmin);
 #else
     return kn_bvh_ray_slab4_scalar(orig, inv_dir, t_max, minx, miny, minz, maxx, maxy, maxz, out_tmin);
+#endif
+}
+
+void kn_skin_mat4_blend4(float out[16],
+                         const float m0[16],
+                         const float m1[16],
+                         const float m2[16],
+                         const float m3[16],
+                         const float weights[4]) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_skin_blend()) {
+        kn_skin_mat4_blend4_avx2(out, m0, m1, m2, m3, weights);
+        return;
+    }
+    kn_skin_mat4_blend4_scalar(out, m0, m1, m2, m3, weights);
+#elif defined(__wasm_simd128__)
+    kn_skin_mat4_blend4_wasm_simd(out, m0, m1, m2, m3, weights);
+#else
+    kn_skin_mat4_blend4_scalar(out, m0, m1, m2, m3, weights);
 #endif
 }

@@ -154,6 +154,26 @@ void kn_asm_quat_mul4(
     const float bx[4], const float by[4], const float bz[4], const float bw[4]);
 
 /*
+ * 4-wide SoA 3D dot product (a . b) and normalization of a with zero-length
+ * and non-finite guard.
+ * If out_dot is non-NULL, writes ax[i]*bx[i] + ay[i]*by[i] + az[i]*bz[i].
+ * If nx, ny, nz are all non-NULL, writes unit a[i] (or 0,0,0 when invalid).
+ * Safe when nx/ny/nz alias ax/ay/az.
+ * Returns a 4-bit mask where bit i is 1 if 0.0f < len(a[i]) < +Inf.
+ */
+uint32_t kn_vec3_dot_norm4_scalar(
+    const float ax[4], const float ay[4], const float az[4],
+    const float bx[4], const float by[4], const float bz[4],
+    float out_dot[4],
+    float nx[4], float ny[4], float nz[4]);
+
+uint32_t kn_asm_vec3_dot_norm4(
+    const float ax[4], const float ay[4], const float az[4],
+    const float bx[4], const float by[4], const float bz[4],
+    float out_dot[4],
+    float nx[4], float ny[4], float nz[4]);
+
+/*
  * Batched float PCM gain + mix + clamp [-1.0f, 1.0f] in place on dst.
  * NaN-preserving matching scalar comparisons.
  */
@@ -223,6 +243,12 @@ void kn_quat_mul4_avx2(
     const float ax[4], const float ay[4], const float az[4], const float aw[4],
     const float bx[4], const float by[4], const float bz[4], const float bw[4]);
 
+uint32_t kn_vec3_dot_norm4_avx2(
+    const float ax[4], const float ay[4], const float az[4],
+    const float bx[4], const float by[4], const float bz[4],
+    float out_dot[4],
+    float nx[4], float ny[4], float nz[4]);
+
 void kn_pcm_mix_clamp_avx2(float *dst, const float *src, size_t count, float gain);
 void kn_delta_xor_avx2(uint8_t *dst, const uint8_t *cur, const uint8_t *prev, size_t len);
 void kn_pcm_f32_to_s16_avx2(int16_t *dst, const float *src, size_t count);
@@ -275,6 +301,12 @@ void kn_quat_mul4_wasm_simd128(
     float ox[4], float oy[4], float oz[4], float ow[4],
     const float ax[4], const float ay[4], const float az[4], const float aw[4],
     const float bx[4], const float by[4], const float bz[4], const float bw[4]);
+
+uint32_t kn_vec3_dot_norm4_wasm_simd128(
+    const float ax[4], const float ay[4], const float az[4],
+    const float bx[4], const float by[4], const float bz[4],
+    float out_dot[4],
+    float nx[4], float ny[4], float nz[4]);
 
 void kn_pcm_mix_clamp_wasm_simd128(float *dst, const float *src, size_t count, float gain);
 void kn_delta_xor_wasm_simd128(uint8_t *dst, const uint8_t *cur, const uint8_t *prev, size_t len);

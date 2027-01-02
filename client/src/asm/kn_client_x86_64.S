@@ -599,6 +599,52 @@ kn_bvh_ray_slab4_avx2:
     ret
     .size kn_bvh_ray_slab4_avx2, .-kn_bvh_ray_slab4_avx2
 
+
+/*
+ * void kn_skin_mat4_blend4_avx2(
+ *     float out[16],           // %rdi
+ *     const float m0[16],      // %rsi
+ *     const float m1[16],      // %rdx
+ *     const float m2[16],      // %rcx
+ *     const float m3[16],      // %r8
+ *     const float weights[4])  // %r9
+ *
+ * Computes out[i] = w0*m0[i] + w1*m1[i] + w2*m2[i] + w3*m3[i] for i = 0..15.
+ * Loads all inputs before storing so out may alias any matrix or weights.
+ */
+    .globl kn_skin_mat4_blend4_avx2
+    .type  kn_skin_mat4_blend4_avx2, @function
+    .p2align 4
+kn_skin_mat4_blend4_avx2:
+    vbroadcastss    0(%r9),  %ymm4      /* w0 */
+    vbroadcastss    4(%r9),  %ymm5      /* w1 */
+    vbroadcastss    8(%r9),  %ymm6      /* w2 */
+    vbroadcastss    12(%r9), %ymm7      /* w3 */
+
+    vmovups     0(%rsi),  %ymm0         /* m0[0..7] */
+    vmovups     32(%rsi), %ymm8         /* m0[8..15] */
+    vmovups     0(%rdx),  %ymm1         /* m1[0..7] */
+    vmovups     32(%rdx), %ymm9         /* m1[8..15] */
+    vmovups     0(%rcx),  %ymm2         /* m2[0..7] */
+    vmovups     32(%rcx), %ymm10        /* m2[8..15] */
+    vmovups     0(%r8),   %ymm3         /* m3[0..7] */
+    vmovups     32(%r8),  %ymm11        /* m3[8..15] */
+
+    vmulps      %ymm4, %ymm0,  %ymm12   /* w0 * m0[0..7] */
+    vmulps      %ymm4, %ymm8,  %ymm13   /* w0 * m0[8..15] */
+    vfmadd231ps %ymm5, %ymm1,  %ymm12   /* + w1 * m1[0..7] */
+    vfmadd231ps %ymm5, %ymm9,  %ymm13   /* + w1 * m1[8..15] */
+    vfmadd231ps %ymm6, %ymm2,  %ymm12   /* + w2 * m2[0..7] */
+    vfmadd231ps %ymm6, %ymm10, %ymm13   /* + w2 * m2[8..15] */
+    vfmadd231ps %ymm7, %ymm3,  %ymm12   /* + w3 * m3[0..7] */
+    vfmadd231ps %ymm7, %ymm11, %ymm13   /* + w3 * m3[8..15] */
+
+    vmovups     %ymm12, 0(%rdi)
+    vmovups     %ymm13, 32(%rdi)
+    vzeroupper
+    ret
+    .size kn_skin_mat4_blend4_avx2, .-kn_skin_mat4_blend4_avx2
+
 #endif
 
 .section .note.GNU-stack,"",@progbits

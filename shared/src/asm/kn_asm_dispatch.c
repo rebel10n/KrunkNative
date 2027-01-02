@@ -1,5 +1,6 @@
 #include "kn_asm.h"
 
+#include <math.h>
 #include <stdatomic.h>
 #include <string.h>
 
@@ -217,6 +218,39 @@ void kn_quat_mul4_scalar(
     memcpy(ow, rw, sizeof(rw));
 }
 
+uint32_t kn_vec3_dot_norm4_scalar(
+    const float ax[4], const float ay[4], const float az[4],
+    const float bx[4], const float by[4], const float bz[4],
+    float out_dot[4],
+    float nx[4], float ny[4], float nz[4]) {
+    uint32_t mask = 0;
+    float rx[4], ry[4], rz[4];
+    for (int i = 0; i < 4; i++) {
+        const float x = ax[i], y = ay[i], z = az[i];
+        if (out_dot) {
+            out_dot[i] = x * bx[i] + y * by[i] + z * bz[i];
+        }
+        const float len = sqrtf(x * x + y * y + z * z);
+        if (len > 0.0f && len < INFINITY) {
+            const float inv = 1.0f / len;
+            rx[i] = x * inv;
+            ry[i] = y * inv;
+            rz[i] = z * inv;
+            mask |= (1u << i);
+        } else {
+            rx[i] = 0.0f;
+            ry[i] = 0.0f;
+            rz[i] = 0.0f;
+        }
+    }
+    if (nx && ny && nz) {
+        memcpy(nx, rx, sizeof(rx));
+        memcpy(ny, ry, sizeof(ry));
+        memcpy(nz, rz, sizeof(rz));
+    }
+    return mask;
+}
+
 /* =========================================================================
  * WASM SIMD128 implementations
  * ========================================================================= */
@@ -425,6 +459,39 @@ void kn_quat_mul4_wasm_simd128(
     wasm_v128_store(ow, rw);
 }
 
+uint32_t kn_vec3_dot_norm4_wasm_simd128(
+    const float ax[4], const float ay[4], const float az[4],
+    const float bx[4], const float by[4], const float bz[4],
+    float out_dot[4],
+    float nx[4], float ny[4], float nz[4]) {
+    const v128_t vax = wasm_v128_load(ax);
+    const v128_t vay = wasm_v128_load(ay);
+    const v128_t vaz = wasm_v128_load(az);
+    if (out_dot) {
+        const v128_t vdot = wasm_f32x4_add(
+            wasm_f32x4_add(wasm_f32x4_mul(vax, wasm_v128_load(bx)),
+                           wasm_f32x4_mul(vay, wasm_v128_load(by))),
+            wasm_f32x4_mul(vaz, wasm_v128_load(bz)));
+        wasm_v128_store(out_dot, vdot);
+    }
+    const v128_t vlen2 = wasm_f32x4_add(
+        wasm_f32x4_add(wasm_f32x4_mul(vax, vax), wasm_f32x4_mul(vay, vay)),
+        wasm_f32x4_mul(vaz, vaz));
+    const v128_t vlen = wasm_f32x4_sqrt(vlen2);
+    const v128_t valid = wasm_v128_and(
+        wasm_f32x4_gt(vlen, wasm_f32x4_splat(0.0f)),
+        wasm_f32x4_lt(vlen, wasm_f32x4_splat(INFINITY)));
+    const uint32_t mask = (uint32_t)wasm_i32x4_bitmask(valid);
+    if (nx && ny && nz) {
+        const v128_t inv = wasm_v128_and(
+            valid, wasm_f32x4_div(wasm_f32x4_splat(1.0f), vlen));
+        wasm_v128_store(nx, wasm_v128_and(valid, wasm_f32x4_mul(vax, inv)));
+        wasm_v128_store(ny, wasm_v128_and(valid, wasm_f32x4_mul(vay, inv)));
+        wasm_v128_store(nz, wasm_v128_and(valid, wasm_f32x4_mul(vaz, inv)));
+    }
+    return mask;
+}
+
 #endif /* __wasm_simd128__ */
 
 /* =========================================================================
@@ -491,6 +558,7 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_vec3_dist_sq4_avx2
 #pragma weak kn_vel_integrate_batch_avx2
 #pragma weak kn_quat_mul4_avx2
+#pragma weak kn_vec3_dot_norm4_avx2
 #endif
 
 void kn_asm_mat4_mul(float out[16], const float a[16], const float b[16]) {
@@ -626,4 +694,21 @@ void kn_asm_quat_mul4(
     return;
 #endif
     kn_quat_mul4_scalar(ox, oy, oz, ow, ax, ay, az, aw, bx, by, bz, bw);
+}
+
+uint32_t kn_asm_vec3_dot_norm4(
+    const float ax[4], const float ay[4], const float az[4],
+    const float bx[4], const float by[4], const float bz[4],
+    float out_dot[4],
+    float nx[4], float ny[4], float nz[4]) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    const uint32_t caps = kn_asm_cpu_caps();
+    if (kn_vec3_dot_norm4_avx2 &&
+        (caps & (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) == (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) {
+        return kn_vec3_dot_norm4_avx2(ax, ay, az, bx, by, bz, out_dot, nx, ny, nz);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_vec3_dot_norm4_wasm_simd128(ax, ay, az, bx, by, bz, out_dot, nx, ny, nz);
+#endif
+    return kn_vec3_dot_norm4_scalar(ax, ay, az, bx, by, bz, out_dot, nx, ny, nz);
 }

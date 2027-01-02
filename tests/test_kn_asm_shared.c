@@ -729,6 +729,120 @@ static int test_pcm_f32_to_s16(uint32_t *out_mismatches) {
     return mismatches != 0 ? 1 : 0;
 }
 
+static int test_vec3_dot_norm4(float *out_dot_err, float *out_norm_err, uint32_t *out_mask_mismatches) {
+    float dot_err = 0.0f;
+    float norm_err = 0.0f;
+    uint32_t mismatches = 0;
+
+    /* Deterministic cases: zero, negative zero, unit, 3-4-0, NaN, +Inf, -Inf, overflow. */
+    {
+        float ax[4] = {0.0f, -0.0f, 3.0f, 1.0f};
+        float ay[4] = {0.0f,  0.0f, 4.0f, 0.0f};
+        float az[4] = {0.0f,  0.0f, 0.0f, 0.0f};
+        float bx[4] = {2.0f,  1.0f, 2.0f, 5.0f};
+        float by[4] = {3.0f,  1.0f, -1.0f, 6.0f};
+        float bz[4] = {4.0f,  1.0f, 9.0f, 7.0f};
+        float dr[4], dg[4], rx[4], ry[4], rz[4], gx[4], gy[4], gz[4];
+        uint32_t mr = kn_vec3_dot_norm4_scalar(ax, ay, az, bx, by, bz, dr, rx, ry, rz);
+        uint32_t mg = kn_asm_vec3_dot_norm4(ax, ay, az, bx, by, bz, dg, gx, gy, gz);
+        if (mr != 0xCu || mg != 0xCu) mismatches++;
+        for (int i = 0; i < 4; i++) {
+            if (fabsf(dg[i] - dr[i]) > dot_err) dot_err = fabsf(dg[i] - dr[i]);
+            if (fabsf(gx[i] - rx[i]) > norm_err) norm_err = fabsf(gx[i] - rx[i]);
+            if (fabsf(gy[i] - ry[i]) > norm_err) norm_err = fabsf(gy[i] - ry[i]);
+            if (fabsf(gz[i] - rz[i]) > norm_err) norm_err = fabsf(gz[i] - rz[i]);
+            if (i < 2 && (gx[i] != 0.0f || gy[i] != 0.0f || gz[i] != 0.0f ||
+                          signbit(gx[i]) || signbit(gy[i]) || signbit(gz[i]))) {
+                mismatches++;
+            }
+        }
+        /* NULL out_dot and NULL bx/by/bz. */
+        uint32_t mn = kn_asm_vec3_dot_norm4(ax, ay, az, NULL, NULL, NULL, NULL, gx, gy, gz);
+        if (mn != 0xCu) mismatches++;
+        /* NULL nx/ny/nz with valid out_dot. */
+        uint32_t md = kn_asm_vec3_dot_norm4(ax, ay, az, bx, by, bz, dg, NULL, NULL, NULL);
+        if (md != 0xCu) mismatches++;
+
+        float ex[4] = {NAN, INFINITY, -INFINITY, 1e20f};
+        float ey[4] = {1.0f, 0.0f, 0.0f, 1e20f};
+        float ez[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        mr = kn_vec3_dot_norm4_scalar(ex, ey, ez, bx, by, bz, dr, rx, ry, rz);
+        mg = kn_asm_vec3_dot_norm4(ex, ey, ez, bx, by, bz, dg, gx, gy, gz);
+        if (mr != 0u || mg != 0u) mismatches++;
+        for (int i = 0; i < 4; i++) {
+            if (gx[i] != 0.0f || gy[i] != 0.0f || gz[i] != 0.0f ||
+                isnan(gx[i]) || isnan(gy[i]) || isnan(gz[i])) {
+                mismatches++;
+            }
+        }
+
+        /* Subnormal squared length (len = 1e-20, len2 = 1e-40 > 0). */
+        float sx[4] = {1e-20f, 0.0f, 3e-19f, 1e-22f};
+        float sy[4] = {0.0f, 1e-20f, 4e-19f, 0.0f};
+        float sz[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        mr = kn_vec3_dot_norm4_scalar(sx, sy, sz, bx, by, bz, NULL, rx, ry, rz);
+        mg = kn_asm_vec3_dot_norm4(sx, sy, sz, bx, by, bz, NULL, gx, gy, gz);
+        if (mr != mg) mismatches++;
+        for (int i = 0; i < 4; i++) {
+            if (fabsf(gx[i] - rx[i]) > norm_err) norm_err = fabsf(gx[i] - rx[i]);
+            if (fabsf(gy[i] - ry[i]) > norm_err) norm_err = fabsf(gy[i] - ry[i]);
+            if (fabsf(gz[i] - rz[i]) > norm_err) norm_err = fabsf(gz[i] - rz[i]);
+        }
+    }
+
+    for (int iter = 0; iter < 100000; iter++) {
+        float ax[4], ay[4], az[4], bx[4], by[4], bz[4];
+        float dr[4], dg[4], rx[4], ry[4], rz[4], gx[4], gy[4], gz[4];
+        for (int i = 0; i < 4; i++) {
+            ax[i] = rng_f32(-10.0f, 10.0f);
+            ay[i] = rng_f32(-10.0f, 10.0f);
+            az[i] = rng_f32(-10.0f, 10.0f);
+            bx[i] = rng_f32(-10.0f, 10.0f);
+            by[i] = rng_f32(-10.0f, 10.0f);
+            bz[i] = rng_f32(-10.0f, 10.0f);
+        }
+        if ((iter & 1023) == 0) {
+            ax[iter & 3] = 0.0f;
+            ay[iter & 3] = 0.0f;
+            az[iter & 3] = 0.0f;
+        }
+        uint32_t mr = kn_vec3_dot_norm4_scalar(ax, ay, az, bx, by, bz, dr, rx, ry, rz);
+        uint32_t mg = kn_asm_vec3_dot_norm4(ax, ay, az, bx, by, bz, dg, gx, gy, gz);
+        if (mr != mg) mismatches++;
+        for (int i = 0; i < 4; i++) {
+            float ed = fabsf(dg[i] - dr[i]);
+            float ex = fabsf(gx[i] - rx[i]);
+            float ey = fabsf(gy[i] - ry[i]);
+            float ez = fabsf(gz[i] - rz[i]);
+            if (ed > dot_err) dot_err = ed;
+            if (ex > norm_err) norm_err = ex;
+            if (ey > norm_err) norm_err = ey;
+            if (ez > norm_err) norm_err = ez;
+        }
+        /* Aliasing check: nx/ny/nz == ax/ay/az. */
+        if (iter < 200) {
+            memcpy(gx, ax, sizeof(gx));
+            memcpy(gy, ay, sizeof(gy));
+            memcpy(gz, az, sizeof(gz));
+            uint32_t ma = kn_asm_vec3_dot_norm4(gx, gy, gz, bx, by, bz, dg, gx, gy, gz);
+            if (ma != mr) mismatches++;
+            for (int i = 0; i < 4; i++) {
+                float ex = fabsf(gx[i] - rx[i]);
+                float ey = fabsf(gy[i] - ry[i]);
+                float ez = fabsf(gz[i] - rz[i]);
+                if (ex > norm_err) norm_err = ex;
+                if (ey > norm_err) norm_err = ey;
+                if (ez > norm_err) norm_err = ez;
+            }
+        }
+    }
+
+    *out_dot_err = dot_err;
+    *out_norm_err = norm_err;
+    *out_mask_mismatches = mismatches;
+    return (mismatches != 0 || dot_err > 1e-4f || norm_err > 1e-5f) ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -1085,6 +1199,39 @@ static void bench_all(void) {
         }
         free(src); free(dst);
     }
+
+    /* 12. vec3_dot_norm4 */
+    {
+        float ax[4] = {1.2f, -3.4f, 0.0f, 5.1f};
+        float ay[4] = {-2.3f, 4.1f, 0.0f, -1.7f};
+        float az[4] = {3.7f, 0.5f, 0.0f, 2.9f};
+        float bx[4] = {0.4f, 2.2f, -1.0f, 0.8f};
+        float by[4] = {1.5f, -0.7f, 2.0f, 3.3f};
+        float bz[4] = {-0.9f, 1.3f, 0.5f, -2.1f};
+        float dot[4], nx[4], ny[4], nz[4];
+        uint32_t acc = 0;
+        const int iters = 4000000;
+        double t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            ax[0] = (float)((i & 7) + 1) * 0.5f;
+            acc ^= kn_vec3_dot_norm4_scalar(ax, ay, az, bx, by, bz, dot, nx, ny, nz);
+        }
+        double t_scalar = (now_ns() - t0) / (double)iters;
+        g_sink_u32 ^= acc;
+        g_sink_f32 += dot[0] + nx[0];
+
+        acc = 0;
+        t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            ax[0] = (float)((i & 7) + 1) * 0.5f;
+            acc ^= kn_asm_vec3_dot_norm4(ax, ay, az, bx, by, bz, dot, nx, ny, nz);
+        }
+        double t_asm = (now_ns() - t0) / (double)iters;
+        g_sink_u32 ^= acc;
+        g_sink_f32 += dot[0] + nx[0];
+        printf("BENCH vec3_dot_norm4: scalar=%.2f ns/op  asm=%.2f ns/op  speedup=%.2fx\n",
+               t_scalar, t_asm, t_scalar / t_asm);
+    }
 }
 
 int main(void) {
@@ -1142,8 +1289,14 @@ int main(void) {
     int rc_f2s = test_pcm_f32_to_s16(&f2s_mm);
     printf("PARITY pcm_f32_to_s16: mismatches=%u  status=%s\n", f2s_mm, rc_f2s == 0 ? "PASS" : "FAIL");
 
+    float dn_dot_err = 0.0f, dn_norm_err = 0.0f;
+    uint32_t dn_mm = 0;
+    int rc_dn = test_vec3_dot_norm4(&dn_dot_err, &dn_norm_err, &dn_mm);
+    printf("PARITY vec3_dot_norm4: dot_err=%.8g  norm_err=%.8g  mismatches=%u  status=%s\n",
+           (double)dn_dot_err, (double)dn_norm_err, dn_mm, rc_dn == 0 ? "PASS" : "FAIL");
+
     if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_aabb || rc_dist || rc_vel ||
-        rc_quat || rc_mix || rc_dxor || rc_f2s) {
+        rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn) {
         return 1;
     }
 

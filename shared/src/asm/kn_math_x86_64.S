@@ -341,6 +341,122 @@ kn_quat_mul4_avx2:
     ret
 .size kn_quat_mul4_avx2, .-kn_quat_mul4_avx2
 
+/*
+ * uint32_t kn_vec3_dot_norm4_avx2(
+ *     const float ax[4],   %rdi
+ *     const float ay[4],   %rsi
+ *     const float az[4],   %rdx
+ *     const float bx[4],   %rcx
+ *     const float by[4],   %r8
+ *     const float bz[4],   %r9
+ *     float out_dot[4],    8(%rsp)
+ *     float nx[4],         16(%rsp)
+ *     float ny[4],         24(%rsp)
+ *     float nz[4])         32(%rsp)
+ *
+ * 4-wide SoA dot product (a . b) and normalization of a with zero-length and
+ * non-finite guard. Returns a 4-bit mask where bit i is 1 if 0 < len(a[i]) < +Inf.
+ * Uses 128-bit VEX XMM encoding to avoid vzeroupper transition penalties.
+ */
+.section .rodata
+.p2align 4
+.Ldn_inf:      .long 0x7f800000
+.Ldn_min_nr:   .long 0x03800000 /* 2^-120 */
+.Ldn_max_nr:   .long 0x7b800000 /* 2^120 */
+.Ldn_half:     .long 0x3f000000 /* 0.5f */
+.Ldn_one_half: .long 0x3fc00000 /* 1.5f */
+.Ldn_one:      .long 0x3f800000 /* 1.0f */
+.text
+
+.p2align 4
+.globl kn_vec3_dot_norm4_avx2
+.type kn_vec3_dot_norm4_avx2, @function
+kn_vec3_dot_norm4_avx2:
+    vmovups (%rdi), %xmm0          /* ax */
+    vmovups (%rsi), %xmm1          /* ay */
+    vmovups (%rdx), %xmm2          /* az */
+
+    vmulps      %xmm0, %xmm0, %xmm3
+    vfmadd231ps %xmm1, %xmm1, %xmm3
+    vfmadd231ps %xmm2, %xmm2, %xmm3 /* len2 */
+
+    movq  8(%rsp), %r10            /* out_dot */
+    testq %r10, %r10
+    jz    .Ldn_no_dot
+
+    vmovups     (%rcx), %xmm4      /* bx */
+    vmovups     (%r8),  %xmm5      /* by */
+    vmovups     (%r9),  %xmm6      /* bz */
+    vmulps      %xmm0, %xmm4, %xmm4
+    vfmadd231ps %xmm1, %xmm5, %xmm4
+    vfmadd231ps %xmm2, %xmm6, %xmm4
+    vmovups     %xmm4, (%r10)
+
+.Ldn_no_dot:
+    vxorps       %xmm4, %xmm4, %xmm4
+    vbroadcastss .Ldn_inf(%rip), %xmm5
+
+    /* AT&T vcmpltps src2, src1, dst checks (src1 < src2); NaN yields 0. */
+    vcmpltps    %xmm3, %xmm4, %xmm6 /* 0.0f < len2 */
+    vcmpltps    %xmm5, %xmm3, %xmm7 /* len2 < +Inf */
+    vandps      %xmm7, %xmm6, %xmm6 /* valid mask */
+
+    vmovmskps   %xmm6, %eax
+
+    movq  16(%rsp), %r10           /* nx */
+    movq  24(%rsp), %r11           /* ny */
+    movq  32(%rsp), %rcx           /* nz */
+    testq %r10, %r10
+    jz    .Ldn_ret
+    testq %r11, %r11
+    jz    .Ldn_ret
+    testq %rcx, %rcx
+    jz    .Ldn_ret
+
+    /* Fast path: vrsqrtps + 1 Newton-Raphson step (~22-23 bit accuracy).
+     * Jump to exact vsqrtps+vdivps if any valid lane is outside [2^-120, 2^120]. */
+    vbroadcastss .Ldn_min_nr(%rip), %xmm4
+    vbroadcastss .Ldn_max_nr(%rip), %xmm5
+    vcmpleps     %xmm3, %xmm4, %xmm4 /* 2^-120 <= len2 */
+    vcmpleps     %xmm5, %xmm3, %xmm5 /* len2 <= 2^120 */
+    vandps       %xmm5, %xmm4, %xmm4
+    vandnps      %xmm6, %xmm4, %xmm4 /* valid && !safe_nr */
+    vptest       %xmm4, %xmm4
+    jnz          .Ldn_exact
+
+    /* r = r * (1.5 - 0.5 * len2 * r * r) */
+    vrsqrtps     %xmm3, %xmm7       /* r0 */
+    vbroadcastss .Ldn_half(%rip), %xmm4
+    vbroadcastss .Ldn_one_half(%rip), %xmm5
+    vmulps       %xmm4, %xmm3, %xmm3 /* 0.5 * len2 */
+    vmulps       %xmm7, %xmm7, %xmm4 /* r0 * r0 */
+    vfnmadd231ps %xmm3, %xmm4, %xmm5 /* 1.5 - 0.5 * len2 * r0^2 */
+    vmulps       %xmm5, %xmm7, %xmm7 /* inv = r1 */
+    jmp          .Ldn_apply
+
+.Ldn_exact:
+    vsqrtps      %xmm3, %xmm3       /* len */
+    vbroadcastss .Ldn_one(%rip), %xmm7
+    vdivps       %xmm3, %xmm7, %xmm7
+
+.Ldn_apply:
+    vandps      %xmm6, %xmm7, %xmm7
+    vmulps      %xmm7, %xmm0, %xmm0
+    vmulps      %xmm7, %xmm1, %xmm1
+    vmulps      %xmm7, %xmm2, %xmm2
+
+    vandps      %xmm6, %xmm0, %xmm0
+    vandps      %xmm6, %xmm1, %xmm1
+    vandps      %xmm6, %xmm2, %xmm2
+
+    vmovups     %xmm0, (%r10)
+    vmovups     %xmm1, (%r11)
+    vmovups     %xmm2, (%rcx)
+
+.Ldn_ret:
+    ret
+.size kn_vec3_dot_norm4_avx2, .-kn_vec3_dot_norm4_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits

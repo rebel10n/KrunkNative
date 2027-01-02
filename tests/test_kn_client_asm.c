@@ -780,6 +780,151 @@ static void bench_bvh_ray_slab4(void) {
            scalar_ns / simd_ns, (unsigned)sink, (double)tsink);
 }
 
+static int test_skin_mat4_blend4(int *out_errors, float *out_max_err) {
+    /* +1 float offset verifies unaligned loads/stores on every buffer. */
+    float raw_m0[18], raw_m1[18], raw_m2[18], raw_m3[18];
+    float raw_w[6], raw_ref[18], raw_got[18], raw_ali[18];
+    float *m0 = raw_m0 + 1, *m1 = raw_m1 + 1, *m2 = raw_m2 + 1, *m3 = raw_m3 + 1;
+    float *w = raw_w + 1, *ref = raw_ref + 1, *got = raw_got + 1, *ali = raw_ali + 1;
+
+    int errors = 0;
+    float max_err = 0.0f;
+    float max_rel = 0.0f;
+    const int batches = 100000;
+
+    /* Deterministic blend check. */
+    for (int i = 0; i < 16; i++) {
+        m0[i] = (float)(i + 1);
+        m1[i] = (float)(i + 17);
+        m2[i] = (float)(-(i + 1));
+        m3[i] = (float)(2 * i);
+    }
+    w[0] = 0.5f; w[1] = 0.25f; w[2] = 0.125f; w[3] = 0.125f;
+    kn_skin_mat4_blend4_scalar(ref, m0, m1, m2, m3, w);
+    kn_skin_mat4_blend4(got, m0, m1, m2, m3, w);
+    for (int i = 0; i < 16; i++) {
+        if (fabsf(got[i] - ref[i]) > 1e-6f) {
+            fprintf(stderr, "FAIL deterministic skin_mat4_blend4 i=%d ref=%g got=%g\n", i, ref[i], got[i]);
+            errors++;
+        }
+    }
+
+    /* Aliasing checks: out == m0/m1/m2/m3 and out overlapping weights. */
+    for (int target = 0; target < 4; target++) {
+        float *srcs[4] = {m0, m1, m2, m3};
+        memcpy(ali, srcs[target], 16 * sizeof(float));
+        const float *a0 = (target == 0) ? ali : m0;
+        const float *a1 = (target == 1) ? ali : m1;
+        const float *a2 = (target == 2) ? ali : m2;
+        const float *a3 = (target == 3) ? ali : m3;
+        kn_skin_mat4_blend4(ali, a0, a1, a2, a3, w);
+        for (int i = 0; i < 16; i++) {
+            if (fabsf(ali[i] - ref[i]) > 1e-6f) {
+                fprintf(stderr, "FAIL alias target=%d skin_mat4_blend4 i=%d ref=%g got=%g\n", target, i, ref[i], ali[i]);
+                errors++;
+            }
+        }
+    }
+    memcpy(ali, w, 4 * sizeof(float));
+    kn_skin_mat4_blend4(ali, m0, m1, m2, m3, ali);
+    for (int i = 0; i < 16; i++) {
+        if (fabsf(ali[i] - ref[i]) > 1e-6f) {
+            fprintf(stderr, "FAIL alias weights skin_mat4_blend4 i=%d ref=%g got=%g\n", i, ref[i], ali[i]);
+            errors++;
+        }
+    }
+
+    for (int b = 0; b < batches; b++) {
+        for (int i = 0; i < 16; i++) {
+            m0[i] = rng_f32(-50.0f, 50.0f);
+            m1[i] = rng_f32(-50.0f, 50.0f);
+            m2[i] = rng_f32(-50.0f, 50.0f);
+            m3[i] = rng_f32(-50.0f, 50.0f);
+        }
+        if ((b & 15) == 0) {
+            w[0] = 0.0f; w[1] = 1.0f; w[2] = 0.0f; w[3] = 0.0f;
+        } else if ((b & 15) == 1) {
+            w[0] = rng_f32(-2.0f, 2.0f);
+            w[1] = rng_f32(-2.0f, 2.0f);
+            w[2] = rng_f32(-2.0f, 2.0f);
+            w[3] = rng_f32(-2.0f, 2.0f);
+        } else {
+            float a = rng_f32(0.0f, 1.0f), c = rng_f32(0.0f, 1.0f);
+            float d = rng_f32(0.0f, 1.0f), e = rng_f32(0.0f, 1.0f);
+            float inv = 1.0f / fmaxf(1e-6f, a + c + d + e);
+            w[0] = a * inv; w[1] = c * inv; w[2] = d * inv; w[3] = e * inv;
+        }
+        memset(ref, 0xaa, 16 * sizeof(float));
+        memset(got, 0xbb, 16 * sizeof(float));
+        raw_ref[0] = 1234.5f;
+        raw_ref[17] = 1234.5f;
+        raw_got[0] = 1234.5f;
+        raw_got[17] = 1234.5f;
+        kn_skin_mat4_blend4_scalar(ref, m0, m1, m2, m3, w);
+        kn_skin_mat4_blend4(got, m0, m1, m2, m3, w);
+        if (raw_ref[0] != 1234.5f || raw_ref[17] != 1234.5f ||
+            raw_got[0] != 1234.5f || raw_got[17] != 1234.5f) {
+            if (errors < 8) {
+                fprintf(stderr, "FAIL sentinel overwrite in skin_mat4_blend4 batch %d\n", b);
+            }
+            errors++;
+        }
+        for (int i = 0; i < 16; i++) {
+            float term_sum = fabsf(w[0] * m0[i]) + fabsf(w[1] * m1[i]) +
+                             fabsf(w[2] * m2[i]) + fabsf(w[3] * m3[i]);
+            float err = fabsf(got[i] - ref[i]);
+            float rel = err / fmaxf(1.0f, term_sum);
+            if (err > max_err) max_err = err;
+            if (rel > max_rel) max_rel = rel;
+            if (rel > 1e-5f) {
+                if (errors < 8) {
+                    fprintf(stderr, "FAIL skin_mat4_blend4 batch %d i=%d ref=%g got=%g rel=%g\n",
+                            b, i, ref[i], got[i], rel);
+                }
+                errors++;
+            }
+        }
+    }
+
+    printf("skin_mat4_blend4: backend=%s batches=%d max_abs_err=%g max_rel_err=%g parity_errors=%d\n",
+           kn_client_asm_backend_name(), batches, max_err, max_rel, errors);
+    *out_errors += errors;
+    *out_max_err = max_err;
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_skin_mat4_blend4(void) {
+    float m0[16], m1[16], m2[16], m3[16], out[16];
+    float w[4] = {0.4f, 0.3f, 0.2f, 0.1f};
+    for (int i = 0; i < 16; i++) {
+        m0[i] = rng_f32(-4.0f, 4.0f);
+        m1[i] = rng_f32(-4.0f, 4.0f);
+        m2[i] = rng_f32(-4.0f, 4.0f);
+        m3[i] = rng_f32(-4.0f, 4.0f);
+    }
+    const int iters = 2000000;
+    volatile float sink = 0.0f;
+    for (int i = 0; i < 10000; i++) {
+        kn_skin_mat4_blend4_scalar(out, m0, m1, m2, m3, w);
+        kn_skin_mat4_blend4(out, m0, m1, m2, m3, w);
+    }
+    double t0 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        kn_skin_mat4_blend4_scalar(out, m0, m1, m2, m3, w);
+        sink += out[i & 15];
+    }
+    double t1 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        kn_skin_mat4_blend4(out, m0, m1, m2, m3, w);
+        sink += out[i & 15];
+    }
+    double t2 = now_ns();
+    double scalar_ns = (t1 - t0) / (double)iters;
+    double simd_ns = (t2 - t1) / (double)iters;
+    printf("bench skin_mat4_blend4:   scalar=%.2f ns/call simd=%.2f ns/call speedup=%.2fx sink=%g\n",
+           scalar_ns, simd_ns, scalar_ns / simd_ns, (double)sink);
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -788,20 +933,23 @@ int main(void) {
     float max_err = 0.0f;
     float aabb_err = 0.0f;
     float slab_err = 0.0f;
+    float skin_err = 0.0f;
     test_frustum_cull(&errors);
     test_frustum_cull_sphere(&errors);
     test_xform_vec4(&errors, &max_err);
     test_aabb_transform(&errors, &aabb_err);
     test_bvh_ray_slab4(&errors, &slab_err);
+    test_skin_mat4_blend4(&errors, &skin_err);
     bench_kernels();
     bench_bvh_ray_slab4();
+    bench_skin_mat4_blend4();
 
     if (errors != 0) {
         fprintf(stderr, "kn_client_asm_test FAILED with %d errors\n", errors);
         return 1;
     }
-    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g)\n",
-           max_err, aabb_err, slab_err);
+    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g skin_max_abs_err=%g)\n",
+           max_err, aabb_err, slab_err, skin_err);
     return 0;
 }
 
