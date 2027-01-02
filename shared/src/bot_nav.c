@@ -251,112 +251,186 @@ static int nav_supported(const BotNav *nav, const float x, const float y, const 
            nav_supported_point(nav, x - m, y, z + m) && nav_supported_point(nav, x + m, y, z + m);
 }
 
+typedef struct {
+    float dx, dy, dz;
+    float inv_dx, inv_dy, inv_dz;
+    float inv_two_qa, four_qa;
+    uint8_t parx, pary, parz;
+    uint8_t dx_neg, dy_neg, dz_neg;
+    uint8_t qa_small;
+} NavSegRay;
+
+static inline void nav_seg_ray_init(NavSegRay *r, const float dx, const float dy, const float dz) {
+    r->dx = dx;
+    r->dy = dy;
+    r->dz = dz;
+    r->parx = (uint8_t) (fabsf(dx) < 1e-6f);
+    r->pary = (uint8_t) (fabsf(dy) < 1e-6f);
+    r->parz = (uint8_t) (fabsf(dz) < 1e-6f);
+    r->dx_neg = (uint8_t) (dx < 0.0f);
+    r->dy_neg = (uint8_t) (dy < 0.0f);
+    r->dz_neg = (uint8_t) (dz < 0.0f);
+    r->inv_dx = r->parx ? 0.0f : 1.0f / dx;
+    r->inv_dy = r->pary ? 0.0f : 1.0f / dy;
+    r->inv_dz = r->parz ? 0.0f : 1.0f / dz;
+    const float qa = dx * dx + dz * dz;
+    r->qa_small = (uint8_t) (qa < 1e-8f);
+    r->inv_two_qa = r->qa_small ? 0.0f : 1.0f / (2.0f * qa);
+    r->four_qa = 4.0f * qa;
+}
+
+static __attribute__((noinline)) int nav_segment_hits_cyl(
+    const NavBox *box, const float ax, const float az,
+    const NavSegRay *r, float t0, float t1) {
+    const float ox = ax - box->cx, oz = az - box->cz;
+    const float qc = ox * ox + oz * oz - box->rad * box->rad;
+    if (r->qa_small) return qc < 0.0f;
+    const float qb = 2.0f * (ox * r->dx + oz * r->dz);
+    const float disc = qb * qb - r->four_qa * qc;
+    if (disc <= 0.0f) return 0;
+    const float sq = sqrtf(disc);
+    const float ct0 = (-qb - sq) * r->inv_two_qa, ct1 = (-qb + sq) * r->inv_two_qa;
+    if (ct0 > t0) t0 = ct0;
+    if (ct1 < t1) t1 = ct1;
+    return t0 <= t1 && t1 > 0.0f && t0 < 1.0f;
+}
+
+// Assumes the box AABB already overlaps [min(a,b), max(a,b)], so parallel axes are already inside.
 static inline int nav_segment_hits_box_bb(
-    const NavBucketBox *bb,
-    const NavBox *boxes,
-    const float ax, const float ay, const float az,
-    const float dx, const float dz,
-    const float inv_dx, const float inv_dy, const float inv_dz,
-    const int parx, const int pary, const int parz,
-    const int dx_neg, const int dy_neg, const int dz_neg,
-    const int qa_small, const float inv_two_qa, const float four_qa) {
+    const NavBucketBox *bb, const NavBox *boxes,
+    const float ax, const float ay, const float az, const NavSegRay *r) {
     float t0 = 0.0f, t1 = 1.0f;
-    if (parx) {
-        if (ax < bb->x0 || ax > bb->x1) return 0;
-    } else {
-        const float n = ((dx_neg ? bb->x1 : bb->x0) - ax) * inv_dx;
-        const float f = ((dx_neg ? bb->x0 : bb->x1) - ax) * inv_dx;
+    if (!r->parx) {
+        const float n = ((r->dx_neg ? bb->x1 : bb->x0) - ax) * r->inv_dx;
+        const float f = ((r->dx_neg ? bb->x0 : bb->x1) - ax) * r->inv_dx;
         if (n > t0) t0 = n;
         if (f < t1) t1 = f;
         if (t0 > t1 || t1 <= 0.0f || t0 >= 1.0f) return 0;
     }
-    if (pary) {
-        if (ay < bb->y0 || ay > bb->y1) return 0;
-    } else {
-        const float n = ((dy_neg ? bb->y1 : bb->y0) - ay) * inv_dy;
-        const float f = ((dy_neg ? bb->y0 : bb->y1) - ay) * inv_dy;
+    if (!r->pary) {
+        const float n = ((r->dy_neg ? bb->y1 : bb->y0) - ay) * r->inv_dy;
+        const float f = ((r->dy_neg ? bb->y0 : bb->y1) - ay) * r->inv_dy;
         if (n > t0) t0 = n;
         if (f < t1) t1 = f;
         if (t0 > t1 || t1 <= 0.0f || t0 >= 1.0f) return 0;
     }
-    if (parz) {
-        if (az < bb->z0 || az > bb->z1) return 0;
-    } else {
-        const float n = ((dz_neg ? bb->z1 : bb->z0) - az) * inv_dz;
-        const float f = ((dz_neg ? bb->z0 : bb->z1) - az) * inv_dz;
+    if (!r->parz) {
+        const float n = ((r->dz_neg ? bb->z1 : bb->z0) - az) * r->inv_dz;
+        const float f = ((r->dz_neg ? bb->z0 : bb->z1) - az) * r->inv_dz;
         if (n > t0) t0 = n;
         if (f < t1) t1 = f;
         if (t0 > t1 || t1 <= 0.0f || t0 >= 1.0f) return 0;
     }
-    if (bb->cyl) { // the circle's span along the segment (2D)
-        const NavBox *box = &boxes[bb->box_idx];
-        const float ox = ax - box->cx, oz = az - box->cz;
-        const float qc = ox * ox + oz * oz - box->rad * box->rad;
-        if (qa_small) return qc < 0.0f;
-        const float qb = 2.0f * (ox * dx + oz * dz);
-        const float disc = qb * qb - four_qa * qc;
-        if (disc <= 0.0f) return 0;
-        const float sq = sqrtf(disc);
-        const float ct0 = (-qb - sq) * inv_two_qa, ct1 = (-qb + sq) * inv_two_qa;
-        if (ct0 > t0) t0 = ct0;
-        if (ct1 < t1) t1 = ct1;
-        if (t0 > t1) return 0;
-    }
+    if (bb->cyl) return nav_segment_hits_cyl(&boxes[bb->box_idx], ax, az, r, t0, t1);
     return t1 > 0.0f && t0 < 1.0f;
 }
 
-// The segment a -> b (feet points) at waist height crosses no wall.
-static int nav_segment_clear(const BotNav *nav, const vec3 a, const vec3 b, const float lift) {
-    const float ax = a.x, ay = a.y + lift, az = a.z;
-    const float by = b.y + lift;
-    const float dx = b.x - ax, dy = by - ay, dz = b.z - az;
-    const float minx = MIN(ax, b.x), maxx = MAX(ax, b.x);
-    const float miny = MIN(ay, by), maxy = MAX(ay, by);
-    const float minz = MIN(az, b.z), maxz = MAX(az, b.z);
-    const int parx = fabsf(dx) < 1e-6f, pary = fabsf(dy) < 1e-6f, parz = fabsf(dz) < 1e-6f;
-    const int dx_neg = dx < 0.0f, dy_neg = dy < 0.0f, dz_neg = dz < 0.0f;
-    const float inv_dx = parx ? 0.0f : 1.0f / dx;
-    const float inv_dy = pary ? 0.0f : 1.0f / dy;
-    const float inv_dz = parz ? 0.0f : 1.0f / dz;
-    const float qa = dx * dx + dz * dz;
-    const int qa_small = qa < 1e-8f;
-    const float inv_two_qa = qa_small ? 0.0f : 1.0f / (2.0f * qa);
-    const float four_qa = 4.0f * qa;
-
-    const float bx0 = nav->bx0, bz0 = nav->bz0, inv_bucket = 1.0f / NAV_BUCKET;
-    const int bw = nav->bw, bh = nav->bh;
-    const int32_t *bucket_first = nav->bucket_first;
+static inline int nav_segment_bucket_hit(
+    const BotNav *nav, const int k,
+    const float ax, const float ay, const float az,
+    const float minx, const float maxx,
+    const float miny, const float maxy,
+    const float minz, const float maxz,
+    const NavSegRay *r) {
     const NavBucketBox *bucket_boxes = nav->bucket_boxes;
     const NavBox *boxes = nav->boxes;
+    const int end = nav->bucket_first[k + 1];
+    for (int i = nav->bucket_first[k]; i < end; i++) {
+        const NavBucketBox *bb = &bucket_boxes[i];
+        if (bb->ramp || bb->x1 < minx || bb->x0 > maxx || bb->z1 < minz || bb->z0 > maxz || bb->y1 < miny || bb->y0 > maxy) continue;
+        if (nav_segment_hits_box_bb(bb, boxes, ax, ay, az, r)) return 1;
+    }
+    return 0;
+}
+
+// The segment a -> b (feet points) at waist height crosses no wall (with precomputed ray).
+static int nav_segment_clear_ray(const BotNav *nav, const float ax, const float ay, const float az,
+                                 const float bx, const float by, const float bz, const NavSegRay *r) {
+    const float minx = MIN(ax, bx), maxx = MAX(ax, bx);
+    const float miny = MIN(ay, by), maxy = MAX(ay, by);
+    const float minz = MIN(az, bz), maxz = MAX(az, bz);
+    const float bx0 = nav->bx0, bz0 = nav->bz0, inv_bucket = 1.0f / NAV_BUCKET;
+    const int bw = nav->bw, bh = nav->bh;
     const int ix0 = nav_bucket_clamp(minx, bx0, inv_bucket, bw);
     const int iz0 = nav_bucket_clamp(minz, bz0, inv_bucket, bh);
     const int ix1 = nav_bucket_clamp(maxx, bx0, inv_bucket, bw);
     const int iz1 = nav_bucket_clamp(maxz, bz0, inv_bucket, bh);
 
-    for (int bz = iz0; bz <= iz1; bz++) {
-        const int row = bz * bw;
-        for (int bx = ix0; bx <= ix1; bx++) {
-            const int k = row + bx;
-            const int end = bucket_first[k + 1];
-            for (int i = bucket_first[k]; i < end; i++) {
-                const NavBucketBox *bb = &bucket_boxes[i];
-                if (bb->ramp || bb->x1 < minx || bb->x0 > maxx || bb->z1 < minz || bb->z0 > maxz || bb->y1 < miny || bb->y0 > maxy) continue;
-                if (nav_segment_hits_box_bb(bb, boxes, ax, ay, az, dx, dz, inv_dx, inv_dy, inv_dz, parx, pary, parz, dx_neg, dy_neg, dz_neg, qa_small, inv_two_qa, four_qa)) return 0;
+    // Small 1x1..2x2 spans (most nav_build and smoothing checks) or near-axis-aligned segments
+    // avoid DDA setup overhead and zero-inv_d edge cases.
+    if ((ix1 - ix0 <= 1 && iz1 - iz0 <= 1) || r->parx || r->parz) {
+        for (int gz = iz0; gz <= iz1; gz++) {
+            const int row = gz * bw;
+            for (int gx = ix0; gx <= ix1; gx++) {
+                if (nav_segment_bucket_hit(nav, row + gx, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
             }
+        }
+        return 1;
+    }
+
+    // 2D Amanatides-Woo DDA across NAV_BUCKET cells for longer segments.
+    int gx = nav_bucket_clamp(ax, bx0, inv_bucket, bw);
+    int gz = nav_bucket_clamp(az, bz0, inv_bucket, bh);
+    const int ex = nav_bucket_clamp(bx, bx0, inv_bucket, bw);
+    const int ez = nav_bucket_clamp(bz, bz0, inv_bucket, bh);
+    const int sx = ex > gx ? 1 : (ex < gx ? -1 : 0);
+    const int sz = ez > gz ? 1 : (ez < gz ? -1 : 0);
+    float tmax_x = sx > 0 ? (bx0 + (float) (gx + 1) * NAV_BUCKET - ax) * r->inv_dx
+                 : sx < 0 ? (bx0 + (float) gx * NAV_BUCKET - ax) * r->inv_dx : 1e30f;
+    float tmax_z = sz > 0 ? (bz0 + (float) (gz + 1) * NAV_BUCKET - az) * r->inv_dz
+                 : sz < 0 ? (bz0 + (float) gz * NAV_BUCKET - az) * r->inv_dz : 1e30f;
+    const float tdelta_x = sx != 0 ? fabsf(NAV_BUCKET * r->inv_dx) : 1e30f;
+    const float tdelta_z = sz != 0 ? fabsf(NAV_BUCKET * r->inv_dz) : 1e30f;
+    const int max_steps = abs(ex - gx) + abs(ez - gz) + 1;
+    for (int step = 0; step < max_steps; step++) {
+        if (nav_segment_bucket_hit(nav, gz * bw + gx, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
+        if (gx == ex && gz == ez) break;
+        const float diff = tmax_x - tmax_z;
+        if (fabsf(diff) <= 1e-4f && sx != 0 && sz != 0) {
+            // Corner graze: check the adjacent cell along X before stepping diagonally to Z.
+            const int nx = gx + sx;
+            if (nx >= ix0 && nx <= ix1) {
+                if (nav_segment_bucket_hit(nav, gz * bw + nx, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
+            }
+            const int nz = gz + sz;
+            if (nz >= iz0 && nz <= iz1) {
+                if (nav_segment_bucket_hit(nav, nz * bw + gx, ax, ay, az, minx, maxx, miny, maxy, minz, maxz, r)) return 0;
+            }
+            gx = nx;
+            gz = nz;
+            tmax_x = (gx == ex) ? 1e30f : (tmax_x + tdelta_x);
+            tmax_z = (gz == ez) ? 1e30f : (tmax_z + tdelta_z);
+        } else if (diff < 0.0f) {
+            gx += sx;
+            tmax_x = (gx == ex) ? 1e30f : (tmax_x + tdelta_x);
+        } else {
+            gz += sz;
+            tmax_z = (gz == ez) ? 1e30f : (tmax_z + tdelta_z);
         }
     }
     return 1;
+}
+
+// The segment a -> b (feet points) at waist height crosses no wall.
+static int nav_segment_clear(const BotNav *nav, const vec3 a, const vec3 b, const float lift) {
+    const float ay = a.y + lift, by = b.y + lift;
+    NavSegRay r;
+    nav_seg_ray_init(&r, b.x - a.x, by - ay, b.z - a.z);
+    return nav_segment_clear_ray(nav, a.x, ay, a.z, b.x, by, b.z, &r);
 }
 
 // The segment at the body's width: the centre line and both shoulders (a player is a box
 // 2 * NAV_RADIUS wide; a zero-width line between two nodes clips corners it cannot pass).
 static int nav_body_clear(const BotNav *nav, const vec3 a, const vec3 b, const float lift) {
     const float dx = b.x - a.x, dz = b.z - a.z, len = nav_hypot2(dx, dz);
-    if (len < 1e-4f) return nav_segment_clear(nav, a, b, lift);
+    const float ay = a.y + lift, by = b.y + lift;
+    NavSegRay r;
+    nav_seg_ray_init(&r, dx, by - ay, dz);
+    if (!nav_segment_clear_ray(nav, a.x, ay, a.z, b.x, by, b.z, &r)) return 0;
+    if (len < 1e-4f) return 1;
     const float ox = -dz / len * (NAV_RADIUS - 0.4f), oz = dx / len * (NAV_RADIUS - 0.4f);
-    const vec3 a1 = {a.x + ox, a.y, a.z + oz}, b1 = {b.x + ox, b.y, b.z + oz};
-    const vec3 a2 = {a.x - ox, a.y, a.z - oz}, b2 = {b.x - ox, b.y, b.z - oz};
-    return nav_segment_clear(nav, a, b, lift) && nav_segment_clear(nav, a1, b1, lift) && nav_segment_clear(nav, a2, b2, lift);
+    return nav_segment_clear_ray(nav, a.x + ox, ay, a.z + oz, b.x + ox, by, b.z + oz, &r) &&
+           nav_segment_clear_ray(nav, a.x - ox, ay, a.z - oz, b.x - ox, by, b.z - oz, &r);
 }
 
 static vec3 nav_node_pos(const BotNav *nav, const int index) {
@@ -838,15 +912,17 @@ static BotNav *nav_build(const Map *map, const float border_h) {
                 float best_dy = 0.0f;
                 for (int b = nav->cell_first[ncell]; b < nav->cell_first[ncell + 1]; b++) {
                     const float dy = nav->nodes[b].y - na->y;
+                    const float abs_dy = fabsf(dy);
                     int k;
-                    if (fabsf(dy) <= NAV_STEP) k = 0;
-                    else if ((fabsf(dy) <= NAV_JUMP || (dy > 0.0f && dy <= NAV_RAMP_SNAP)) &&
+                    if (abs_dy <= NAV_STEP) k = 0;
+                    else if ((abs_dy <= NAV_JUMP || (dy > 0.0f && dy <= NAV_RAMP_SNAP)) &&
+                             (kind > 0 || abs_dy < fabsf(best_dy)) &&
                              nav_slope_walk(nav, pa, (vec3) {nav->nodes[b].x, nav->nodes[b].y, nav->nodes[b].z})) k = 0; // up or down a slope, onto a ramp
                     else if (dy > 0.0f && dy <= NAV_JUMP) k = 1;
                     else if (dy < 0.0f && dy >= -NAV_DROP) k = 2;
                     else continue;
                     // walk beats jump beats drop; among drops the shallowest
-                    if (k < kind || (k == kind && fabsf(dy) < fabsf(best_dy))) {
+                    if (k < kind || (k == kind && abs_dy < fabsf(best_dy))) {
                         const vec3 pb = {nav->nodes[b].x, nav->nodes[b].y, nav->nodes[b].z};
                         const float lift = k == 1 ? dy + NAV_STEP + 0.5f : NAV_STEP + 0.5f; // a jump clears the ledge
                         if (k == 2) {

@@ -864,6 +864,20 @@ static int ai_object_blocks(const Object *object) {
 static double js_min(const double a, const double b) { return a != a || b != b ? NAN : a < b ? a : b; }
 static double js_max(const double a, const double b) { return a != a || b != b ? NAN : a > b ? a : b; }
 
+static inline int ai_object_blocks_seg(const Object *object, const double ox, const double oy, const double oz,
+                                       const double ix, const double iy, const double iz, const double pad) {
+    if (!ai_object_blocks(object) || object->complex_coll) return 0;
+    const vec3 size = object_box_size(object);
+    const double hx = fmax(0.0, size.x * 0.5 - pad), hz = fmax(0.0, size.z * 0.5 - pad);
+    const double cy = object->position.y + size.y * 0.5, hy = fmax(0.0, size.y * 0.5 - pad);
+    const double a = (object->position.x - hx - ox) * ix, b = (object->position.x + hx - ox) * ix;
+    const double c = (cy - hy - oy) * iy, d = (cy + hy - oy) * iy;
+    const double e = (object->position.z - hz - oz) * iz, f = (object->position.z + hz - oz) * iz;
+    const double near = js_max(js_max(js_min(a, b), js_min(c, d)), js_min(e, f));
+    const double far = js_min(js_min(js_max(a, b), js_max(c, d)), js_max(e, f));
+    return !(far < 0.0) && !(near > far) && near == near && near != 0.0 && near < 1.0;
+}
+
 // Game.canSee(from, x, y, z) == null: from the eye (from.y + height - cameraHeight) along feet ->
 // target; any object box entered before the end blocks (`ah && ah < 1`).
 // `pad` (canSee's pad, vPad false): every box shrinks by it on each side, floored at 0.
@@ -886,85 +900,142 @@ static int ai_can_see_from_pad(const Game *game, const vec3 feet, const float he
         const float rmax_y = (float) fmax(oy, oy + dy) + eps_y;
         const float rmin_z = (float) fmin(oz, oz + dz) - eps_z;
         const float rmax_z = (float) fmax(oz, oz + dz) + eps_z;
+
+        // Walk the 3D spatial grid via Amanatides-Woo DDA when pad >= 0 (every box's cell span
+        // is already padded by player_scale + 0.1 in XZ and player_height + 0.1 in Y).
+        if (pad >= 0.0 && spatial->cell_cap > 0 &&
+            fabs(ox) < 1e6 && fabs(oy) < 1e6 && fabs(oz) < 1e6 &&
+            fabs(dx) < 1e6 && fabs(dy) < 1e6 && fabs(dz) < 1e6) {
+            const double q = (double) MAP_SPATIAL_QUAD_SIZE;
+            const double inv_q = 1.0 / q;
+            const double x1_d = ox + dx, y1_d = oy + dy, z1_d = oz + dz;
+            int32_t cx = (int32_t) floor(ox * inv_q), cy = (int32_t) floor(oy * inv_q), cz = (int32_t) floor(oz * inv_q);
+            const int32_t ex = (int32_t) floor(x1_d * inv_q), ey = (int32_t) floor(y1_d * inv_q), ez = (int32_t) floor(z1_d * inv_q);
+            const int64_t total_steps = (int64_t) abs(ex - cx) + abs(ey - cy) + abs(ez - cz) + 1;
+            if (total_steps <= 256) {
+                Object *const *objects = game->map->objects;
+                for (size_t i = 0; i < spatial->large_item_count; i++) {
+                    if (ai_object_blocks_seg(objects[spatial->large_items[i]], ox, oy, oz, ix, iy, iz, pad)) return 0;
+                }
+                const float fx = (float) ox, fy = (float) oy, fz = (float) oz;
+                const float fix = (float) ix, fiy = (float) iy, fiz = (float) iz;
+                const int fslab_ok = (fabsf(fix) < 1e4f && fabsf(fiy) < 1e4f && fabsf(fiz) < 1e4f);
+                const float f_pad_org = 1e-4f + 1e-6f * fmaxf(fabsf(fx), fmaxf(fabsf(fy), fabsf(fz)));
+                const float f_pad_dir = 1e-4f + 1e-6f * fmaxf(fabsf((float) dx), fmaxf(fabsf((float) dy), fabsf((float) dz)));
+                const float f_eps = f_pad_org + f_pad_dir;
+                const int32_t sx = ex > cx ? 1 : (ex < cx ? -1 : 0);
+                const int32_t sy = ey > cy ? 1 : (ey < cy ? -1 : 0);
+                const int32_t sz = ez > cz ? 1 : (ez < cz ? -1 : 0);
+                double tmax_x = sx > 0 ? ((double) (cx + 1) * q - ox) * ix : (sx < 0 ? ((double) cx * q - ox) * ix : INFINITY);
+                double tmax_y = sy > 0 ? ((double) (cy + 1) * q - oy) * iy : (sy < 0 ? ((double) cy * q - oy) * iy : INFINITY);
+                double tmax_z = sz > 0 ? ((double) (cz + 1) * q - oz) * iz : (sz < 0 ? ((double) cz * q - oz) * iz : INFINITY);
+                const double tdelta_x = sx != 0 ? fabs(q * ix) : INFINITY;
+                const double tdelta_y = sy != 0 ? fabs(q * iy) : INFINITY;
+                const double tdelta_z = sz != 0 ? fabs(q * iz) : INFINITY;
+                const size_t mask = spatial->cell_mask;
+                const MapSpatialCell *cells = spatial->cells;
+                const int32_t *cell_items = spatial->cell_items;
+                for (int64_t step = 0; step < total_steps; step++) {
+                    uint32_t h = (uint32_t) cx * 73856093u ^ (uint32_t) cy * 19349663u ^ (uint32_t) cz * 83492791u;
+                    h ^= h >> 16;
+                    h *= 0x85ebca6bu;
+                    h ^= h >> 13;
+                    size_t slot = h & mask;
+                    while (cells[slot].occupied) {
+                        if (cells[slot].cx == cx && cells[slot].cy == cy && cells[slot].cz == cz) {
+                            const uint32_t off = cells[slot].offset;
+                            const uint32_t cnt = cells[slot].count;
+                            for (uint32_t j = 0; j < cnt; j++) {
+                                const Object *object = objects[cell_items[off + j]];
+                                if (!object->active || object->no_shoot || object->complex_coll || object->collision_type == COLLISION_TYPE_NONE) continue;
+                                const vec3 size = object_box_size(object);
+                                const float hx_f = size.x * 0.5f, hz_f = size.z * 0.5f;
+                                if (size.x >= 0.0f && size.y >= 0.0f && size.z >= 0.0f) {
+                                    const float bx0 = object->position.x - hx_f, bx1 = object->position.x + hx_f;
+                                    const float bz0 = object->position.z - hz_f, bz1 = object->position.z + hz_f;
+                                    const float by0 = object->position.y, by1 = object->position.y + size.y;
+                                    if (bx1 < rmin_x || bx0 > rmax_x || bz1 < rmin_z || bz0 > rmax_z || by1 < rmin_y || by0 > rmax_y) continue;
+                                    if (fslab_ok) {
+                                        const float t0x = ((dx < 0.0 ? bx1 + f_eps : bx0 - f_eps) - fx) * fix;
+                                        const float t1x = ((dx < 0.0 ? bx0 - f_eps : bx1 + f_eps) - fx) * fix;
+                                        const float t0y = ((dy < 0.0 ? by1 + f_eps : by0 - f_eps) - fy) * fiy;
+                                        const float t1y = ((dy < 0.0 ? by0 - f_eps : by1 + f_eps) - fy) * fiy;
+                                        const float t0z = ((dz < 0.0 ? bz1 + f_eps : bz0 - f_eps) - fz) * fiz;
+                                        const float t1z = ((dz < 0.0 ? bz0 - f_eps : bz1 + f_eps) - fz) * fiz;
+                                        const float tmin = fmaxf(fmaxf(t0x, t0y), t0z) - 1e-4f;
+                                        const float tmax = fminf(fminf(t1x, t1y), t1z) + 1e-4f;
+                                        if (tmax < 0.0f || tmin > tmax || tmin >= 1.0f) continue;
+                                    }
+                                }
+                                if (!ai_object_blocks(object)) continue;
+                                const double hx = fmax(0.0, hx_f - pad), hz = fmax(0.0, hz_f - pad);
+                                const double cy_d = object->position.y + size.y * 0.5, hy = fmax(0.0, size.y * 0.5 - pad);
+                                const double a = (object->position.x - hx - ox) * ix, b = (object->position.x + hx - ox) * ix;
+                                const double c = (cy_d - hy - oy) * iy, d = (cy_d + hy - oy) * iy;
+                                const double e = (object->position.z - hz - oz) * iz, f = (object->position.z + hz - oz) * iz;
+                                const double near = js_max(js_max(js_min(a, b), js_min(c, d)), js_min(e, f));
+                                const double far = js_min(js_min(js_max(a, b), js_max(c, d)), js_max(e, f));
+                                if (!(far < 0.0) && !(near > far) && near == near && near != 0.0 && near < 1.0) return 0;
+                            }
+                            break;
+                        }
+                        slot = (slot + 1) & mask;
+                    }
+                    if (cx == ex && cy == ey && cz == ez) break;
+                    if (tmax_x <= tmax_y) {
+                        if (tmax_x <= tmax_z) {
+                            cx += sx;
+                            tmax_x = (cx == ex) ? INFINITY : (tmax_x + tdelta_x);
+                        } else {
+                            cz += sz;
+                            tmax_z = (cz == ez) ? INFINITY : (tmax_z + tdelta_z);
+                        }
+                    } else {
+                        if (tmax_y <= tmax_z) {
+                            cy += sy;
+                            tmax_y = (cy == ey) ? INFINITY : (tmax_y + tdelta_y);
+                        } else {
+                            cz += sz;
+                            tmax_z = (cz == ez) ? INFINITY : (tmax_z + tdelta_z);
+                        }
+                    }
+                }
+                goto ai_los_done;
+            }
+        }
+
         const MapShootableBox *boxes = spatial->shootables;
         const size_t box_count = spatial->shootable_count;
-        const float qmin[3] = {rmin_x, rmin_y, rmin_z};
-        const float qmax[3] = {rmax_x, rmax_y, rmax_z};
-        const MapShootableBox *sb_batch[4];
-        float b_minx[4], b_miny[4], b_minz[4], b_maxx[4], b_maxy[4], b_maxz[4];
-        int b_fill = 0;
-        for (size_t i = 0; i <= box_count; i++) {
-            if (i < box_count) {
-                const MapShootableBox *sb = &boxes[i];
-                if (!(sb->flags & MAP_SHOOT_AI_LOS)) continue;
-                sb_batch[b_fill] = sb;
-                b_minx[b_fill] = sb->min_x;
-                b_miny[b_fill] = sb->min_y;
-                b_minz[b_fill] = sb->min_z;
-                b_maxx[b_fill] = sb->max_x;
-                b_maxy[b_fill] = sb->max_y;
-                b_maxz[b_fill] = sb->max_z;
-                b_fill++;
-                if (b_fill < 4) continue;
+        for (size_t i = 0; i < box_count; i++) {
+            const MapShootableBox *sb = &boxes[i];
+            if (!(sb->flags & MAP_SHOOT_AI_LOS)) continue;
+            if (sb->max_x < rmin_x || sb->min_x > rmax_x ||
+                sb->max_z < rmin_z || sb->min_z > rmax_z ||
+                sb->max_y < rmin_y || sb->min_y > rmax_y) continue;
+            // Test slab directly from the contiguous MapShootableBox before chasing game->map->objects[].
+            const double shx = fmax(0.0, (double) sb->half_x - pad);
+            const double shz = fmax(0.0, (double) sb->half_z - pad);
+            const double scy = ((double) sb->min_y + (double) sb->max_y) * 0.5;
+            const double shy = fmax(0.0, ((double) sb->max_y - (double) sb->min_y) * 0.5 - pad);
+            const double sa = ((double) sb->center_x - shx - ox) * ix, sbx = ((double) sb->center_x + shx - ox) * ix;
+            const double sc = (scy - shy - oy) * iy, sd = (scy + shy - oy) * iy;
+            const double se = ((double) sb->center_z - shz - oz) * iz, sf = ((double) sb->center_z + shz - oz) * iz;
+            const double snear = js_max(js_max(js_min(sa, sbx), js_min(sc, sd)), js_min(se, sf));
+            const double sfar = js_min(js_min(js_max(sa, sbx), js_max(sc, sd)), js_max(se, sf));
+            if (sfar < 0.0 || snear > sfar || !(snear == snear) || snear == 0.0 || !(snear < 1.0)) continue;
+            const Object *object = game->map->objects[sb->object_index];
+            if (!object->active) continue;
+            if (object->scale.x < 0.0f || object->scale.y < 0.0f || object->scale.z < 0.0f) {
+                if (!ai_object_blocks_seg(object, ox, oy, oz, ix, iy, iz, pad)) continue;
             }
-            if (b_fill == 0) break;
-            for (int k = b_fill; k < 4; k++) {
-                b_minx[k] = b_minx[0];
-                b_miny[k] = b_miny[0];
-                b_minz[k] = b_minz[0];
-                b_maxx[k] = b_maxx[0];
-                b_maxy[k] = b_maxy[0];
-                b_maxz[k] = b_maxz[0];
-            }
-            const uint32_t mask = kn_asm_aabb_overlap4(qmin, qmax, b_minx, b_miny, b_minz, b_maxx, b_maxy, b_maxz);
-            if (mask != 0) {
-                for (int k = 0; k < b_fill; k++) {
-                    if (!(mask & (1u << k))) continue;
-                    const MapShootableBox *sb = sb_batch[k];
-                    // Test slab directly from the contiguous MapShootableBox before chasing game->map->objects[].
-                    const double shx = fmax(0.0, (double) sb->half_x - pad);
-                    const double shz = fmax(0.0, (double) sb->half_z - pad);
-                    const double scy = ((double) sb->min_y + (double) sb->max_y) * 0.5;
-                    const double shy = fmax(0.0, ((double) sb->max_y - (double) sb->min_y) * 0.5 - pad);
-                    const double sa = ((double) sb->center_x - shx - ox) * ix, sbx = ((double) sb->center_x + shx - ox) * ix;
-                    const double sc = (scy - shy - oy) * iy, sd = (scy + shy - oy) * iy;
-                    const double se = ((double) sb->center_z - shz - oz) * iz, sf = ((double) sb->center_z + shz - oz) * iz;
-                    const double snear = js_max(js_max(js_min(sa, sbx), js_min(sc, sd)), js_min(se, sf));
-                    const double sfar = js_min(js_min(js_max(sa, sbx), js_max(sc, sd)), js_max(se, sf));
-                    if (sfar < 0.0 || snear > sfar || !(snear == snear) || snear == 0.0 || !(snear < 1.0)) continue;
-                    const Object *object = game->map->objects[sb->object_index];
-                    if (!object->active) continue;
-                    if (object->scale.x < 0.0f || object->scale.y < 0.0f || object->scale.z < 0.0f) {
-                        const vec3 size = object_box_size(object);
-                        const double hx = fmax(0.0, size.x * 0.5 - pad), hz = fmax(0.0, size.z * 0.5 - pad);
-                        const double cy = object->position.y + size.y * 0.5, hy = fmax(0.0, size.y * 0.5 - pad);
-                        const double a = (object->position.x - hx - ox) * ix, b = (object->position.x + hx - ox) * ix;
-                        const double c = (cy - hy - oy) * iy, d = (cy + hy - oy) * iy;
-                        const double e = (object->position.z - hz - oz) * iz, f = (object->position.z + hz - oz) * iz;
-                        const double near = js_max(js_max(js_min(a, b), js_min(c, d)), js_min(e, f));
-                        const double far = js_min(js_min(js_max(a, b), js_max(c, d)), js_max(e, f));
-                        if (far < 0.0 || near > far || !(near == near) || near == 0.0 || !(near < 1.0)) continue;
-                    }
-                    return 0;
-                }
-            }
-            b_fill = 0;
+            return 0;
         }
     } else {
         for (size_t i = 0; i < game->map->object_count; i++) {
-            const Object *object = game->map->objects[i];
-            if (!ai_object_blocks(object) || object->complex_coll) continue;
-            const vec3 size = object_box_size(object);
-            const double hx = fmax(0.0, size.x * 0.5 - pad), hz = fmax(0.0, size.z * 0.5 - pad);
-            const double cy = object->position.y + size.y * 0.5, hy = fmax(0.0, size.y * 0.5 - pad);
-            const double a = (object->position.x - hx - ox) * ix, b = (object->position.x + hx - ox) * ix;
-            const double c = (cy - hy - oy) * iy, d = (cy + hy - oy) * iy;
-            const double e = (object->position.z - hz - oz) * iz, f = (object->position.z + hz - oz) * iz;
-            const double near = js_max(js_max(js_min(a, b), js_min(c, d)), js_min(e, f));
-            const double far = js_min(js_min(js_max(a, b), js_max(c, d)), js_max(e, f));
-            if (!(far < 0.0) && !(near > far) && near == near && near != 0.0 && near < 1.0) return 0;
+            if (ai_object_blocks_seg(game->map->objects[i], ox, oy, oz, ix, iy, iz, pad)) return 0;
         }
     }
+ai_los_done:;
 #ifdef WORLD_HAVE_TERRAIN_FRACTION // canSee's terrain.raycast (WP-B, shared/include/world.h)
     const vec3 eye = {feet.x, (float) oy, feet.z};
     const vec3 segment = {target.x - feet.x, target.y - feet.y, target.z - feet.z};
