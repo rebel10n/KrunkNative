@@ -188,6 +188,8 @@
     .byte 0xDE
 .Lkn_alpha_lim:
     .byte 0x99
+.Lkn_upper_bias:
+    .byte 0xC1
 .Lkn_alnum_dlim:
     .byte 0x8A
 .Lkn_alnum_alim:
@@ -4589,6 +4591,168 @@ kn_i16_abs_max_avx2:
     xorl %eax, %eax
     ret
 .size kn_i16_abs_max_avx2, .-kn_i16_abs_max_avx2
+
+/*
+ * int kn_ascii_all_upper_avx2(
+ *     const char *s,           %rdi
+ *     size_t len)              %rsi
+ *
+ * Returns 1 if len > 0, s != NULL, and every byte in s[0..len-1] is an ASCII
+ * uppercase letter ('A'..'Z', 0x41..0x5A), else 0.
+ * Biased unsigned range check via vpsubb + vpcmpgtb:
+ *   (int8_t)(c - 0xC1) > (int8_t)0x99 (-103)
+ * identifies bytes outside ['A'..'Z'].
+ * 32B/iter AVX2 loop with early exit, 16B XMM step, byte tail. Zero stack.
+ */
+.p2align 4
+.globl kn_ascii_all_upper_avx2
+.type kn_ascii_all_upper_avx2, @function
+kn_ascii_all_upper_avx2:
+    testq %rsi, %rsi
+    jz    .Laupp_ret_zero
+    testq %rdi, %rdi
+    jz    .Laupp_ret_zero
+
+    cmpq $32, %rsi
+    jb   .Laupp_check16
+
+    vpbroadcastb .Lkn_upper_bias(%rip), %ymm1
+    vpbroadcastb .Lkn_alpha_lim(%rip), %ymm2
+
+.p2align 4
+.Laupp_loop32:
+    vmovdqu   (%rdi), %ymm0
+    vpsubb    %ymm1, %ymm0, %ymm0
+    vpcmpgtb  %ymm2, %ymm0, %ymm0
+    vpmovmskb %ymm0, %eax
+    testl     %eax, %eax
+    jnz       .Laupp_ret_zero_vzero
+    addq      $32, %rdi
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Laupp_loop32
+
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Laupp_ret_one
+
+.Laupp_check16:
+    cmpq $16, %rsi
+    jb   .Laupp_tail
+
+    vpbroadcastb .Lkn_upper_bias(%rip), %xmm1
+    vpbroadcastb .Lkn_alpha_lim(%rip), %xmm2
+    vmovdqu      (%rdi), %xmm0
+    vpsubb       %xmm1, %xmm0, %xmm0
+    vpcmpgtb     %xmm2, %xmm0, %xmm0
+    vpmovmskb    %xmm0, %eax
+    testl        %eax, %eax
+    jnz          .Laupp_ret_zero
+    addq         $16, %rdi
+    subq         $16, %rsi
+    jz           .Laupp_ret_one
+
+.p2align 4
+.Laupp_tail:
+    movzbl (%rdi), %eax
+    subl   $0x41, %eax
+    cmpl   $25, %eax
+    ja     .Laupp_ret_zero
+    incq   %rdi
+    decq   %rsi
+    jnz    .Laupp_tail
+
+.Laupp_ret_one:
+    movl $1, %eax
+    ret
+
+.Laupp_ret_zero_vzero:
+    vzeroupper
+.Laupp_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_ascii_all_upper_avx2, .-kn_ascii_all_upper_avx2
+
+/*
+ * int kn_ascii_all_lower_avx2(
+ *     const char *s,           %rdi
+ *     size_t len)              %rsi
+ *
+ * Returns 1 if len > 0, s != NULL, and every byte in s[0..len-1] is an ASCII
+ * lowercase letter ('a'..'z', 0x61..0x7A), else 0.
+ * Biased unsigned range check via vpsubb + vpcmpgtb:
+ *   (int8_t)(c - 0xE1) > (int8_t)0x99 (-103)
+ * identifies bytes outside ['a'..'z'].
+ * 32B/iter AVX2 loop with early exit, 16B XMM step, byte tail. Zero stack.
+ */
+.p2align 4
+.globl kn_ascii_all_lower_avx2
+.type kn_ascii_all_lower_avx2, @function
+kn_ascii_all_lower_avx2:
+    testq %rsi, %rsi
+    jz    .Lalow_ret_zero
+    testq %rdi, %rdi
+    jz    .Lalow_ret_zero
+
+    cmpq $32, %rsi
+    jb   .Lalow_check16
+
+    vpbroadcastb .Lkn_hex_bias(%rip), %ymm1
+    vpbroadcastb .Lkn_alpha_lim(%rip), %ymm2
+
+.p2align 4
+.Lalow_loop32:
+    vmovdqu   (%rdi), %ymm0
+    vpsubb    %ymm1, %ymm0, %ymm0
+    vpcmpgtb  %ymm2, %ymm0, %ymm0
+    vpmovmskb %ymm0, %eax
+    testl     %eax, %eax
+    jnz       .Lalow_ret_zero_vzero
+    addq      $32, %rdi
+    subq      $32, %rsi
+    cmpq      $32, %rsi
+    jae       .Lalow_loop32
+
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lalow_ret_one
+
+.Lalow_check16:
+    cmpq $16, %rsi
+    jb   .Lalow_tail
+
+    vpbroadcastb .Lkn_hex_bias(%rip), %xmm1
+    vpbroadcastb .Lkn_alpha_lim(%rip), %xmm2
+    vmovdqu      (%rdi), %xmm0
+    vpsubb       %xmm1, %xmm0, %xmm0
+    vpcmpgtb     %xmm2, %xmm0, %xmm0
+    vpmovmskb    %xmm0, %eax
+    testl        %eax, %eax
+    jnz          .Lalow_ret_zero
+    addq         $16, %rdi
+    subq         $16, %rsi
+    jz           .Lalow_ret_one
+
+.p2align 4
+.Lalow_tail:
+    movzbl (%rdi), %eax
+    subl   $0x61, %eax
+    cmpl   $25, %eax
+    ja     .Lalow_ret_zero
+    incq   %rdi
+    decq   %rsi
+    jnz    .Lalow_tail
+
+.Lalow_ret_one:
+    movl $1, %eax
+    ret
+
+.Lalow_ret_zero_vzero:
+    vzeroupper
+.Lalow_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_ascii_all_lower_avx2, .-kn_ascii_all_lower_avx2
 
 #endif /* __x86_64__ */
 

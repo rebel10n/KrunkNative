@@ -1308,6 +1308,43 @@ void kn_rgba_clamp_u8_scalar(uint8_t *dst_rgba,
     }
 }
 
+void kn_rgba_premul_over_const_alpha_scalar(uint8_t *dst_rgba,
+                                            const uint8_t *src_rgba,
+                                            uint8_t alpha,
+                                            size_t pixel_count) {
+    const uint32_t a = (uint32_t)alpha;
+    const uint32_t inv = 255u - a;
+    const size_t nbytes = pixel_count * 4u;
+    for (size_t i = 0; i < nbytes; i++) {
+        const uint32_t x = (uint32_t)src_rgba[i] * a + (uint32_t)dst_rgba[i] * inv + 128u;
+        dst_rgba[i] = (uint8_t)((x + (x >> 8)) >> 8);
+    }
+}
+
+void kn_rgba_permute_scalar(uint8_t *dst_rgba,
+                            const uint8_t *src_rgba,
+                            uint8_t p0,
+                            uint8_t p1,
+                            uint8_t p2,
+                            uint8_t p3,
+                            size_t pixel_count) {
+    const uint8_t b0 = (uint8_t)(p0 & 3u);
+    const uint8_t b1 = (uint8_t)(p1 & 3u);
+    const uint8_t b2 = (uint8_t)(p2 & 3u);
+    const uint8_t b3 = (uint8_t)(p3 & 3u);
+    for (size_t i = 0; i < pixel_count; i++) {
+        const size_t off = i * 4u;
+        const uint8_t r0 = src_rgba[off + b0];
+        const uint8_t r1 = src_rgba[off + b1];
+        const uint8_t r2 = src_rgba[off + b2];
+        const uint8_t r3 = src_rgba[off + b3];
+        dst_rgba[off + 0u] = r0;
+        dst_rgba[off + 1u] = r1;
+        dst_rgba[off + 2u] = r2;
+        dst_rgba[off + 3u] = r3;
+    }
+}
+
 #if defined(__wasm_simd128__)
 
 uint32_t kn_frustum_cull_aabb4_wasm_simd(const float planes[24],
@@ -3699,6 +3736,73 @@ void kn_rgba_clamp_u8_wasm_simd(uint8_t *dst_rgba,
     }
 }
 
+void kn_rgba_premul_over_const_alpha_wasm_simd(uint8_t *dst_rgba,
+                                               const uint8_t *src_rgba,
+                                               uint8_t alpha,
+                                               size_t pixel_count) {
+    const uint16_t a = (uint16_t)alpha;
+    const uint16_t inv = (uint16_t)(255u - a);
+    const v128_t va = wasm_i16x8_splat((int16_t)a);
+    const v128_t vinv = wasm_i16x8_splat((int16_t)inv);
+    const v128_t v128 = wasm_i16x8_splat(128);
+    size_t i = 0;
+    for (; i + 4u <= pixel_count; i += 4u) {
+        const size_t off = i * 4u;
+        const v128_t vs = wasm_v128_load(src_rgba + off);
+        const v128_t vd = wasm_v128_load(dst_rgba + off);
+
+        v128_t lo = wasm_i16x8_add(
+            wasm_i16x8_add(
+                wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(vs), va),
+                wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(vd), vinv)),
+            v128);
+        lo = wasm_u16x8_shr(wasm_i16x8_add(lo, wasm_u16x8_shr(lo, 8)), 8);
+
+        v128_t hi = wasm_i16x8_add(
+            wasm_i16x8_add(
+                wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(vs), va),
+                wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(vd), vinv)),
+            v128);
+        hi = wasm_u16x8_shr(wasm_i16x8_add(hi, wasm_u16x8_shr(hi, 8)), 8);
+
+        wasm_v128_store(dst_rgba + off, wasm_u8x16_narrow_i16x8(lo, hi));
+    }
+    if (i < pixel_count) {
+        const size_t off = i * 4u;
+        kn_rgba_premul_over_const_alpha_scalar(dst_rgba + off, src_rgba + off,
+                                               alpha, pixel_count - i);
+    }
+}
+
+void kn_rgba_permute_wasm_simd(uint8_t *dst_rgba,
+                               const uint8_t *src_rgba,
+                               uint8_t p0,
+                               uint8_t p1,
+                               uint8_t p2,
+                               uint8_t p3,
+                               size_t pixel_count) {
+    const uint8_t b0 = (uint8_t)(p0 & 3u);
+    const uint8_t b1 = (uint8_t)(p1 & 3u);
+    const uint8_t b2 = (uint8_t)(p2 & 3u);
+    const uint8_t b3 = (uint8_t)(p3 & 3u);
+    const v128_t mask = wasm_i8x16_make(
+        (int8_t)(b0),       (int8_t)(b1),       (int8_t)(b2),       (int8_t)(b3),
+        (int8_t)(b0 + 4u),  (int8_t)(b1 + 4u),  (int8_t)(b2 + 4u),  (int8_t)(b3 + 4u),
+        (int8_t)(b0 + 8u),  (int8_t)(b1 + 8u),  (int8_t)(b2 + 8u),  (int8_t)(b3 + 8u),
+        (int8_t)(b0 + 12u), (int8_t)(b1 + 12u), (int8_t)(b2 + 12u), (int8_t)(b3 + 12u));
+    size_t i = 0;
+    for (; i + 4u <= pixel_count; i += 4u) {
+        const size_t off = i * 4u;
+        const v128_t v = wasm_v128_load(src_rgba + off);
+        wasm_v128_store(dst_rgba + off, wasm_i8x16_swizzle(v, mask));
+    }
+    if (i < pixel_count) {
+        const size_t off = i * 4u;
+        kn_rgba_permute_scalar(dst_rgba + off, src_rgba + off,
+                               b0, b1, b2, b3, pixel_count - i);
+    }
+}
+
 #endif /* __wasm_simd128__ */
 
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
@@ -4057,6 +4161,19 @@ extern void kn_rgba_clamp_u8_avx2(uint8_t *dst_rgba,
                                   uint8_t hi,
                                   size_t pixel_count) __attribute__((weak));
 
+extern void kn_rgba_premul_over_const_alpha_avx2(uint8_t *dst_rgba,
+                                                 const uint8_t *src_rgba,
+                                                 uint8_t alpha,
+                                                 size_t pixel_count) __attribute__((weak));
+
+extern void kn_rgba_permute_avx2(uint8_t *dst_rgba,
+                                 const uint8_t *src_rgba,
+                                 uint8_t p0,
+                                 uint8_t p1,
+                                 uint8_t p2,
+                                 uint8_t p3,
+                                 size_t pixel_count) __attribute__((weak));
+
 int kn_client_asm_has_avx2_fma(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -4318,6 +4435,14 @@ static int kn_client_asm_use_avx2_rgba_clamp_u8(void) {
     return kn_rgba_clamp_u8_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
+static int kn_client_asm_use_avx2_rgba_premul_over_const_alpha(void) {
+    return kn_rgba_premul_over_const_alpha_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
+static int kn_client_asm_use_avx2_rgba_permute(void) {
+    return kn_rgba_permute_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
 #else
 
 int kn_client_asm_has_avx2_fma(void) {
@@ -4373,7 +4498,9 @@ const char *kn_client_asm_backend_name(void) {
         kn_client_asm_use_avx2_rgba_overlay_u8() &&
         kn_client_asm_use_avx2_rgba_hard_light_u8() &&
         kn_client_asm_use_avx2_rgba_exclusion_u8() &&
-        kn_client_asm_use_avx2_rgba_clamp_u8()) {
+        kn_client_asm_use_avx2_rgba_clamp_u8() &&
+        kn_client_asm_use_avx2_rgba_premul_over_const_alpha() &&
+        kn_client_asm_use_avx2_rgba_permute()) {
         return "x86_64-avx2-fma";
     }
     return "scalar-c11";
@@ -5490,5 +5617,42 @@ void kn_rgba_clamp_u8(uint8_t *dst_rgba,
     kn_rgba_clamp_u8_wasm_simd(dst_rgba, src_rgba, lo, hi, pixel_count);
 #else
     kn_rgba_clamp_u8_scalar(dst_rgba, src_rgba, lo, hi, pixel_count);
+#endif
+}
+
+void kn_rgba_premul_over_const_alpha(uint8_t *dst_rgba,
+                                     const uint8_t *src_rgba,
+                                     uint8_t alpha,
+                                     size_t pixel_count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_premul_over_const_alpha()) {
+        kn_rgba_premul_over_const_alpha_avx2(dst_rgba, src_rgba, alpha, pixel_count);
+        return;
+    }
+    kn_rgba_premul_over_const_alpha_scalar(dst_rgba, src_rgba, alpha, pixel_count);
+#elif defined(__wasm_simd128__)
+    kn_rgba_premul_over_const_alpha_wasm_simd(dst_rgba, src_rgba, alpha, pixel_count);
+#else
+    kn_rgba_premul_over_const_alpha_scalar(dst_rgba, src_rgba, alpha, pixel_count);
+#endif
+}
+
+void kn_rgba_permute(uint8_t *dst_rgba,
+                     const uint8_t *src_rgba,
+                     uint8_t p0,
+                     uint8_t p1,
+                     uint8_t p2,
+                     uint8_t p3,
+                     size_t pixel_count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_permute()) {
+        kn_rgba_permute_avx2(dst_rgba, src_rgba, p0, p1, p2, p3, pixel_count);
+        return;
+    }
+    kn_rgba_permute_scalar(dst_rgba, src_rgba, p0, p1, p2, p3, pixel_count);
+#elif defined(__wasm_simd128__)
+    kn_rgba_permute_wasm_simd(dst_rgba, src_rgba, p0, p1, p2, p3, pixel_count);
+#else
+    kn_rgba_permute_scalar(dst_rgba, src_rgba, p0, p1, p2, p3, pixel_count);
 #endif
 }

@@ -607,6 +607,20 @@ int kn_asm_i16_minmax(const int16_t *data, size_t count, int16_t *out_min, int16
 uint16_t kn_i16_abs_max_scalar(const int16_t *data, size_t count);
 uint16_t kn_asm_i16_abs_max(const int16_t *data, size_t count);
 
+/*
+ * Return 1 if len > 0, s != NULL, and every byte in s[0..len-1] is an ASCII
+ * uppercase letter ('A'..'Z', 0x41..0x5A); return 0 otherwise.
+ */
+int kn_ascii_all_upper_scalar(const char *s, size_t len);
+int kn_asm_ascii_all_upper(const char *s, size_t len);
+
+/*
+ * Return 1 if len > 0, s != NULL, and every byte in s[0..len-1] is an ASCII
+ * lowercase letter ('a'..'z', 0x61..0x7A); return 0 otherwise.
+ */
+int kn_ascii_all_lower_scalar(const char *s, size_t len);
+int kn_asm_ascii_all_lower(const char *s, size_t len);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -683,6 +697,8 @@ size_t kn_ascii_trim_right_avx2(const char *s, size_t len);
 int kn_u16_minmax_avx2(const uint16_t *data, size_t count, uint16_t *out_min, uint16_t *out_max);
 int kn_i16_minmax_avx2(const int16_t *data, size_t count, int16_t *out_min, int16_t *out_max);
 uint16_t kn_i16_abs_max_avx2(const int16_t *data, size_t count);
+int kn_ascii_all_upper_avx2(const char *s, size_t len);
+int kn_ascii_all_lower_avx2(const char *s, size_t len);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -808,6 +824,8 @@ size_t kn_ascii_trim_right_wasm_simd128(const char *s, size_t len);
 int kn_u16_minmax_wasm_simd128(const uint16_t *data, size_t count, uint16_t *out_min, uint16_t *out_max);
 int kn_i16_minmax_wasm_simd128(const int16_t *data, size_t count, int16_t *out_min, int16_t *out_max);
 uint16_t kn_i16_abs_max_wasm_simd128(const int16_t *data, size_t count);
+int kn_ascii_all_upper_wasm_simd128(const char *s, size_t len);
+int kn_ascii_all_lower_wasm_simd128(const char *s, size_t len);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],

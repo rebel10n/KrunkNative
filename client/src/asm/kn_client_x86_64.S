@@ -7638,6 +7638,235 @@ kn_rgba_clamp_u8_avx2:
     ret
     .size kn_rgba_clamp_u8_avx2, .-kn_rgba_clamp_u8_avx2
 
+
+/*
+ * void kn_rgba_premul_over_const_alpha_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     uint8_t alpha,           // %dl
+ *     size_t pixel_count)      // %rcx
+ *
+ * Blends src over dst with constant alpha in [0, 255] using exact div255:
+ *   x = src[i] * alpha + dst[i] * (255 - alpha) + 128
+ *   dst[i] = (x + (x >> 8)) >> 8
+ * Max intermediate value is 255*255 + 128 + 254 = 65407 <= 65535 (unsigned
+ * u16 exact). Processes 8 px (32 B) per YMM iteration, 4 px (16 B) XMM tail,
+ * and 1 px (4 B) scalar tail. Zero stack usage; safe in-place dst == src;
+ * zero over-read; 0-LSB exact parity with scalar.
+ */
+    .globl kn_rgba_premul_over_const_alpha_avx2
+    .type  kn_rgba_premul_over_const_alpha_avx2, @function
+    .p2align 4
+kn_rgba_premul_over_const_alpha_avx2:
+    testq           %rcx, %rcx
+    jz              .Lpoca_ret
+
+    movzbl          %dl, %eax
+    vmovd           %eax, %xmm4
+    vpbroadcastw    %xmm4, %ymm4            /* alpha (u16x16) */
+
+    movl            $255, %r8d
+    subl            %eax, %r8d
+    vmovd           %r8d, %xmm5
+    vpbroadcastw    %xmm5, %ymm5            /* 255 - alpha (u16x16) */
+
+    movl            $128, %eax
+    vmovd           %eax, %xmm6
+    vpbroadcastw    %xmm6, %ymm6            /* 128 (u16x16) */
+    vpxor           %ymm7, %ymm7, %ymm7     /* zero for unpack */
+
+    cmpq            $8, %rcx
+    jb              .Lpoca_tail4
+
+    .p2align 4
+.Lpoca_loop8:
+    vmovdqu         0(%rsi), %ymm0          /* src */
+    vmovdqu         0(%rdi), %ymm1          /* dst */
+
+    /* Low bytes of each 128-bit lane (px 0,1 and px 4,5) */
+    vpunpcklbw      %ymm7, %ymm0, %ymm2
+    vpunpcklbw      %ymm7, %ymm1, %ymm3
+    vpmullw         %ymm4, %ymm2, %ymm2
+    vpmullw         %ymm5, %ymm3, %ymm3
+    vpaddw          %ymm3, %ymm2, %ymm2
+    vpaddw          %ymm6, %ymm2, %ymm2
+    vpsrlw          $8, %ymm2, %ymm3
+    vpaddw          %ymm3, %ymm2, %ymm2
+    vpsrlw          $8, %ymm2, %ymm2
+
+    /* High bytes of each 128-bit lane (px 2,3 and px 6,7) */
+    vpunpckhbw      %ymm7, %ymm0, %ymm0
+    vpunpckhbw      %ymm7, %ymm1, %ymm1
+    vpmullw         %ymm4, %ymm0, %ymm0
+    vpmullw         %ymm5, %ymm1, %ymm1
+    vpaddw          %ymm1, %ymm0, %ymm0
+    vpaddw          %ymm6, %ymm0, %ymm0
+    vpsrlw          $8, %ymm0, %ymm1
+    vpaddw          %ymm1, %ymm0, %ymm0
+    vpsrlw          $8, %ymm0, %ymm0
+
+    vpackuswb       %ymm0, %ymm2, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lpoca_loop8
+
+.Lpoca_tail4:
+    cmpq            $4, %rcx
+    jb              .Lpoca_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vmovdqu         0(%rdi), %xmm1
+
+    vpunpcklbw      %xmm7, %xmm0, %xmm2
+    vpunpcklbw      %xmm7, %xmm1, %xmm3
+    vpmullw         %xmm4, %xmm2, %xmm2
+    vpmullw         %xmm5, %xmm3, %xmm3
+    vpaddw          %xmm3, %xmm2, %xmm2
+    vpaddw          %xmm6, %xmm2, %xmm2
+    vpsrlw          $8, %xmm2, %xmm3
+    vpaddw          %xmm3, %xmm2, %xmm2
+    vpsrlw          $8, %xmm2, %xmm2
+
+    vpunpckhbw      %xmm7, %xmm0, %xmm0
+    vpunpckhbw      %xmm7, %xmm1, %xmm1
+    vpmullw         %xmm4, %xmm0, %xmm0
+    vpmullw         %xmm5, %xmm1, %xmm1
+    vpaddw          %xmm1, %xmm0, %xmm0
+    vpaddw          %xmm6, %xmm0, %xmm0
+    vpsrlw          $8, %xmm0, %xmm1
+    vpaddw          %xmm1, %xmm0, %xmm0
+    vpsrlw          $8, %xmm0, %xmm0
+
+    vpackuswb       %xmm0, %xmm2, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    subq            $4, %rcx
+
+.Lpoca_tail1:
+    testq           %rcx, %rcx
+    jz              .Lpoca_done
+
+    .p2align 4
+.Lpoca_tloop:
+    vmovd           0(%rsi), %xmm0
+    vmovd           0(%rdi), %xmm1
+    vpmovzxbw       %xmm0, %xmm0
+    vpmovzxbw       %xmm1, %xmm1
+    vpmullw         %xmm4, %xmm0, %xmm0
+    vpmullw         %xmm5, %xmm1, %xmm1
+    vpaddw          %xmm1, %xmm0, %xmm0
+    vpaddw          %xmm6, %xmm0, %xmm0
+    vpsrlw          $8, %xmm0, %xmm1
+    vpaddw          %xmm1, %xmm0, %xmm0
+    vpsrlw          $8, %xmm0, %xmm0
+    vpackuswb       %xmm0, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    decq            %rcx
+    jnz             .Lpoca_tloop
+
+.Lpoca_done:
+    vzeroupper
+.Lpoca_ret:
+    ret
+    .size kn_rgba_premul_over_const_alpha_avx2, .-kn_rgba_premul_over_const_alpha_avx2
+
+
+/*
+ * void kn_rgba_permute_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     uint8_t p0,              // %dl
+ *     uint8_t p1,              // %cl
+ *     uint8_t p2,              // %r8b
+ *     uint8_t p3,              // %r9b
+ *     size_t pixel_count)      // 8(%rsp)
+ *
+ * General 4-channel RGBA byte permute per pixel via vpshufb:
+ *   dst[4*i + c] = src[4*i + (perm[c] & 3)]
+ * Processes 8 px (32 B) per YMM iteration, 4 px (16 B) XMM tail, and 1 px
+ * (4 B) scalar tail. Zero stack allocation; safe in-place dst == src; zero
+ * over-read; 0-LSB exact parity with scalar.
+ */
+    .globl kn_rgba_permute_avx2
+    .type  kn_rgba_permute_avx2, @function
+    .p2align 4
+kn_rgba_permute_avx2:
+    movq            8(%rsp), %rax
+    testq           %rax, %rax
+    jz              .Lperm_ret
+
+    andl            $3, %edx
+    andl            $3, %ecx
+    andl            $3, %r8d
+    andl            $3, %r9d
+    shll            $8, %ecx
+    orl             %ecx, %edx
+    shll            $16, %r8d
+    orl             %r8d, %edx
+    shll            $24, %r9d
+    orl             %r9d, %edx
+
+    vmovd           %edx, %xmm2
+    vpbroadcastd    %xmm2, %ymm2
+    vpaddb          .Lperm_off(%rip), %ymm2, %ymm2
+
+    cmpq            $8, %rax
+    jb              .Lperm_tail4
+
+    .p2align 4
+.Lperm_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vpshufb         %ymm2, %ymm0, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    subq            $8, %rax
+    cmpq            $8, %rax
+    jae             .Lperm_loop8
+
+.Lperm_tail4:
+    cmpq            $4, %rax
+    jb              .Lperm_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vpshufb         %xmm2, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    subq            $4, %rax
+
+.Lperm_tail1:
+    testq           %rax, %rax
+    jz              .Lperm_done
+
+    .p2align 4
+.Lperm_tloop:
+    vmovd           0(%rsi), %xmm0
+    vpshufb         %xmm2, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    decq            %rax
+    jnz             .Lperm_tloop
+
+.Lperm_done:
+    vzeroupper
+.Lperm_ret:
+    ret
+    .size kn_rgba_permute_avx2, .-kn_rgba_permute_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:
@@ -7670,6 +7899,10 @@ kn_rgba_clamp_u8_avx2:
 .Lcmrgb_rot2:
     .byte 2, 0, 1, 3, 6, 4, 5, 7, 10, 8, 9, 11, 14, 12, 13, 15
     .byte 2, 0, 1, 3, 6, 4, 5, 7, 10, 8, 9, 11, 14, 12, 13, 15
+    .p2align 5
+.Lperm_off:
+    .byte 0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12
+    .byte 0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12
 
 #endif
 
