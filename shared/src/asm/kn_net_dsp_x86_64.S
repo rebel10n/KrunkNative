@@ -4367,6 +4367,229 @@ kn_u16_minmax_avx2:
     ret
 .size kn_u16_minmax_avx2, .-kn_u16_minmax_avx2
 
+/*
+ * int kn_i16_minmax_avx2(
+ *     const int16_t *data,     %rdi
+ *     size_t count,            %rsi
+ *     int16_t *out_min,        %rdx
+ *     int16_t *out_max)        %rcx
+ *
+ * Single-pass signed 16-bit min/max across count elements.
+ * 16x int16_t/iter AVX2 vpminsw + vpmaxsw loop, 8x XMM step, horizontal
+ * reduction, scalar tail. Zero stack usage.
+ * Returns 1 if count > 0 and data != NULL, else 0 leaving outputs untouched.
+ * Handles NULL out_min/out_max and out_min == out_max (max written last).
+ */
+.p2align 4
+.globl kn_i16_minmax_avx2
+.type kn_i16_minmax_avx2, @function
+kn_i16_minmax_avx2:
+    testq %rsi, %rsi
+    jz    .Li16mm_ret_zero
+    testq %rdi, %rdi
+    jz    .Li16mm_ret_zero
+
+    cmpq $16, %rsi
+    jb   .Li16mm_check8
+
+    vmovdqu (%rdi), %ymm0
+    vmovdqa %ymm0, %ymm1
+    addq    $32, %rdi
+    subq    $16, %rsi
+    cmpq    $16, %rsi
+    jb      .Li16mm_fold_ymm
+
+.p2align 4
+.Li16mm_loop16:
+    vmovdqu (%rdi), %ymm2
+    vpminsw %ymm2, %ymm0, %ymm0
+    vpmaxsw %ymm2, %ymm1, %ymm1
+    addq    $32, %rdi
+    subq    $16, %rsi
+    cmpq    $16, %rsi
+    jae     .Li16mm_loop16
+
+.Li16mm_fold_ymm:
+    vextracti128 $1, %ymm0, %xmm2
+    vpminsw      %xmm2, %xmm0, %xmm0
+    vextracti128 $1, %ymm1, %xmm3
+    vpmaxsw      %xmm3, %xmm1, %xmm1
+    vzeroupper
+
+    cmpq $8, %rsi
+    jb   .Li16mm_reduce_xmm
+    vmovdqu (%rdi), %xmm2
+    vpminsw %xmm2, %xmm0, %xmm0
+    vpmaxsw %xmm2, %xmm1, %xmm1
+    addq    $16, %rdi
+    subq    $8, %rsi
+    jmp     .Li16mm_reduce_xmm
+
+.Li16mm_check8:
+    cmpq $8, %rsi
+    jb   .Li16mm_small
+    vmovdqu (%rdi), %xmm0
+    vmovdqa %xmm0, %xmm1
+    addq    $16, %rdi
+    subq    $8, %rsi
+
+.Li16mm_reduce_xmm:
+    vpshufd  $0xEE, %xmm0, %xmm2
+    vpminsw  %xmm2, %xmm0, %xmm0
+    vpshufd  $0x55, %xmm0, %xmm2
+    vpminsw  %xmm2, %xmm0, %xmm0
+    vpshuflw $0x01, %xmm0, %xmm2
+    vpminsw  %xmm2, %xmm0, %xmm0
+    vmovd    %xmm0, %r8d
+    movswl   %r8w, %r8d
+
+    vpshufd  $0xEE, %xmm1, %xmm3
+    vpmaxsw  %xmm3, %xmm1, %xmm1
+    vpshufd  $0x55, %xmm1, %xmm3
+    vpmaxsw  %xmm3, %xmm1, %xmm1
+    vpshuflw $0x01, %xmm1, %xmm3
+    vpmaxsw  %xmm3, %xmm1, %xmm1
+    vmovd    %xmm1, %r9d
+    movswl   %r9w, %r9d
+
+    testq %rsi, %rsi
+    jz    .Li16mm_store
+    jmp   .Li16mm_tail
+
+.Li16mm_small:
+    movswl (%rdi), %r8d
+    movl   %r8d, %r9d
+    addq   $2, %rdi
+    decq   %rsi
+    jz     .Li16mm_store
+
+.p2align 4
+.Li16mm_tail:
+    movswl (%rdi), %eax
+    cmpl   %r8d, %eax
+    cmovll %eax, %r8d
+    cmpl   %r9d, %eax
+    cmovgl %eax, %r9d
+    addq   $2, %rdi
+    decq   %rsi
+    jnz    .Li16mm_tail
+
+.Li16mm_store:
+    testq %rdx, %rdx
+    jz    .Li16mm_store_max
+    movw  %r8w, (%rdx)
+.Li16mm_store_max:
+    testq %rcx, %rcx
+    jz    .Li16mm_ret_one
+    movw  %r9w, (%rcx)
+.Li16mm_ret_one:
+    movl  $1, %eax
+    ret
+
+.Li16mm_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_i16_minmax_avx2, .-kn_i16_minmax_avx2
+
+/*
+ * uint16_t kn_i16_abs_max_avx2(
+ *     const int16_t *data,     %rdi
+ *     size_t count)            %rsi
+ *
+ * Computes max absolute value [0, 32768] across count signed 16-bit elements
+ * as uint16_t. vpabsw maps INT16_MIN (-32768) to 0x8000 (32768 unsigned),
+ * and vpmaxuw compares unsigned 16-bit lanes without signed overflow.
+ * 16x int16_t/iter AVX2 loop, 8x XMM step, horizontal reduction, scalar tail.
+ * Returns 0 when count == 0 or data == NULL. Zero stack usage.
+ */
+.p2align 4
+.globl kn_i16_abs_max_avx2
+.type kn_i16_abs_max_avx2, @function
+kn_i16_abs_max_avx2:
+    testq %rsi, %rsi
+    jz    .Li16am_ret_zero
+    testq %rdi, %rdi
+    jz    .Li16am_ret_zero
+
+    cmpq $16, %rsi
+    jb   .Li16am_check8
+
+    vmovdqu (%rdi), %ymm0
+    vpabsw  %ymm0, %ymm0
+    addq    $32, %rdi
+    subq    $16, %rsi
+    cmpq    $16, %rsi
+    jb      .Li16am_fold_ymm
+
+.p2align 4
+.Li16am_loop16:
+    vmovdqu (%rdi), %ymm1
+    vpabsw  %ymm1, %ymm1
+    vpmaxuw %ymm1, %ymm0, %ymm0
+    addq    $32, %rdi
+    subq    $16, %rsi
+    cmpq    $16, %rsi
+    jae     .Li16am_loop16
+
+.Li16am_fold_ymm:
+    vextracti128 $1, %ymm0, %xmm1
+    vpmaxuw      %xmm1, %xmm0, %xmm0
+    vzeroupper
+
+    cmpq $8, %rsi
+    jb   .Li16am_reduce_xmm
+    vmovdqu (%rdi), %xmm1
+    vpabsw  %xmm1, %xmm1
+    vpmaxuw %xmm1, %xmm0, %xmm0
+    addq    $16, %rdi
+    subq    $8, %rsi
+    jmp     .Li16am_reduce_xmm
+
+.Li16am_check8:
+    cmpq $8, %rsi
+    jb   .Li16am_small
+    vmovdqu (%rdi), %xmm0
+    vpabsw  %xmm0, %xmm0
+    addq    $16, %rdi
+    subq    $8, %rsi
+
+.Li16am_reduce_xmm:
+    vpshufd  $0xEE, %xmm0, %xmm1
+    vpmaxuw  %xmm1, %xmm0, %xmm0
+    vpshufd  $0x55, %xmm0, %xmm1
+    vpmaxuw  %xmm1, %xmm0, %xmm0
+    vpshuflw $0x01, %xmm0, %xmm1
+    vpmaxuw  %xmm1, %xmm0, %xmm0
+    vmovd    %xmm0, %eax
+    movzwl   %ax, %eax
+    testq    %rsi, %rsi
+    jz       .Li16am_ret
+    jmp      .Li16am_tail
+
+.Li16am_small:
+    xorl %eax, %eax
+
+.p2align 4
+.Li16am_tail:
+    movswl (%rdi), %ecx
+    movl   %ecx, %edx
+    negl   %edx
+    testl  %ecx, %ecx
+    cmovsl %edx, %ecx
+    cmpl   %eax, %ecx
+    cmoval %ecx, %eax
+    addq   $2, %rdi
+    decq   %rsi
+    jnz    .Li16am_tail
+
+.Li16am_ret:
+    ret
+
+.Li16am_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_i16_abs_max_avx2, .-kn_i16_abs_max_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits

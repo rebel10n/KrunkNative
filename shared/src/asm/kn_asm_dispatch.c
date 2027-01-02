@@ -979,6 +979,35 @@ int kn_u16_minmax_scalar(const uint16_t *data, size_t count, uint16_t *out_min, 
     return 1;
 }
 
+int kn_i16_minmax_scalar(const int16_t *data, size_t count, int16_t *out_min, int16_t *out_max) {
+    if (!data || count == 0) {
+        return 0;
+    }
+    int16_t mn = data[0];
+    int16_t mx = data[0];
+    for (size_t i = 1; i < count; i++) {
+        int16_t v = data[i];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    if (out_min) *out_min = mn;
+    if (out_max) *out_max = mx;
+    return 1;
+}
+
+uint16_t kn_i16_abs_max_scalar(const int16_t *data, size_t count) {
+    if (!data || count == 0) {
+        return 0;
+    }
+    uint16_t mx = 0;
+    for (size_t i = 0; i < count; i++) {
+        int32_t v = (int32_t)data[i];
+        uint16_t a = (uint16_t)(v < 0 ? -v : v);
+        if (a > mx) mx = a;
+    }
+    return mx;
+}
+
 uint32_t kn_aabb_overlap4_scalar(
     const float qmin[3],
     const float qmax[3],
@@ -2541,6 +2570,68 @@ int kn_u16_minmax_wasm_simd128(const uint16_t *data, size_t count, uint16_t *out
     return 1;
 }
 
+int kn_i16_minmax_wasm_simd128(const int16_t *data, size_t count, int16_t *out_min, int16_t *out_max) {
+    if (!data || count == 0) {
+        return 0;
+    }
+    int16_t mn = 32767;
+    int16_t mx = -32768;
+    size_t i = 0;
+    if (count >= 8) {
+        v128_t vmin = wasm_v128_load(data);
+        v128_t vmax = vmin;
+        for (i = 8; i + 8 <= count; i += 8) {
+            const v128_t v = wasm_v128_load(data + i);
+            vmin = wasm_i16x8_min(vmin, v);
+            vmax = wasm_i16x8_max(vmax, v);
+        }
+        vmin = wasm_i16x8_min(vmin, wasm_i16x8_shuffle(vmin, vmin, 4, 5, 6, 7, 0, 1, 2, 3));
+        vmin = wasm_i16x8_min(vmin, wasm_i16x8_shuffle(vmin, vmin, 2, 3, 0, 1, 6, 7, 4, 5));
+        vmin = wasm_i16x8_min(vmin, wasm_i16x8_shuffle(vmin, vmin, 1, 0, 3, 2, 5, 4, 7, 6));
+        vmax = wasm_i16x8_max(vmax, wasm_i16x8_shuffle(vmax, vmax, 4, 5, 6, 7, 0, 1, 2, 3));
+        vmax = wasm_i16x8_max(vmax, wasm_i16x8_shuffle(vmax, vmax, 2, 3, 0, 1, 6, 7, 4, 5));
+        vmax = wasm_i16x8_max(vmax, wasm_i16x8_shuffle(vmax, vmax, 1, 0, 3, 2, 5, 4, 7, 6));
+        mn = wasm_i16x8_extract_lane(vmin, 0);
+        mx = wasm_i16x8_extract_lane(vmax, 0);
+    } else {
+        mn = mx = data[0];
+        i = 1;
+    }
+    for (; i < count; i++) {
+        int16_t v = data[i];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    if (out_min) *out_min = mn;
+    if (out_max) *out_max = mx;
+    return 1;
+}
+
+uint16_t kn_i16_abs_max_wasm_simd128(const int16_t *data, size_t count) {
+    if (!data || count == 0) {
+        return 0;
+    }
+    uint16_t mx = 0;
+    size_t i = 0;
+    if (count >= 8) {
+        v128_t vmax = wasm_i16x8_abs(wasm_v128_load(data));
+        for (i = 8; i + 8 <= count; i += 8) {
+            const v128_t v = wasm_i16x8_abs(wasm_v128_load(data + i));
+            vmax = wasm_u16x8_max(vmax, v);
+        }
+        vmax = wasm_u16x8_max(vmax, wasm_i16x8_shuffle(vmax, vmax, 4, 5, 6, 7, 0, 1, 2, 3));
+        vmax = wasm_u16x8_max(vmax, wasm_i16x8_shuffle(vmax, vmax, 2, 3, 0, 1, 6, 7, 4, 5));
+        vmax = wasm_u16x8_max(vmax, wasm_i16x8_shuffle(vmax, vmax, 1, 0, 3, 2, 5, 4, 7, 6));
+        mx = wasm_u16x8_extract_lane(vmax, 0);
+    }
+    for (; i < count; i++) {
+        int32_t v = (int32_t)data[i];
+        uint16_t a = (uint16_t)(v < 0 ? -v : v);
+        if (a > mx) mx = a;
+    }
+    return mx;
+}
+
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
     const float qmax[3],
@@ -2884,6 +2975,8 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_ascii_trim_left_avx2
 #pragma weak kn_ascii_trim_right_avx2
 #pragma weak kn_u16_minmax_avx2
+#pragma weak kn_i16_minmax_avx2
+#pragma weak kn_i16_abs_max_avx2
 #pragma weak kn_aabb_overlap4_avx2
 #pragma weak kn_vec3_dist_sq4_avx2
 #pragma weak kn_vel_integrate_batch_avx2
@@ -3369,6 +3462,28 @@ int kn_asm_u16_minmax(const uint16_t *data, size_t count, uint16_t *out_min, uin
     return kn_u16_minmax_wasm_simd128(data, count, out_min, out_max);
 #endif
     return kn_u16_minmax_scalar(data, count, out_min, out_max);
+}
+
+int kn_asm_i16_minmax(const int16_t *data, size_t count, int16_t *out_min, int16_t *out_max) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_i16_minmax_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_i16_minmax_avx2(data, count, out_min, out_max);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_i16_minmax_wasm_simd128(data, count, out_min, out_max);
+#endif
+    return kn_i16_minmax_scalar(data, count, out_min, out_max);
+}
+
+uint16_t kn_asm_i16_abs_max(const int16_t *data, size_t count) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_i16_abs_max_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_i16_abs_max_avx2(data, count);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_i16_abs_max_wasm_simd128(data, count);
+#endif
+    return kn_i16_abs_max_scalar(data, count);
 }
 
 uint32_t kn_asm_aabb_overlap4(

@@ -589,6 +589,24 @@ size_t kn_asm_ascii_trim_right(const char *s, size_t len);
 int kn_u16_minmax_scalar(const uint16_t *data, size_t count, uint16_t *out_min, uint16_t *out_max);
 int kn_asm_u16_minmax(const uint16_t *data, size_t count, uint16_t *out_min, uint16_t *out_max);
 
+/*
+ * Compute both the minimum and maximum signed 16-bit values across
+ * data[0..count-1] in a single pass. If out_min is non-NULL, writes the
+ * minimum; if out_max is non-NULL, writes the maximum.
+ * Returns 1 if count > 0 and data != NULL, 0 otherwise (leaving outputs
+ * untouched). Safe when out_min == out_max.
+ */
+int kn_i16_minmax_scalar(const int16_t *data, size_t count, int16_t *out_min, int16_t *out_max);
+int kn_asm_i16_minmax(const int16_t *data, size_t count, int16_t *out_min, int16_t *out_max);
+
+/*
+ * Compute the maximum absolute value across count signed 16-bit elements as
+ * uint16_t in [0, 32768]. Correctly handles INT16_MIN (-32768 -> 32768)
+ * without signed overflow. Returns 0 when count == 0 or data == NULL.
+ */
+uint16_t kn_i16_abs_max_scalar(const int16_t *data, size_t count);
+uint16_t kn_asm_i16_abs_max(const int16_t *data, size_t count);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -663,6 +681,8 @@ int kn_ascii_all_alnum_avx2(const char *s, size_t len);
 size_t kn_ascii_trim_left_avx2(const char *s, size_t len);
 size_t kn_ascii_trim_right_avx2(const char *s, size_t len);
 int kn_u16_minmax_avx2(const uint16_t *data, size_t count, uint16_t *out_min, uint16_t *out_max);
+int kn_i16_minmax_avx2(const int16_t *data, size_t count, int16_t *out_min, int16_t *out_max);
+uint16_t kn_i16_abs_max_avx2(const int16_t *data, size_t count);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -786,6 +806,8 @@ int kn_ascii_all_alnum_wasm_simd128(const char *s, size_t len);
 size_t kn_ascii_trim_left_wasm_simd128(const char *s, size_t len);
 size_t kn_ascii_trim_right_wasm_simd128(const char *s, size_t len);
 int kn_u16_minmax_wasm_simd128(const uint16_t *data, size_t count, uint16_t *out_min, uint16_t *out_max);
+int kn_i16_minmax_wasm_simd128(const int16_t *data, size_t count, int16_t *out_min, int16_t *out_max);
+uint16_t kn_i16_abs_max_wasm_simd128(const int16_t *data, size_t count);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
