@@ -1316,6 +1316,335 @@ static void bench_gltf_skin_verts(void) {
     free(jm); free(jptr); free(wptr); free(in_v); free(out_v); free(in_n); free(out_n);
 }
 
+static void set_tri(float *tris, size_t k,
+                    float x0, float y0, float z0,
+                    float x1, float y1, float z1,
+                    float x2, float y2, float z2) {
+    float *v = tris + k * 9;
+    v[0] = x0; v[1] = y0; v[2] = z0;
+    v[3] = x1; v[4] = y1; v[5] = z1;
+    v[6] = x2; v[7] = y2; v[8] = z2;
+}
+
+static int test_bvh_ray_tri4(int *out_errors, float *out_max_err) {
+    /* +1 float offset verifies unaligned loads/stores on every buffer. */
+    float raw_orig[5], raw_dir[5], raw_tris[38];
+    float raw_nref[5], raw_ngot[5];
+    float *orig = raw_orig + 1;
+    float *dir = raw_dir + 1;
+    float *tris = raw_tris + 1;
+    float *nref = raw_nref + 1;
+    float *ngot = raw_ngot + 1;
+
+    int errors = 0;
+    float max_err = 0.0f;
+    float tref = 0, uref = 0, wref = 0, tgot = 0, ugot = 0, wgot = 0;
+    int iref = -1, igot = -1;
+
+    /* Edge case 0: tri_count == 0 returns 0 and leaves outputs untouched. */
+    orig[0] = 0.0f; orig[1] = 0.0f; orig[2] = 0.0f;
+    dir[0] = 0.0f; dir[1] = 0.0f; dir[2] = -1.0f;
+    tgot = -9.0f; igot = -7;
+    if (kn_bvh_ray_tri4(orig, dir, 100.0f, 1, tris, 0, &tgot, &ugot, &wgot, ngot, &igot) != 0u ||
+        tgot != -9.0f || igot != -7) {
+        fprintf(stderr, "FAIL bvh_ray_tri4 tri_count=0\n");
+        errors++;
+    }
+
+    /* Deterministic set of 4 triangles along -Z:
+     *   tri 0: CCW front-facing at z=-5 (normal +Z), hit at t=5
+     *   tri 1: CW back-facing at z=-3 (normal -Z), hit only when double_sided=1 at t=3
+     *   tri 2: behind origin at z=+4 -> miss
+     *   tri 3: front-facing at z=-20 (beyond t_max=10) -> miss */
+    set_tri(tris, 0, -2.0f, -2.0f, -5.0f,  2.0f, -2.0f, -5.0f,  0.0f, 2.0f, -5.0f);
+    set_tri(tris, 1, -2.0f, -2.0f, -3.0f,  0.0f,  2.0f, -3.0f,  2.0f, -2.0f, -3.0f);
+    set_tri(tris, 2, -2.0f, -2.0f,  4.0f,  2.0f, -2.0f,  4.0f,  0.0f, 2.0f,  4.0f);
+    set_tri(tris, 3, -2.0f, -2.0f, -20.0f, 2.0f, -2.0f, -20.0f, 0.0f, 2.0f, -20.0f);
+
+    uint32_t mr = kn_bvh_ray_tri4_scalar(orig, dir, 10.0f, 0, tris, 4, &tref, &uref, &wref, nref, &iref);
+    uint32_t mg = kn_bvh_ray_tri4(orig, dir, 10.0f, 0, tris, 4, &tgot, &ugot, &wgot, ngot, &igot);
+    if (mr != 0x1u || mg != mr || igot != 0 || fabsf(tgot - 5.0f) > 1e-5f) {
+        fprintf(stderr, "FAIL bvh_ray_tri4 single-sided det: ref=0x%x/%d/%g got=0x%x/%d/%g\n",
+                mr, iref, tref, mg, igot, tgot);
+        errors++;
+    }
+    mr = kn_bvh_ray_tri4_scalar(orig, dir, 10.0f, 1, tris, 4, &tref, &uref, &wref, nref, &iref);
+    mg = kn_bvh_ray_tri4(orig, dir, 10.0f, 1, tris, 4, &tgot, &ugot, &wgot, ngot, &igot);
+    if (mr != 0x3u || mg != mr || igot != 1 || fabsf(tgot - 3.0f) > 1e-5f) {
+        fprintf(stderr, "FAIL bvh_ray_tri4 double-sided det: ref=0x%x/%d/%g got=0x%x/%d/%g\n",
+                mr, iref, tref, mg, igot, tgot);
+        errors++;
+    }
+    /* NULL output pointers must succeed cleanly. */
+    if (kn_bvh_ray_tri4(orig, dir, 10.0f, 1, tris, 4, NULL, NULL, NULL, NULL, NULL) != 0x3u) {
+        fprintf(stderr, "FAIL bvh_ray_tri4 NULL outputs\n");
+        errors++;
+    }
+    /* Parallel ray (dir = +X against XY-plane triangles) must miss in both modes. */
+    dir[0] = 1.0f; dir[1] = 0.0f; dir[2] = 0.0f;
+    if (kn_bvh_ray_tri4(orig, dir, 100.0f, 0, tris, 4, &tgot, NULL, NULL, ngot, &igot) != 0u ||
+        kn_bvh_ray_tri4(orig, dir, 100.0f, 1, tris, 4, &tgot, NULL, NULL, ngot, &igot) != 0u) {
+        fprintf(stderr, "FAIL bvh_ray_tri4 parallel ray\n");
+        errors++;
+    }
+    /* Coplanar tie: two identical front-facing triangles pick lower index (0). */
+    set_tri(tris, 0, -1.0f, -1.0f, -4.0f, 1.0f, -1.0f, -4.0f, 0.0f, 1.0f, -4.0f);
+    set_tri(tris, 1, -1.0f, -1.0f, -4.0f, 1.0f, -1.0f, -4.0f, 0.0f, 1.0f, -4.0f);
+    dir[0] = 0.0f; dir[1] = 0.0f; dir[2] = -1.0f;
+    mr = kn_bvh_ray_tri4_scalar(orig, dir, 10.0f, 0, tris, 2, &tref, &uref, &wref, nref, &iref);
+    mg = kn_bvh_ray_tri4(orig, dir, 10.0f, 0, tris, 2, &tgot, &ugot, &wgot, ngot, &igot);
+    if (mr != 0x3u || mg != 0x3u || iref != 0 || igot != 0) {
+        fprintf(stderr, "FAIL bvh_ray_tri4 coplanar tie: ref=0x%x/%d got=0x%x/%d\n", mr, iref, mg, igot);
+        errors++;
+    }
+    /* Grazing barycentrics: exact vertices and edges of unit triangle. */
+    set_tri(tris, 0, 0.0f, 0.0f, -2.0f, 1.0f, 0.0f, -2.0f, 0.0f, 1.0f, -2.0f);
+    static const float graze_pts[6][2] = {
+        {0.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, 1.0f},
+        {0.5f, 0.5f}, {0.5f, 0.0f}, {0.0f, 0.5f}
+    };
+    for (int p = 0; p < 6; p++) {
+        orig[0] = graze_pts[p][0]; orig[1] = graze_pts[p][1]; orig[2] = 0.0f;
+        mr = kn_bvh_ray_tri4_scalar(orig, dir, 10.0f, 0, tris, 1, &tref, &uref, &wref, nref, &iref);
+        mg = kn_bvh_ray_tri4(orig, dir, 10.0f, 0, tris, 1, &tgot, &ugot, &wgot, ngot, &igot);
+        if (mr != mg) {
+            fprintf(stderr, "FAIL bvh_ray_tri4 grazing p=%d: ref=0x%x got=0x%x\n", p, mr, mg);
+            errors++;
+        }
+    }
+
+    /* Randomized fuzz across tri_count = 1..4 and both culling modes. */
+    const int batches = 100000;
+    int hit_hist[16] = {0};
+    int boundary_skips = 0;
+    for (int i = 0; i < batches; i++) {
+        const size_t tc = (size_t)(1u + (rng_u32() & 3u));
+        const int ds = (int)(rng_u32() & 1u);
+        orig[0] = rng_f32(-5.0f, 5.0f);
+        orig[1] = rng_f32(-5.0f, 5.0f);
+        orig[2] = rng_f32(-5.0f, 5.0f);
+        float dx = rng_f32(-1.0f, 1.0f);
+        float dy = rng_f32(-1.0f, 1.0f);
+        float dz = rng_f32(-1.0f, 1.0f);
+        float dlen = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (dlen < 1e-4f) { dx = 0.0f; dy = 0.0f; dz = -1.0f; dlen = 1.0f; }
+        dir[0] = dx / dlen; dir[1] = dy / dlen; dir[2] = dz / dlen;
+        const float t_max = rng_f32(1.0f, 30.0f);
+
+        for (size_t k = 0; k < tc; k++) {
+            float cx = rng_f32(-8.0f, 8.0f);
+            float cy = rng_f32(-8.0f, 8.0f);
+            float cz = rng_f32(-8.0f, 8.0f);
+            set_tri(tris, k,
+                    cx + rng_f32(-4.0f, 4.0f), cy + rng_f32(-4.0f, 4.0f), cz + rng_f32(-4.0f, 4.0f),
+                    cx + rng_f32(-4.0f, 4.0f), cy + rng_f32(-4.0f, 4.0f), cz + rng_f32(-4.0f, 4.0f),
+                    cx + rng_f32(-4.0f, 4.0f), cy + rng_f32(-4.0f, 4.0f), cz + rng_f32(-4.0f, 4.0f));
+        }
+        /* Sentinel float right after the active triangles guarantees no over-read/write. */
+        tris[tc * 9] = 9999.0f;
+
+        mr = kn_bvh_ray_tri4_scalar(orig, dir, t_max, ds, tris, tc, &tref, &uref, &wref, nref, &iref);
+        mg = kn_bvh_ray_tri4(orig, dir, t_max, ds, tris, tc, &tgot, &ugot, &wgot, ngot, &igot);
+        hit_hist[mr & 0x0fu]++;
+
+        if (mg != mr) {
+            /* Allow rare 1-ULP edge tie between FMA and non-FMA rounding. */
+            uint32_t diff = mg ^ mr;
+            int real_bad = 0;
+            for (size_t k = 0; k < tc; k++) {
+                if (!(diff & (1u << (unsigned)k))) continue;
+                const float *v = tris + k * 9;
+                float e1x = v[3] - v[0], e1y = v[4] - v[1], e1z = v[5] - v[2];
+                float e2x = v[6] - v[0], e2y = v[7] - v[1], e2z = v[8] - v[2];
+                float px = dir[1] * e2z - dir[2] * e2y;
+                float py = dir[2] * e2x - dir[0] * e2z;
+                float pz = dir[0] * e2y - dir[1] * e2x;
+                float det = e1x * px + e1y * py + e1z * pz;
+                if (fabsf(det) < 1e-5f) continue;
+                float inv = 1.0f / det;
+                float tvx = orig[0] - v[0], tvy = orig[1] - v[1], tvz = orig[2] - v[2];
+                float u = (tvx * px + tvy * py + tvz * pz) * inv;
+                float qx = tvy * e1z - tvz * e1y;
+                float qy = tvz * e1x - tvx * e1z;
+                float qz = tvx * e1y - tvy * e1x;
+                float w = (dir[0] * qx + dir[1] * qy + dir[2] * qz) * inv;
+                float t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+                int near_edge = fabsf(u) < 1e-5f || fabsf(u - 1.0f) < 1e-5f ||
+                                fabsf(w) < 1e-5f || fabsf(u + w - 1.0f) < 1e-5f ||
+                                fabsf(t - 1e-7f) < 1e-5f || fabsf(t - t_max) < 1e-5f;
+                if (!near_edge) real_bad = 1;
+            }
+            if (real_bad) {
+                if (errors < 8) {
+                    fprintf(stderr, "FAIL bvh_ray_tri4 batch %d tc=%zu ds=%d ref=0x%x got=0x%x\n",
+                            i, tc, ds, mr, mg);
+                }
+                errors++;
+            } else {
+                boundary_skips++;
+            }
+            continue;
+        }
+        if (mr != 0u) {
+            if (igot != iref) {
+                if (errors < 8) {
+                    fprintf(stderr, "FAIL bvh_ray_tri4 index batch %d ref=%d (t=%g) got=%d (t=%g)\n",
+                            i, iref, tref, igot, tgot);
+                }
+                errors++;
+            } else {
+                float et = fabsf(tgot - tref);
+                float eu = fabsf(ugot - uref);
+                float ew = fabsf(wgot - wref);
+                float en = fmaxf(fabsf(ngot[0] - nref[0]),
+                                 fmaxf(fabsf(ngot[1] - nref[1]), fabsf(ngot[2] - nref[2])));
+                float em = fmaxf(fmaxf(et, eu), fmaxf(ew, en));
+                if (em > max_err) max_err = em;
+                float denom = fmaxf(1.0f, fmaxf(fabsf(tref), fmaxf(fabsf(nref[0]), fmaxf(fabsf(nref[1]), fabsf(nref[2])))));
+                if (et / fmaxf(1.0f, fabsf(tref)) > 1e-5f || eu > 1e-4f || ew > 1e-4f || en / denom > 1e-5f) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL bvh_ray_tri4 values batch %d et=%g eu=%g ew=%g en=%g\n",
+                                i, et, eu, ew, en);
+                    }
+                    errors++;
+                }
+            }
+        }
+    }
+
+    int nonzero_buckets = 0;
+    for (int m = 0; m < 16; m++) if (hit_hist[m] > 0) nonzero_buckets++;
+    printf("bvh_ray_tri4: backend=%s batches=%d mask_buckets=%d/16 boundary_ties=%d max_abs_err=%g parity_errors=%d\n",
+           kn_client_asm_backend_name(), batches, nonzero_buckets, boundary_skips, max_err, errors);
+    *out_errors += errors;
+    *out_max_err = max_err;
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_bvh_ray_tri4(void) {
+    float orig[3] = {0.2f, 0.3f, 5.0f};
+    float dir[3] = {-0.04f, -0.06f, -0.997f};
+    float tris[36];
+    set_tri(tris, 0, -3.0f, -3.0f, -1.0f, 3.0f, -3.0f, -1.0f, 0.0f, 3.0f, -1.0f);
+    set_tri(tris, 1, -4.0f, -2.0f, -3.0f, 2.0f, -3.0f, -2.5f, 1.0f, 4.0f, -3.5f);
+    set_tri(tris, 2,  5.0f,  5.0f, -2.0f, 8.0f,  5.0f, -2.0f, 6.0f, 8.0f, -2.0f);
+    set_tri(tris, 3, -2.0f, -2.0f, -6.0f, 2.0f, -2.0f, -6.0f, 0.0f, 2.0f, -6.0f);
+    float t, u, w, n[3];
+    int idx;
+    const int iters = 500000;
+    volatile uint32_t sink = 0;
+    volatile float fsink = 0.0f;
+
+    for (int i = 0; i < 10000; i++) {
+        sink ^= kn_bvh_ray_tri4_scalar(orig, dir, 50.0f, 1, tris, 4, &t, &u, &w, n, &idx);
+        sink ^= kn_bvh_ray_tri4(orig, dir, 50.0f, 1, tris, 4, &t, &u, &w, n, &idx);
+    }
+    double t0 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        sink ^= kn_bvh_ray_tri4_scalar(orig, dir, 50.0f, 1, tris, 4, &t, &u, &w, n, &idx);
+        fsink += t;
+    }
+    double t1 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        sink ^= kn_bvh_ray_tri4(orig, dir, 50.0f, 1, tris, 4, &t, &u, &w, n, &idx);
+        fsink += t;
+    }
+    double t2 = now_ns();
+    double scalar_ns = (t1 - t0) / (double)iters;
+    double simd_ns = (t2 - t1) / (double)iters;
+    printf("bench bvh_ray_tri4:       scalar=%.2f ns/call (%.2f ns/tri) simd=%.2f ns/call (%.2f ns/tri) speedup=%.2fx sink=%u/%g\n",
+           scalar_ns, scalar_ns * 0.25, simd_ns, simd_ns * 0.25, scalar_ns / simd_ns, (unsigned)sink, (double)fsink);
+}
+
+static int test_mat34_xform_pts4(int *out_errors, float *out_max_err) {
+    /* +1 float offset verifies unaligned loads/stores on every buffer. */
+    float raw_m[14], raw_in[14], raw_ref[14], raw_got[14], raw_ali[14];
+    float *m = raw_m + 1, *in = raw_in + 1, *ref = raw_ref + 1, *got = raw_got + 1, *ali = raw_ali + 1;
+    int errors = 0;
+    float max_err = 0.0f;
+    float max_rel = 0.0f;
+    const int batches = 100000;
+    const float sent = 8765.25f;
+
+    for (int b = 0; b < batches; b++) {
+        for (int i = 0; i < 12; i++) m[i] = rng_f32(-10.0f, 10.0f);
+        m[3] = rng_f32(-200.0f, 200.0f);
+        m[7] = rng_f32(-200.0f, 200.0f);
+        m[11] = rng_f32(-200.0f, 200.0f);
+        for (int i = 0; i < 12; i++) in[i] = rng_f32(-50.0f, 50.0f);
+        memcpy(ali, in, 12 * sizeof(float));
+
+        raw_ref[0] = raw_ref[13] = sent;
+        raw_got[0] = raw_got[13] = sent;
+        raw_ali[0] = raw_ali[13] = sent;
+
+        kn_mat34_xform_pts4_scalar(ref, m, in);
+        kn_mat34_xform_pts4(got, m, in);
+        kn_mat34_xform_pts4(ali, m, ali);
+
+        if (raw_ref[0] != sent || raw_ref[13] != sent ||
+            raw_got[0] != sent || raw_got[13] != sent ||
+            raw_ali[0] != sent || raw_ali[13] != sent) {
+            if (errors < 8) fprintf(stderr, "FAIL mat34_xform_pts4 sentinel batch %d\n", b);
+            errors++;
+        }
+        for (int k = 0; k < 4; k++) {
+            const float x = in[k * 3 + 0], y = in[k * 3 + 1], z = in[k * 3 + 2];
+            for (int r = 0; r < 3; r++) {
+                const int idx = k * 3 + r;
+                const float term_sum = fabsf(m[r * 4 + 0] * x) + fabsf(m[r * 4 + 1] * y) +
+                                       fabsf(m[r * 4 + 2] * z) + fabsf(m[r * 4 + 3]);
+                const float e = fabsf(got[idx] - ref[idx]);
+                const float rel = e / fmaxf(1.0f, term_sum);
+                if (e > max_err) max_err = e;
+                if (rel > max_rel) max_rel = rel;
+                if (rel > 1e-5f || got[idx] != ali[idx]) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL mat34_xform_pts4 batch %d idx=%d ref=%g got=%g ali=%g rel=%g\n",
+                                b, idx, ref[idx], got[idx], ali[idx], rel);
+                    }
+                    errors++;
+                }
+            }
+        }
+    }
+
+    printf("mat34_xform_pts4: backend=%s batches=%d max_abs_err=%g max_rel_err=%g parity_errors=%d\n",
+           kn_client_asm_backend_name(), batches, max_err, max_rel, errors);
+    *out_errors += errors;
+    *out_max_err = max_err;
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_mat34_xform_pts4(void) {
+    float m[12], in[12], out[12];
+    for (int i = 0; i < 12; i++) {
+        m[i] = rng_f32(-4.0f, 4.0f);
+        in[i] = rng_f32(-20.0f, 20.0f);
+    }
+    const int iters = 2000000;
+    volatile float sink = 0.0f;
+    for (int i = 0; i < 10000; i++) {
+        kn_mat34_xform_pts4_scalar(out, m, in);
+        kn_mat34_xform_pts4(out, m, in);
+    }
+    double t0 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        kn_mat34_xform_pts4_scalar(out, m, in);
+        sink += out[i & 7];
+    }
+    double t1 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        kn_mat34_xform_pts4(out, m, in);
+        sink += out[i & 7];
+    }
+    double t2 = now_ns();
+    double scalar_ns = (t1 - t0) / (double)iters;
+    double simd_ns = (t2 - t1) / (double)iters;
+    printf("bench mat34_xform_pts4:   scalar=%.2f ns/call (%.2f ns/pt) simd=%.2f ns/call (%.2f ns/pt) speedup=%.2fx sink=%g\n",
+           scalar_ns, scalar_ns * 0.25, simd_ns, simd_ns * 0.25, scalar_ns / simd_ns, (double)sink);
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -1324,6 +1653,8 @@ int main(void) {
     float max_err = 0.0f;
     float aabb_err = 0.0f;
     float slab_err = 0.0f;
+    float tri4_err = 0.0f;
+    float mat34_err = 0.0f;
     float skin_err = 0.0f;
     float vfx_err = 0.0f;
     float gltf_err = 0.0f;
@@ -1332,11 +1663,15 @@ int main(void) {
     test_xform_vec4(&errors, &max_err);
     test_aabb_transform(&errors, &aabb_err);
     test_bvh_ray_slab4(&errors, &slab_err);
+    test_bvh_ray_tri4(&errors, &tri4_err);
+    test_mat34_xform_pts4(&errors, &mat34_err);
     test_skin_mat4_blend4(&errors, &skin_err);
     test_vfx_step_batch(&errors, &vfx_err);
     test_gltf_skin_verts(&errors, &gltf_err);
     bench_kernels();
     bench_bvh_ray_slab4();
+    bench_bvh_ray_tri4();
+    bench_mat34_xform_pts4();
     bench_skin_mat4_blend4();
     bench_vfx_step_batch();
     bench_gltf_skin_verts();
@@ -1345,8 +1680,8 @@ int main(void) {
         fprintf(stderr, "kn_client_asm_test FAILED with %d errors\n", errors);
         return 1;
     }
-    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g)\n",
-           max_err, aabb_err, slab_err, skin_err, vfx_err, gltf_err);
+    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g)\n",
+           max_err, aabb_err, slab_err, tri4_err, mat34_err, skin_err, vfx_err, gltf_err);
     return 0;
 }
 

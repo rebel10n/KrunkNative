@@ -133,6 +133,17 @@ void kn_ws_unmask_scalar(uint8_t *buf, size_t len, uint32_t mask) {
     }
 }
 
+void kn_ws_mask_copy_scalar(uint8_t *dst, const uint8_t *src, size_t len, uint32_t mask) {
+    if (!dst || !src || len == 0) {
+        return;
+    }
+    uint8_t key[4];
+    memcpy(key, &mask, 4);
+    for (size_t i = 0; i < len; i++) {
+        dst[i] = (uint8_t)(src[i] ^ key[i & 3u]);
+    }
+}
+
 uint32_t kn_aabb_overlap4_scalar(
     const float qmin[3],
     const float qmax[3],
@@ -400,6 +411,23 @@ void kn_ws_unmask_wasm_simd128(uint8_t *buf, size_t len, uint32_t mask) {
     memcpy(key, &mask, 4);
     for (; i < len; i++) {
         buf[i] ^= key[i & 3u];
+    }
+}
+
+void kn_ws_mask_copy_wasm_simd128(uint8_t *dst, const uint8_t *src, size_t len, uint32_t mask) {
+    if (!dst || !src || len == 0) {
+        return;
+    }
+    const v128_t vmask = wasm_i32x4_splat((int32_t)mask);
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        v128_t v = wasm_v128_load(src + i);
+        wasm_v128_store(dst + i, wasm_v128_xor(v, vmask));
+    }
+    uint8_t key[4];
+    memcpy(key, &mask, 4);
+    for (; i < len; i++) {
+        dst[i] = (uint8_t)(src[i] ^ key[i & 3u]);
     }
 }
 
@@ -712,6 +740,7 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_ray_aabb4_avx2
 #pragma weak kn_crc32c_sse42
 #pragma weak kn_ws_unmask_avx2
+#pragma weak kn_ws_mask_copy_avx2
 #pragma weak kn_aabb_overlap4_avx2
 #pragma weak kn_vec3_dist_sq4_avx2
 #pragma weak kn_vel_integrate_batch_avx2
@@ -777,6 +806,19 @@ void kn_asm_ws_unmask(uint8_t *buf, size_t len, uint32_t mask) {
     return;
 #endif
     kn_ws_unmask_scalar(buf, len, mask);
+}
+
+void kn_asm_ws_mask_copy(uint8_t *dst, const uint8_t *src, size_t len, uint32_t mask) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_ws_mask_copy_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        kn_ws_mask_copy_avx2(dst, src, len, mask);
+        return;
+    }
+#elif defined(__wasm_simd128__)
+    kn_ws_mask_copy_wasm_simd128(dst, src, len, mask);
+    return;
+#endif
+    kn_ws_mask_copy_scalar(dst, src, len, mask);
 }
 
 uint32_t kn_asm_aabb_overlap4(

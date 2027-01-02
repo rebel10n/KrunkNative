@@ -150,6 +150,94 @@ uint32_t kn_bvh_ray_slab4_scalar(const float orig[3],
     return mask;
 }
 
+uint32_t kn_bvh_ray_tri4_scalar(const float orig[3],
+                                const float dir[3],
+                                float t_max,
+                                int double_sided,
+                                const float *tris,
+                                size_t tri_count,
+                                float *out_t,
+                                float *out_u,
+                                float *out_w,
+                                float out_normal[3],
+                                int *out_index) {
+    static const float rt_eps = 1e-7f;
+    if (tri_count == 0) return 0u;
+    if (tri_count > 4) tri_count = 4;
+
+    uint32_t mask = 0u;
+    float best_t = t_max;
+    float best_u = 0.0f;
+    float best_w = 0.0f;
+    float best_n[3] = {0.0f, 0.0f, 0.0f};
+    int best_k = -1;
+
+    for (size_t k = 0; k < tri_count; k++) {
+        const float *v = tris + k * 9;
+        const float e1x = v[3] - v[0], e1y = v[4] - v[1], e1z = v[5] - v[2];
+        const float e2x = v[6] - v[0], e2y = v[7] - v[1], e2z = v[8] - v[2];
+        const float px = dir[1] * e2z - dir[2] * e2y;
+        const float py = dir[2] * e2x - dir[0] * e2z;
+        const float pz = dir[0] * e2y - dir[1] * e2x;
+        const float det = e1x * px + e1y * py + e1z * pz;
+        if (double_sided ? !(fabsf(det) >= rt_eps) : !(det >= rt_eps)) continue;
+
+        const float inv = 1.0f / det;
+        const float tvx = orig[0] - v[0], tvy = orig[1] - v[1], tvz = orig[2] - v[2];
+        const float u = (tvx * px + tvy * py + tvz * pz) * inv;
+        if (!(u >= 0.0f && u <= 1.0f)) continue;
+
+        const float qx = tvy * e1z - tvz * e1y;
+        const float qy = tvz * e1x - tvx * e1z;
+        const float qz = tvx * e1y - tvy * e1x;
+        const float w = (dir[0] * qx + dir[1] * qy + dir[2] * qz) * inv;
+        if (!(w >= 0.0f && u + w <= 1.0f)) continue;
+
+        const float t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+        if (!(t > rt_eps && t < t_max)) continue;
+
+        mask |= (1u << (unsigned)k);
+        if (t < best_t) {
+            best_t = t;
+            best_u = u;
+            best_w = w;
+            best_k = (int)k;
+            best_n[0] = e1y * e2z - e1z * e2y;
+            best_n[1] = e1z * e2x - e1x * e2z;
+            best_n[2] = e1x * e2y - e1y * e2x;
+        }
+    }
+
+    if (mask != 0u) {
+        if (out_t) *out_t = best_t;
+        if (out_u) *out_u = best_u;
+        if (out_w) *out_w = best_w;
+        if (out_normal) {
+            out_normal[0] = best_n[0];
+            out_normal[1] = best_n[1];
+            out_normal[2] = best_n[2];
+        }
+        if (out_index) *out_index = best_k;
+    }
+    return mask;
+}
+
+void kn_mat34_xform_pts4_scalar(float out_xyz[12],
+                                const float mat34[12],
+                                const float in_xyz[12]) {
+    const float m0 = mat34[0], m1 = mat34[1], m2 = mat34[2], m3 = mat34[3];
+    const float m4 = mat34[4], m5 = mat34[5], m6 = mat34[6], m7 = mat34[7];
+    const float m8 = mat34[8], m9 = mat34[9], m10 = mat34[10], m11 = mat34[11];
+    for (int k = 0; k < 4; k++) {
+        const float x = in_xyz[k * 3 + 0];
+        const float y = in_xyz[k * 3 + 1];
+        const float z = in_xyz[k * 3 + 2];
+        out_xyz[k * 3 + 0] = m0 * x + m1 * y + m2 * z + m3;
+        out_xyz[k * 3 + 1] = m4 * x + m5 * y + m6 * z + m7;
+        out_xyz[k * 3 + 2] = m8 * x + m9 * y + m10 * z + m11;
+    }
+}
+
 void kn_skin_mat4_blend4_scalar(float out[16],
                                 const float m0[16],
                                 const float m1[16],
@@ -443,6 +531,159 @@ uint32_t kn_bvh_ray_slab4_wasm_simd(const float orig[3],
     return (uint32_t)wasm_i32x4_bitmask(wasm_f32x4_le(entry, tmax));
 }
 
+uint32_t kn_bvh_ray_tri4_wasm_simd(const float orig[3],
+                                   const float dir[3],
+                                   float t_max,
+                                   int double_sided,
+                                   const float *tris,
+                                   size_t tri_count,
+                                   float *out_t,
+                                   float *out_u,
+                                   float *out_w,
+                                   float out_normal[3],
+                                   int *out_index) {
+    if (tri_count == 0) return 0u;
+    if (tri_count > 4) tri_count = 4;
+
+    float v0x_a[4] = {0}, v0y_a[4] = {0}, v0z_a[4] = {0};
+    float v1x_a[4] = {0}, v1y_a[4] = {0}, v1z_a[4] = {0};
+    float v2x_a[4] = {0}, v2y_a[4] = {0}, v2z_a[4] = {0};
+    for (size_t k = 0; k < tri_count; k++) {
+        const float *v = tris + k * 9;
+        v0x_a[k] = v[0]; v0y_a[k] = v[1]; v0z_a[k] = v[2];
+        v1x_a[k] = v[3]; v1y_a[k] = v[4]; v1z_a[k] = v[5];
+        v2x_a[k] = v[6]; v2y_a[k] = v[7]; v2z_a[k] = v[8];
+    }
+
+    const v128_t v0x = wasm_v128_load(v0x_a);
+    const v128_t v0y = wasm_v128_load(v0y_a);
+    const v128_t v0z = wasm_v128_load(v0z_a);
+    const v128_t e1x = wasm_f32x4_sub(wasm_v128_load(v1x_a), v0x);
+    const v128_t e1y = wasm_f32x4_sub(wasm_v128_load(v1y_a), v0y);
+    const v128_t e1z = wasm_f32x4_sub(wasm_v128_load(v1z_a), v0z);
+    const v128_t e2x = wasm_f32x4_sub(wasm_v128_load(v2x_a), v0x);
+    const v128_t e2y = wasm_f32x4_sub(wasm_v128_load(v2y_a), v0y);
+    const v128_t e2z = wasm_f32x4_sub(wasm_v128_load(v2z_a), v0z);
+
+    const v128_t dx = wasm_v128_load32_splat(&dir[0]);
+    const v128_t dy = wasm_v128_load32_splat(&dir[1]);
+    const v128_t dz = wasm_v128_load32_splat(&dir[2]);
+
+    const v128_t px = wasm_f32x4_sub(wasm_f32x4_mul(dy, e2z), wasm_f32x4_mul(dz, e2y));
+    const v128_t py = wasm_f32x4_sub(wasm_f32x4_mul(dz, e2x), wasm_f32x4_mul(dx, e2z));
+    const v128_t pz = wasm_f32x4_sub(wasm_f32x4_mul(dx, e2y), wasm_f32x4_mul(dy, e2x));
+
+    const v128_t det = wasm_f32x4_add(
+        wasm_f32x4_add(wasm_f32x4_mul(e1x, px), wasm_f32x4_mul(e1y, py)),
+        wasm_f32x4_mul(e1z, pz));
+
+    const v128_t veps = wasm_f32x4_splat(1e-7f);
+    const v128_t det_chk = double_sided ? wasm_f32x4_abs(det) : det;
+    uint32_t mask = (uint32_t)wasm_i32x4_bitmask(wasm_f32x4_ge(det_chk, veps));
+    mask &= (1u << (unsigned)tri_count) - 1u;
+    if (!mask) return 0u;
+
+    const v128_t inv = wasm_f32x4_div(wasm_f32x4_splat(1.0f), det);
+    const v128_t tvx = wasm_f32x4_sub(wasm_v128_load32_splat(&orig[0]), v0x);
+    const v128_t tvy = wasm_f32x4_sub(wasm_v128_load32_splat(&orig[1]), v0y);
+    const v128_t tvz = wasm_f32x4_sub(wasm_v128_load32_splat(&orig[2]), v0z);
+
+    const v128_t u = wasm_f32x4_mul(
+        wasm_f32x4_add(wasm_f32x4_add(wasm_f32x4_mul(tvx, px), wasm_f32x4_mul(tvy, py)),
+                       wasm_f32x4_mul(tvz, pz)),
+        inv);
+    const v128_t vzero = wasm_f32x4_splat(0.0f);
+    const v128_t vone = wasm_f32x4_splat(1.0f);
+    mask &= (uint32_t)wasm_i32x4_bitmask(
+        wasm_v128_and(wasm_f32x4_ge(u, vzero), wasm_f32x4_le(u, vone)));
+    if (!mask) return 0u;
+
+    const v128_t qx = wasm_f32x4_sub(wasm_f32x4_mul(tvy, e1z), wasm_f32x4_mul(tvz, e1y));
+    const v128_t qy = wasm_f32x4_sub(wasm_f32x4_mul(tvz, e1x), wasm_f32x4_mul(tvx, e1z));
+    const v128_t qz = wasm_f32x4_sub(wasm_f32x4_mul(tvx, e1y), wasm_f32x4_mul(tvy, e1x));
+
+    const v128_t w = wasm_f32x4_mul(
+        wasm_f32x4_add(wasm_f32x4_add(wasm_f32x4_mul(dx, qx), wasm_f32x4_mul(dy, qy)),
+                       wasm_f32x4_mul(dz, qz)),
+        inv);
+    mask &= (uint32_t)wasm_i32x4_bitmask(
+        wasm_v128_and(wasm_f32x4_ge(w, vzero), wasm_f32x4_le(wasm_f32x4_add(u, w), vone)));
+    if (!mask) return 0u;
+
+    const v128_t t = wasm_f32x4_mul(
+        wasm_f32x4_add(wasm_f32x4_add(wasm_f32x4_mul(e2x, qx), wasm_f32x4_mul(e2y, qy)),
+                       wasm_f32x4_mul(e2z, qz)),
+        inv);
+    mask &= (uint32_t)wasm_i32x4_bitmask(
+        wasm_v128_and(wasm_f32x4_gt(t, veps), wasm_f32x4_lt(t, wasm_f32x4_splat(t_max))));
+    if (!mask) return 0u;
+
+    float t_a[4], u_a[4], w_a[4];
+    wasm_v128_store(t_a, t);
+    wasm_v128_store(u_a, u);
+    wasm_v128_store(w_a, w);
+
+    float best_t = t_max;
+    int best_k = -1;
+    for (int k = 0; k < 4; k++) {
+        if ((mask & (1u << (unsigned)k)) && t_a[k] < best_t) {
+            best_t = t_a[k];
+            best_k = k;
+        }
+    }
+
+    if (out_t) *out_t = best_t;
+    if (out_u) *out_u = u_a[best_k];
+    if (out_w) *out_w = w_a[best_k];
+    if (out_index) *out_index = best_k;
+    if (out_normal) {
+        const float *v = tris + (size_t)best_k * 9;
+        const float be1x = v[3] - v[0], be1y = v[4] - v[1], be1z = v[5] - v[2];
+        const float be2x = v[6] - v[0], be2y = v[7] - v[1], be2z = v[8] - v[2];
+        out_normal[0] = be1y * be2z - be1z * be2y;
+        out_normal[1] = be1z * be2x - be1x * be2z;
+        out_normal[2] = be1x * be2y - be1y * be2x;
+    }
+    return mask;
+}
+
+void kn_mat34_xform_pts4_wasm_simd(float out_xyz[12],
+                                   const float mat34[12],
+                                   const float in_xyz[12]) {
+    const v128_t vx = wasm_f32x4_make(in_xyz[0], in_xyz[3], in_xyz[6], in_xyz[9]);
+    const v128_t vy = wasm_f32x4_make(in_xyz[1], in_xyz[4], in_xyz[7], in_xyz[10]);
+    const v128_t vz = wasm_f32x4_make(in_xyz[2], in_xyz[5], in_xyz[8], in_xyz[11]);
+
+    const v128_t ox = wasm_f32x4_add(
+        wasm_f32x4_add(wasm_f32x4_mul(wasm_v128_load32_splat(&mat34[0]), vx),
+                       wasm_f32x4_mul(wasm_v128_load32_splat(&mat34[1]), vy)),
+        wasm_f32x4_add(wasm_f32x4_mul(wasm_v128_load32_splat(&mat34[2]), vz),
+                       wasm_v128_load32_splat(&mat34[3])));
+    const v128_t oy = wasm_f32x4_add(
+        wasm_f32x4_add(wasm_f32x4_mul(wasm_v128_load32_splat(&mat34[4]), vx),
+                       wasm_f32x4_mul(wasm_v128_load32_splat(&mat34[5]), vy)),
+        wasm_f32x4_add(wasm_f32x4_mul(wasm_v128_load32_splat(&mat34[6]), vz),
+                       wasm_v128_load32_splat(&mat34[7])));
+    const v128_t oz = wasm_f32x4_add(
+        wasm_f32x4_add(wasm_f32x4_mul(wasm_v128_load32_splat(&mat34[8]), vx),
+                       wasm_f32x4_mul(wasm_v128_load32_splat(&mat34[9]), vy)),
+        wasm_f32x4_add(wasm_f32x4_mul(wasm_v128_load32_splat(&mat34[10]), vz),
+                       wasm_v128_load32_splat(&mat34[11])));
+
+    out_xyz[0]  = wasm_f32x4_extract_lane(ox, 0);
+    out_xyz[1]  = wasm_f32x4_extract_lane(oy, 0);
+    out_xyz[2]  = wasm_f32x4_extract_lane(oz, 0);
+    out_xyz[3]  = wasm_f32x4_extract_lane(ox, 1);
+    out_xyz[4]  = wasm_f32x4_extract_lane(oy, 1);
+    out_xyz[5]  = wasm_f32x4_extract_lane(oz, 1);
+    out_xyz[6]  = wasm_f32x4_extract_lane(ox, 2);
+    out_xyz[7]  = wasm_f32x4_extract_lane(oy, 2);
+    out_xyz[8]  = wasm_f32x4_extract_lane(oz, 2);
+    out_xyz[9]  = wasm_f32x4_extract_lane(ox, 3);
+    out_xyz[10] = wasm_f32x4_extract_lane(oy, 3);
+    out_xyz[11] = wasm_f32x4_extract_lane(oz, 3);
+}
+
 void kn_skin_mat4_blend4_wasm_simd(float out[16],
                                    const float m0[16],
                                    const float m1[16],
@@ -657,6 +898,22 @@ extern uint32_t kn_bvh_ray_slab4_avx2(const float orig[3],
                                       const float maxz[4],
                                       float out_tmin[4]) __attribute__((weak));
 
+extern uint32_t kn_bvh_ray_tri4_avx2(const float orig[3],
+                                     const float dir[3],
+                                     float t_max,
+                                     int double_sided,
+                                     const float *tris,
+                                     size_t tri_count,
+                                     float *out_t,
+                                     float *out_u,
+                                     float *out_w,
+                                     float out_normal[3],
+                                     int *out_index) __attribute__((weak));
+
+extern void kn_mat34_xform_pts4_avx2(float out_xyz[12],
+                                     const float mat34[12],
+                                     const float in_xyz[12]) __attribute__((weak));
+
 extern void kn_skin_mat4_blend4_avx2(float out[16],
                                      const float m0[16],
                                      const float m1[16],
@@ -720,6 +977,14 @@ static int kn_client_asm_use_avx2_slab(void) {
     return kn_bvh_ray_slab4_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
+static int kn_client_asm_use_avx2_tri4(void) {
+    return kn_bvh_ray_tri4_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
+static int kn_client_asm_use_avx2_mat34_pts4(void) {
+    return kn_mat34_xform_pts4_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
 static int kn_client_asm_use_avx2_skin_blend(void) {
     return kn_skin_mat4_blend4_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
@@ -744,7 +1009,8 @@ const char *kn_client_asm_backend_name(void) {
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
     if (kn_client_asm_use_avx2_cull() && kn_client_asm_use_avx2_sphere() &&
         kn_client_asm_use_avx2_xform() && kn_client_asm_use_avx2_aabb_xform() &&
-        kn_client_asm_use_avx2_slab() && kn_client_asm_use_avx2_skin_blend() &&
+        kn_client_asm_use_avx2_slab() && kn_client_asm_use_avx2_tri4() &&
+        kn_client_asm_use_avx2_mat34_pts4() && kn_client_asm_use_avx2_skin_blend() &&
         kn_client_asm_use_avx2_vfx_step() && kn_client_asm_use_avx2_gltf_skin()) {
         return "x86_64-avx2-fma";
     }
@@ -847,6 +1113,49 @@ uint32_t kn_bvh_ray_slab4(const float orig[3],
     return kn_bvh_ray_slab4_wasm_simd(orig, inv_dir, t_max, minx, miny, minz, maxx, maxy, maxz, out_tmin);
 #else
     return kn_bvh_ray_slab4_scalar(orig, inv_dir, t_max, minx, miny, minz, maxx, maxy, maxz, out_tmin);
+#endif
+}
+
+uint32_t kn_bvh_ray_tri4(const float orig[3],
+                         const float dir[3],
+                         float t_max,
+                         int double_sided,
+                         const float *tris,
+                         size_t tri_count,
+                         float *out_t,
+                         float *out_u,
+                         float *out_w,
+                         float out_normal[3],
+                         int *out_index) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_tri4()) {
+        return kn_bvh_ray_tri4_avx2(orig, dir, t_max, double_sided, tris, tri_count,
+                                    out_t, out_u, out_w, out_normal, out_index);
+    }
+    return kn_bvh_ray_tri4_scalar(orig, dir, t_max, double_sided, tris, tri_count,
+                                  out_t, out_u, out_w, out_normal, out_index);
+#elif defined(__wasm_simd128__)
+    return kn_bvh_ray_tri4_wasm_simd(orig, dir, t_max, double_sided, tris, tri_count,
+                                     out_t, out_u, out_w, out_normal, out_index);
+#else
+    return kn_bvh_ray_tri4_scalar(orig, dir, t_max, double_sided, tris, tri_count,
+                                  out_t, out_u, out_w, out_normal, out_index);
+#endif
+}
+
+void kn_mat34_xform_pts4(float out_xyz[12],
+                         const float mat34[12],
+                         const float in_xyz[12]) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_mat34_pts4()) {
+        kn_mat34_xform_pts4_avx2(out_xyz, mat34, in_xyz);
+        return;
+    }
+    kn_mat34_xform_pts4_scalar(out_xyz, mat34, in_xyz);
+#elif defined(__wasm_simd128__)
+    kn_mat34_xform_pts4_wasm_simd(out_xyz, mat34, in_xyz);
+#else
+    kn_mat34_xform_pts4_scalar(out_xyz, mat34, in_xyz);
 #endif
 }
 

@@ -70,6 +70,15 @@ void kn_ws_unmask_scalar(uint8_t *buf, size_t len, uint32_t mask);
 void kn_asm_ws_unmask(uint8_t *buf, size_t len, uint32_t mask);
 
 /*
+ * RFC 6455 fused copy + 4-byte rotating XOR WebSocket frame masking.
+ * Writes dst[i] = src[i] ^ ((const uint8_t *)&mask)[i & 3].
+ * Safe when dst == src (in-place). Other partial overlaps where
+ * src < dst < src + len are not supported (use kn_asm_ws_unmask).
+ */
+void kn_ws_mask_copy_scalar(uint8_t *dst, const uint8_t *src, size_t len, uint32_t mask);
+void kn_asm_ws_mask_copy(uint8_t *dst, const uint8_t *src, size_t len, uint32_t mask);
+
+/*
  * Test 1 query AABB (qmin[3], qmax[3]) against 4 AABBs in SoA layout.
  * Inclusive overlap: qmin <= bmax && qmax >= bmin on all 3 axes.
  * Returns a 4-bit overlap mask where bit i is 1 if box i overlaps the query box.
@@ -238,6 +247,7 @@ uint32_t kn_ray_aabb4_avx2(
 
 uint32_t kn_crc32c_sse42(uint32_t seed, const uint8_t *data, size_t len);
 void kn_ws_unmask_avx2(uint8_t *buf, size_t len, uint32_t mask);
+void kn_ws_mask_copy_avx2(uint8_t *dst, const uint8_t *src, size_t len, uint32_t mask);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -304,6 +314,7 @@ uint32_t kn_ray_aabb4_wasm_simd128(
     float out_tmin[4]);
 
 void kn_ws_unmask_wasm_simd128(uint8_t *buf, size_t len, uint32_t mask);
+void kn_ws_mask_copy_wasm_simd128(uint8_t *dst, const uint8_t *src, size_t len, uint32_t mask);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],

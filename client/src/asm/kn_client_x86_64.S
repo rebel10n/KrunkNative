@@ -989,6 +989,376 @@ kn_gltf_skin_verts_avx2:
     ret
     .size kn_gltf_skin_verts_avx2, .-kn_gltf_skin_verts_avx2
 
+
+/*
+ * uint32_t kn_bvh_ray_tri4_avx2(
+ *     const float orig[3],     // %rdi
+ *     const float dir[3],      // %rsi
+ *     float t_max,             // %xmm0
+ *     int double_sided,        // %edx
+ *     const float *tris,       // %rcx (tri_count * 9 floats, AoS)
+ *     size_t tri_count,        // %r8  (0..4; clamped to 4)
+ *     float *out_t,            // %r9
+ *     float *out_u,            // 8(%rsp)
+ *     float *out_w,            // 16(%rsp)
+ *     float out_normal[3],     // 24(%rsp)
+ *     int *out_index)          // 32(%rsp)
+ *
+ * 4-wide Moller-Trumbore ray-triangle intersection matching
+ * client/src/rt/rt_scene.c tri_hit(). Loads only tri_count * 9 floats so
+ * leaves with 1..3 triangles never read past the end of RtScene.tris.
+ * Returns a 4-bit hit mask in %eax and writes the closest hit (breaking ties
+ * toward the lower lane index) to any non-NULL output pointer.
+ */
+    .globl kn_bvh_ray_tri4_avx2
+    .type  kn_bvh_ray_tri4_avx2, @function
+    .p2align 4
+kn_bvh_ray_tri4_avx2:
+    testq   %r8, %r8
+    jz      .Ltri_miss
+
+    vbroadcastss %xmm0, %xmm0       /* t_max x 4 */
+
+    /* Load lane 0 (always present when tri_count >= 1). */
+    vmovss   0(%rcx), %xmm1         /* v0x */
+    vmovss   4(%rcx), %xmm2         /* v0y */
+    vmovss   8(%rcx), %xmm3         /* v0z */
+    vmovss  12(%rcx), %xmm4         /* v1x */
+    vmovss  16(%rcx), %xmm5         /* v1y */
+    vmovss  20(%rcx), %xmm6         /* v1z */
+    vmovss  24(%rcx), %xmm7         /* v2x */
+    vmovss  28(%rcx), %xmm8         /* v2y */
+    vmovss  32(%rcx), %xmm9         /* v2z */
+    movl    $0x01, %r11d
+
+    cmpq    $1, %r8
+    je      .Ltri_loaded
+
+    /* Load lane 1 (offset 36 bytes). */
+    vinsertps $0x10, 36(%rcx), %xmm1, %xmm1
+    vinsertps $0x10, 40(%rcx), %xmm2, %xmm2
+    vinsertps $0x10, 44(%rcx), %xmm3, %xmm3
+    vinsertps $0x10, 48(%rcx), %xmm4, %xmm4
+    vinsertps $0x10, 52(%rcx), %xmm5, %xmm5
+    vinsertps $0x10, 56(%rcx), %xmm6, %xmm6
+    vinsertps $0x10, 60(%rcx), %xmm7, %xmm7
+    vinsertps $0x10, 64(%rcx), %xmm8, %xmm8
+    vinsertps $0x10, 68(%rcx), %xmm9, %xmm9
+    movl    $0x03, %r11d
+
+    cmpq    $2, %r8
+    je      .Ltri_loaded
+
+    /* Load lane 2 (offset 72 bytes). */
+    vinsertps $0x20, 72(%rcx), %xmm1, %xmm1
+    vinsertps $0x20, 76(%rcx), %xmm2, %xmm2
+    vinsertps $0x20, 80(%rcx), %xmm3, %xmm3
+    vinsertps $0x20, 84(%rcx), %xmm4, %xmm4
+    vinsertps $0x20, 88(%rcx), %xmm5, %xmm5
+    vinsertps $0x20, 92(%rcx), %xmm6, %xmm6
+    vinsertps $0x20, 96(%rcx), %xmm7, %xmm7
+    vinsertps $0x20, 100(%rcx), %xmm8, %xmm8
+    vinsertps $0x20, 104(%rcx), %xmm9, %xmm9
+    movl    $0x07, %r11d
+
+    cmpq    $3, %r8
+    je      .Ltri_loaded
+
+    /* Load lane 3 (offset 108 bytes). */
+    vinsertps $0x30, 108(%rcx), %xmm1, %xmm1
+    vinsertps $0x30, 112(%rcx), %xmm2, %xmm2
+    vinsertps $0x30, 116(%rcx), %xmm3, %xmm3
+    vinsertps $0x30, 120(%rcx), %xmm4, %xmm4
+    vinsertps $0x30, 124(%rcx), %xmm5, %xmm5
+    vinsertps $0x30, 128(%rcx), %xmm6, %xmm6
+    vinsertps $0x30, 132(%rcx), %xmm7, %xmm7
+    vinsertps $0x30, 136(%rcx), %xmm8, %xmm8
+    vinsertps $0x30, 140(%rcx), %xmm9, %xmm9
+    movl    $0x0f, %r11d
+
+.Ltri_loaded:
+    /* e1 = v1 - v0 (%xmm4..6), e2 = v2 - v0 (%xmm7..9), tv = orig - v0 (%xmm1..3). */
+    vsubps      %xmm1, %xmm4, %xmm4
+    vsubps      %xmm2, %xmm5, %xmm5
+    vsubps      %xmm3, %xmm6, %xmm6
+    vsubps      %xmm1, %xmm7, %xmm7
+    vsubps      %xmm2, %xmm8, %xmm8
+    vsubps      %xmm3, %xmm9, %xmm9
+
+    vbroadcastss 0(%rdi), %xmm10
+    vbroadcastss 4(%rdi), %xmm11
+    vbroadcastss 8(%rdi), %xmm12
+    vsubps      %xmm1, %xmm10, %xmm1
+    vsubps      %xmm2, %xmm11, %xmm2
+    vsubps      %xmm3, %xmm12, %xmm3
+
+    /* p = dir x e2 (%xmm13..15). */
+    vbroadcastss 0(%rsi), %xmm10
+    vbroadcastss 4(%rsi), %xmm11
+    vbroadcastss 8(%rsi), %xmm12
+    vmulps       %xmm9, %xmm11, %xmm13  /* dy * e2z */
+    vfnmadd231ps %xmm8, %xmm12, %xmm13  /* - dz * e2y */
+    vmulps       %xmm7, %xmm12, %xmm14  /* dz * e2x */
+    vfnmadd231ps %xmm9, %xmm10, %xmm14  /* - dx * e2z */
+    vmulps       %xmm8, %xmm10, %xmm15  /* dx * e2y */
+    vfnmadd231ps %xmm7, %xmm11, %xmm15  /* - dy * e2x */
+
+    /* det = e1 . p (%xmm10). */
+    vmulps      %xmm13, %xmm4, %xmm10
+    vfmadd231ps %xmm14, %xmm5, %xmm10
+    vfmadd231ps %xmm15, %xmm6, %xmm10
+
+    /* Single-sided: det >= RT_EPS; double-sided: |det| >= RT_EPS (1e-7f = 0x33d6bf95). */
+    movl        $0x33d6bf95, %eax
+    vmovd       %eax, %xmm11
+    vbroadcastss %xmm11, %xmm11
+    testl       %edx, %edx
+    jz          .Ltri_single_sided
+    movl        $0x7fffffff, %eax
+    vmovd       %eax, %xmm12
+    vbroadcastss %xmm12, %xmm12
+    vandps      %xmm12, %xmm10, %xmm12
+    vcmpleps    %xmm12, %xmm11, %xmm12  /* RT_EPS <= |det| (ordered) */
+    jmp         .Ltri_det_mask
+.Ltri_single_sided:
+    vcmpleps    %xmm10, %xmm11, %xmm12  /* RT_EPS <= det (ordered) */
+.Ltri_det_mask:
+    vmovmskps   %xmm12, %eax
+    andl        %eax, %r11d
+    jz          .Ltri_miss
+
+    /* inv = 1.0f / det (%xmm10). */
+    movl        $0x3f800000, %eax
+    vmovd       %eax, %xmm12
+    vbroadcastss %xmm12, %xmm12
+    vdivps      %xmm10, %xmm12, %xmm10
+
+    /* u = (tv . p) * inv (%xmm12). */
+    vmulps      %xmm13, %xmm1, %xmm12
+    vfmadd231ps %xmm14, %xmm2, %xmm12
+    vfmadd231ps %xmm15, %xmm3, %xmm12
+    vmulps      %xmm10, %xmm12, %xmm12
+
+    vxorps      %xmm13, %xmm13, %xmm13  /* 0.0f */
+    movl        $0x3f800000, %eax
+    vmovd       %eax, %xmm14
+    vbroadcastss %xmm14, %xmm14         /* 1.0f */
+    vcmpleps    %xmm12, %xmm13, %xmm15  /* 0.0f <= u */
+    vcmpleps    %xmm14, %xmm12, %xmm13  /* u <= 1.0f */
+    vandps      %xmm13, %xmm15, %xmm13
+    vmovmskps   %xmm13, %eax
+    andl        %eax, %r11d
+    jz          .Ltri_miss
+
+    /* q = tv x e1 (%xmm13..15). */
+    vmulps       %xmm6, %xmm2, %xmm13   /* tvy * e1z */
+    vfnmadd231ps %xmm5, %xmm3, %xmm13   /* - tvz * e1y */
+    vmulps       %xmm4, %xmm3, %xmm14   /* tvz * e1x */
+    vfnmadd231ps %xmm6, %xmm1, %xmm14   /* - tvx * e1z */
+    vmulps       %xmm5, %xmm1, %xmm15   /* tvx * e1y */
+    vfnmadd231ps %xmm4, %xmm2, %xmm15   /* - tvy * e1x */
+
+    /* w = (dir . q) * inv (%xmm1). */
+    vbroadcastss 0(%rsi), %xmm1
+    vbroadcastss 4(%rsi), %xmm2
+    vbroadcastss 8(%rsi), %xmm3
+    vmulps      %xmm13, %xmm1, %xmm1
+    vfmadd231ps %xmm14, %xmm2, %xmm1
+    vfmadd231ps %xmm15, %xmm3, %xmm1
+    vmulps      %xmm10, %xmm1, %xmm1
+
+    vxorps      %xmm2, %xmm2, %xmm2     /* 0.0f */
+    vcmpleps    %xmm1, %xmm2, %xmm2     /* 0.0f <= w */
+    movl        $0x3f800000, %eax
+    vmovd       %eax, %xmm3
+    vbroadcastss %xmm3, %xmm3           /* 1.0f */
+    vaddps      %xmm12, %xmm1, %xmm11   /* u + w */
+    vcmpleps    %xmm3, %xmm11, %xmm11   /* u + w <= 1.0f */
+    vandps      %xmm11, %xmm2, %xmm2
+    vmovmskps   %xmm2, %eax
+    andl        %eax, %r11d
+    jz          .Ltri_miss
+
+    /* t = (e2 . q) * inv (%xmm2). */
+    vmulps      %xmm13, %xmm7, %xmm2
+    vfmadd231ps %xmm14, %xmm8, %xmm2
+    vfmadd231ps %xmm15, %xmm9, %xmm2
+    vmulps      %xmm10, %xmm2, %xmm2
+
+    movl        $0x33d6bf95, %eax
+    vmovd       %eax, %xmm3
+    vbroadcastss %xmm3, %xmm3           /* RT_EPS */
+    vcmpltps    %xmm2, %xmm3, %xmm3     /* RT_EPS < t (ordered) */
+    vcmpltps    %xmm0, %xmm2, %xmm0     /* t < t_max (ordered) */
+    vandps      %xmm0, %xmm3, %xmm3
+    vmovmskps   %xmm3, %eax
+    andl        %eax, %r11d
+    jz          .Ltri_miss
+
+    /* Spill t/u/w to local stack buffer; stack args shift by +48 bytes. */
+    subq        $48, %rsp
+    vmovups     %xmm2,  0(%rsp)         /* t[0..3] */
+    vmovups     %xmm12, 16(%rsp)        /* u[0..3] */
+    vmovups     %xmm1,  32(%rsp)        /* w[0..3] */
+
+    movl        %r11d, %eax             /* return hit mask */
+    bsfl        %r11d, %edx
+    movl        %edx, %r10d             /* best_k */
+    vmovss      0(%rsp,%rdx,4), %xmm0   /* best_t */
+    leal        -1(%r11), %esi
+    andl        %esi, %r11d
+    jz          .Ltri_store
+
+    .p2align 4
+.Ltri_best_loop:
+    bsfl        %r11d, %edx
+    vmovss      0(%rsp,%rdx,4), %xmm3
+    vucomiss    %xmm0, %xmm3
+    jae         .Ltri_best_next         /* keep lower lane on tie */
+    vmovaps     %xmm3, %xmm0
+    movl        %edx, %r10d
+.Ltri_best_next:
+    leal        -1(%r11), %esi
+    andl        %esi, %r11d
+    jnz         .Ltri_best_loop
+
+.Ltri_store:
+    testq       %r9, %r9
+    jz          .Ltri_no_t
+    vmovss      %xmm0, (%r9)
+.Ltri_no_t:
+    movq        56(%rsp), %rsi          /* out_u */
+    testq       %rsi, %rsi
+    jz          .Ltri_no_u
+    vmovss      16(%rsp,%r10,4), %xmm3
+    vmovss      %xmm3, (%rsi)
+.Ltri_no_u:
+    movq        64(%rsp), %rsi          /* out_w */
+    testq       %rsi, %rsi
+    jz          .Ltri_no_w
+    vmovss      32(%rsp,%r10,4), %xmm3
+    vmovss      %xmm3, (%rsi)
+.Ltri_no_w:
+    movq        80(%rsp), %rsi          /* out_index */
+    testq       %rsi, %rsi
+    jz          .Ltri_no_idx
+    movl        %r10d, (%rsi)
+.Ltri_no_idx:
+    movq        72(%rsp), %rsi          /* out_normal */
+    testq       %rsi, %rsi
+    jz          .Ltri_done
+
+    /* Compute unnormalized normal = e1 x e2 for winning triangle best_k. */
+    imulq       $36, %r10, %r10
+    addq        %r10, %rcx
+    vmovss      0(%rcx),  %xmm1         /* v0x */
+    vmovss      4(%rcx),  %xmm2         /* v0y */
+    vmovss      8(%rcx),  %xmm3         /* v0z */
+    vmovss      12(%rcx), %xmm4         /* v1x */
+    vmovss      16(%rcx), %xmm5         /* v1y */
+    vmovss      20(%rcx), %xmm6         /* v1z */
+    vmovss      24(%rcx), %xmm7         /* v2x */
+    vmovss      28(%rcx), %xmm8         /* v2y */
+    vmovss      32(%rcx), %xmm9         /* v2z */
+    vsubss      %xmm1, %xmm4, %xmm4     /* e1x */
+    vsubss      %xmm2, %xmm5, %xmm5     /* e1y */
+    vsubss      %xmm3, %xmm6, %xmm6     /* e1z */
+    vsubss      %xmm1, %xmm7, %xmm7     /* e2x */
+    vsubss      %xmm2, %xmm8, %xmm8     /* e2y */
+    vsubss      %xmm3, %xmm9, %xmm9     /* e2z */
+
+    vmulss       %xmm9, %xmm5, %xmm1    /* e1y * e2z */
+    vfnmadd231ss %xmm8, %xmm6, %xmm1    /* - e1z * e2y */
+    vmulss       %xmm7, %xmm6, %xmm2    /* e1z * e2x */
+    vfnmadd231ss %xmm9, %xmm4, %xmm2    /* - e1x * e2z */
+    vmulss       %xmm8, %xmm4, %xmm3    /* e1x * e2y */
+    vfnmadd231ss %xmm7, %xmm5, %xmm3    /* - e1y * e2x */
+
+    vmovss      %xmm1, 0(%rsi)
+    vmovss      %xmm2, 4(%rsi)
+    vmovss      %xmm3, 8(%rsi)
+
+.Ltri_done:
+    addq        $48, %rsp
+    ret
+
+.Ltri_miss:
+    xorl        %eax, %eax
+    ret
+    .size kn_bvh_ray_tri4_avx2, .-kn_bvh_ray_tri4_avx2
+
+
+/*
+ * void kn_mat34_xform_pts4_avx2(
+ *     float out_xyz[12],       // %rdi
+ *     const float mat34[12],   // %rsi (row-major 3x4 affine)
+ *     const float in_xyz[12])  // %rdx
+ *
+ * Transforms 4 packed (x, y, z) points using 4-wide XMM SoA registers.
+ * All input floats are loaded before any store so out_xyz == in_xyz is safe.
+ */
+    .globl kn_mat34_xform_pts4_avx2
+    .type  kn_mat34_xform_pts4_avx2, @function
+    .p2align 4
+kn_mat34_xform_pts4_avx2:
+    vmovss      0(%rdx),  %xmm0
+    vinsertps   $0x10, 12(%rdx), %xmm0, %xmm0
+    vinsertps   $0x20, 24(%rdx), %xmm0, %xmm0
+    vinsertps   $0x30, 36(%rdx), %xmm0, %xmm0   /* x[0..3] */
+
+    vmovss      4(%rdx),  %xmm1
+    vinsertps   $0x10, 16(%rdx), %xmm1, %xmm1
+    vinsertps   $0x20, 28(%rdx), %xmm1, %xmm1
+    vinsertps   $0x30, 40(%rdx), %xmm1, %xmm1   /* y[0..3] */
+
+    vmovss      8(%rdx),  %xmm2
+    vinsertps   $0x10, 20(%rdx), %xmm2, %xmm2
+    vinsertps   $0x20, 32(%rdx), %xmm2, %xmm2
+    vinsertps   $0x30, 44(%rdx), %xmm2, %xmm2   /* z[0..3] */
+
+    /* Row 0 */
+    vbroadcastss 12(%rsi), %xmm3
+    vbroadcastss  0(%rsi), %xmm6
+    vbroadcastss  4(%rsi), %xmm7
+    vbroadcastss  8(%rsi), %xmm8
+    vfmadd231ps  %xmm0, %xmm6, %xmm3
+    vfmadd231ps  %xmm1, %xmm7, %xmm3
+    vfmadd231ps  %xmm2, %xmm8, %xmm3
+
+    /* Row 1 */
+    vbroadcastss 28(%rsi), %xmm4
+    vbroadcastss 16(%rsi), %xmm6
+    vbroadcastss 20(%rsi), %xmm7
+    vbroadcastss 24(%rsi), %xmm8
+    vfmadd231ps  %xmm0, %xmm6, %xmm4
+    vfmadd231ps  %xmm1, %xmm7, %xmm4
+    vfmadd231ps  %xmm2, %xmm8, %xmm4
+
+    /* Row 2 */
+    vbroadcastss 44(%rsi), %xmm5
+    vbroadcastss 32(%rsi), %xmm6
+    vbroadcastss 36(%rsi), %xmm7
+    vbroadcastss 40(%rsi), %xmm8
+    vfmadd231ps  %xmm0, %xmm6, %xmm5
+    vfmadd231ps  %xmm1, %xmm7, %xmm5
+    vfmadd231ps  %xmm2, %xmm8, %xmm5
+
+    /* Store 4 packed xyz triples without writing past byte 47. */
+    vmovss      %xmm3, 0(%rdi)
+    vmovss      %xmm4, 4(%rdi)
+    vmovss      %xmm5, 8(%rdi)
+    vextractps  $1, %xmm3, 12(%rdi)
+    vextractps  $1, %xmm4, 16(%rdi)
+    vextractps  $1, %xmm5, 20(%rdi)
+    vextractps  $2, %xmm3, 24(%rdi)
+    vextractps  $2, %xmm4, 28(%rdi)
+    vextractps  $2, %xmm5, 32(%rdi)
+    vextractps  $3, %xmm3, 36(%rdi)
+    vextractps  $3, %xmm4, 40(%rdi)
+    vextractps  $3, %xmm5, 44(%rdi)
+    ret
+    .size kn_mat34_xform_pts4_avx2, .-kn_mat34_xform_pts4_avx2
+
 #endif
 
 .section .note.GNU-stack,"",@progbits

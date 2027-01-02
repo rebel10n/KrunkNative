@@ -521,13 +521,21 @@ static void unit_local_aabb(const int kind, float min[3], float max[3]) {
 }
 
 static void world_aabb(const float l2w[12], const float lmin[3], const float lmax[3], float wmin[3], float wmax[3]) {
+    const float corners[24] = {
+        lmin[0], lmin[1], lmin[2],
+        lmax[0], lmin[1], lmin[2],
+        lmin[0], lmax[1], lmin[2],
+        lmax[0], lmax[1], lmin[2],
+        lmin[0], lmin[1], lmax[2],
+        lmax[0], lmin[1], lmax[2],
+        lmin[0], lmax[1], lmax[2],
+        lmax[0], lmax[1], lmax[2],
+    };
+    float out[24];
+    kn_mat34_xform_pts4(out, l2w, corners);
+    kn_mat34_xform_pts4(out + 12, l2w, corners + 12);
     aabb_reset(wmin, wmax);
-    for (int c = 0; c < 8; c++) {
-        const float p[3] = {c & 1 ? lmax[0] : lmin[0], c & 2 ? lmax[1] : lmin[1], c & 4 ? lmax[2] : lmin[2]};
-        float w[3];
-        mat34_point(l2w, p, w);
-        aabb_add_point(wmin, wmax, w);
-    }
+    for (int c = 0; c < 8; c++) aabb_add_point(wmin, wmax, out + c * 3);
 }
 
 // ---- per-mesh memory (MeshState)
@@ -1150,14 +1158,33 @@ static int blas_hit(const RtScene *rt, const RtBlas *blas, const Ray *ray, float
         const RtNode *node = &blas->nodes[stack[sp]];
         if (node->a < 0) {
             const int first = -node->a - 1;
-            for (int i = 0; i < node->b; i++) {
-                LocalHit h;
-                if (!tri_hit(&rt->tris[(size_t) (blas->tri_first + first + i) * 9], ray, t_max, double_sided, &h)) continue;
-                h.triangle = first + i;
-                *hit = h;
-                t_max = h.t;
-                found = 1;
-                if (any) return 1;
+            if (node->b >= 2 && node->b <= RT_LEAF_MAX_TRIS) {
+                float hit_t;
+                float hit_n[3];
+                int hit_idx = -1;
+                if (kn_bvh_ray_tri4(ray->o, ray->d, t_max, double_sided,
+                                    &rt->tris[(size_t) (blas->tri_first + first) * 9],
+                                    (size_t) node->b,
+                                    &hit_t, NULL, NULL, hit_n, &hit_idx)) {
+                    hit->t = hit_t;
+                    hit->normal[0] = hit_n[0];
+                    hit->normal[1] = hit_n[1];
+                    hit->normal[2] = hit_n[2];
+                    hit->triangle = first + hit_idx;
+                    t_max = hit_t;
+                    found = 1;
+                    if (any) return 1;
+                }
+            } else {
+                for (int i = 0; i < node->b; i++) {
+                    LocalHit h;
+                    if (!tri_hit(&rt->tris[(size_t) (blas->tri_first + first + i) * 9], ray, t_max, double_sided, &h)) continue;
+                    h.triangle = first + i;
+                    *hit = h;
+                    t_max = h.t;
+                    found = 1;
+                    if (any) return 1;
+                }
             }
         } else {
             bvh_push_children4(blas->nodes, node, ray, t_max, stack, tstack, &sp);

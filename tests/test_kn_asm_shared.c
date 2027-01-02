@@ -256,6 +256,88 @@ static int test_ws_unmask(uint32_t *out_mismatches) {
     return mismatches != 0 ? 1 : 0;
 }
 
+static int test_ws_mask_copy(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    int printed = 0;
+    const uint32_t masks[] = {0x00000000u, 0xffffffffu, 0x12345678u, 0xdeadbeefu, 0xa55a3cc3u};
+    const size_t cap = 65536 + 64;
+    uint8_t *src = (uint8_t *)malloc(cap);
+    uint8_t *ref = (uint8_t *)malloc(cap);
+    uint8_t *got = (uint8_t *)malloc(cap);
+    if (!src || !ref || !got) {
+        free(src);
+        free(ref);
+        free(got);
+        return 1;
+    }
+    for (size_t i = 0; i < cap; i++) {
+        src[i] = (uint8_t)(rng_next() & 0xffu);
+    }
+
+    /* NULL / zero guards. */
+    kn_asm_ws_mask_copy(NULL, src, 16, 0x12345678u);
+    kn_asm_ws_mask_copy(got, NULL, 16, 0x12345678u);
+    got[0] = 0x7eu;
+    kn_asm_ws_mask_copy(got, src, 0, 0x12345678u);
+    if (got[0] != 0x7eu) mismatches++;
+
+    /* Sweep lengths 0..64 + 127..131 + 255..260 across unaligned src/dst offsets with sentinels. */
+    size_t lens[80];
+    size_t nl = 0;
+    for (size_t l = 0; l <= 64; l++) lens[nl++] = l;
+    for (size_t l = 127; l <= 131; l++) lens[nl++] = l;
+    for (size_t l = 255; l <= 260; l++) lens[nl++] = l;
+
+    for (size_t mi = 0; mi < sizeof(masks) / sizeof(masks[0]); mi++) {
+        uint32_t mask = masks[mi];
+        for (size_t li = 0; li < nl; li++) {
+            size_t len = lens[li];
+            size_t soff = (len + mi) & 31u;
+            size_t doff = (len * 3 + mi + 1) & 31u;
+            memset(ref + doff, 0xCC, len + 2);
+            memset(got + doff, 0xCC, len + 2);
+            kn_ws_mask_copy_scalar(ref + doff + 1, src + soff, len, mask);
+            kn_asm_ws_mask_copy(got + doff + 1, src + soff, len, mask);
+            if (got[doff] != 0xCC || got[doff + len + 1] != 0xCC ||
+                memcmp(ref + doff + 1, got + doff + 1, len) != 0) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL ws_mask_copy mask=0x%08x len=%zu soff=%zu doff=%zu\n",
+                            mask, len, soff, doff);
+                    printed++;
+                }
+                mismatches++;
+            }
+            /* Roundtrip back into ref+doff+1 restores src+soff. */
+            kn_asm_ws_mask_copy(ref + doff + 1, got + doff + 1, len, mask);
+            if (memcmp(ref + doff + 1, src + soff, len) != 0) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL ws_mask_copy roundtrip mask=0x%08x len=%zu\n", mask, len);
+                    printed++;
+                }
+                mismatches++;
+            }
+        }
+    }
+
+    /* In-place dst == src. */
+    memcpy(ref, src, 517);
+    memcpy(got, src, 517);
+    kn_ws_mask_copy_scalar(ref + 1, ref + 1, 515, 0x0f1e2d3cu);
+    kn_asm_ws_mask_copy(got + 1, got + 1, 515, 0x0f1e2d3cu);
+    if (memcmp(ref, got, 517) != 0) mismatches++;
+
+    /* 64 KiB parity. */
+    kn_ws_mask_copy_scalar(ref, src, 65536, 0x89abcdefu);
+    kn_asm_ws_mask_copy(got, src, 65536, 0x89abcdefu);
+    if (memcmp(ref, got, 65536) != 0) mismatches++;
+
+    free(src);
+    free(ref);
+    free(got);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
 static int test_aabb_overlap4(uint32_t *out_mismatches) {
     uint32_t mismatches = 0;
 
@@ -1222,6 +1304,37 @@ static void bench_all(void) {
 
     free(buf);
 
+    /* 4b. ws_mask_copy (4 KiB and 64 KiB) */
+    {
+        uint8_t *src = (uint8_t *)malloc(65536);
+        uint8_t *dst = (uint8_t *)malloc(65536);
+        if (src && dst) {
+            for (size_t i = 0; i < 65536; i++) src[i] = (uint8_t)(rng_next() & 0xffu);
+            for (int s = 0; s < 2; s++) {
+                size_t sz = sizes[s];
+                int iters = ws_iters[s];
+                uint32_t mask = 0x13579bdfu;
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_ws_mask_copy_scalar(dst, src, sz, mask + (uint32_t)i);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= dst[0];
+
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_asm_ws_mask_copy(dst, src, sz, mask + (uint32_t)i);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= dst[0];
+                printf("BENCH ws_mask_copy_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, (double)sz / t_scalar, t_asm, (double)sz / t_asm, t_scalar / t_asm);
+            }
+        }
+        free(src);
+        free(dst);
+    }
+
     /* 5. aabb_overlap4 */
     {
         float qmin[3] = {0.5f, 0.0f, -1.5f};
@@ -1577,6 +1690,10 @@ int main(void) {
     int rc_ws = test_ws_unmask(&ws_mm);
     printf("PARITY ws_unmask:  mismatches=%u  status=%s\n", ws_mm, rc_ws == 0 ? "PASS" : "FAIL");
 
+    uint32_t wsmc_mm = 0;
+    int rc_wsmc = test_ws_mask_copy(&wsmc_mm);
+    printf("PARITY ws_mask_copy: mismatches=%u  status=%s\n", wsmc_mm, rc_wsmc == 0 ? "PASS" : "FAIL");
+
     uint32_t aabb_mm = 0;
     int rc_aabb = test_aabb_overlap4(&aabb_mm);
     printf("PARITY aabb_overlap4: mismatches=%u  status=%s\n", aabb_mm, rc_aabb == 0 ? "PASS" : "FAIL");
@@ -1629,7 +1746,7 @@ int main(void) {
     printf("PARITY vec3_lerp_batch: err=%.8g  mismatches=%u  status=%s\n",
            (double)lerp_err, lerp_mm, rc_lerp == 0 ? "PASS" : "FAIL");
 
-    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_aabb || rc_dist || rc_vel ||
+    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_aabb || rc_dist || rc_vel ||
         rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp) {
         return 1;
     }

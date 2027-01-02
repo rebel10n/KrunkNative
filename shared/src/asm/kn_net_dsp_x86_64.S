@@ -206,6 +206,104 @@ kn_delta_xor_avx2:
 .size kn_delta_xor_avx2, .-kn_delta_xor_avx2
 
 /*
+ * void kn_ws_mask_copy_avx2(
+ *     uint8_t *dst,            %rdi
+ *     const uint8_t *src,      %rsi
+ *     size_t len,              %rdx
+ *     uint32_t mask)           %ecx
+ *
+ * Fused copy + RFC 6455 4-byte rotating XOR WebSocket frame masking:
+ *   dst[i] = src[i] ^ ((const uint8_t *)&mask)[i & 3]
+ * 128-byte unrolled AVX2 loop, 32-byte AVX2 loop, 4-byte GPR loop, 1-byte tail.
+ * Safe for unaligned pointers and dst == src.
+ */
+.p2align 4
+.globl kn_ws_mask_copy_avx2
+.type kn_ws_mask_copy_avx2, @function
+kn_ws_mask_copy_avx2:
+    testq %rdx, %rdx
+    jz    .Lwsmc_ret
+    testq %rdi, %rdi
+    jz    .Lwsmc_ret
+    testq %rsi, %rsi
+    jz    .Lwsmc_ret
+
+    cmpq $32, %rdx
+    jb   .Lwsmc_tail4
+
+    vmovd        %ecx, %xmm0
+    vpbroadcastd %xmm0, %ymm0
+
+    cmpq $128, %rdx
+    jb   .Lwsmc_loop32
+
+.p2align 4
+.Lwsmc_loop128:
+    vpxor    0(%rsi), %ymm0, %ymm1
+    vpxor   32(%rsi), %ymm0, %ymm2
+    vpxor   64(%rsi), %ymm0, %ymm3
+    vpxor   96(%rsi), %ymm0, %ymm4
+    vmovdqu %ymm1,  0(%rdi)
+    vmovdqu %ymm2, 32(%rdi)
+    vmovdqu %ymm3, 64(%rdi)
+    vmovdqu %ymm4, 96(%rdi)
+    addq    $128, %rsi
+    addq    $128, %rdi
+    subq    $128, %rdx
+    cmpq    $128, %rdx
+    jae     .Lwsmc_loop128
+
+    cmpq $32, %rdx
+    jb   .Lwsmc_vzero
+
+.p2align 4
+.Lwsmc_loop32:
+    vpxor   (%rsi), %ymm0, %ymm1
+    vmovdqu %ymm1, (%rdi)
+    addq    $32, %rsi
+    addq    $32, %rdi
+    subq    $32, %rdx
+    cmpq    $32, %rdx
+    jae     .Lwsmc_loop32
+
+.Lwsmc_vzero:
+    vzeroupper
+
+.Lwsmc_tail4:
+    cmpq $4, %rdx
+    jb   .Lwsmc_tail1
+
+.p2align 4
+.Lwsmc_loop4:
+    movl (%rsi), %r8d
+    xorl %ecx, %r8d
+    movl %r8d, (%rdi)
+    addq $4, %rsi
+    addq $4, %rdi
+    subq $4, %rdx
+    cmpq $4, %rdx
+    jae  .Lwsmc_loop4
+
+.Lwsmc_tail1:
+    testq %rdx, %rdx
+    jz    .Lwsmc_ret
+
+.p2align 4
+.Lwsmc_loop1:
+    movzbl (%rsi), %r8d
+    xorb   %cl, %r8b
+    movb   %r8b, (%rdi)
+    rorl   $8, %ecx
+    incq   %rsi
+    incq   %rdi
+    decq   %rdx
+    jnz    .Lwsmc_loop1
+
+.Lwsmc_ret:
+    ret
+.size kn_ws_mask_copy_avx2, .-kn_ws_mask_copy_avx2
+
+/*
  * void kn_pcm_f32_to_s16_avx2(
  *     int16_t *dst,            %rdi
  *     const float *src,        %rsi

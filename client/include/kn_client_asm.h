@@ -42,6 +42,23 @@ extern "C" {
  *   (bit k = 1 if box k is hit). If out_tmin is non-NULL, writes the signed
  *   entry t (negative when the ray origin lies inside the box) for each lane.
  *
+ * kn_bvh_ray_tri4* tests one ray (orig, dir, t_max) against 1..4 contiguous
+ * AoS triangles (9 floats per triangle: v0, v1, v2) matching
+ * client/src/rt/rt_scene.c tri_hit() Moller-Trumbore rules:
+ *   - RT_EPS = 1e-7f; single-sided rejects det < RT_EPS, double-sided rejects
+ *     fabsf(det) < RT_EPS; accepts u in [0, 1], w >= 0, u + w <= 1, and
+ *     t in (RT_EPS, t_max).
+ *   - tri_count is clamped to 4 (returns 0 when tri_count == 0) and only reads
+ *     tri_count * 9 floats from tris.
+ *   - Returns a 4-bit hit mask (bit k = 1 if triangle k hit). When the mask
+ *     is non-zero, writes the closest hit (breaking ties toward the lower lane
+ *     index) to any non-NULL out_t, out_u, out_w, out_normal[3] (unnormalized
+ *     e1 x e2), and out_index (0..tri_count-1).
+ *
+ * kn_mat34_xform_pts4* transforms 4 packed (x, y, z) points by a row-major
+ * 3x4 affine matrix mat34[12] (translation in m[3], m[7], m[11]), matching
+ * client/src/rt/rt_scene.c mat34_point(). Aliasing out_xyz == in_xyz is safe.
+ *
  * kn_skin_mat4_blend4* computes a 4-bone weighted linear blend of four 4x4
  * float matrices (layout-agnostic, 16 contiguous floats each):
  *   out[i] = w[0]*m0[i] + w[1]*m1[i] + w[2]*m2[i] + w[3]*m3[i], i = 0..15.
@@ -109,6 +126,22 @@ uint32_t kn_bvh_ray_slab4_scalar(const float orig[3],
                                  const float maxz[4],
                                  float out_tmin[4]);
 
+uint32_t kn_bvh_ray_tri4_scalar(const float orig[3],
+                                const float dir[3],
+                                float t_max,
+                                int double_sided,
+                                const float *tris,
+                                size_t tri_count,
+                                float *out_t,
+                                float *out_u,
+                                float *out_w,
+                                float out_normal[3],
+                                int *out_index);
+
+void kn_mat34_xform_pts4_scalar(float out_xyz[12],
+                                const float mat34[12],
+                                const float in_xyz[12]);
+
 void kn_skin_mat4_blend4_scalar(float out[16],
                                 const float m0[16],
                                 const float m1[16],
@@ -175,6 +208,22 @@ uint32_t kn_bvh_ray_slab4(const float orig[3],
                           const float maxy[4],
                           const float maxz[4],
                           float out_tmin[4]);
+
+uint32_t kn_bvh_ray_tri4(const float orig[3],
+                         const float dir[3],
+                         float t_max,
+                         int double_sided,
+                         const float *tris,
+                         size_t tri_count,
+                         float *out_t,
+                         float *out_u,
+                         float *out_w,
+                         float out_normal[3],
+                         int *out_index);
+
+void kn_mat34_xform_pts4(float out_xyz[12],
+                         const float mat34[12],
+                         const float in_xyz[12]);
 
 void kn_skin_mat4_blend4(float out[16],
                          const float m0[16],
@@ -247,6 +296,22 @@ uint32_t kn_bvh_ray_slab4_avx2(const float orig[3],
                                const float maxz[4],
                                float out_tmin[4]);
 
+uint32_t kn_bvh_ray_tri4_avx2(const float orig[3],
+                              const float dir[3],
+                              float t_max,
+                              int double_sided,
+                              const float *tris,
+                              size_t tri_count,
+                              float *out_t,
+                              float *out_u,
+                              float *out_w,
+                              float out_normal[3],
+                              int *out_index);
+
+void kn_mat34_xform_pts4_avx2(float out_xyz[12],
+                              const float mat34[12],
+                              const float in_xyz[12]);
+
 void kn_skin_mat4_blend4_avx2(float out[16],
                               const float m0[16],
                               const float m1[16],
@@ -315,6 +380,22 @@ uint32_t kn_bvh_ray_slab4_wasm_simd(const float orig[3],
                                     const float maxy[4],
                                     const float maxz[4],
                                     float out_tmin[4]);
+
+uint32_t kn_bvh_ray_tri4_wasm_simd(const float orig[3],
+                                   const float dir[3],
+                                   float t_max,
+                                   int double_sided,
+                                   const float *tris,
+                                   size_t tri_count,
+                                   float *out_t,
+                                   float *out_u,
+                                   float *out_w,
+                                   float out_normal[3],
+                                   int *out_index);
+
+void kn_mat34_xform_pts4_wasm_simd(float out_xyz[12],
+                                   const float mat34[12],
+                                   const float in_xyz[12]);
 
 void kn_skin_mat4_blend4_wasm_simd(float out[16],
                                    const float m0[16],
