@@ -1424,6 +1424,31 @@ int64_t kn_i32_sum_scalar(const int32_t *buf, size_t n) {
     return sum;
 }
 
+size_t kn_i32_eq_count_scalar(const int32_t *buf, size_t n, int32_t val) {
+    if (!buf || n == 0) {
+        return 0;
+    }
+    size_t cnt = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (buf[i] == val) {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+size_t kn_i32_find_eq_scalar(const int32_t *buf, size_t n, int32_t val) {
+    if (!buf || n == 0) {
+        return n;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (buf[i] == val) {
+            return i;
+        }
+    }
+    return n;
+}
+
 uint32_t kn_aabb_overlap4_scalar(
     const float qmin[3],
     const float qmax[3],
@@ -3752,6 +3777,47 @@ int64_t kn_i32_sum_wasm_simd128(const int32_t *buf, size_t n) {
     return sum;
 }
 
+size_t kn_i32_eq_count_wasm_simd128(const int32_t *buf, size_t n, int32_t val) {
+    if (!buf || n == 0) {
+        return 0;
+    }
+    const v128_t vt = wasm_i32x4_splat(val);
+    size_t i = 0;
+    size_t cnt = 0;
+    for (; i + 4 <= n; i += 4) {
+        const v128_t v = wasm_v128_load(buf + i);
+        const uint32_t mask = (uint32_t)wasm_i32x4_bitmask(wasm_i32x4_eq(v, vt));
+        cnt += (size_t)__builtin_popcount(mask);
+    }
+    for (; i < n; i++) {
+        if (buf[i] == val) {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+size_t kn_i32_find_eq_wasm_simd128(const int32_t *buf, size_t n, int32_t val) {
+    if (!buf || n == 0) {
+        return n;
+    }
+    const v128_t vt = wasm_i32x4_splat(val);
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const v128_t v = wasm_v128_load(buf + i);
+        const uint32_t mask = (uint32_t)wasm_i32x4_bitmask(wasm_i32x4_eq(v, vt));
+        if (mask != 0u) {
+            return i + (size_t)__builtin_ctz(mask);
+        }
+    }
+    for (; i < n; i++) {
+        if (buf[i] == val) {
+            return i;
+        }
+    }
+    return n;
+}
+
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
     const float qmax[3],
@@ -4129,6 +4195,8 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_i32_find_gt_avx2
 #pragma weak kn_i32_find_lt_avx2
 #pragma weak kn_i32_sum_avx2
+#pragma weak kn_i32_eq_count_avx2
+#pragma weak kn_i32_find_eq_avx2
 #pragma weak kn_aabb_overlap4_avx2
 #pragma weak kn_vec3_dist_sq4_avx2
 #pragma weak kn_vel_integrate_batch_avx2
@@ -4990,6 +5058,28 @@ int64_t kn_asm_i32_sum(const int32_t *buf, size_t n) {
     return kn_i32_sum_wasm_simd128(buf, n);
 #endif
     return kn_i32_sum_scalar(buf, n);
+}
+
+size_t kn_asm_i32_eq_count(const int32_t *buf, size_t n, int32_t val) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_i32_eq_count_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_i32_eq_count_avx2(buf, n, val);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_i32_eq_count_wasm_simd128(buf, n, val);
+#endif
+    return kn_i32_eq_count_scalar(buf, n, val);
+}
+
+size_t kn_asm_i32_find_eq(const int32_t *buf, size_t n, int32_t val) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_i32_find_eq_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_i32_find_eq_avx2(buf, n, val);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_i32_find_eq_wasm_simd128(buf, n, val);
+#endif
+    return kn_i32_find_eq_scalar(buf, n, val);
 }
 
 uint32_t kn_asm_aabb_overlap4(

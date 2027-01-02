@@ -7298,6 +7298,142 @@ kn_i32_sum_avx2:
     ret
 .size kn_i32_sum_avx2, .-kn_i32_sum_avx2
 
+/* size_t kn_i32_eq_count_avx2(const int32_t *buf, size_t n, int32_t val) */
+.globl kn_i32_eq_count_avx2
+.type kn_i32_eq_count_avx2, @function
+.p2align 4
+kn_i32_eq_count_avx2:
+    xorq  %rax, %rax
+    testq %rdi, %rdi
+    jz    .Li32eq_done
+    testq %rsi, %rsi
+    jz    .Li32eq_done
+
+    vmovd %edx, %xmm0
+    vpbroadcastd %xmm0, %ymm0
+
+    cmpq  $8, %rsi
+    jb    .Li32eq_xmm_chk
+
+.p2align 4
+.Li32eq_ymm:
+    vmovdqu   (%rdi), %ymm1
+    vpcmpeqd  %ymm0, %ymm1, %ymm1
+    vmovmskps %ymm1, %ecx
+    popcntl   %ecx, %ecx
+    addq      %rcx, %rax
+    addq      $32, %rdi
+    subq      $8, %rsi
+    cmpq      $8, %rsi
+    jae       .Li32eq_ymm
+
+.Li32eq_xmm_chk:
+    cmpq  $4, %rsi
+    jb    .Li32eq_vzu
+    vmovdqu   (%rdi), %xmm1
+    vpcmpeqd  %xmm0, %xmm1, %xmm1
+    vmovmskps %xmm1, %ecx
+    popcntl   %ecx, %ecx
+    addq      %rcx, %rax
+    addq      $16, %rdi
+    subq      $4, %rsi
+
+.Li32eq_vzu:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Li32eq_done
+
+.p2align 4
+.Li32eq_tail:
+    movl   (%rdi), %ecx
+    cmpl   %edx, %ecx
+    sete   %cl
+    movzbl %cl, %ecx
+    addq   %rcx, %rax
+    addq   $4, %rdi
+    decq   %rsi
+    jnz    .Li32eq_tail
+
+.Li32eq_done:
+    ret
+.size kn_i32_eq_count_avx2, .-kn_i32_eq_count_avx2
+
+/* size_t kn_i32_find_eq_avx2(const int32_t *buf, size_t n, int32_t val) */
+.globl kn_i32_find_eq_avx2
+.type kn_i32_find_eq_avx2, @function
+.p2align 4
+kn_i32_find_eq_avx2:
+    movq  %rsi, %rax
+    testq %rdi, %rdi
+    jz    .Li32fe_ret
+    testq %rsi, %rsi
+    jz    .Li32fe_ret
+
+    movq  %rdi, %r8
+    movq  %rsi, %r9
+    vmovd %edx, %xmm0
+    vpbroadcastd %xmm0, %ymm0
+
+    cmpq  $8, %rsi
+    jb    .Li32fe_xmm_chk
+
+.p2align 4
+.Li32fe_ymm:
+    vmovdqu   (%rdi), %ymm1
+    vpcmpeqd  %ymm0, %ymm1, %ymm1
+    vmovmskps %ymm1, %ecx
+    testl     %ecx, %ecx
+    jnz       .Li32fe_hit_vec
+    addq      $32, %rdi
+    subq      $8, %rsi
+    cmpq      $8, %rsi
+    jae       .Li32fe_ymm
+
+.Li32fe_xmm_chk:
+    cmpq  $4, %rsi
+    jb    .Li32fe_vzu
+    vmovdqu   (%rdi), %xmm1
+    vpcmpeqd  %xmm0, %xmm1, %xmm1
+    vmovmskps %xmm1, %ecx
+    testl     %ecx, %ecx
+    jnz       .Li32fe_hit_vec
+    addq      $16, %rdi
+    subq      $4, %rsi
+
+.Li32fe_vzu:
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Li32fe_miss
+
+.p2align 4
+.Li32fe_tail:
+    movl   (%rdi), %ecx
+    cmpl   %edx, %ecx
+    je     .Li32fe_hit_tail
+    addq   $4, %rdi
+    decq   %rsi
+    jnz    .Li32fe_tail
+
+.Li32fe_miss:
+    movq %r9, %rax
+.Li32fe_ret:
+    ret
+
+.Li32fe_hit_vec:
+    vzeroupper
+    bsfl %ecx, %eax
+    subq %r8, %rdi
+    shrq $2, %rdi
+    addq %rdi, %rax
+    ret
+
+.Li32fe_hit_tail:
+    movq %rdi, %rax
+    subq %r8, %rax
+    shrq $2, %rax
+    ret
+.size kn_i32_find_eq_avx2, .-kn_i32_find_eq_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits
