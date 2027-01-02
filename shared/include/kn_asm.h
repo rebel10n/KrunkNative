@@ -739,6 +739,21 @@ size_t kn_asm_u32_count_lt(const uint32_t *buf, size_t n, uint32_t threshold);
 size_t kn_u16_count_gt_scalar(const uint16_t *buf, size_t n, uint16_t threshold);
 size_t kn_asm_u16_count_gt(const uint16_t *buf, size_t n, uint16_t threshold);
 
+/*
+ * Count uint16_t elements in buf[0..n-1] strictly less than threshold.
+ * Returns 0 when n == 0, buf == NULL, or threshold == 0.
+ */
+size_t kn_u16_count_lt_scalar(const uint16_t *buf, size_t n, uint16_t threshold);
+size_t kn_asm_u16_count_lt(const uint16_t *buf, size_t n, uint16_t threshold);
+
+/*
+ * Find index of first uint32_t element in buf[0..n-1] strictly greater than
+ * threshold. Returns n when none match, n == 0, buf == NULL, or
+ * threshold == UINT32_MAX.
+ */
+size_t kn_u32_find_gt_scalar(const uint32_t *buf, size_t n, uint32_t threshold);
+size_t kn_asm_u32_find_gt(const uint32_t *buf, size_t n, uint32_t threshold);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -833,6 +848,8 @@ size_t kn_byte_count_lt_avx2(const void *buf, size_t n, uint8_t threshold);
 size_t kn_u32_count_gt_avx2(const uint32_t *buf, size_t n, uint32_t threshold);
 size_t kn_u32_count_lt_avx2(const uint32_t *buf, size_t n, uint32_t threshold);
 size_t kn_u16_count_gt_avx2(const uint16_t *buf, size_t n, uint16_t threshold);
+size_t kn_u16_count_lt_avx2(const uint16_t *buf, size_t n, uint16_t threshold);
+size_t kn_u32_find_gt_avx2(const uint32_t *buf, size_t n, uint32_t threshold);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -976,6 +993,8 @@ size_t kn_byte_count_lt_wasm_simd128(const void *buf, size_t n, uint8_t threshol
 size_t kn_u32_count_gt_wasm_simd128(const uint32_t *buf, size_t n, uint32_t threshold);
 size_t kn_u32_count_lt_wasm_simd128(const uint32_t *buf, size_t n, uint32_t threshold);
 size_t kn_u16_count_gt_wasm_simd128(const uint16_t *buf, size_t n, uint16_t threshold);
+size_t kn_u16_count_lt_wasm_simd128(const uint16_t *buf, size_t n, uint16_t threshold);
+size_t kn_u32_find_gt_wasm_simd128(const uint32_t *buf, size_t n, uint32_t threshold);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
