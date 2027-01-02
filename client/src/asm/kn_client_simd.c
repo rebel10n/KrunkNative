@@ -1963,6 +1963,56 @@ void kn_rgba_blend_lighten_const_alpha_scalar(uint8_t *dst_rgba,
     }
 }
 
+void kn_rgba_blend_overlay_const_alpha_scalar(uint8_t *dst_rgba,
+                                              const uint8_t *src_rgba,
+                                              uint8_t alpha,
+                                              size_t pixel_count) {
+    const uint32_t a = (uint32_t)alpha;
+    const uint32_t inv = 255u - a;
+    for (size_t i = 0; i < pixel_count; i++) {
+        const size_t off = i * 4u;
+        for (size_t c = 0; c < 3u; c++) {
+            const uint32_t s = (uint32_t)src_rgba[off + c];
+            const uint32_t d = (uint32_t)dst_rgba[off + c];
+            uint32_t o;
+            if (s < 128u) {
+                const uint32_t x = 2u * s * d + 128u;
+                o = (x + (x >> 8)) >> 8;
+            } else {
+                const uint32_t x = 2u * (255u - s) * (255u - d) + 128u;
+                o = 255u - ((x + (x >> 8)) >> 8);
+            }
+            const uint32_t bx = o * a + d * inv + 128u;
+            dst_rgba[off + c] = (uint8_t)((bx + (bx >> 8)) >> 8);
+        }
+    }
+}
+
+void kn_rgba_blend_hard_light_const_alpha_scalar(uint8_t *dst_rgba,
+                                                 const uint8_t *src_rgba,
+                                                 uint8_t alpha,
+                                                 size_t pixel_count) {
+    const uint32_t a = (uint32_t)alpha;
+    const uint32_t inv = 255u - a;
+    for (size_t i = 0; i < pixel_count; i++) {
+        const size_t off = i * 4u;
+        for (size_t c = 0; c < 3u; c++) {
+            const uint32_t s = (uint32_t)src_rgba[off + c];
+            const uint32_t d = (uint32_t)dst_rgba[off + c];
+            uint32_t h;
+            if (d < 128u) {
+                const uint32_t x = 2u * s * d + 128u;
+                h = (x + (x >> 8)) >> 8;
+            } else {
+                const uint32_t x = 2u * (255u - s) * (255u - d) + 128u;
+                h = 255u - ((x + (x >> 8)) >> 8);
+            }
+            const uint32_t bx = h * a + d * inv + 128u;
+            dst_rgba[off + c] = (uint8_t)((bx + (bx >> 8)) >> 8);
+        }
+    }
+}
+
 #if defined(__wasm_simd128__)
 
 uint32_t kn_frustum_cull_aabb4_wasm_simd(const float planes[24],
@@ -5756,6 +5806,114 @@ void kn_rgba_blend_lighten_const_alpha_wasm_simd(uint8_t *dst_rgba,
     }
 }
 
+void kn_rgba_blend_overlay_const_alpha_wasm_simd(uint8_t *dst_rgba,
+                                                 const uint8_t *src_rgba,
+                                                 uint8_t alpha,
+                                                 size_t pixel_count) {
+    const v128_t va = wasm_i16x8_splat((int16_t)alpha);
+    const v128_t vinv = wasm_i16x8_splat((int16_t)(255u - (uint32_t)alpha));
+    const v128_t v128 = wasm_i16x8_splat(128);
+    const v128_t mask_rgb = wasm_u32x4_splat(0x00ffffffu);
+    size_t i = 0;
+    for (; i + 4u <= pixel_count; i += 4u) {
+        const size_t off = i * 4u;
+        const v128_t vs = wasm_v128_load(src_rgba + off);
+        const v128_t vd = wasm_v128_load(dst_rgba + off);
+        const v128_t mask = wasm_i8x16_shr(vs, 7);
+        const v128_t sm = wasm_v128_xor(vs, mask);
+        const v128_t dm = wasm_v128_xor(vd, mask);
+        const v128_t sm2 = wasm_i8x16_add(sm, sm);
+
+        v128_t olo = wasm_i16x8_add(
+            wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(sm2),
+                           wasm_u16x8_extend_low_u8x16(dm)),
+            v128);
+        olo = wasm_u16x8_shr(wasm_i16x8_add(olo, wasm_u16x8_shr(olo, 8)), 8);
+
+        v128_t ohi = wasm_i16x8_add(
+            wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(sm2),
+                           wasm_u16x8_extend_high_u8x16(dm)),
+            v128);
+        ohi = wasm_u16x8_shr(wasm_i16x8_add(ohi, wasm_u16x8_shr(ohi, 8)), 8);
+
+        const v128_t vo = wasm_v128_xor(wasm_u8x16_narrow_i16x8(olo, ohi), mask);
+        const v128_t mlo = wasm_u16x8_extend_low_u8x16(vo);
+        const v128_t mhi = wasm_u16x8_extend_high_u8x16(vo);
+        const v128_t dlo = wasm_u16x8_extend_low_u8x16(vd);
+        const v128_t dhi = wasm_u16x8_extend_high_u8x16(vd);
+
+        v128_t lo = wasm_i16x8_add(
+            wasm_i16x8_add(wasm_i16x8_mul(mlo, va), wasm_i16x8_mul(dlo, vinv)), v128);
+        lo = wasm_u16x8_shr(wasm_i16x8_add(lo, wasm_u16x8_shr(lo, 8)), 8);
+
+        v128_t hi = wasm_i16x8_add(
+            wasm_i16x8_add(wasm_i16x8_mul(mhi, va), wasm_i16x8_mul(dhi, vinv)), v128);
+        hi = wasm_u16x8_shr(wasm_i16x8_add(hi, wasm_u16x8_shr(hi, 8)), 8);
+
+        const v128_t res = wasm_u8x16_narrow_i16x8(lo, hi);
+        wasm_v128_store(dst_rgba + off, wasm_v128_bitselect(res, vd, mask_rgb));
+    }
+    if (i < pixel_count) {
+        const size_t off = i * 4u;
+        kn_rgba_blend_overlay_const_alpha_scalar(dst_rgba + off, src_rgba + off,
+                                                 alpha, pixel_count - i);
+    }
+}
+
+void kn_rgba_blend_hard_light_const_alpha_wasm_simd(uint8_t *dst_rgba,
+                                                    const uint8_t *src_rgba,
+                                                    uint8_t alpha,
+                                                    size_t pixel_count) {
+    const v128_t va = wasm_i16x8_splat((int16_t)alpha);
+    const v128_t vinv = wasm_i16x8_splat((int16_t)(255u - (uint32_t)alpha));
+    const v128_t v128 = wasm_i16x8_splat(128);
+    const v128_t mask_rgb = wasm_u32x4_splat(0x00ffffffu);
+    size_t i = 0;
+    for (; i + 4u <= pixel_count; i += 4u) {
+        const size_t off = i * 4u;
+        const v128_t vs = wasm_v128_load(src_rgba + off);
+        const v128_t vd = wasm_v128_load(dst_rgba + off);
+        const v128_t mask = wasm_i8x16_shr(vd, 7);
+        const v128_t dm = wasm_v128_xor(vd, mask);
+        const v128_t sm = wasm_v128_xor(vs, mask);
+        const v128_t dm2 = wasm_i8x16_add(dm, dm);
+
+        v128_t hlo = wasm_i16x8_add(
+            wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(dm2),
+                           wasm_u16x8_extend_low_u8x16(sm)),
+            v128);
+        hlo = wasm_u16x8_shr(wasm_i16x8_add(hlo, wasm_u16x8_shr(hlo, 8)), 8);
+
+        v128_t hhi = wasm_i16x8_add(
+            wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(dm2),
+                           wasm_u16x8_extend_high_u8x16(sm)),
+            v128);
+        hhi = wasm_u16x8_shr(wasm_i16x8_add(hhi, wasm_u16x8_shr(hhi, 8)), 8);
+
+        const v128_t vh = wasm_v128_xor(wasm_u8x16_narrow_i16x8(hlo, hhi), mask);
+        const v128_t mlo = wasm_u16x8_extend_low_u8x16(vh);
+        const v128_t mhi = wasm_u16x8_extend_high_u8x16(vh);
+        const v128_t dlo = wasm_u16x8_extend_low_u8x16(vd);
+        const v128_t dhi = wasm_u16x8_extend_high_u8x16(vd);
+
+        v128_t lo = wasm_i16x8_add(
+            wasm_i16x8_add(wasm_i16x8_mul(mlo, va), wasm_i16x8_mul(dlo, vinv)), v128);
+        lo = wasm_u16x8_shr(wasm_i16x8_add(lo, wasm_u16x8_shr(lo, 8)), 8);
+
+        v128_t hi = wasm_i16x8_add(
+            wasm_i16x8_add(wasm_i16x8_mul(mhi, va), wasm_i16x8_mul(dhi, vinv)), v128);
+        hi = wasm_u16x8_shr(wasm_i16x8_add(hi, wasm_u16x8_shr(hi, 8)), 8);
+
+        const v128_t res = wasm_u8x16_narrow_i16x8(lo, hi);
+        wasm_v128_store(dst_rgba + off, wasm_v128_bitselect(res, vd, mask_rgb));
+    }
+    if (i < pixel_count) {
+        const size_t off = i * 4u;
+        kn_rgba_blend_hard_light_const_alpha_scalar(dst_rgba + off, src_rgba + off,
+                                                    alpha, pixel_count - i);
+    }
+}
+
 void kn_rgba_blend_exclusion_const_alpha_wasm_simd(uint8_t *dst_rgba,
                                                    const uint8_t *src_rgba,
                                                    uint8_t alpha,
@@ -6326,6 +6484,16 @@ extern void kn_rgba_blend_lighten_const_alpha_avx2(uint8_t *dst_rgba,
                                                    uint8_t alpha,
                                                    size_t pixel_count) __attribute__((weak));
 
+extern void kn_rgba_blend_overlay_const_alpha_avx2(uint8_t *dst_rgba,
+                                                   const uint8_t *src_rgba,
+                                                   uint8_t alpha,
+                                                   size_t pixel_count) __attribute__((weak));
+
+extern void kn_rgba_blend_hard_light_const_alpha_avx2(uint8_t *dst_rgba,
+                                                      const uint8_t *src_rgba,
+                                                      uint8_t alpha,
+                                                      size_t pixel_count) __attribute__((weak));
+
 int kn_client_asm_has_avx2_fma(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -6737,6 +6905,14 @@ static int kn_client_asm_use_avx2_rgba_blend_darken_const_alpha(void) {
 
 static int kn_client_asm_use_avx2_rgba_blend_lighten_const_alpha(void) {
     return kn_rgba_blend_lighten_const_alpha_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
+static int kn_client_asm_use_avx2_rgba_blend_overlay_const_alpha(void) {
+    return kn_rgba_blend_overlay_const_alpha_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
+static int kn_client_asm_use_avx2_rgba_blend_hard_light_const_alpha(void) {
+    return kn_rgba_blend_hard_light_const_alpha_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
 #else
@@ -8543,5 +8719,39 @@ void kn_rgba_blend_lighten_const_alpha(uint8_t *dst_rgba,
     kn_rgba_blend_lighten_const_alpha_wasm_simd(dst_rgba, src_rgba, alpha, pixel_count);
 #else
     kn_rgba_blend_lighten_const_alpha_scalar(dst_rgba, src_rgba, alpha, pixel_count);
+#endif
+}
+
+void kn_rgba_blend_overlay_const_alpha(uint8_t *dst_rgba,
+                                       const uint8_t *src_rgba,
+                                       uint8_t alpha,
+                                       size_t pixel_count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_blend_overlay_const_alpha()) {
+        kn_rgba_blend_overlay_const_alpha_avx2(dst_rgba, src_rgba, alpha, pixel_count);
+        return;
+    }
+    kn_rgba_blend_overlay_const_alpha_scalar(dst_rgba, src_rgba, alpha, pixel_count);
+#elif defined(__wasm_simd128__)
+    kn_rgba_blend_overlay_const_alpha_wasm_simd(dst_rgba, src_rgba, alpha, pixel_count);
+#else
+    kn_rgba_blend_overlay_const_alpha_scalar(dst_rgba, src_rgba, alpha, pixel_count);
+#endif
+}
+
+void kn_rgba_blend_hard_light_const_alpha(uint8_t *dst_rgba,
+                                          const uint8_t *src_rgba,
+                                          uint8_t alpha,
+                                          size_t pixel_count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_blend_hard_light_const_alpha()) {
+        kn_rgba_blend_hard_light_const_alpha_avx2(dst_rgba, src_rgba, alpha, pixel_count);
+        return;
+    }
+    kn_rgba_blend_hard_light_const_alpha_scalar(dst_rgba, src_rgba, alpha, pixel_count);
+#elif defined(__wasm_simd128__)
+    kn_rgba_blend_hard_light_const_alpha_wasm_simd(dst_rgba, src_rgba, alpha, pixel_count);
+#else
+    kn_rgba_blend_hard_light_const_alpha_scalar(dst_rgba, src_rgba, alpha, pixel_count);
 #endif
 }

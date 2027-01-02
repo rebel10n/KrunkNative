@@ -792,6 +792,14 @@ extern "C" {
  * kn_rgba_blend_lighten_const_alpha* computes per-pixel lighten
  * lt = max(src.rgb, dst.rgb) and blends onto destination RGB using constant
  * alpha with exact div255 rounding while leaving destination alpha untouched.
+ *
+ * kn_rgba_blend_overlay_const_alpha* computes per-pixel overlay(src.rgb, dst.rgb)
+ * (branching on src < 128) and blends onto destination RGB using constant alpha
+ * with exact div255 rounding while leaving destination alpha untouched.
+ *
+ * kn_rgba_blend_hard_light_const_alpha* computes per-pixel hard light(src.rgb, dst.rgb)
+ * (branching on dst < 128) and blends onto destination RGB using constant alpha
+ * with exact div255 rounding while leaving destination alpha untouched.
  */
 
 enum {
@@ -1320,6 +1328,16 @@ void kn_rgba_blend_lighten_const_alpha_scalar(uint8_t *dst_rgba,
                                               uint8_t alpha,
                                               size_t pixel_count);
 
+void kn_rgba_blend_overlay_const_alpha_scalar(uint8_t *dst_rgba,
+                                              const uint8_t *src_rgba,
+                                              uint8_t alpha,
+                                              size_t pixel_count);
+
+void kn_rgba_blend_hard_light_const_alpha_scalar(uint8_t *dst_rgba,
+                                                 const uint8_t *src_rgba,
+                                                 uint8_t alpha,
+                                                 size_t pixel_count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -1839,6 +1857,16 @@ void kn_rgba_blend_lighten_const_alpha(uint8_t *dst_rgba,
                                        const uint8_t *src_rgba,
                                        uint8_t alpha,
                                        size_t pixel_count);
+
+void kn_rgba_blend_overlay_const_alpha(uint8_t *dst_rgba,
+                                       const uint8_t *src_rgba,
+                                       uint8_t alpha,
+                                       size_t pixel_count);
+
+void kn_rgba_blend_hard_light_const_alpha(uint8_t *dst_rgba,
+                                          const uint8_t *src_rgba,
+                                          uint8_t alpha,
+                                          size_t pixel_count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -2363,6 +2391,16 @@ void kn_rgba_blend_lighten_const_alpha_avx2(uint8_t *dst_rgba,
                                             const uint8_t *src_rgba,
                                             uint8_t alpha,
                                             size_t pixel_count);
+
+void kn_rgba_blend_overlay_const_alpha_avx2(uint8_t *dst_rgba,
+                                            const uint8_t *src_rgba,
+                                            uint8_t alpha,
+                                            size_t pixel_count);
+
+void kn_rgba_blend_hard_light_const_alpha_avx2(uint8_t *dst_rgba,
+                                               const uint8_t *src_rgba,
+                                               uint8_t alpha,
+                                               size_t pixel_count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -2885,6 +2923,16 @@ void kn_rgba_blend_lighten_const_alpha_wasm_simd(uint8_t *dst_rgba,
                                                  const uint8_t *src_rgba,
                                                  uint8_t alpha,
                                                  size_t pixel_count);
+
+void kn_rgba_blend_overlay_const_alpha_wasm_simd(uint8_t *dst_rgba,
+                                                 const uint8_t *src_rgba,
+                                                 uint8_t alpha,
+                                                 size_t pixel_count);
+
+void kn_rgba_blend_hard_light_const_alpha_wasm_simd(uint8_t *dst_rgba,
+                                                    const uint8_t *src_rgba,
+                                                    uint8_t alpha,
+                                                    size_t pixel_count);
 #endif
 
 #ifdef __cplusplus
