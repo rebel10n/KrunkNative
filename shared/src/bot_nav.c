@@ -1536,19 +1536,6 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
             break;
         }
         const NavNode *nd = &nodes[n];
-        const float dx_g = gx - nd->x, dz_g = gz - nd->z;
-        const float abs_dy_g = fabsf(gy - nd->y);
-        if (abs_dy_g < closest_h) {
-            const float rem = closest_h - abs_dy_g;
-            const float dsq_g = dx_g * dx_g + dz_g * dz_g;
-            if (dsq_g <= rem * rem * 1.00001f) {
-                const float h = sqrtf(dsq_g) + abs_dy_g;
-                if (h < closest_h) {
-                    closest_h = h;
-                    closest = n;
-                }
-            }
-        }
         const float gn = state[n].g;
         int stop = 0;
         if (__builtin_expect(!has_penalty, 1)) {
@@ -1615,6 +1602,26 @@ int bot_nav_find_path(Game *game, const vec3 from, const vec3 to, BotPath *out) 
                 const NavNodeXZ mxz = node_xz[m];
                 const float mdx = gx - mxz.x, mdz = gz - mxz.z;
                 if (!heap_push_fast(nav, &heap, &heap_cap, &size, m, cost + sqrtf(mdx * mdx + mdz * mdz)) || size >= max_heap) break;
+            }
+        }
+    }
+    if (!found) {
+        const int nc = nav->node_count;
+        for (int idx = 0; idx < nc; idx++) {
+            if (state_gen[idx] != closed_gen) continue;
+            const NavNode *nd = &nodes[idx];
+            const float abs_dy_g = fabsf(gy - nd->y);
+            if (abs_dy_g < closest_h) {
+                const float rem = closest_h - abs_dy_g;
+                const float dx_g = gx - nd->x, dz_g = gz - nd->z;
+                const float dsq_g = dx_g * dx_g + dz_g * dz_g;
+                if (dsq_g <= rem * rem * 1.00001f) {
+                    const float h = sqrtf(dsq_g) + abs_dy_g;
+                    if (h < closest_h) {
+                        closest_h = h;
+                        closest = idx;
+                    }
+                }
             }
         }
     }
