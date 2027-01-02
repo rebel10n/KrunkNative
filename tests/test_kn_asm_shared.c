@@ -7153,6 +7153,93 @@ static int test_u16_find_gt(uint32_t *out_mismatches) {
     return mismatches != 0 ? 1 : 0;
 }
 
+static int test_u16_find_lt(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    const size_t max_n = 131072u;
+    uint16_t *raw = (uint16_t *)malloc((max_n + 32u) * sizeof(uint16_t));
+    if (!raw) { *out_mismatches = 1; return 1; }
+    static const uint16_t threshs[6] = {
+        0u, 1u, 0x7fffu, 0x8000u, 0xfffeu, 0xffffu
+    };
+
+    if (kn_asm_u16_find_lt(NULL, 0, 0u) != 0u ||
+        kn_asm_u16_find_lt(NULL, 19, 10u) != 19u ||
+        kn_asm_u16_find_lt(raw, 0, 127u) != 0u ||
+        kn_asm_u16_find_lt(raw, 100, 0u) != 100u) {
+        mismatches++;
+    }
+    for (size_t off = 0; off < 4; off++) {
+        uint16_t *base = raw + off + 4;
+        for (size_t n = 0; n <= 65; n++) {
+            for (size_t ti = 0; ti < 6; ti++) {
+                uint16_t th = threshs[ti];
+                for (size_t i = 0; i < n; i++) base[i] = th;
+                base[-1] = 0u;
+                base[n] = 0u;
+                if (kn_asm_u16_find_lt(base, n, th) != n) mismatches++;
+                if (n > 0 && th > 0u) {
+                    size_t hit = n > 1 ? (n / 2) : 0;
+                    base[hit] = (uint16_t)(th - 1u);
+                    if (kn_u16_find_lt_scalar(base, n, th) != kn_asm_u16_find_lt(base, n, th)) {
+                        mismatches++;
+                    }
+                    base[0] = 0u;
+                    if (kn_asm_u16_find_lt(base, n, th) != 0u) mismatches++;
+                }
+            }
+        }
+    }
+    uint16_t *big = raw + 5;
+    for (size_t i = 0; i < max_n; i++) big[i] = 0x8000u;
+    big[max_n - 1u] = 0x7fffu;
+    if (kn_asm_u16_find_lt(big, max_n, 0x8000u) != max_n - 1u) mismatches++;
+    free(raw);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
+static int test_i16_count_gt(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    const size_t max_n = 131072u;
+    int16_t *raw = (int16_t *)malloc((max_n + 32u) * sizeof(int16_t));
+    if (!raw) { *out_mismatches = 1; return 1; }
+    static const int16_t threshs[6] = {
+        -32768, -32767, -1, 0, 32766, 32767
+    };
+
+    if (kn_asm_i16_count_gt(NULL, 0, 0) != 0u ||
+        kn_asm_i16_count_gt(NULL, 19, -10) != 0u ||
+        kn_asm_i16_count_gt(raw, 0, 0) != 0u ||
+        kn_asm_i16_count_gt(raw, 100, 32767) != 0u) {
+        mismatches++;
+    }
+    for (size_t off = 0; off < 4; off++) {
+        int16_t *base = raw + off + 4;
+        for (size_t n = 0; n <= 65; n++) {
+            for (size_t i = 0; i < n; i++) base[i] = (int16_t)(rng_next() & 0xffffu);
+            base[-1] = 32767;
+            base[n] = 32767;
+            for (size_t ti = 0; ti < 6; ti++) {
+                int16_t th = threshs[ti];
+                if (kn_i16_count_gt_scalar(base, n, th) != kn_asm_i16_count_gt(base, n, th)) {
+                    mismatches++;
+                }
+            }
+        }
+    }
+    int16_t *big = raw + 5;
+    for (size_t i = 0; i < max_n; i++) big[i] = (int16_t)(rng_next() & 0xffffu);
+    for (size_t ti = 0; ti < 6; ti++) {
+        int16_t th = threshs[ti];
+        if (kn_i16_count_gt_scalar(big, max_n, th) != kn_asm_i16_count_gt(big, max_n, th)) {
+            mismatches++;
+        }
+    }
+    free(raw);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -9507,8 +9594,42 @@ static void bench_all(void) {
                 double bytes = (double)(sz * 2u);
                 printf("BENCH u16_find_gt_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
                        sz, t_scalar, bytes / t_scalar, t_asm, bytes / t_asm, t_scalar / t_asm);
+                hbuf[sz - 1u] = 50u;
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) acc ^= (uint32_t)kn_u16_find_lt_scalar(hbuf, sz, 75u);
+                t_scalar = (now_ns() - t0) / (double)iters;
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) acc ^= (uint32_t)kn_asm_u16_find_lt(hbuf, sz, 75u);
+                t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= acc;
+                hbuf[sz - 1u] = 100u;
+                printf("BENCH u16_find_lt_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, bytes / t_scalar, t_asm, bytes / t_asm, t_scalar / t_asm);
             }
             free(hbuf);
+        }
+    }
+    {
+        static const size_t isizes[3] = {2048u, 32768u, 131072u};
+        int16_t *ibuf = (int16_t *)malloc(131072u * sizeof(int16_t));
+        if (ibuf) {
+            for (size_t k = 0; k < 131072u; k++) ibuf[k] = (int16_t)(k * 40503u + 19u);
+            for (size_t bi = 0; bi < 3; bi++) {
+                size_t sz = isizes[bi];
+                int iters = (sz <= 2048) ? 200000 : (sz <= 32768) ? 20000 : 5000;
+                uint32_t acc = 0;
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) acc ^= (uint32_t)kn_i16_count_gt_scalar(ibuf, sz, 0);
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) acc ^= (uint32_t)kn_asm_i16_count_gt(ibuf, sz, 0);
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= acc;
+                double bytes = (double)(sz * 2u);
+                printf("BENCH i16_count_gt_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, bytes / t_scalar, t_asm, bytes / t_asm, t_scalar / t_asm);
+            }
+            free(ibuf);
         }
     }
 }
@@ -9754,6 +9875,14 @@ int main(void) {
     int rc_u16fg = test_u16_find_gt(&u16fg_mm);
     printf("PARITY u16_find_gt: mismatches=%u  status=%s\n", u16fg_mm, rc_u16fg == 0 ? "PASS" : "FAIL");
 
+    uint32_t u16fl_mm = 0;
+    int rc_u16fl = test_u16_find_lt(&u16fl_mm);
+    printf("PARITY u16_find_lt: mismatches=%u  status=%s\n", u16fl_mm, rc_u16fl == 0 ? "PASS" : "FAIL");
+
+    uint32_t i16cg_mm = 0;
+    int rc_i16cg = test_i16_count_gt(&i16cg_mm);
+    printf("PARITY i16_count_gt: mismatches=%u  status=%s\n", i16cg_mm, rc_i16cg == 0 ? "PASS" : "FAIL");
+
     uint32_t aabb_mm = 0;
     int rc_aabb = test_aabb_overlap4(&aabb_mm);
     printf("PARITY aabb_overlap4: mismatches=%u  status=%s\n", aabb_mm, rc_aabb == 0 ? "PASS" : "FAIL");
@@ -9875,7 +10004,7 @@ int main(void) {
 
     if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_hdec || rc_b64 || rc_b64d || rc_b64ud || rc_jes || rc_tl || rc_tu || rc_mc2 || rc_mc1 || rc_aec || rc_meq || rc_bc || rc_mcn || rc_xks || rc_bmm || rc_miz || rc_dig || rc_u32s || rc_ahex || rc_u32mm || rc_aprn || rc_u32eq || rc_aalp || rc_brep || rc_aaln || rc_atrm || rc_atrr || rc_u16mm || rc_i16mm || rc_i16am || rc_aupp || rc_alow || rc_i32mm || rc_i32am || rc_u16s || rc_u16eq || rc_aabb || rc_dist || rc_vel ||
         rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp ||
-        rc_obb || rc_sw || rc_slerp || rc_ms_obb || rc_i16s || rc_bfg || rc_bfl || rc_u32fe || rc_u32fne || rc_u16fe || rc_u16fne || rc_bcg || rc_bcl || rc_u32cg || rc_u32cl || rc_u16cg || rc_u16cl || rc_u32fg || rc_u32fl || rc_u16fg) {
+        rc_obb || rc_sw || rc_slerp || rc_ms_obb || rc_i16s || rc_bfg || rc_bfl || rc_u32fe || rc_u32fne || rc_u16fe || rc_u16fne || rc_bcg || rc_bcl || rc_u32cg || rc_u32cl || rc_u16cg || rc_u16cl || rc_u32fg || rc_u32fl || rc_u16fg || rc_u16fl || rc_i16cg) {
         return 1;
     }
 
