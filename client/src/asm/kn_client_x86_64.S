@@ -8188,6 +8188,247 @@ kn_rgba_fill_rgb_keep_alpha_avx2:
     ret
     .size kn_rgba_fill_rgb_keep_alpha_avx2, .-kn_rgba_fill_rgb_keep_alpha_avx2
 
+
+/*
+ * void kn_rgba_soft_mask_u8_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     const uint8_t *mask,     // %rdx
+ *     size_t pixel_count)      // %rcx
+ *
+ * Multiplies every pixel's alpha channel by a separate 8-bit mask[i] array
+ * using exact div255 rounding, preserving R, G, B untouched:
+ *   x = src[4*i + 3] * mask[i] + 128
+ *   dst[4*i + 3] = (x + (x >> 8)) >> 8
+ * Processes 8 px/iter (YMM), 4 px (XMM), and 1 px (4 B + 1 B mask) tail.
+ * Zero stack allocation; safe in-place dst == src; zero over-read; 0-LSB
+ * exact parity with scalar.
+ */
+    .globl kn_rgba_soft_mask_u8_avx2
+    .type  kn_rgba_soft_mask_u8_avx2, @function
+    .p2align 4
+kn_rgba_soft_mask_u8_avx2:
+    testq           %rcx, %rcx
+    jz              .Lsmask_ret
+
+    movl            $128, %eax
+    vmovd           %eax, %xmm4
+    vpbroadcastw    %xmm4, %ymm4            /* 128 (u16x16) */
+
+    movl            $0x00ffffff, %eax
+    vmovd           %eax, %xmm5
+    vpbroadcastd    %xmm5, %ymm5            /* RGB keep mask */
+
+    cmpq            $8, %rcx
+    jb              .Lsmask_tail4
+
+    .p2align 4
+.Lsmask_loop8:
+    vmovdqu         0(%rsi), %ymm0          /* 8 src pixels */
+    vpmovzxbd       0(%rdx), %ymm2          /* 8 mask bytes -> 8 u32 lanes */
+    vpsrld          $24, %ymm0, %ymm1       /* [a, 0] per dword */
+    vpmullw         %ymm2, %ymm1, %ymm1     /* low u16: a * mask */
+    vpaddw          %ymm4, %ymm1, %ymm1     /* low u16: a * mask + 128 */
+    vpsrlw          $8, %ymm1, %ymm3
+    vpaddw          %ymm3, %ymm1, %ymm1     /* low u16: x + (x >> 8) */
+    vpsrlw          $8, %ymm1, %ymm1        /* low u16: masked alpha */
+    vpslld          $24, %ymm1, %ymm1       /* move to byte 3; clear low 24b */
+    vpand           %ymm5, %ymm0, %ymm0     /* keep src RGB */
+    vpor            %ymm1, %ymm0, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    addq            $8, %rdx
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lsmask_loop8
+
+.Lsmask_tail4:
+    cmpq            $4, %rcx
+    jb              .Lsmask_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vpmovzxbd       0(%rdx), %xmm2          /* 4 mask bytes -> 4 u32 lanes */
+    vpsrld          $24, %xmm0, %xmm1
+    vpmullw         %xmm2, %xmm1, %xmm1
+    vpaddw          %xmm4, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm3
+    vpaddw          %xmm3, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+    vpslld          $24, %xmm1, %xmm1
+    vpand           %xmm5, %xmm0, %xmm0
+    vpor            %xmm1, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    addq            $4, %rdx
+    subq            $4, %rcx
+
+.Lsmask_tail1:
+    testq           %rcx, %rcx
+    jz              .Lsmask_done
+
+    .p2align 4
+.Lsmask_tloop:
+    vmovd           0(%rsi), %xmm0
+    movzbl          0(%rdx), %eax
+    vmovd           %eax, %xmm2
+    vpsrld          $24, %xmm0, %xmm1
+    vpmullw         %xmm2, %xmm1, %xmm1
+    vpaddw          %xmm4, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm3
+    vpaddw          %xmm3, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+    vpslld          $24, %xmm1, %xmm1
+    vpand           %xmm5, %xmm0, %xmm0
+    vpor            %xmm1, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    incq            %rdx
+    decq            %rcx
+    jnz             .Lsmask_tloop
+
+.Lsmask_done:
+    vzeroupper
+.Lsmask_ret:
+    ret
+    .size kn_rgba_soft_mask_u8_avx2, .-kn_rgba_soft_mask_u8_avx2
+
+
+/*
+ * void kn_rgba_premul_alpha_const_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     uint8_t alpha,           // %dl
+ *     size_t pixel_count)      // %rcx
+ *
+ * Scales R, G, B bytes by constant alpha in [0, 255] using exact div255
+ * rounding while leaving the A byte untouched:
+ *   x = src[4*i + c] * alpha + 128
+ *   dst[4*i + c] = (x + (x >> 8)) >> 8  for c in {0, 1, 2}
+ *   dst[4*i + 3] = src[4*i + 3]
+ * Max intermediate value is 255*255 + 128 + 254 = 65407 <= 65535 (unsigned
+ * u16 exact). Processes 8 px/iter (YMM), 4 px (XMM), and 1 px (4 B) tail.
+ * Zero stack allocation; safe in-place dst == src; zero over-read; 0-LSB
+ * exact parity with scalar.
+ */
+    .globl kn_rgba_premul_alpha_const_avx2
+    .type  kn_rgba_premul_alpha_const_avx2, @function
+    .p2align 4
+kn_rgba_premul_alpha_const_avx2:
+    testq           %rcx, %rcx
+    jz              .Lpacon_ret
+
+    movzbl          %dl, %eax
+    vmovd           %eax, %xmm4
+    vpbroadcastw    %xmm4, %ymm4            /* alpha (u16x16) */
+
+    movl            $128, %eax
+    vmovd           %eax, %xmm5
+    vpbroadcastw    %xmm5, %ymm5            /* 128 (u16x16) */
+
+    movl            $0x00ffffff, %eax
+    vmovd           %eax, %xmm6
+    vpbroadcastd    %xmm6, %ymm6            /* RGB mask */
+    vpxor           %ymm7, %ymm7, %ymm7     /* zero for unpack */
+
+    cmpq            $8, %rcx
+    jb              .Lpacon_tail4
+
+    .p2align 4
+.Lpacon_loop8:
+    vmovdqu         0(%rsi), %ymm0          /* src */
+
+    vpunpcklbw      %ymm7, %ymm0, %ymm1
+    vpmullw         %ymm4, %ymm1, %ymm1
+    vpaddw          %ymm5, %ymm1, %ymm1
+    vpsrlw          $8, %ymm1, %ymm2
+    vpaddw          %ymm2, %ymm1, %ymm1
+    vpsrlw          $8, %ymm1, %ymm1
+
+    vpunpckhbw      %ymm7, %ymm0, %ymm2
+    vpmullw         %ymm4, %ymm2, %ymm2
+    vpaddw          %ymm5, %ymm2, %ymm2
+    vpsrlw          $8, %ymm2, %ymm3
+    vpaddw          %ymm3, %ymm2, %ymm2
+    vpsrlw          $8, %ymm2, %ymm2
+
+    vpackuswb       %ymm2, %ymm1, %ymm1
+    vpand           %ymm6, %ymm1, %ymm1     /* scaled RGB */
+    vpandn          %ymm0, %ymm6, %ymm0     /* original src A */
+    vpor            %ymm0, %ymm1, %ymm1
+    vmovdqu         %ymm1, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lpacon_loop8
+
+.Lpacon_tail4:
+    cmpq            $4, %rcx
+    jb              .Lpacon_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+
+    vpunpcklbw      %xmm7, %xmm0, %xmm1
+    vpmullw         %xmm4, %xmm1, %xmm1
+    vpaddw          %xmm5, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm2
+    vpaddw          %xmm2, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+
+    vpunpckhbw      %xmm7, %xmm0, %xmm2
+    vpmullw         %xmm4, %xmm2, %xmm2
+    vpaddw          %xmm5, %xmm2, %xmm2
+    vpsrlw          $8, %xmm2, %xmm3
+    vpaddw          %xmm3, %xmm2, %xmm2
+    vpsrlw          $8, %xmm2, %xmm2
+
+    vpackuswb       %xmm2, %xmm1, %xmm1
+    vpand           %xmm6, %xmm1, %xmm1
+    vpandn          %xmm0, %xmm6, %xmm0
+    vpor            %xmm0, %xmm1, %xmm1
+    vmovdqu         %xmm1, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    subq            $4, %rcx
+
+.Lpacon_tail1:
+    testq           %rcx, %rcx
+    jz              .Lpacon_done
+
+    .p2align 4
+.Lpacon_tloop:
+    vmovd           0(%rsi), %xmm0
+    vpmovzxbw       %xmm0, %xmm1
+    vpmullw         %xmm4, %xmm1, %xmm1
+    vpaddw          %xmm5, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm2
+    vpaddw          %xmm2, %xmm1, %xmm1
+    vpsrlw          $8, %xmm1, %xmm1
+    vpackuswb       %xmm1, %xmm1, %xmm1
+    vpand           %xmm6, %xmm1, %xmm1
+    vpandn          %xmm0, %xmm6, %xmm0
+    vpor            %xmm0, %xmm1, %xmm1
+    vmovd           %xmm1, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    decq            %rcx
+    jnz             .Lpacon_tloop
+
+.Lpacon_done:
+    vzeroupper
+.Lpacon_ret:
+    ret
+    .size kn_rgba_premul_alpha_const_avx2, .-kn_rgba_premul_alpha_const_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:

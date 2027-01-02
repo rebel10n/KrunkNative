@@ -519,6 +519,26 @@ extern "C" {
  *   dst[4*i + 3]    = dst[4*i + 3]
  * No-op when pixel_count == 0. Safe in-place and unaligned pointers.
  * 0-LSB exact parity across scalar, x86_64 AVX2, and WASM SIMD128.
+ *
+ * kn_rgba_soft_mask_u8* multiplies every pixel's alpha channel by a separate
+ * 8-bit mask[i] array using exact div255 rounding, preserving R, G, B bytes
+ * untouched:
+ *   x = src[4*i + 3] * mask[i] + 128
+ *   dst[4*i + 0..2] = src[4*i + 0..2]
+ *   dst[4*i + 3]    = (x + (x >> 8)) >> 8
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
+ * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
+ * WASM SIMD128.
+ *
+ * kn_rgba_premul_alpha_const* scales every pixel's R, G, B channels by
+ * constant alpha in [0, 255] using exact div255 rounding while leaving the
+ * alpha byte untouched:
+ *   x = src[4*i + c] * alpha + 128
+ *   dst[4*i + c] = (x + (x >> 8)) >> 8  for c in {0, 1, 2}
+ *   dst[4*i + 3] = src[4*i + 3]
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
+ * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
+ * WASM SIMD128.
  */
 
 enum {
@@ -908,6 +928,16 @@ void kn_rgba_fill_rgb_keep_alpha_scalar(uint8_t *dst_rgba,
                                         uint8_t b,
                                         size_t pixel_count);
 
+void kn_rgba_soft_mask_u8_scalar(uint8_t *dst_rgba,
+                                 const uint8_t *src_rgba,
+                                 const uint8_t *mask,
+                                 size_t pixel_count);
+
+void kn_rgba_premul_alpha_const_scalar(uint8_t *dst_rgba,
+                                       const uint8_t *src_rgba,
+                                       uint8_t alpha,
+                                       size_t pixel_count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -1288,6 +1318,16 @@ void kn_rgba_fill_rgb_keep_alpha(uint8_t *dst_rgba,
                                  uint8_t g,
                                  uint8_t b,
                                  size_t pixel_count);
+
+void kn_rgba_soft_mask_u8(uint8_t *dst_rgba,
+                          const uint8_t *src_rgba,
+                          const uint8_t *mask,
+                          size_t pixel_count);
+
+void kn_rgba_premul_alpha_const(uint8_t *dst_rgba,
+                                const uint8_t *src_rgba,
+                                uint8_t alpha,
+                                size_t pixel_count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -1673,6 +1713,16 @@ void kn_rgba_fill_rgb_keep_alpha_avx2(uint8_t *dst_rgba,
                                       uint8_t g,
                                       uint8_t b,
                                       size_t pixel_count);
+
+void kn_rgba_soft_mask_u8_avx2(uint8_t *dst_rgba,
+                               const uint8_t *src_rgba,
+                               const uint8_t *mask,
+                               size_t pixel_count);
+
+void kn_rgba_premul_alpha_const_avx2(uint8_t *dst_rgba,
+                                     const uint8_t *src_rgba,
+                                     uint8_t alpha,
+                                     size_t pixel_count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -2056,6 +2106,16 @@ void kn_rgba_fill_rgb_keep_alpha_wasm_simd(uint8_t *dst_rgba,
                                            uint8_t g,
                                            uint8_t b,
                                            size_t pixel_count);
+
+void kn_rgba_soft_mask_u8_wasm_simd(uint8_t *dst_rgba,
+                                    const uint8_t *src_rgba,
+                                    const uint8_t *mask,
+                                    size_t pixel_count);
+
+void kn_rgba_premul_alpha_const_wasm_simd(uint8_t *dst_rgba,
+                                          const uint8_t *src_rgba,
+                                          uint8_t alpha,
+                                          size_t pixel_count);
 #endif
 
 #ifdef __cplusplus
