@@ -322,6 +322,16 @@ void kn_asm_vec3_lerp_batch(
     float t,
     size_t count);
 
+/*
+ * Exact RFC 3629 UTF-8 validation.
+ * Returns 1 if the len bytes at s form valid UTF-8, 0 otherwise.
+ * Rejects overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), code points
+ * above U+10FFFF, stray continuation bytes, and truncated multi-byte sequences.
+ * Returns 1 when len == 0 (even if s == NULL).
+ */
+int kn_utf8_valid_scalar(const uint8_t *s, size_t len);
+int kn_asm_utf8_valid(const uint8_t *s, size_t len);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -366,6 +376,7 @@ void kn_quat_slerp4_avx2(
 uint32_t kn_crc32c_sse42(uint32_t seed, const uint8_t *data, size_t len);
 void kn_ws_unmask_avx2(uint8_t *buf, size_t len, uint32_t mask);
 void kn_ws_mask_copy_avx2(uint8_t *dst, const uint8_t *src, size_t len, uint32_t mask);
+int kn_utf8_valid_avx2(const uint8_t *s, size_t len);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -459,6 +470,7 @@ void kn_quat_slerp4_wasm_simd128(
 
 void kn_ws_unmask_wasm_simd128(uint8_t *buf, size_t len, uint32_t mask);
 void kn_ws_mask_copy_wasm_simd128(uint8_t *dst, const uint8_t *src, size_t len, uint32_t mask);
+int kn_utf8_valid_wasm_simd128(const uint8_t *s, size_t len);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],

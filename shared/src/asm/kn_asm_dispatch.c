@@ -390,6 +390,46 @@ void kn_ws_mask_copy_scalar(uint8_t *dst, const uint8_t *src, size_t len, uint32
     }
 }
 
+int kn_utf8_valid_scalar(const uint8_t *s, size_t len) {
+    if (len == 0) {
+        return 1;
+    }
+    if (!s) {
+        return 0;
+    }
+    size_t i = 0;
+    while (i < len) {
+        uint8_t c = s[i];
+        if (c < 0x80u) {
+            i++;
+            continue;
+        }
+        size_t n;
+        uint32_t cp;
+        if (c >= 0xc2u && c <= 0xdfu) { n = 1; cp = c & 0x1fu; }
+        else if (c >= 0xe0u && c <= 0xefu) { n = 2; cp = c & 0x0fu; }
+        else if (c >= 0xf0u && c <= 0xf4u) { n = 3; cp = c & 0x07u; }
+        else { return 0; }
+        if (n >= len - i) {
+            return 0;
+        }
+        for (size_t k = 1; k <= n; k++) {
+            uint8_t cont = s[i + k];
+            if ((cont & 0xc0u) != 0x80u) {
+                return 0;
+            }
+            cp = (cp << 6) | (cont & 0x3fu);
+        }
+        if ((n == 2 && cp < 0x800u) ||
+            (n == 3 && (cp < 0x10000u || cp > 0x10ffffu)) ||
+            (cp >= 0xd800u && cp <= 0xdfffu)) {
+            return 0;
+        }
+        i += n + 1;
+    }
+    return 1;
+}
+
 uint32_t kn_aabb_overlap4_scalar(
     const float qmin[3],
     const float qmax[3],
@@ -969,6 +1009,103 @@ void kn_ws_mask_copy_wasm_simd128(uint8_t *dst, const uint8_t *src, size_t len, 
     }
 }
 
+int kn_utf8_valid_wasm_simd128(const uint8_t *s, size_t len) {
+    if (len == 0) {
+        return 1;
+    }
+    if (!s) {
+        return 0;
+    }
+    const v128_t b1_hi = wasm_u8x16_make(
+        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+        0x02, 0x02, 0x02, 0x02, 0x05, 0x01, 0x19, 0xE1);
+    const v128_t b1_lo = wasm_u8x16_make(
+        0x2F, 0x07, 0x03, 0x03, 0x43, 0x83, 0x83, 0x83,
+        0x83, 0x83, 0x83, 0x83, 0x83, 0x93, 0x83, 0x83);
+    const v128_t b2_hi = wasm_u8x16_make(
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0xAE, 0xCE, 0xD6, 0xD6, 0x01, 0x01, 0x01, 0x01);
+    const v128_t inc_thresh = wasm_u8x16_make(
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xEF, 0xDF, 0xBF);
+    const v128_t c0f = wasm_i8x16_splat(0x0F);
+    const v128_t cdf = wasm_i8x16_splat((int8_t)0xDF);
+    const v128_t cef = wasm_i8x16_splat((int8_t)0xEF);
+    const v128_t c02 = wasm_i8x16_splat(0x02);
+    const v128_t zero = wasm_i8x16_splat(0);
+
+    v128_t prev = zero;
+    v128_t prev_inc = zero;
+    v128_t err = zero;
+    size_t i = 0;
+
+    while (i + 16 <= len) {
+        if (!wasm_v128_any_true(prev_inc) && i + 32 <= len) {
+            v128_t a = wasm_v128_load(s + i);
+            v128_t b = wasm_v128_load(s + i + 16);
+            if (wasm_i8x16_bitmask(wasm_v128_or(a, b)) == 0) {
+                if (wasm_v128_any_true(err)) {
+                    return 0;
+                }
+                prev = zero;
+                i += 32;
+                continue;
+            }
+        }
+        v128_t cur = wasm_v128_load(s + i);
+        if (wasm_i8x16_bitmask(cur) == 0) {
+            err = wasm_v128_or(err, prev_inc);
+            if (wasm_v128_any_true(err)) {
+                return 0;
+            }
+            prev = zero;
+            prev_inc = zero;
+            i += 16;
+            continue;
+        }
+        const v128_t p1 = wasm_i8x16_shuffle(prev, cur,
+            15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30);
+        const v128_t p2 = wasm_i8x16_shuffle(prev, cur,
+            14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29);
+        const v128_t p3 = wasm_i8x16_shuffle(prev, cur,
+            13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28);
+        const v128_t t1 = wasm_i8x16_swizzle(b1_hi, wasm_v128_and(wasm_u16x8_shr(p1, 4), c0f));
+        const v128_t t2 = wasm_i8x16_swizzle(b1_lo, wasm_v128_and(p1, c0f));
+        const v128_t t3 = wasm_i8x16_swizzle(b2_hi, wasm_v128_and(wasm_u16x8_shr(cur, 4), c0f));
+        const v128_t sc = wasm_v128_and(wasm_v128_and(t1, t2), t3);
+        const v128_t mbc_raw = wasm_v128_or(wasm_u8x16_sub_sat(p2, cdf), wasm_u8x16_sub_sat(p3, cef));
+        const v128_t mbc = wasm_v128_and(wasm_i8x16_gt(mbc_raw, zero), c02);
+        err = wasm_v128_or(err, wasm_v128_xor(sc, mbc));
+        prev_inc = wasm_u8x16_sub_sat(cur, inc_thresh);
+        prev = cur;
+        i += 16;
+    }
+
+    if (i < len) {
+        uint8_t tail[16];
+        memset(tail, 0, sizeof(tail));
+        memcpy(tail, s + i, len - i);
+        const v128_t cur = wasm_v128_load(tail);
+        const v128_t p1 = wasm_i8x16_shuffle(prev, cur,
+            15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30);
+        const v128_t p2 = wasm_i8x16_shuffle(prev, cur,
+            14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29);
+        const v128_t p3 = wasm_i8x16_shuffle(prev, cur,
+            13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28);
+        const v128_t t1 = wasm_i8x16_swizzle(b1_hi, wasm_v128_and(wasm_u16x8_shr(p1, 4), c0f));
+        const v128_t t2 = wasm_i8x16_swizzle(b1_lo, wasm_v128_and(p1, c0f));
+        const v128_t t3 = wasm_i8x16_swizzle(b2_hi, wasm_v128_and(wasm_u16x8_shr(cur, 4), c0f));
+        const v128_t sc = wasm_v128_and(wasm_v128_and(t1, t2), t3);
+        const v128_t mbc_raw = wasm_v128_or(wasm_u8x16_sub_sat(p2, cdf), wasm_u8x16_sub_sat(p3, cef));
+        const v128_t mbc = wasm_v128_and(wasm_i8x16_gt(mbc_raw, zero), c02);
+        err = wasm_v128_or(err, wasm_v128_xor(sc, mbc));
+        prev_inc = wasm_u8x16_sub_sat(cur, inc_thresh);
+    }
+
+    err = wasm_v128_or(err, prev_inc);
+    return !wasm_v128_any_true(err);
+}
+
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
     const float qmax[3],
@@ -1282,6 +1419,7 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_crc32c_sse42
 #pragma weak kn_ws_unmask_avx2
 #pragma weak kn_ws_mask_copy_avx2
+#pragma weak kn_utf8_valid_avx2
 #pragma weak kn_aabb_overlap4_avx2
 #pragma weak kn_vec3_dist_sq4_avx2
 #pragma weak kn_vel_integrate_batch_avx2
@@ -1421,6 +1559,17 @@ void kn_asm_ws_mask_copy(uint8_t *dst, const uint8_t *src, size_t len, uint32_t 
     return;
 #endif
     kn_ws_mask_copy_scalar(dst, src, len, mask);
+}
+
+int kn_asm_utf8_valid(const uint8_t *s, size_t len) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_utf8_valid_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_utf8_valid_avx2(s, len);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_utf8_valid_wasm_simd128(s, len);
+#endif
+    return kn_utf8_valid_scalar(s, len);
 }
 
 uint32_t kn_asm_aabb_overlap4(

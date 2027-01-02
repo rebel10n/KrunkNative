@@ -116,6 +116,26 @@ extern "C" {
  * Supports arbitrary width/height, unaligned pointers, out-of-place distinct
  * buffers, and exact in-place aliasing (out_rgba == in_rgba). No-op when
  * width == 0 or height == 0 (or in-place with height < 2).
+ *
+ * kn_aabb_bounds_pts* computes the component-wise [3] min/max AABB over count
+ * 3D float points separated by stride_bytes (12 for tightly packed xyz).
+ * NaN coordinates are ignored matching (x < acc) ? x : acc and
+ * (x > acc) ? x : acc. When count == 0 (or all coordinates are NaN), writes
+ * out_min = {FLT_MAX, FLT_MAX, FLT_MAX} and
+ * out_max = {-FLT_MAX, -FLT_MAX, -FLT_MAX}.
+ *
+ * kn_vec3_normalize_batch* normalizes count tightly packed float[3] vectors:
+ *   len = sqrtf(x*x + y*y + z*z)
+ *   if (len > 0.0f) out = in * (1.0f / len); else out = in;
+ * Handles arbitrary count, zero/NaN vectors, unaligned pointers, and exact
+ * in-place aliasing (out_xyz == in_xyz).
+ *
+ * kn_mat4_mul_batch* multiplies count row-major 4x4 float matrices matching
+ * client/src/gltf.c m4_mul():
+ *   broadcast_a == 0: out[i] = a[i] * b[i]
+ *   broadcast_a != 0: out[i] = a[0] * b[i] (parent * local[i])
+ * Handles arbitrary count, unaligned pointers, and aliasing (out == a or
+ * out == b).
  */
 
 enum {
@@ -232,6 +252,22 @@ void kn_rgba_flip_y_scalar(uint8_t *out_rgba,
                            size_t width,
                            size_t height);
 
+void kn_aabb_bounds_pts_scalar(float out_min[3],
+                               float out_max[3],
+                               const float *pts,
+                               size_t stride_bytes,
+                               size_t count);
+
+void kn_vec3_normalize_batch_scalar(float *out_xyz,
+                                    const float *in_xyz,
+                                    size_t count);
+
+void kn_mat4_mul_batch_scalar(float *out,
+                              const float *a,
+                              const float *b,
+                              size_t count,
+                              int broadcast_a);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -339,6 +375,22 @@ void kn_rgba_flip_y(uint8_t *out_rgba,
                     const uint8_t *in_rgba,
                     size_t width,
                     size_t height);
+
+void kn_aabb_bounds_pts(float out_min[3],
+                        float out_max[3],
+                        const float *pts,
+                        size_t stride_bytes,
+                        size_t count);
+
+void kn_vec3_normalize_batch(float *out_xyz,
+                             const float *in_xyz,
+                             size_t count);
+
+void kn_mat4_mul_batch(float *out,
+                       const float *a,
+                       const float *b,
+                       size_t count,
+                       int broadcast_a);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -451,6 +503,22 @@ void kn_rgba_flip_y_avx2(uint8_t *out_rgba,
                          const uint8_t *in_rgba,
                          size_t width,
                          size_t height);
+
+void kn_aabb_bounds_pts_avx2(float out_min[3],
+                             float out_max[3],
+                             const float *pts,
+                             size_t stride_bytes,
+                             size_t count);
+
+void kn_vec3_normalize_batch_avx2(float *out_xyz,
+                                  const float *in_xyz,
+                                  size_t count);
+
+void kn_mat4_mul_batch_avx2(float *out,
+                            const float *a,
+                            const float *b,
+                            size_t count,
+                            int broadcast_a);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -561,6 +629,22 @@ void kn_rgba_flip_y_wasm_simd(uint8_t *out_rgba,
                               const uint8_t *in_rgba,
                               size_t width,
                               size_t height);
+
+void kn_aabb_bounds_pts_wasm_simd(float out_min[3],
+                                  float out_max[3],
+                                  const float *pts,
+                                  size_t stride_bytes,
+                                  size_t count);
+
+void kn_vec3_normalize_batch_wasm_simd(float *out_xyz,
+                                       const float *in_xyz,
+                                       size_t count);
+
+void kn_mat4_mul_batch_wasm_simd(float *out,
+                                 const float *a,
+                                 const float *b,
+                                 size_t count,
+                                 int broadcast_a);
 #endif
 
 #ifdef __cplusplus

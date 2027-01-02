@@ -167,6 +167,14 @@ foreach (KN_SRC IN LISTS KN_BRAIN_SHARED_CORE) # knsvc_existing() wants paths re
     list(APPEND KN_BRAIN_SOURCES ${KN_SRC_REL})
 endforeach ()
 
+# Link x86-64 GAS kernels so kn_asm_dispatch.c resolves AVX2/SSE4.2 symbols instead of weak scalar fallbacks.
+if (KN_X86_64_ASM_ENABLED)
+    list(APPEND KN_BRAIN_SOURCES
+        ../../shared/src/asm/kn_math_x86_64.S
+        ../../shared/src/asm/kn_physics_x86_64.S
+        ../../shared/src/asm/kn_net_dsp_x86_64.S)
+endif ()
+
 # Sources another agent has listed but not landed yet must not break configure
 # (knsvc_existing: services/common/CMakeLists.txt).
 knsvc_existing(KN_BRAIN_SOURCES ${KN_BRAIN_SOURCES})

@@ -128,6 +128,53 @@ int main(void) {
     }
     CHECK_EQ_INT(enc_mm, 0);
 
+    /* RFC 3629 UTF-8 validation parity (kn_utf8_valid). */
+    size_t utf8_mm = 0;
+    CHECK_EQ_INT(kn_utf8_valid(NULL, 0), 1);
+    for (size_t len = 0; len <= max_len; len++) {
+        size_t align = (len & 15u) + 1u;
+        memset(got + align, 'A', len);
+        got[align - 1] = 0xFF;
+        got[align + len] = 0xC0;
+        if (kn_utf8_valid(got + align, len) != 1) utf8_mm++;
+    }
+    static const struct { const uint8_t b[6]; size_t n; int ok; } uvecs[] = {
+        {{0xC2, 0x80}, 2, 1},
+        {{0xDF, 0xBF}, 2, 1},
+        {{0xE0, 0xA0, 0x80}, 3, 1},
+        {{0xED, 0x9F, 0xBF}, 3, 1},
+        {{0xEE, 0x80, 0x80}, 3, 1},
+        {{0xEF, 0xBF, 0xBF}, 3, 1},
+        {{0xF0, 0x90, 0x80, 0x80}, 4, 1},
+        {{0xF4, 0x8F, 0xBF, 0xBF}, 4, 1},
+        {{0x80}, 1, 0},
+        {{0xC0, 0x80}, 2, 0},
+        {{0xC1, 0xBF}, 2, 0},
+        {{0xE0, 0x9F, 0xBF}, 3, 0},
+        {{0xED, 0xA0, 0x80}, 3, 0},
+        {{0xED, 0xBF, 0xBF}, 3, 0},
+        {{0xF0, 0x8F, 0xBF, 0xBF}, 4, 0},
+        {{0xF4, 0x90, 0x80, 0x80}, 4, 0},
+        {{0xF5, 0x80, 0x80, 0x80}, 4, 0},
+        {{0xC2}, 1, 0},
+        {{0xE1, 0x80}, 2, 0},
+        {{0xF0, 0x90, 0x80}, 3, 0},
+        {{0xE1, 0x80, 0x80, 0x80}, 4, 0},
+        {{0xF0, 0x90, 0x80, 0x41}, 4, 0},
+    };
+    const size_t upads[] = {0, 1, 29, 30, 31, 32, 33, 63, 64};
+    for (size_t vi = 0; vi < sizeof(uvecs) / sizeof(uvecs[0]); vi++) {
+        for (size_t pi = 0; pi < sizeof(upads) / sizeof(upads[0]); pi++) {
+            size_t p = upads[pi];
+            memset(got + 1, 'x', p);
+            memcpy(got + 1 + p, uvecs[vi].b, uvecs[vi].n);
+            got[0] = 0xFF;
+            got[1 + p + uvecs[vi].n] = 0xC0;
+            if (kn_utf8_valid(got + 1, p + uvecs[vi].n) != uvecs[vi].ok) utf8_mm++;
+        }
+    }
+    CHECK_EQ_INT(utf8_mm, 0);
+
     kn_buf_free(&enc);
     free(orig);
     free(ref);

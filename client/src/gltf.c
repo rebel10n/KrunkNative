@@ -38,6 +38,12 @@ extern void kn_rgba_flip_y(uint8_t *out_rgba,
                            const uint8_t *in_rgba,
                            size_t width,
                            size_t height) __attribute__((weak));
+
+extern void kn_mat4_mul_batch(float *out,
+                              const float *a,
+                              const float *b,
+                              size_t count,
+                              int broadcast_a) __attribute__((weak));
 #endif
 
 #define GLTF_MAX_JOINT_INFLUENCES 4
@@ -148,6 +154,15 @@ static void m4_identity(float *m) {
 }
 
 static void m4_mul(const float *a, const float *b, float *out) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+    if (kn_mat4_mul_batch != NULL) {
+        kn_mat4_mul_batch(out, a, b, 1u, 0);
+        return;
+    }
+#elif defined(__EMSCRIPTEN__)
+    kn_mat4_mul_batch(out, a, b, 1u, 0);
+    return;
+#endif
     float r[16];
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++)

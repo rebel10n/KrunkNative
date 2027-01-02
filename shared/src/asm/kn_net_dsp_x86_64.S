@@ -13,6 +13,35 @@
 .Lkn_dsp_s16_scale:
     .float  32767.0
 
+/*
+ * Keiser-Lemire 3-table RFC 3629 UTF-8 lookup constants.
+ * Bits: 0x01 TOO_SHORT, 0x02 TOO_LONG (also XORed with must_be_cont),
+ * 0x04 OVERLONG_2, 0x08 OVERLONG_3, 0x10 SURROGATE, 0x20 OVERLONG_4,
+ * 0x40 TOO_LARGE (F4 90..BF), 0x80 TOO_LARGE_1000 (F5..FF 80..BF).
+ */
+.p2align 4
+.Lkn_utf8_b1_hi:
+    .byte 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02
+    .byte 0x02, 0x02, 0x02, 0x02, 0x05, 0x01, 0x19, 0xE1
+.Lkn_utf8_b1_lo:
+    .byte 0x2F, 0x07, 0x03, 0x03, 0x43, 0x83, 0x83, 0x83
+    .byte 0x83, 0x83, 0x83, 0x83, 0x83, 0x93, 0x83, 0x83
+.Lkn_utf8_b2_hi:
+    .byte 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01
+    .byte 0xAE, 0xCE, 0xD6, 0xD6, 0x01, 0x01, 0x01, 0x01
+.p2align 5
+.Lkn_utf8_incomplete:
+    .fill 29, 1, 0xFF
+    .byte 0xEF, 0xDF, 0xBF
+.Lkn_utf8_c0f:
+    .byte 0x0F
+.Lkn_utf8_cdf:
+    .byte 0xDF
+.Lkn_utf8_cef:
+    .byte 0xEF
+.Lkn_utf8_c02:
+    .byte 0x02
+
 .text
 
 /*
@@ -415,6 +444,217 @@ kn_pcm_f32_to_s16_avx2:
 .Lf2s_ret:
     ret
 .size kn_pcm_f32_to_s16_avx2, .-kn_pcm_f32_to_s16_avx2
+
+/*
+ * int kn_utf8_valid_avx2(
+ *     const uint8_t *s,        %rdi
+ *     size_t len)              %rsi
+ *
+ * Exact RFC 3629 UTF-8 validator:
+ * - Fast 64-byte/iter pure-ASCII bypass using vpor + vpmovmskb.
+ * - Full-speed 32-byte/iter Keiser-Lemire AVX2 lookup (vpshufb + vpalignr)
+ *   for non-ASCII blocks, returning to the ASCII bypass when clean.
+ * - Zero-padded 32-byte stack tail copy (never reads past s + len).
+ * Returns 1 if valid UTF-8, 0 otherwise.
+ */
+.p2align 4
+.globl kn_utf8_valid_avx2
+.type kn_utf8_valid_avx2, @function
+kn_utf8_valid_avx2:
+    testq %rsi, %rsi
+    jz    .Lutf8_ret_ok
+    testq %rdi, %rdi
+    jz    .Lutf8_ret_fail
+
+    cmpq $32, %rsi
+    jb   .Lutf8_small_check
+
+    cmpq $64, %rsi
+    jb   .Lutf8_ascii_32
+
+.p2align 4
+.Lutf8_ascii_64:
+    vmovdqu    0(%rdi), %ymm0
+    vmovdqu   32(%rdi), %ymm1
+    vpor      %ymm1, %ymm0, %ymm2
+    vpmovmskb %ymm2, %eax
+    testl     %eax, %eax
+    jnz       .Lutf8_hit_nonascii_64
+    addq      $64, %rdi
+    subq      $64, %rsi
+    cmpq      $64, %rsi
+    jae       .Lutf8_ascii_64
+
+.Lutf8_ascii_32:
+    cmpq $32, %rsi
+    jb   .Lutf8_ascii_tail
+
+    vmovdqu   (%rdi), %ymm0
+    vpmovmskb %ymm0, %eax
+    testl     %eax, %eax
+    jnz       .Lutf8_init_simd
+    addq      $32, %rdi
+    subq      $32, %rsi
+
+.Lutf8_ascii_tail:
+    testq %rsi, %rsi
+    jz    .Lutf8_ret_ok_vzero
+
+    xorl %eax, %eax
+    movq %rdi, %r8
+    movq %rsi, %rcx
+.p2align 4
+.Lutf8_ascii_tail_loop:
+    movzbl (%r8), %edx
+    orl    %edx, %eax
+    incq   %r8
+    decq   %rcx
+    jnz    .Lutf8_ascii_tail_loop
+    testl  $0x80, %eax
+    jz     .Lutf8_ret_ok_vzero
+    jmp    .Lutf8_init_simd_tail
+
+.p2align 4
+.Lutf8_small_check:
+    xorl %eax, %eax
+    movq %rdi, %r8
+    movq %rsi, %rcx
+.p2align 4
+.Lutf8_small_ascii_loop:
+    movzbl (%r8), %edx
+    orl    %edx, %eax
+    incq   %r8
+    decq   %rcx
+    jnz    .Lutf8_small_ascii_loop
+    testl  $0x80, %eax
+    jz     .Lutf8_ret_ok
+    jmp    .Lutf8_init_simd_tail
+
+.Lutf8_hit_nonascii_64:
+    vpmovmskb %ymm0, %eax
+    testl     %eax, %eax
+    jnz       .Lutf8_init_simd
+    vmovdqa   %ymm1, %ymm0
+    addq      $32, %rdi
+    subq      $32, %rsi
+
+.Lutf8_init_simd:
+    vpxor          %ymm1, %ymm1, %ymm1
+    vpxor          %ymm2, %ymm2, %ymm2
+    vpxor          %ymm3, %ymm3, %ymm3
+    vbroadcasti128 .Lkn_utf8_b1_hi(%rip), %ymm4
+    vbroadcasti128 .Lkn_utf8_b1_lo(%rip), %ymm5
+    vbroadcasti128 .Lkn_utf8_b2_hi(%rip), %ymm6
+    vpbroadcastb   .Lkn_utf8_c0f(%rip), %ymm7
+    vpbroadcastb   .Lkn_utf8_cdf(%rip), %ymm8
+    vpbroadcastb   .Lkn_utf8_cef(%rip), %ymm9
+    vpbroadcastb   .Lkn_utf8_c02(%rip), %ymm10
+    vpxor          %ymm11, %ymm11, %ymm11
+    vmovdqu        .Lkn_utf8_incomplete(%rip), %ymm12
+    jmp            .Lutf8_simd_step
+
+.Lutf8_init_simd_tail:
+    vpxor          %ymm1, %ymm1, %ymm1
+    vpxor          %ymm2, %ymm2, %ymm2
+    vpxor          %ymm3, %ymm3, %ymm3
+    vbroadcasti128 .Lkn_utf8_b1_hi(%rip), %ymm4
+    vbroadcasti128 .Lkn_utf8_b1_lo(%rip), %ymm5
+    vbroadcasti128 .Lkn_utf8_b2_hi(%rip), %ymm6
+    vpbroadcastb   .Lkn_utf8_c0f(%rip), %ymm7
+    vpbroadcastb   .Lkn_utf8_cdf(%rip), %ymm8
+    vpbroadcastb   .Lkn_utf8_cef(%rip), %ymm9
+    vpbroadcastb   .Lkn_utf8_c02(%rip), %ymm10
+    vpxor          %ymm11, %ymm11, %ymm11
+    vmovdqu        .Lkn_utf8_incomplete(%rip), %ymm12
+    jmp            .Lutf8_simd_tail_copy
+
+.p2align 4
+.Lutf8_simd_loop:
+    vmovdqu   (%rdi), %ymm0
+    vpmovmskb %ymm0, %eax
+    testl     %eax, %eax
+    jnz       .Lutf8_simd_step
+    vptest    %ymm2, %ymm2
+    jnz       .Lutf8_ret_fail_vzero
+    vptest    %ymm3, %ymm3
+    jnz       .Lutf8_ret_fail_vzero
+    addq      $32, %rdi
+    subq      $32, %rsi
+    cmpq      $64, %rsi
+    jae       .Lutf8_ascii_64
+    jmp       .Lutf8_ascii_32
+
+.p2align 4
+.Lutf8_simd_step:
+    vperm2i128 $0x21, %ymm0, %ymm1, %ymm13
+    vpalignr   $15, %ymm13, %ymm0, %ymm14
+    vpsrlw     $4, %ymm14, %ymm15
+    vpand      %ymm7, %ymm15, %ymm15
+    vpshufb    %ymm15, %ymm4, %ymm15
+    vpand      %ymm7, %ymm14, %ymm14
+    vpshufb    %ymm14, %ymm5, %ymm14
+    vpand      %ymm14, %ymm15, %ymm15
+    vpsrlw     $4, %ymm0, %ymm14
+    vpand      %ymm7, %ymm14, %ymm14
+    vpshufb    %ymm14, %ymm6, %ymm14
+    vpand      %ymm14, %ymm15, %ymm15
+
+    vpalignr   $14, %ymm13, %ymm0, %ymm14
+    vpalignr   $13, %ymm13, %ymm0, %ymm13
+    vpsubusb   %ymm8, %ymm14, %ymm14
+    vpsubusb   %ymm9, %ymm13, %ymm13
+    vpor       %ymm13, %ymm14, %ymm14
+    vpcmpgtb   %ymm11, %ymm14, %ymm14
+    vpand      %ymm10, %ymm14, %ymm14
+    vpxor      %ymm14, %ymm15, %ymm15
+    vpor       %ymm15, %ymm3, %ymm3
+
+    vpsubusb   %ymm12, %ymm0, %ymm2
+    vmovdqa    %ymm0, %ymm1
+
+    addq $32, %rdi
+    subq $32, %rsi
+    cmpq $32, %rsi
+    jae  .Lutf8_simd_loop
+    testq %rsi, %rsi
+    jz    .Lutf8_done
+
+.Lutf8_simd_tail_copy:
+    subq    $40, %rsp
+    vmovdqu %ymm11, (%rsp)
+    xorl    %ecx, %ecx
+.p2align 4
+.Lutf8_copy_tail_loop:
+    movzbl (%rdi, %rcx), %eax
+    movb   %al, (%rsp, %rcx)
+    incq   %rcx
+    cmpq   %rsi, %rcx
+    jb     .Lutf8_copy_tail_loop
+    vmovdqu (%rsp), %ymm0
+    addq    $40, %rsp
+    movl    $32, %esi
+    jmp     .Lutf8_simd_step
+
+.Lutf8_done:
+    vpor   %ymm2, %ymm3, %ymm3
+    vptest %ymm3, %ymm3
+    sete   %al
+    movzbl %al, %eax
+    vzeroupper
+    ret
+
+.Lutf8_ret_ok_vzero:
+    vzeroupper
+.Lutf8_ret_ok:
+    movl $1, %eax
+    ret
+
+.Lutf8_ret_fail_vzero:
+    vzeroupper
+.Lutf8_ret_fail:
+    xorl %eax, %eax
+    ret
+.size kn_utf8_valid_avx2, .-kn_utf8_valid_avx2
 
 #endif /* __x86_64__ */
 

@@ -2215,6 +2215,354 @@ static void bench_rgba_flip_y(void) {
     free(ip_t);
 }
 
+static int test_aabb_bounds_pts(int *out_errors, float *out_max_err) {
+    int errors = 0;
+    float max_err = 0.0f;
+    static const size_t strides[] = {12u, 20u, 32u};
+    const uint32_t SENT_U32 = 0xDEADBEEFu;
+    float sent;
+    memcpy(&sent, &SENT_U32, sizeof(sent));
+
+    for (size_t si = 0; si < sizeof(strides) / sizeof(strides[0]); si++) {
+        const size_t stride = strides[si];
+        const size_t step = stride / sizeof(float);
+        for (size_t n = 0; n <= 17; n++) {
+            for (int off = 0; off <= 1; off++) {
+                const size_t pts_floats = (n ? n * step : 4u) + 4u;
+                float *raw_pts = (float *)malloc(pts_floats * sizeof(float));
+                float raw_rmin[5], raw_rmax[5], raw_gmin[5], raw_gmax[5];
+                if (!raw_pts) { *out_errors += 1; return 1; }
+                float *pts = raw_pts + off;
+                float *rmin = raw_rmin + off, *rmax = raw_rmax + off;
+                float *gmin = raw_gmin + off, *gmax = raw_gmax + off;
+                for (size_t i = 0; i < 5; i++) {
+                    raw_rmin[i] = sent; raw_rmax[i] = sent;
+                    raw_gmin[i] = sent; raw_gmax[i] = sent;
+                }
+                for (size_t i = 0; i < n; i++) {
+                    for (size_t f = 0; f < step; f++) pts[i * step + f] = rng_f32(-500.0f, 500.0f);
+                }
+                if (n >= 5) {
+                    pts[2 * step + 0] = NAN;
+                    pts[4 * step + 1] = NAN;
+                }
+                kn_aabb_bounds_pts_scalar(rmin, rmax, pts, stride, n);
+                kn_aabb_bounds_pts(gmin, gmax, pts, stride, n);
+
+                for (int k = 0; k < 3; k++) {
+                    float emn = fabsf(gmin[k] - rmin[k]);
+                    float emx = fabsf(gmax[k] - rmax[k]);
+                    if (emn > max_err) max_err = emn;
+                    if (emx > max_err) max_err = emx;
+                    if (gmin[k] != rmin[k] || gmax[k] != rmax[k]) {
+                        if (errors < 8) {
+                            fprintf(stderr, "FAIL aabb_bounds stride=%zu n=%zu off=%d k=%d ref=[%g,%g] got=[%g,%g]\n",
+                                    stride, n, off, k, rmin[k], rmax[k], gmin[k], gmax[k]);
+                        }
+                        errors++;
+                    }
+                }
+                if (off == 1) {
+                    if (memcmp(&raw_gmin[0], &sent, 4) != 0 || memcmp(&raw_gmin[4], &sent, 4) != 0 ||
+                        memcmp(&raw_gmax[0], &sent, 4) != 0 || memcmp(&raw_gmax[4], &sent, 4) != 0) {
+                        if (errors < 8) {
+                            fprintf(stderr, "FAIL aabb_bounds sentinel stride=%zu n=%zu\n", stride, n);
+                        }
+                        errors++;
+                    }
+                }
+                free(raw_pts);
+            }
+        }
+    }
+
+    /* All-NaN case must keep FLT_MAX / -FLT_MAX matching scalar. */
+    {
+        float nan_pts[9] = {NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN};
+        float rmin[3], rmax[3], gmin[3], gmax[3];
+        kn_aabb_bounds_pts_scalar(rmin, rmax, nan_pts, 12u, 3u);
+        kn_aabb_bounds_pts(gmin, gmax, nan_pts, 12u, 3u);
+        if (memcmp(rmin, gmin, sizeof(rmin)) != 0 || memcmp(rmax, gmax, sizeof(rmax)) != 0) {
+            fprintf(stderr, "FAIL aabb_bounds all-NaN\n");
+            errors++;
+        }
+    }
+
+    /* Random larger batch (count=1027). */
+    {
+        const size_t n = 1027u;
+        float *pts = (float *)malloc(n * 3u * sizeof(float));
+        if (!pts) { *out_errors += 1; return 1; }
+        for (size_t i = 0; i < n * 3u; i++) pts[i] = rng_f32(-1e4f, 1e4f);
+        pts[13] = NAN; pts[777] = NAN;
+        float rmin[3], rmax[3], gmin[3], gmax[3];
+        kn_aabb_bounds_pts_scalar(rmin, rmax, pts, 12u, n);
+        kn_aabb_bounds_pts(gmin, gmax, pts, 12u, n);
+        if (memcmp(rmin, gmin, sizeof(rmin)) != 0 || memcmp(rmax, gmax, sizeof(rmax)) != 0) {
+            fprintf(stderr, "FAIL aabb_bounds large n=%zu\n", n);
+            errors++;
+        }
+        free(pts);
+    }
+
+    printf("aabb_bounds_pts:  backend=%s max_abs_err=%g parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_err, errors);
+    *out_errors += errors;
+    *out_max_err = max_err;
+    return errors == 0 ? 0 : 1;
+}
+
+static int test_vec3_normalize_batch(int *out_errors, float *out_max_err) {
+    int errors = 0;
+    float max_err = 0.0f;
+    const uint32_t SENT_U32 = 0xCAFEBABEu;
+    float sent;
+    memcpy(&sent, &SENT_U32, sizeof(sent));
+
+    for (size_t n = 0; n <= 17; n++) {
+        for (int off = 0; off <= 1; off++) {
+            const size_t nf = n * 3u;
+            const size_t alloc = nf + 4u;
+            float *raw_in = (float *)malloc(alloc * sizeof(float));
+            float *raw_ref = (float *)malloc(alloc * sizeof(float));
+            float *raw_got = (float *)malloc(alloc * sizeof(float));
+            float *raw_ip = (float *)malloc(alloc * sizeof(float));
+            if (!raw_in || !raw_ref || !raw_got || !raw_ip) {
+                free(raw_in); free(raw_ref); free(raw_got); free(raw_ip);
+                *out_errors += 1;
+                return 1;
+            }
+            for (size_t i = 0; i < alloc; i++) {
+                raw_in[i] = sent; raw_ref[i] = sent;
+                raw_got[i] = sent; raw_ip[i] = sent;
+            }
+            float *in_p = raw_in + off;
+            float *ref_p = raw_ref + off;
+            float *got_p = raw_got + off;
+            float *ip_p = raw_ip + off;
+            for (size_t i = 0; i < n; i++) {
+                if (i == 0) {
+                    in_p[i * 3 + 0] = 0.0f; in_p[i * 3 + 1] = 0.0f; in_p[i * 3 + 2] = 0.0f;
+                } else if (i == 3) {
+                    in_p[i * 3 + 0] = 1e-30f; in_p[i * 3 + 1] = 0.0f; in_p[i * 3 + 2] = 0.0f;
+                } else if (i == 5) {
+                    in_p[i * 3 + 0] = NAN; in_p[i * 3 + 1] = 1.0f; in_p[i * 3 + 2] = 2.0f;
+                } else {
+                    in_p[i * 3 + 0] = rng_f32(-100.0f, 100.0f);
+                    in_p[i * 3 + 1] = rng_f32(-100.0f, 100.0f);
+                    in_p[i * 3 + 2] = rng_f32(-100.0f, 100.0f);
+                }
+                ip_p[i * 3 + 0] = in_p[i * 3 + 0];
+                ip_p[i * 3 + 1] = in_p[i * 3 + 1];
+                ip_p[i * 3 + 2] = in_p[i * 3 + 2];
+            }
+            kn_vec3_normalize_batch_scalar(ref_p, in_p, n);
+            kn_vec3_normalize_batch(got_p, in_p, n);
+            kn_vec3_normalize_batch(ip_p, ip_p, n);
+
+            for (size_t i = 0; i < nf; i++) {
+                if (isnan(ref_p[i]) && isnan(got_p[i]) && isnan(ip_p[i])) continue;
+                float e = fabsf(got_p[i] - ref_p[i]);
+                if (e > max_err) max_err = e;
+                if (e > 1e-6f || got_p[i] != ip_p[i]) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL vec3_norm n=%zu off=%d i=%zu ref=%g got=%g ip=%g e=%g\n",
+                                n, off, i, ref_p[i], got_p[i], ip_p[i], e);
+                    }
+                    errors++;
+                }
+            }
+            if (off == 1) {
+                if (memcmp(&raw_got[0], &sent, 4) != 0 || memcmp(&raw_got[1 + nf], &sent, 4) != 0 ||
+                    memcmp(&raw_ip[0], &sent, 4) != 0 || memcmp(&raw_ip[1 + nf], &sent, 4) != 0) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL vec3_norm sentinel n=%zu\n", n);
+                    }
+                    errors++;
+                }
+            }
+            free(raw_in); free(raw_ref); free(raw_got); free(raw_ip);
+        }
+    }
+
+    printf("vec3_norm_batch:  backend=%s max_abs_err=%g parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_err, errors);
+    *out_errors += errors;
+    *out_max_err = max_err;
+    return errors == 0 ? 0 : 1;
+}
+
+static int test_mat4_mul_batch(int *out_errors, float *out_max_err) {
+    int errors = 0;
+    float max_err = 0.0f;
+    float max_rel = 0.0f;
+    const uint32_t SENT_U32 = 0xBADC0DE0u;
+    float sent;
+    memcpy(&sent, &SENT_U32, sizeof(sent));
+
+    for (int bcast = 0; bcast <= 1; bcast++) {
+        for (size_t n = 0; n <= 17; n++) {
+            for (int off = 0; off <= 1; off++) {
+                const size_t na = (bcast ? 1u : (n ? n : 1u)) * 16u;
+                const size_t nb = n * 16u;
+                const size_t a_alloc = na + 4u;
+                const size_t b_alloc = nb + 4u;
+                float *raw_a = (float *)malloc(a_alloc * sizeof(float));
+                float *raw_b = (float *)malloc(b_alloc * sizeof(float));
+                float *raw_ref = (float *)malloc(b_alloc * sizeof(float));
+                float *raw_got = (float *)malloc(b_alloc * sizeof(float));
+                float *raw_ab = (float *)malloc(b_alloc * sizeof(float));
+                float *raw_aa = (float *)malloc(a_alloc * sizeof(float));
+                if (!raw_a || !raw_b || !raw_ref || !raw_got || !raw_ab || !raw_aa) {
+                    free(raw_a); free(raw_b); free(raw_ref); free(raw_got); free(raw_ab); free(raw_aa);
+                    *out_errors += 1;
+                    return 1;
+                }
+                for (size_t i = 0; i < a_alloc; i++) { raw_a[i] = sent; raw_aa[i] = sent; }
+                for (size_t i = 0; i < b_alloc; i++) {
+                    raw_b[i] = sent; raw_ref[i] = sent; raw_got[i] = sent; raw_ab[i] = sent;
+                }
+                float *pa = raw_a + off, *pb = raw_b + off;
+                float *pref = raw_ref + off, *pgot = raw_got + off;
+                float *pab = raw_ab + off, *paa = raw_aa + off;
+                for (size_t i = 0; i < na; i++) { pa[i] = rng_f32(-4.0f, 4.0f); paa[i] = pa[i]; }
+                for (size_t i = 0; i < nb; i++) { pb[i] = rng_f32(-4.0f, 4.0f); pab[i] = pb[i]; }
+
+                kn_mat4_mul_batch_scalar(pref, pa, pb, n, bcast);
+                kn_mat4_mul_batch(pgot, pa, pb, n, bcast);
+                kn_mat4_mul_batch(pab, pa, pab, n, bcast);
+                if (!bcast) kn_mat4_mul_batch(paa, paa, pb, n, 0);
+
+                for (size_t i = 0; i < nb; i++) {
+                    const size_t m = i >> 4;
+                    const size_t rem = i & 15u;
+                    const size_t row = rem >> 2;
+                    const size_t col = rem & 3u;
+                    const float *ma = bcast ? pa : (pa + m * 16u);
+                    const float *mb = pb + m * 16u;
+                    const float tsum = fabsf(ma[row * 4 + 0] * mb[col]) +
+                                       fabsf(ma[row * 4 + 1] * mb[4 + col]) +
+                                       fabsf(ma[row * 4 + 2] * mb[8 + col]) +
+                                       fabsf(ma[row * 4 + 3] * mb[12 + col]);
+                    const float e = fabsf(pgot[i] - pref[i]);
+                    const float rel = e / fmaxf(1.0f, tsum);
+                    if (e > max_err) max_err = e;
+                    if (rel > max_rel) max_rel = rel;
+                    if (rel > 1e-5f || pgot[i] != pab[i] || (!bcast && pgot[i] != paa[i])) {
+                        if (errors < 8) {
+                            fprintf(stderr, "FAIL mat4_mul bcast=%d n=%zu off=%d i=%zu ref=%g got=%g ab=%g rel=%g\n",
+                                    bcast, n, off, i, pref[i], pgot[i], pab[i], rel);
+                        }
+                        errors++;
+                    }
+                }
+                if (off == 1) {
+                    if (memcmp(&raw_got[0], &sent, 4) != 0 || memcmp(&raw_got[1 + nb], &sent, 4) != 0 ||
+                        memcmp(&raw_ab[0], &sent, 4) != 0 || memcmp(&raw_ab[1 + nb], &sent, 4) != 0) {
+                        if (errors < 8) {
+                            fprintf(stderr, "FAIL mat4_mul sentinel bcast=%d n=%zu\n", bcast, n);
+                        }
+                        errors++;
+                    }
+                }
+                free(raw_a); free(raw_b); free(raw_ref); free(raw_got); free(raw_ab); free(raw_aa);
+            }
+        }
+    }
+
+    printf("mat4_mul_batch:   backend=%s max_abs_err=%g max_rel_err=%g parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_err, max_rel, errors);
+    *out_errors += errors;
+    *out_max_err = max_err;
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_w11_geom(void) {
+    enum { NPTS = 8192, NVEC = 8192, NMAT = 1024 };
+    float *pts = (float *)malloc((size_t)NPTS * 3u * sizeof(float));
+    float *vecs = (float *)malloc((size_t)NVEC * 3u * sizeof(float));
+    float *vout = (float *)malloc((size_t)NVEC * 3u * sizeof(float));
+    float *ma = (float *)malloc((size_t)NMAT * 16u * sizeof(float));
+    float *mb = (float *)malloc((size_t)NMAT * 16u * sizeof(float));
+    float *mo = (float *)malloc((size_t)NMAT * 16u * sizeof(float));
+    if (!pts || !vecs || !vout || !ma || !mb || !mo) {
+        free(pts); free(vecs); free(vout); free(ma); free(mb); free(mo);
+        return;
+    }
+    for (size_t i = 0; i < (size_t)NPTS * 3u; i++) pts[i] = rng_f32(-100.0f, 100.0f);
+    for (size_t i = 0; i < (size_t)NVEC * 3u; i++) vecs[i] = rng_f32(-10.0f, 10.0f);
+    for (size_t i = 0; i < (size_t)NMAT * 16u; i++) {
+        ma[i] = rng_f32(-2.0f, 2.0f);
+        mb[i] = rng_f32(-2.0f, 2.0f);
+    }
+
+    volatile float sink = 0.0f;
+    float mn[3], mx[3];
+    const int p_iters = 5000;
+    for (int i = 0; i < 100; i++) {
+        kn_aabb_bounds_pts_scalar(mn, mx, pts, 12u, NPTS);
+        kn_aabb_bounds_pts(mn, mx, pts, 12u, NPTS);
+    }
+    double t0 = now_ns();
+    for (int i = 0; i < p_iters; i++) {
+        kn_aabb_bounds_pts_scalar(mn, mx, pts, 12u, NPTS);
+        sink += mn[0] + mx[2];
+    }
+    double t1 = now_ns();
+    for (int i = 0; i < p_iters; i++) {
+        kn_aabb_bounds_pts(mn, mx, pts, 12u, NPTS);
+        sink += mn[0] + mx[2];
+    }
+    double t2 = now_ns();
+    printf("bench aabb_bounds_pts:    scalar=%.3f ns/pt simd=%.3f ns/pt speedup=%.2fx sink=%g\n",
+           (t1 - t0) / ((double)p_iters * NPTS), (t2 - t1) / ((double)p_iters * NPTS),
+           (t1 - t0) / (t2 - t1), (double)sink);
+
+    const int v_iters = 2000;
+    for (int i = 0; i < 100; i++) {
+        kn_vec3_normalize_batch_scalar(vout, vecs, NVEC);
+        kn_vec3_normalize_batch(vout, vecs, NVEC);
+    }
+    t0 = now_ns();
+    for (int i = 0; i < v_iters; i++) {
+        kn_vec3_normalize_batch_scalar(vout, vecs, NVEC);
+        sink += vout[i & 15];
+    }
+    t1 = now_ns();
+    for (int i = 0; i < v_iters; i++) {
+        kn_vec3_normalize_batch(vout, vecs, NVEC);
+        sink += vout[i & 15];
+    }
+    t2 = now_ns();
+    printf("bench vec3_norm_batch:    scalar=%.3f ns/vec simd=%.3f ns/vec speedup=%.2fx sink=%g\n",
+           (t1 - t0) / ((double)v_iters * NVEC), (t2 - t1) / ((double)v_iters * NVEC),
+           (t1 - t0) / (t2 - t1), (double)sink);
+
+    const int m_iters = 5000;
+    for (int bcast = 0; bcast <= 1; bcast++) {
+        for (int i = 0; i < 100; i++) {
+            kn_mat4_mul_batch_scalar(mo, ma, mb, NMAT, bcast);
+            kn_mat4_mul_batch(mo, ma, mb, NMAT, bcast);
+        }
+        t0 = now_ns();
+        for (int i = 0; i < m_iters; i++) {
+            kn_mat4_mul_batch_scalar(mo, ma, mb, NMAT, bcast);
+            sink += mo[i & 15];
+        }
+        t1 = now_ns();
+        for (int i = 0; i < m_iters; i++) {
+            kn_mat4_mul_batch(mo, ma, mb, NMAT, bcast);
+            sink += mo[i & 15];
+        }
+        t2 = now_ns();
+        printf("bench mat4_mul_batch[%d]:  scalar=%.3f ns/mat simd=%.3f ns/mat speedup=%.2fx sink=%g\n",
+               bcast, (t1 - t0) / ((double)m_iters * NMAT), (t2 - t1) / ((double)m_iters * NMAT),
+               (t1 - t0) / (t2 - t1), (double)sink);
+    }
+
+    free(pts); free(vecs); free(vout); free(ma); free(mb); free(mo);
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -2232,6 +2580,9 @@ int main(void) {
     int rgba_tm_err = 0;
     int rgba_ds_err = 0;
     int img_pm_err = 0;
+    float aabb_b_err = 0.0f;
+    float vnorm_err = 0.0f;
+    float mmul_err = 0.0f;
     test_frustum_cull(&errors);
     test_frustum_cull_sphere(&errors);
     test_xform_vec4(&errors, &max_err);
@@ -2247,6 +2598,9 @@ int main(void) {
     test_rgba_box_downsample2x(&errors, &rgba_ds_err);
     test_image_premul_exact_65536(&errors, &img_pm_err);
     test_rgba_flip_y(&errors);
+    test_aabb_bounds_pts(&errors, &aabb_b_err);
+    test_vec3_normalize_batch(&errors, &vnorm_err);
+    test_mat4_mul_batch(&errors, &mmul_err);
     bench_kernels();
     bench_bvh_ray_slab4();
     bench_bvh_ray_tri4();
@@ -2258,14 +2612,15 @@ int main(void) {
     bench_rgba_premul_tonemap();
     bench_rgba_box_downsample2x();
     bench_rgba_flip_y();
+    bench_w11_geom();
 
     if (errors != 0) {
         fprintf(stderr, "kn_client_asm_test FAILED with %d errors\n", errors);
         return 1;
     }
-    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d)\n",
+    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g)\n",
            max_err, aabb_err, slab_err, tri4_err, mat34_err, skin_err, vfx_err, gltf_err,
-           pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err);
+           pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err);
     return 0;
 }
 

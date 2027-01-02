@@ -2071,6 +2071,363 @@ kn_rgba_flip_y_avx2:
     ret
     .size kn_rgba_flip_y_avx2, .-kn_rgba_flip_y_avx2
 
+
+/*
+ * void kn_aabb_bounds_pts_avx2(
+ *     float out_min[3],     // %rdi
+ *     float out_max[3],     // %rsi
+ *     const float *pts,     // %rdx
+ *     size_t stride_bytes,  // %rcx
+ *     size_t count)         // %r8
+ *
+ * Computes component-wise min/max [3] over count 3D float points.
+ * Uses AT&T operand order `vminps %acc, %x, %acc` = (x < acc) ? x : acc so
+ * NaN inputs leave the accumulator unchanged, matching the scalar kernel.
+ * Fast path for stride_bytes == 12 processes 8 points (96 bytes = 3 exact YMM
+ * loads) per iteration with zero inner-loop shuffles.
+ */
+    .globl kn_aabb_bounds_pts_avx2
+    .type  kn_aabb_bounds_pts_avx2, @function
+    .p2align 4
+kn_aabb_bounds_pts_avx2:
+    movl            $0x7f7fffff, %eax       /* FLT_MAX */
+    vmovd           %eax, %xmm0
+    vbroadcastss    %xmm0, %ymm0            /* min acc 0 */
+    movl            $0xff7fffff, %eax       /* -FLT_MAX */
+    vmovd           %eax, %xmm3
+    vbroadcastss    %xmm3, %ymm3            /* max acc 0 */
+
+    testq   %r8, %r8
+    jz      .Lab_store_xmm
+
+    cmpq    $12, %rcx
+    jne     .Lab_strided
+
+    cmpq    $8, %r8
+    jb      .Lab_tail
+
+    vmovaps %ymm0, %ymm1                    /* min acc 1 (offset 8) */
+    vmovaps %ymm0, %ymm2                    /* min acc 2 (offset 16) */
+    vmovaps %ymm3, %ymm4                    /* max acc 1 (offset 8) */
+    vmovaps %ymm3, %ymm5                    /* max acc 2 (offset 16) */
+
+    .p2align 4
+.Lab_loop8:
+    vmovups 0(%rdx),  %ymm6
+    vmovups 32(%rdx), %ymm7
+    vmovups 64(%rdx), %ymm8
+
+    vminps  %ymm0, %ymm6, %ymm0
+    vminps  %ymm1, %ymm7, %ymm1
+    vminps  %ymm2, %ymm8, %ymm2
+    vmaxps  %ymm3, %ymm6, %ymm3
+    vmaxps  %ymm4, %ymm7, %ymm4
+    vmaxps  %ymm5, %ymm8, %ymm5
+
+    addq    $96, %rdx
+    subq    $8, %r8
+    cmpq    $8, %r8
+    jae     .Lab_loop8
+
+    /*
+     * Reduce 24 interleaved lanes:
+     *   ymm0 = [x0 y0 z0 x1 | y1 z1 x2 y2]
+     *   ymm1 = [z2 x3 y3 z3 | x4 y4 z4 x5]
+     *   ymm2 = [y5 z5 x6 y6 | z6 x7 y7 z7]
+     */
+    vextractf128    $1, %ymm1, %xmm6
+    vminps          %xmm0, %xmm6, %xmm6     /* xyzx */
+    vextractf128    $1, %ymm0, %xmm7
+    vminps          %xmm2, %xmm7, %xmm7     /* yzxy */
+    vextractf128    $1, %ymm2, %xmm8
+    vminps          %xmm1, %xmm8, %xmm8     /* zxyz */
+
+    vpermilps       $0x03, %xmm6, %xmm9
+    vminss          %xmm9, %xmm6, %xmm6     /* [x, y, z, ?] */
+    vpermilps       $0x03, %xmm7, %xmm9
+    vminss          %xmm9, %xmm7, %xmm7     /* [y, z, x, ?] */
+    vpermilps       $0x12, %xmm7, %xmm7     /* [x, y, z, ?] */
+    vpermilps       $0x03, %xmm8, %xmm9
+    vminss          %xmm9, %xmm8, %xmm8     /* [z, x, y, ?] */
+    vpermilps       $0x09, %xmm8, %xmm8     /* [x, y, z, ?] */
+    vminps          %xmm7, %xmm6, %xmm0
+    vminps          %xmm8, %xmm0, %xmm0
+
+    vextractf128    $1, %ymm4, %xmm6
+    vmaxps          %xmm3, %xmm6, %xmm6     /* xyzx */
+    vextractf128    $1, %ymm3, %xmm7
+    vmaxps          %xmm5, %xmm7, %xmm7     /* yzxy */
+    vextractf128    $1, %ymm5, %xmm8
+    vmaxps          %xmm4, %xmm8, %xmm8     /* zxyz */
+
+    vpermilps       $0x03, %xmm6, %xmm9
+    vmaxss          %xmm9, %xmm6, %xmm6
+    vpermilps       $0x03, %xmm7, %xmm9
+    vmaxss          %xmm9, %xmm7, %xmm7
+    vpermilps       $0x12, %xmm7, %xmm7
+    vpermilps       $0x03, %xmm8, %xmm9
+    vmaxss          %xmm9, %xmm8, %xmm8
+    vpermilps       $0x09, %xmm8, %xmm8
+    vmaxps          %xmm7, %xmm6, %xmm3
+    vmaxps          %xmm8, %xmm3, %xmm3
+
+.Lab_tail:
+    testq   %r8, %r8
+    jz      .Lab_store_xmm
+
+    .p2align 4
+.Lab_strided:
+    vmovsd      0(%rdx), %xmm6
+    vinsertps   $0x20, 8(%rdx), %xmm6, %xmm6
+    vminps      %xmm0, %xmm6, %xmm0
+    vmaxps      %xmm3, %xmm6, %xmm3
+    addq        %rcx, %rdx
+    decq        %r8
+    jnz         .Lab_strided
+
+.Lab_store_xmm:
+    vmovsd      %xmm0, 0(%rdi)
+    vextractps  $2, %xmm0, 8(%rdi)
+    vmovsd      %xmm3, 0(%rsi)
+    vextractps  $2, %xmm3, 8(%rsi)
+    vzeroupper
+    ret
+    .size kn_aabb_bounds_pts_avx2, .-kn_aabb_bounds_pts_avx2
+
+
+/*
+ * void kn_vec3_normalize_batch_avx2(
+ *     float *out_xyz,        // %rdi
+ *     const float *in_xyz,   // %rsi
+ *     size_t count)          // %rdx
+ *
+ * Batch-normalizes count tightly packed float[3] vectors.
+ * Guard `len > 0.0f` leaves zero/NaN vectors unchanged verbatim.
+ * Processes 8 vectors (96 bytes = 3 exact YMM loads) per iteration with
+ * full IEEE sqrt + div precision and safe out_xyz == in_xyz aliasing.
+ */
+    .globl kn_vec3_normalize_batch_avx2
+    .type  kn_vec3_normalize_batch_avx2, @function
+    .p2align 4
+kn_vec3_normalize_batch_avx2:
+    testq   %rdx, %rdx
+    jz      .Lvn_ret
+
+    vxorps          %ymm14, %ymm14, %ymm14  /* 0.0f */
+    movl            $0x3f800000, %eax       /* 1.0f */
+    vmovd           %eax, %xmm15
+    vbroadcastss    %xmm15, %ymm15
+
+    cmpq    $8, %rdx
+    jb      .Lvn_tail
+
+    .p2align 4
+.Lvn_loop8:
+    vmovups 0(%rsi),  %ymm0                 /* x0 y0 z0 x1 | y1 z1 x2 y2 */
+    vmovups 32(%rsi), %ymm1                 /* z2 x3 y3 z3 | x4 y4 z4 x5 */
+    vmovups 64(%rsi), %ymm2                 /* y5 z5 x6 y6 | z6 x7 y7 z7 */
+
+    /* Regroup into two symmetric 4-vec3 blocks (0..3 in lo, 4..7 in hi). */
+    vperm2f128  $0x30, %ymm1, %ymm0, %ymm3  /* a = [x0 y0 z0 x1 | x4 y4 z4 x5] */
+    vperm2f128  $0x21, %ymm2, %ymm0, %ymm4  /* b = [y1 z1 x2 y2 | y5 z5 x6 y6] */
+    vperm2f128  $0x30, %ymm2, %ymm1, %ymm5  /* c = [z2 x3 y3 z3 | z6 x7 y7 z7] */
+
+    /* AoS3 -> SoA3 per 128-bit lane. */
+    vblendps    $0x44, %ymm4, %ymm3, %ymm6  /* [x0 y0 x2 x1] */
+    vblendps    $0x22, %ymm5, %ymm6, %ymm6  /* [x0 x3 x2 x1] */
+    vpermilps   $0x6C, %ymm6, %ymm6         /* X = [x0 x1 x2 x3 | x4 x5 x6 x7] */
+
+    vblendps    $0x22, %ymm3, %ymm4, %ymm7  /* [y1 y0 x2 y2] */
+    vblendps    $0x44, %ymm5, %ymm7, %ymm7  /* [y1 y0 y3 y2] */
+    vpermilps   $0xB1, %ymm7, %ymm7         /* Y = [y0 y1 y2 y3 | y4 y5 y6 y7] */
+
+    vblendps    $0x22, %ymm4, %ymm5, %ymm8  /* [z2 z1 y3 z3] */
+    vblendps    $0x44, %ymm3, %ymm8, %ymm8  /* [z2 z1 z0 z3] */
+    vpermilps   $0xC6, %ymm8, %ymm8         /* Z = [z0 z1 z2 z3 | z4 z5 z6 z7] */
+
+    vmulps      %ymm6, %ymm6, %ymm9         /* x*x */
+    vfmadd231ps %ymm7, %ymm7, %ymm9         /* + y*y */
+    vfmadd231ps %ymm8, %ymm8, %ymm9         /* + z*z */
+    vsqrtps     %ymm9, %ymm9                /* len */
+
+    vcmpltps    %ymm9, %ymm14, %ymm10       /* mask: 0.0f < len */
+    vblendvps   %ymm10, %ymm9, %ymm15, %ymm9 /* safe_len */
+    vdivps      %ymm9, %ymm15, %ymm9        /* 1.0f / safe_len */
+    vblendvps   %ymm10, %ymm9, %ymm15, %ymm9 /* scale = (len > 0) ? inv : 1.0f */
+
+    vmulps      %ymm9, %ymm6, %ymm6
+    vmulps      %ymm9, %ymm7, %ymm7
+    vmulps      %ymm9, %ymm8, %ymm8
+
+    /* SoA3 -> AoS3 using the same self-inverse permutations. */
+    vpermilps   $0x6C, %ymm6, %ymm6         /* [x0 x3 x2 x1] */
+    vpermilps   $0xB1, %ymm7, %ymm7         /* [y1 y0 y3 y2] */
+    vpermilps   $0xC6, %ymm8, %ymm8         /* [z2 z1 z0 z3] */
+
+    vblendps    $0x22, %ymm7, %ymm6, %ymm3  /* [x0 y0 x2 x1] */
+    vblendps    $0x44, %ymm8, %ymm3, %ymm3  /* a = [x0 y0 z0 x1 | x4 y4 z4 x5] */
+
+    vblendps    $0x22, %ymm8, %ymm7, %ymm4  /* [y1 z1 y3 y2] */
+    vblendps    $0x44, %ymm6, %ymm4, %ymm4  /* b = [y1 z1 x2 y2 | y5 z5 x6 y6] */
+
+    vblendps    $0x22, %ymm6, %ymm8, %ymm5  /* [z2 x3 z0 z3] */
+    vblendps    $0x44, %ymm7, %ymm5, %ymm5  /* c = [z2 x3 y3 z3 | z6 x7 y7 z7] */
+
+    vperm2f128  $0x20, %ymm4, %ymm3, %ymm0  /* [a.lo, b.lo] */
+    vperm2f128  $0x30, %ymm3, %ymm5, %ymm1  /* [c.lo, a.hi] */
+    vperm2f128  $0x31, %ymm5, %ymm4, %ymm2  /* [b.hi, c.hi] */
+
+    vmovups %ymm0, 0(%rdi)
+    vmovups %ymm1, 32(%rdi)
+    vmovups %ymm2, 64(%rdi)
+
+    addq    $96, %rsi
+    addq    $96, %rdi
+    subq    $8, %rdx
+    cmpq    $8, %rdx
+    jae     .Lvn_loop8
+
+.Lvn_tail:
+    testq   %rdx, %rdx
+    jz      .Lvn_done
+
+    .p2align 4
+.Lvn_tloop:
+    vmovsd      0(%rsi), %xmm0
+    vinsertps   $0x20, 8(%rsi), %xmm0, %xmm0 /* [x, y, z, 0] */
+    vinsertps   $0x38, %xmm0, %xmm0, %xmm0   /* zero lane 3 */
+    vmulps      %xmm0, %xmm0, %xmm1          /* [x^2, y^2, z^2, 0] */
+    vhaddps     %xmm1, %xmm1, %xmm1
+    vhaddps     %xmm1, %xmm1, %xmm1          /* len2 broadcast */
+    vsqrtss     %xmm1, %xmm1, %xmm1          /* len */
+    vcmpltss    %xmm1, %xmm14, %xmm2         /* 0.0f < len */
+    vblendvps   %xmm2, %xmm1, %xmm15, %xmm1
+    vdivss      %xmm1, %xmm15, %xmm1
+    vblendvps   %xmm2, %xmm1, %xmm15, %xmm1
+    vpermilps   $0x00, %xmm1, %xmm1
+    vmulps      %xmm1, %xmm0, %xmm0
+
+    vmovsd      %xmm0, 0(%rdi)
+    vextractps  $2, %xmm0, 8(%rdi)
+
+    addq    $12, %rsi
+    addq    $12, %rdi
+    decq    %rdx
+    jnz     .Lvn_tloop
+
+.Lvn_done:
+    vzeroupper
+.Lvn_ret:
+    ret
+    .size kn_vec3_normalize_batch_avx2, .-kn_vec3_normalize_batch_avx2
+
+
+/*
+ * void kn_mat4_mul_batch_avx2(
+ *     float *out,        // %rdi (count * 16)
+ *     const float *a,    // %rsi (count * 16, or 16 when broadcast_a != 0)
+ *     const float *b,    // %rdx (count * 16)
+ *     size_t count,      // %rcx
+ *     int broadcast_a)   // %r8d
+ *
+ * Row-major 4x4 matrix multiply matching client/src/gltf.c m4_mul():
+ *   out_row[i] = sum_k a[i,k] * b_row[k].
+ * Supports unaligned pointers and aliasing (out == a, out == b, out == a == b).
+ */
+    .globl kn_mat4_mul_batch_avx2
+    .type  kn_mat4_mul_batch_avx2, @function
+    .p2align 4
+kn_mat4_mul_batch_avx2:
+    testq   %rcx, %rcx
+    jz      .Lmm_ret
+
+    testl   %r8d, %r8d
+    jnz     .Lmm_bcast_entry
+
+    .p2align 4
+.Lmm_pair_loop:
+    /* Load A and B completely before storing out so aliasing is always safe. */
+    vmovups         0(%rsi),  %ymm4         /* A row0, row1 */
+    vmovups         32(%rsi), %ymm5         /* A row2, row3 */
+    vbroadcastf128  0(%rdx),  %ymm0         /* B row0 */
+    vbroadcastf128  16(%rdx), %ymm1         /* B row1 */
+    vbroadcastf128  32(%rdx), %ymm2         /* B row2 */
+    vbroadcastf128  48(%rdx), %ymm3         /* B row3 */
+
+    vpermilps   $0x00, %ymm4, %ymm6
+    vpermilps   $0x55, %ymm4, %ymm7
+    vpermilps   $0xAA, %ymm4, %ymm8
+    vpermilps   $0xFF, %ymm4, %ymm9
+    vmulps      %ymm0, %ymm6, %ymm10
+    vfmadd231ps %ymm1, %ymm7, %ymm10
+    vfmadd231ps %ymm2, %ymm8, %ymm10
+    vfmadd231ps %ymm3, %ymm9, %ymm10
+
+    vpermilps   $0x00, %ymm5, %ymm6
+    vpermilps   $0x55, %ymm5, %ymm7
+    vpermilps   $0xAA, %ymm5, %ymm8
+    vpermilps   $0xFF, %ymm5, %ymm9
+    vmulps      %ymm0, %ymm6, %ymm11
+    vfmadd231ps %ymm1, %ymm7, %ymm11
+    vfmadd231ps %ymm2, %ymm8, %ymm11
+    vfmadd231ps %ymm3, %ymm9, %ymm11
+
+    vmovups     %ymm10, 0(%rdi)
+    vmovups     %ymm11, 32(%rdi)
+
+    addq    $64, %rdi
+    addq    $64, %rsi
+    addq    $64, %rdx
+    decq    %rcx
+    jnz     .Lmm_pair_loop
+
+    vzeroupper
+    ret
+
+    .p2align 4
+.Lmm_bcast_entry:
+    /* Hoist A outside the loop; also makes out == a safe. */
+    vmovups 0(%rsi),  %ymm4                 /* A row0, row1 */
+    vmovups 32(%rsi), %ymm5                 /* A row2, row3 */
+    vpermilps   $0x00, %ymm4, %ymm6
+    vpermilps   $0x55, %ymm4, %ymm7
+    vpermilps   $0xAA, %ymm4, %ymm8
+    vpermilps   $0xFF, %ymm4, %ymm9
+    vpermilps   $0x00, %ymm5, %ymm12
+    vpermilps   $0x55, %ymm5, %ymm13
+    vpermilps   $0xAA, %ymm5, %ymm14
+    vpermilps   $0xFF, %ymm5, %ymm15
+
+    .p2align 4
+.Lmm_bcast_loop:
+    vbroadcastf128  0(%rdx),  %ymm0
+    vbroadcastf128  16(%rdx), %ymm1
+    vbroadcastf128  32(%rdx), %ymm2
+    vbroadcastf128  48(%rdx), %ymm3
+
+    vmulps      %ymm0, %ymm6, %ymm10
+    vfmadd231ps %ymm1, %ymm7, %ymm10
+    vfmadd231ps %ymm2, %ymm8, %ymm10
+    vfmadd231ps %ymm3, %ymm9, %ymm10
+
+    vmulps      %ymm0, %ymm12, %ymm11
+    vfmadd231ps %ymm1, %ymm13, %ymm11
+    vfmadd231ps %ymm2, %ymm14, %ymm11
+    vfmadd231ps %ymm3, %ymm15, %ymm11
+
+    vmovups     %ymm10, 0(%rdi)
+    vmovups     %ymm11, 32(%rdi)
+
+    addq    $64, %rdi
+    addq    $64, %rdx
+    decq    %rcx
+    jnz     .Lmm_bcast_loop
+
+    vzeroupper
+.Lmm_ret:
+    ret
+    .size kn_mat4_mul_batch_avx2, .-kn_mat4_mul_batch_avx2
+
 #endif
 
 .section .note.GNU-stack,"",@progbits

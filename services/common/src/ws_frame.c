@@ -9,8 +9,10 @@
  * standalone knsvc consumers fall back to the portable 8-byte XOR loops below. */
 extern void kn_asm_ws_unmask(uint8_t *buf, size_t len, uint32_t mask);
 extern void kn_asm_ws_mask_copy(uint8_t *dst, const uint8_t *src, size_t len, uint32_t mask);
+extern int kn_asm_utf8_valid(const uint8_t *s, size_t len);
 #pragma weak kn_asm_ws_unmask
 #pragma weak kn_asm_ws_mask_copy
+#pragma weak kn_asm_utf8_valid
 #endif
 
 static inline uint32_t ws_mask_rotate(const uint8_t mask[4], size_t offset) {
@@ -165,6 +167,11 @@ int kn_ws_accept_key(const char *client_key, char out[29]) {
 }
 
 int kn_utf8_valid(const uint8_t *s, size_t len) {
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+    if (kn_asm_utf8_valid) {
+        return kn_asm_utf8_valid(s, len);
+    }
+#endif
     size_t i = 0;
     while (i < len) {
         uint8_t c = s[i];

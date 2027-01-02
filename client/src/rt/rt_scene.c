@@ -427,14 +427,13 @@ static void blas_refit(RtScene *rt, RtBlas *blas, const Geometry *geometry) {
     }
     for (int n = blas->node_count - 1; n >= 0; n--) {
         RtNode *node = &blas->nodes[n];
-        aabb_reset(node->aabb_min, node->aabb_max);
         if (node->a < 0) {
             const int first = -node->a - 1;
-            for (int i = 0; i < node->b; i++) {
-                const float *v = &rt->tris[(size_t) (blas->tri_first + first + i) * 9];
-                for (int k = 0; k < 3; k++) aabb_add_point(node->aabb_min, node->aabb_max, &v[k * 3]);
-            }
+            kn_aabb_bounds_pts(node->aabb_min, node->aabb_max,
+                               &rt->tris[(size_t) (blas->tri_first + first) * 9],
+                               3u * sizeof(float), (size_t) node->b * 3u);
         } else {
+            aabb_reset(node->aabb_min, node->aabb_max);
             aabb_add_box(node->aabb_min, node->aabb_max, blas->nodes[node->a].aabb_min, blas->nodes[node->a].aabb_max);
             aabb_add_box(node->aabb_min, node->aabb_max, blas->nodes[node->b].aabb_min, blas->nodes[node->b].aabb_max);
         }

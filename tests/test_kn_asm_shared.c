@@ -1577,6 +1577,220 @@ static int test_quat_slerp4(float *out_max_err, uint32_t *out_mismatches) {
     return (mismatches != 0 || max_err > 1e-5f) ? 1 : 0;
 }
 
+static int test_utf8_valid(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    int printed = 0;
+
+    if (kn_asm_utf8_valid(NULL, 0) != 1 || kn_utf8_valid_scalar(NULL, 0) != 1) mismatches++;
+    if (kn_asm_utf8_valid(NULL, 1) != 0 || kn_utf8_valid_scalar(NULL, 1) != 0) mismatches++;
+
+    /* Pure ASCII lengths 0..4099 across unaligned offsets with high-bit sentinels. */
+    const size_t ascii_max = 4099;
+    uint8_t *abuf = (uint8_t *)malloc(ascii_max + 34);
+    if (!abuf) return 1;
+    memset(abuf, 0xFF, ascii_max + 34);
+    for (size_t i = 0; i < ascii_max + 32; i++) {
+        abuf[1 + i] = (uint8_t)((i * 73u + 19u) & 0x7Fu);
+    }
+    for (size_t len = 0; len <= ascii_max; len++) {
+        size_t off = (len & 15u) + 1u;
+        uint8_t saved_l = abuf[off - 1];
+        uint8_t saved_r = abuf[off + len];
+        abuf[off - 1] = 0xFF;
+        abuf[off + len] = 0xC0;
+        int got = kn_asm_utf8_valid(abuf + off, len);
+        int ref = kn_utf8_valid_scalar(abuf + off, len);
+        if (got != 1 || ref != 1) {
+            if (printed < 8) {
+                fprintf(stderr, "FAIL utf8 ascii len=%zu off=%zu got=%d ref=%d\n", len, off, got, ref);
+                printed++;
+            }
+            mismatches++;
+        }
+        abuf[off - 1] = saved_l;
+        abuf[off + len] = saved_r;
+    }
+
+    /* Single high byte at every position inside 0..130 byte ASCII buffer. */
+    for (size_t len = 1; len <= 130; len++) {
+        for (size_t pos = 0; pos < len; pos++) {
+            uint8_t saved = abuf[1 + pos];
+            abuf[1 + pos] = 0x80;
+            if (kn_asm_utf8_valid(abuf + 1, len) != 0) {
+                if (printed < 8) {
+                    fprintf(stderr, "FAIL utf8 single 0x80 len=%zu pos=%zu\n", len, pos);
+                    printed++;
+                }
+                mismatches++;
+            }
+            abuf[1 + pos] = saved;
+        }
+    }
+    free(abuf);
+
+    /* Curated RFC 3629 valid + invalid sequences placed across 32-byte chunk boundaries. */
+    struct utf8_vec {
+        const uint8_t bytes[8];
+        size_t n;
+        int valid;
+        const char *name;
+    };
+    static const struct utf8_vec vecs[] = {
+        /* Valid boundaries */
+        {{0x00}, 1, 1, "U+0000"},
+        {{0x7F}, 1, 1, "U+007F"},
+        {{0xC2, 0x80}, 2, 1, "U+0080"},
+        {{0xDF, 0xBF}, 2, 1, "U+07FF"},
+        {{0xE0, 0xA0, 0x80}, 3, 1, "U+0800"},
+        {{0xEC, 0xBF, 0xBF}, 3, 1, "U+CFFF"},
+        {{0xED, 0x80, 0x80}, 3, 1, "U+D000"},
+        {{0xED, 0x9F, 0xBF}, 3, 1, "U+D7FF"},
+        {{0xEE, 0x80, 0x80}, 3, 1, "U+E000"},
+        {{0xEF, 0xBF, 0xBF}, 3, 1, "U+FFFF"},
+        {{0xF0, 0x90, 0x80, 0x80}, 4, 1, "U+10000"},
+        {{0xF3, 0xBF, 0xBF, 0xBF}, 4, 1, "U+FFFFF"},
+        {{0xF4, 0x8F, 0xBF, 0xBF}, 4, 1, "U+10FFFF"},
+        /* Stray continuation / forbidden leads */
+        {{0x80}, 1, 0, "cont_80"},
+        {{0xBF}, 1, 0, "cont_BF"},
+        {{0xC0}, 1, 0, "lead_C0"},
+        {{0xC1}, 1, 0, "lead_C1"},
+        {{0xF5}, 1, 0, "lead_F5"},
+        {{0xFE}, 1, 0, "lead_FE"},
+        {{0xFF}, 1, 0, "lead_FF"},
+        /* Overlong encodings */
+        {{0xC0, 0x80}, 2, 0, "overlong_2_00"},
+        {{0xC0, 0xAF}, 2, 0, "overlong_2_2F"},
+        {{0xC1, 0xBF}, 2, 0, "overlong_2_7F"},
+        {{0xE0, 0x80, 0x80}, 3, 0, "overlong_3_00"},
+        {{0xE0, 0x9F, 0xBF}, 3, 0, "overlong_3_7FF"},
+        {{0xF0, 0x80, 0x80, 0x80}, 4, 0, "overlong_4_00"},
+        {{0xF0, 0x8F, 0xBF, 0xBF}, 4, 0, "overlong_4_FFFF"},
+        /* UTF-16 surrogates U+D800..U+DFFF */
+        {{0xED, 0xA0, 0x80}, 3, 0, "surr_D800"},
+        {{0xED, 0xAD, 0xBF}, 3, 0, "surr_DB7F"},
+        {{0xED, 0xAE, 0x80}, 3, 0, "surr_DB80"},
+        {{0xED, 0xAF, 0xBF}, 3, 0, "surr_DBFF"},
+        {{0xED, 0xB0, 0x80}, 3, 0, "surr_DC00"},
+        {{0xED, 0xBF, 0xBF}, 3, 0, "surr_DFFF"},
+        /* Above U+10FFFF */
+        {{0xF4, 0x90, 0x80, 0x80}, 4, 0, "above_110000"},
+        {{0xF4, 0xBF, 0xBF, 0xBF}, 4, 0, "above_13FFFF"},
+        {{0xF5, 0x80, 0x80, 0x80}, 4, 0, "above_140000"},
+        {{0xF7, 0xBF, 0xBF, 0xBF}, 4, 0, "above_1FFFFF"},
+        /* Truncated multi-byte sequences */
+        {{0xC2}, 1, 0, "trunc_2"},
+        {{0xDF}, 1, 0, "trunc_2_hi"},
+        {{0xE0}, 1, 0, "trunc_3_0"},
+        {{0xE0, 0xA0}, 2, 0, "trunc_3_1"},
+        {{0xE1, 0x80}, 2, 0, "trunc_3_1_e1"},
+        {{0xF0}, 1, 0, "trunc_4_0"},
+        {{0xF0, 0x90}, 2, 0, "trunc_4_1"},
+        {{0xF0, 0x90, 0x80}, 3, 0, "trunc_4_2"},
+        {{0xF4, 0x8F, 0xBF}, 3, 0, "trunc_4_2_f4"},
+        /* Bad continuation / extra continuation */
+        {{0xC2, 0x41}, 2, 0, "badcont_2"},
+        {{0xE1, 0x80, 0x41}, 3, 0, "badcont_3"},
+        {{0xE1, 0x80, 0xC2, 0x80}, 4, 0, "lead_in_3"},
+        {{0xE1, 0x80, 0x80, 0x80}, 4, 0, "extra_cont_3"},
+        {{0xF0, 0x90, 0x80, 0x41}, 4, 0, "badcont_4"},
+        {{0xF0, 0x90, 0x80, 0x80, 0x80}, 5, 0, "extra_cont_4"},
+        {{0xF0, 0x90, 0xC2, 0x80, 0x80}, 5, 0, "lead_in_4"},
+        /* Mixed multi-byte valid sequence */
+        {{0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98}, 8, 0, "trunc_emoji_tail"},
+    };
+    const size_t pads[] = {0, 1, 2, 15, 28, 29, 30, 31, 32, 33, 34, 62, 63, 64, 65, 95, 96};
+    const size_t trails[] = {0, 1, 2, 3, 30, 31, 32, 33, 64};
+    uint8_t vbuf[256];
+    for (size_t vi = 0; vi < sizeof(vecs) / sizeof(vecs[0]); vi++) {
+        for (size_t pi = 0; pi < sizeof(pads) / sizeof(pads[0]); pi++) {
+            for (size_t ti = 0; ti < sizeof(trails) / sizeof(trails[0]); ti++) {
+                size_t pad = pads[pi];
+                size_t trail = trails[ti];
+                if (!vecs[vi].valid && trail > 0 && vecs[vi].bytes[0] >= 0xC2 &&
+                    vecs[vi].bytes[vecs[vi].n - 1] >= 0x80) {
+                    /* Still invalid when followed by ASCII 'B'. */
+                }
+                size_t off = ((vi + pi + ti) & 15u) + 1u;
+                size_t total = pad + vecs[vi].n + trail;
+                memset(vbuf, 0xFF, sizeof(vbuf));
+                memset(vbuf + off, 'A', pad);
+                memcpy(vbuf + off + pad, vecs[vi].bytes, vecs[vi].n);
+                memset(vbuf + off + pad + vecs[vi].n, 'B', trail);
+                int ref = kn_utf8_valid_scalar(vbuf + off, total);
+                int got = kn_asm_utf8_valid(vbuf + off, total);
+                if (got != ref || (trail == 0 && ref != vecs[vi].valid)) {
+                    if (printed < 8) {
+                        fprintf(stderr, "FAIL utf8 vec=%s pad=%zu trail=%zu off=%zu got=%d ref=%d exp=%d\n",
+                                vecs[vi].name, pad, trail, off, got, ref, vecs[vi].valid);
+                        printed++;
+                    }
+                    mismatches++;
+                }
+            }
+        }
+    }
+
+    /* Random adversarial fuzz across 0..160 byte lengths. */
+    static const uint8_t alph[] = {
+        0x00, 0x01, 0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF,
+        0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xEC, 0xED, 0xEE, 0xEF,
+        0xF0, 0xF1, 0xF4, 0xF5, 0xFF
+    };
+    static const uint32_t cps[] = {
+        0x00, 0x41, 0x7F, 0x80, 0xE9, 0x7FF, 0x800, 0x20AC,
+        0xD7FF, 0xE000, 0xFFFF, 0x10000, 0x1F600, 0x10FFFF
+    };
+    uint8_t fbuf[200];
+    for (int iter = 0; iter < 50000; iter++) {
+        size_t off = (size_t)(rng_next() & 15u) + 1u;
+        size_t n = 0;
+        if ((iter & 1) == 0) {
+            /* Mostly valid UTF-8 with occasional single-byte mutation. */
+            int ncp = (int)(rng_next() % 40u);
+            for (int k = 0; k < ncp && n + 4 < 160; k++) {
+                uint32_t cp = cps[rng_next() % (sizeof(cps) / sizeof(cps[0]))];
+                if (cp < 0x80u) fbuf[off + n++] = (uint8_t)cp;
+                else if (cp < 0x800u) {
+                    fbuf[off + n++] = (uint8_t)(0xC0u | (cp >> 6));
+                    fbuf[off + n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+                } else if (cp < 0x10000u) {
+                    fbuf[off + n++] = (uint8_t)(0xE0u | (cp >> 12));
+                    fbuf[off + n++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+                    fbuf[off + n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+                } else {
+                    fbuf[off + n++] = (uint8_t)(0xF0u | (cp >> 18));
+                    fbuf[off + n++] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+                    fbuf[off + n++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+                    fbuf[off + n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+                }
+            }
+            if ((iter & 3) == 2 && n > 0) {
+                fbuf[off + (rng_next() % n)] = alph[rng_next() % sizeof(alph)];
+            }
+        } else {
+            n = (size_t)(rng_next() % 120u);
+            for (size_t k = 0; k < n; k++) {
+                fbuf[off + k] = alph[rng_next() % sizeof(alph)];
+            }
+        }
+        fbuf[off - 1] = 0xFF;
+        fbuf[off + n] = 0xC0;
+        int ref = kn_utf8_valid_scalar(fbuf + off, n);
+        int got = kn_asm_utf8_valid(fbuf + off, n);
+        if (got != ref) {
+            if (printed < 8) {
+                fprintf(stderr, "FAIL utf8 fuzz iter=%d n=%zu got=%d ref=%d\n", iter, n, got, ref);
+                printed++;
+            }
+            mismatches++;
+        }
+    }
+
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -2191,6 +2405,56 @@ static void bench_all(void) {
         printf("BENCH quat_slerp4: scalar=%.2f ns/op  asm=%.2f ns/op  speedup=%.2fx\n",
                t_scalar, t_asm, t_scalar / t_asm);
     }
+
+    /* 18. utf8_valid (4 KiB and 64 KiB, pure ASCII and mixed UTF-8) */
+    {
+        const size_t usizes[2] = {4096, 65536};
+        const int uiters[2] = {100000, 10000};
+        uint8_t *ubuf_ascii = (uint8_t *)malloc(65536);
+        uint8_t *ubuf_mixed = (uint8_t *)malloc(65536);
+        if (ubuf_ascii && ubuf_mixed) {
+            for (size_t i = 0; i < 65536; i++) {
+                ubuf_ascii[i] = (uint8_t)(0x20u + (i % 95u));
+            }
+            static const uint8_t sample[] =
+                "hello world \xC3\xA9\xC3\xB1 \xE2\x82\xAC \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E \xF0\x9F\x98\x80 ";
+            size_t slen = sizeof(sample) - 1;
+            size_t p = 0;
+            while (p + slen <= 65536) {
+                memcpy(ubuf_mixed + p, sample, slen);
+                p += slen;
+            }
+            while (p < 65536) ubuf_mixed[p++] = 'a';
+
+            for (int kind = 0; kind < 2; kind++) {
+                const uint8_t *buf = kind == 0 ? ubuf_ascii : ubuf_mixed;
+                const char *label = kind == 0 ? "ascii" : "mixed";
+                for (int s = 0; s < 2; s++) {
+                    size_t sz = usizes[s];
+                    int iters = uiters[s];
+                    uint32_t acc = 0;
+                    double t0 = now_ns();
+                    for (int i = 0; i < iters; i++) {
+                        acc += (uint32_t)kn_utf8_valid_scalar(buf, sz);
+                    }
+                    double t_scalar = (now_ns() - t0) / (double)iters;
+                    g_sink_u32 ^= acc;
+
+                    acc = 0;
+                    t0 = now_ns();
+                    for (int i = 0; i < iters; i++) {
+                        acc += (uint32_t)kn_asm_utf8_valid(buf, sz);
+                    }
+                    double t_asm = (now_ns() - t0) / (double)iters;
+                    g_sink_u32 ^= acc;
+                    printf("BENCH utf8_valid_%s_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                           label, sz, t_scalar, (double)sz / t_scalar, t_asm, (double)sz / t_asm, t_scalar / t_asm);
+                }
+            }
+        }
+        free(ubuf_ascii);
+        free(ubuf_mixed);
+    }
 }
 
 int main(void) {
@@ -2217,6 +2481,10 @@ int main(void) {
     uint32_t wsmc_mm = 0;
     int rc_wsmc = test_ws_mask_copy(&wsmc_mm);
     printf("PARITY ws_mask_copy: mismatches=%u  status=%s\n", wsmc_mm, rc_wsmc == 0 ? "PASS" : "FAIL");
+
+    uint32_t utf8_mm = 0;
+    int rc_utf8 = test_utf8_valid(&utf8_mm);
+    printf("PARITY utf8_valid: mismatches=%u  status=%s\n", utf8_mm, rc_utf8 == 0 ? "PASS" : "FAIL");
 
     uint32_t aabb_mm = 0;
     int rc_aabb = test_aabb_overlap4(&aabb_mm);
@@ -2337,7 +2605,7 @@ int main(void) {
     printf("PARITY map_spatial_ray_obb4: mismatches=%u  status=%s\n",
            ms_obb_mm, rc_ms_obb == 0 ? "PASS" : "FAIL");
 
-    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_aabb || rc_dist || rc_vel ||
+    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_aabb || rc_dist || rc_vel ||
         rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp ||
         rc_obb || rc_sw || rc_slerp || rc_ms_obb) {
         return 1;
