@@ -2417,15 +2417,18 @@ void player_proc_input(Player *player, const Input *raw_input, const int recon, 
         player->lean_anim.y -= pitch_delta * game_constants.lean_sensitivity;
         player->lean_anim.y = CLAMP(player->lean_anim.y, -game_constants.lean_max, game_constants.lean_max);
 
-        if (player->lean_anim.x) player->lean_anim.x *= powf(game_constants.lean_pull, delta * 1000.0f);
-        if (player->lean_anim.y) player->lean_anim.y *= powf(game_constants.lean_pull, delta * 1000.0f);
+        const float lean_decay = (player->lean_anim.x || player->lean_anim.y || player->recoil.x || player->recoil.z)
+                                     ? powf(game_constants.lean_pull, delta * 1000.0f)
+                                     : 0.0f;
+        if (player->lean_anim.x) player->lean_anim.x *= lean_decay;
+        if (player->lean_anim.y) player->lean_anim.y *= lean_decay;
         if (player->lean_anim.z) player->lean_anim.z *= powf(game_constants.lean_pull_z, delta * 1000.0f);
 
         if (player->bob_anim.y) player->bob_anim.y *= powf(game_constants.bob_pull_y, delta * 1000.0f);
         if (player->bob_anim.z) player->bob_anim.z *= powf(game_constants.bob_pull_z, delta * 1000.0f);
 
-        if (player->recoil.x) player->recoil.x *= powf(game_constants.lean_pull, delta * 1000.0f);
-        if (player->recoil.z) player->recoil.z *= powf(game_constants.lean_pull, delta * 1000.0f);
+        if (player->recoil.x) player->recoil.x *= lean_decay;
+        if (player->recoil.z) player->recoil.z *= lean_decay;
 
         if (player->inspecting && player->weapon) {
             const float target = player->weapon->inspect_x ? player->weapon->inspect_x : (float) M_PI / 2.8f;
@@ -2741,9 +2744,12 @@ void player_proc_input(Player *player, const Input *raw_input, const int recon, 
             scheme_vehicle_vel(player, dt_ms);
         } else if (player->game->config.fixed_movement && !player->noclip) {
             // fixMov: the exact integral of the per-ms decay, x += (v d^t - v) / ln d
+            const int has_xz = player->velocity.x || player->velocity.z;
+            const float decel_pow = has_xz ? powf(decel, dt) : 0.0f;
+            const float log_decel = has_xz ? logf(decel) : 0.0f;
             if (player->velocity.x) {
-                const float v = player->velocity.x * powf(decel, dt);
-                player->position.x += (v - player->velocity.x) / logf(decel) * speed_x;
+                const float v = player->velocity.x * decel_pow;
+                player->position.x += (v - player->velocity.x) / log_decel * speed_x;
                 player->velocity.x = CROP(v, game_constants.min_decel);
             }
             if (player->velocity.y) {
@@ -2752,14 +2758,16 @@ void player_proc_input(Player *player, const Input *raw_input, const int recon, 
                 player->velocity.y = v;
             }
             if (player->velocity.z) {
-                const float v = player->velocity.z * powf(decel, dt);
-                player->position.z += (v - player->velocity.z) / logf(decel) * speed_z;
+                const float v = player->velocity.z * decel_pow;
+                player->position.z += (v - player->velocity.z) / log_decel * speed_z;
                 player->velocity.z = CROP(v, game_constants.min_decel);
             }
         } else {
+            const int has_decel = player->velocity.x || player->velocity.z || (player->noclip && player->velocity.y);
+            const float decel_pow = has_decel ? powf(decel, dt) : 0.0f;
             if (player->velocity.x) {
                 player->position.x += player->velocity.x * speed_x * dt;
-                player->velocity.x *= powf(decel, dt);
+                player->velocity.x *= decel_pow;
                 player->velocity.x = CROP(player->velocity.x, game_constants.min_decel);
             }
 
@@ -2767,7 +2775,7 @@ void player_proc_input(Player *player, const Input *raw_input, const int recon, 
                 player->position.y += player->velocity.y * speed_y * dt;
 
                 if (player->noclip) {
-                    player->velocity.y *= powf(decel, dt);
+                    player->velocity.y *= decel_pow;
                 } else if (player->velocity.y > 0.0f) {
                     player->velocity.y -= delta * 0.032f;
                 } else if (player->velocity.y <= -0.3f) {
@@ -2777,7 +2785,7 @@ void player_proc_input(Player *player, const Input *raw_input, const int recon, 
 
             if (player->velocity.z) {
                 player->position.z += player->velocity.z * speed_z * dt;
-                player->velocity.z *= powf(decel, dt);
+                player->velocity.z *= decel_pow;
                 player->velocity.z = CROP(player->velocity.z, game_constants.min_decel);
             }
         }
@@ -2840,11 +2848,10 @@ void player_proc_input(Player *player, const Input *raw_input, const int recon, 
     player->covered_distance += delta_pos2D;
 
     if (!recon && 1 /* TODO: check that teamOptions != prop */ && player->game->map->config.model != MODEL_TYPE_SPRITE) {
-        const float delta_pos = sqrtf(
-            powf(player->position.x - player->last_position.x, 2.0f) +
-            powf(player->position.y - player->last_position.y, 2.0f) +
-            powf(player->position.z - player->last_position.z, 2.0f)
-        ) * (player->render_you && player->on_ladder ? 1.4f : 1.0f);
+        const float dpx = player->position.x - player->last_position.x;
+        const float dpy = player->position.y - player->last_position.y;
+        const float dpz = player->position.z - player->last_position.z;
+        const float delta_pos = sqrtf(dpx * dpx + dpy * dpy + dpz * dpz) * (player->render_you && player->on_ladder ? 1.4f : 1.0f);
 
         if (player->render_you) {
             player->bob_anim.z += delta_pos2D * game_constants.bob_mlt_z;

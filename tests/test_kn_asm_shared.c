@@ -7437,6 +7437,106 @@ static int test_i32_count_gt(uint32_t *out_mismatches) {
     return mismatches != 0 ? 1 : 0;
 }
 
+static int test_i32_count_lt(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    const size_t max_n = 65536u;
+    int32_t *raw = (int32_t *)malloc((max_n + 16u) * sizeof(int32_t));
+    if (!raw) { *out_mismatches = 1; return 1; }
+    static const int32_t threshs[6] = {
+        INT32_MIN, INT32_MIN + 1, -1, 0, INT32_MAX - 1, INT32_MAX
+    };
+
+    if (kn_asm_i32_count_lt(NULL, 0, 0) != 0u ||
+        kn_asm_i32_count_lt(NULL, 19, -10) != 0u ||
+        kn_asm_i32_count_lt(raw, 0, 0) != 0u ||
+        kn_asm_i32_count_lt(raw, 100, INT32_MIN) != 0u) {
+        mismatches++;
+    }
+    for (size_t off = 0; off < 4; off++) {
+        int32_t *base = (int32_t *)((uint8_t *)raw + off + 16u);
+        for (size_t n = 0; n <= 33; n++) {
+            for (size_t i = 0; i < n; i++) base[i] = (int32_t)rng_next();
+            int32_t s = INT32_MIN;
+            memcpy((uint8_t *)base - 4, &s, 4);
+            memcpy(base + n, &s, 4);
+            for (size_t ti = 0; ti < 6; ti++) {
+                int32_t th = threshs[ti];
+                if (kn_i32_count_lt_scalar(base, n, th) != kn_asm_i32_count_lt(base, n, th)) {
+                    mismatches++;
+                }
+            }
+        }
+    }
+    int32_t *big = raw + 5;
+    for (size_t i = 0; i < max_n; i++) big[i] = (int32_t)rng_next();
+    for (size_t ti = 0; ti < 6; ti++) {
+        int32_t th = threshs[ti];
+        if (kn_i32_count_lt_scalar(big, max_n, th) != kn_asm_i32_count_lt(big, max_n, th)) {
+            mismatches++;
+        }
+    }
+    free(raw);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
+static int test_i32_find_gt(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    const size_t max_n = 65536u;
+    int32_t *raw = (int32_t *)malloc((max_n + 16u) * sizeof(int32_t));
+    if (!raw) { *out_mismatches = 1; return 1; }
+    static const int32_t threshs[6] = {
+        INT32_MIN, INT32_MIN + 1, -1, 0, INT32_MAX - 1, INT32_MAX
+    };
+
+    if (kn_asm_i32_find_gt(NULL, 0, 0) != 0u ||
+        kn_asm_i32_find_gt(NULL, 19, -10) != 19u ||
+        kn_asm_i32_find_gt(raw, 0, 0) != 0u ||
+        kn_asm_i32_find_gt(raw, 100, INT32_MAX) != 100u) {
+        mismatches++;
+    }
+    for (size_t off = 0; off < 4; off++) {
+        int32_t *base = (int32_t *)((uint8_t *)raw + off + 16u);
+        for (size_t n = 0; n <= 33; n++) {
+            for (size_t i = 0; i < n; i++) base[i] = INT32_MIN;
+            int32_t s = INT32_MAX;
+            memcpy((uint8_t *)base - 4, &s, 4);
+            memcpy(base + n, &s, 4);
+            if (kn_asm_i32_find_gt(base, n, INT32_MIN) != n) mismatches++;
+            for (size_t pos = 0; pos < n; pos++) {
+                base[pos] = 777;
+                if (kn_i32_find_gt_scalar(base, n, 776) != pos ||
+                    kn_asm_i32_find_gt(base, n, 776) != pos) {
+                    mismatches++;
+                }
+                base[pos] = INT32_MIN;
+            }
+            for (size_t i = 0; i < n; i++) base[i] = (int32_t)rng_next();
+            for (size_t ti = 0; ti < 6; ti++) {
+                int32_t th = threshs[ti];
+                if (kn_i32_find_gt_scalar(base, n, th) != kn_asm_i32_find_gt(base, n, th)) {
+                    mismatches++;
+                }
+            }
+        }
+    }
+    int32_t *big = raw + 5;
+    for (size_t i = 0; i < max_n; i++) big[i] = -100;
+    big[max_n - 1u] = 1;
+    if (kn_asm_i32_find_gt(big, max_n, 0) != max_n - 1u) mismatches++;
+    big[999u] = INT32_MAX;
+    if (kn_asm_i32_find_gt(big, max_n, 100) != 999u) mismatches++;
+    for (size_t ti = 0; ti < 6; ti++) {
+        int32_t th = threshs[ti];
+        if (kn_i32_find_gt_scalar(big, max_n, th) != kn_asm_i32_find_gt(big, max_n, th)) {
+            mismatches++;
+        }
+    }
+    free(raw);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -9898,6 +9998,39 @@ static void bench_all(void) {
                 printf("BENCH i32_count_gt_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
                        sz, t_scalar, bytes / t_scalar, t_asm, bytes / t_asm, t_scalar / t_asm);
             }
+            for (size_t bi = 0; bi < 3; bi++) {
+                size_t sz = i32sizes[bi];
+                int iters = (sz <= 1024) ? 200000 : (sz <= 16384) ? 20000 : 5000;
+                uint32_t acc = 0;
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) acc ^= (uint32_t)kn_i32_count_lt_scalar(i32buf, sz, 0);
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) acc ^= (uint32_t)kn_asm_i32_count_lt(i32buf, sz, 0);
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= acc;
+                double bytes = (double)(sz * 4u);
+                printf("BENCH i32_count_lt_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, bytes / t_scalar, t_asm, bytes / t_asm, t_scalar / t_asm);
+            }
+            for (size_t k = 0; k < 65536u; k++) i32buf[k] = -100;
+            for (size_t bi = 0; bi < 3; bi++) {
+                size_t sz = i32sizes[bi];
+                int iters = (sz <= 1024) ? 200000 : (sz <= 16384) ? 20000 : 5000;
+                i32buf[sz - 1u] = 100;
+                uint32_t acc = 0;
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) acc ^= (uint32_t)kn_i32_find_gt_scalar(i32buf, sz, 0);
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) acc ^= (uint32_t)kn_asm_i32_find_gt(i32buf, sz, 0);
+                double t_asm = (now_ns() - t0) / (double)iters;
+                i32buf[sz - 1u] = -100;
+                g_sink_u32 ^= acc;
+                double bytes = (double)(sz * 4u);
+                printf("BENCH i32_find_gt_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, bytes / t_scalar, t_asm, bytes / t_asm, t_scalar / t_asm);
+            }
             free(i32buf);
         }
     }
@@ -10168,6 +10301,14 @@ int main(void) {
     int rc_i32cg = test_i32_count_gt(&i32cg_mm);
     printf("PARITY i32_count_gt: mismatches=%u  status=%s\n", i32cg_mm, rc_i32cg == 0 ? "PASS" : "FAIL");
 
+    uint32_t i32cl_mm = 0;
+    int rc_i32cl = test_i32_count_lt(&i32cl_mm);
+    printf("PARITY i32_count_lt: mismatches=%u  status=%s\n", i32cl_mm, rc_i32cl == 0 ? "PASS" : "FAIL");
+
+    uint32_t i32fg_mm = 0;
+    int rc_i32fg = test_i32_find_gt(&i32fg_mm);
+    printf("PARITY i32_find_gt: mismatches=%u  status=%s\n", i32fg_mm, rc_i32fg == 0 ? "PASS" : "FAIL");
+
     uint32_t aabb_mm = 0;
     int rc_aabb = test_aabb_overlap4(&aabb_mm);
     printf("PARITY aabb_overlap4: mismatches=%u  status=%s\n", aabb_mm, rc_aabb == 0 ? "PASS" : "FAIL");
@@ -10289,7 +10430,7 @@ int main(void) {
 
     if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_hdec || rc_b64 || rc_b64d || rc_b64ud || rc_jes || rc_tl || rc_tu || rc_mc2 || rc_mc1 || rc_aec || rc_meq || rc_bc || rc_mcn || rc_xks || rc_bmm || rc_miz || rc_dig || rc_u32s || rc_ahex || rc_u32mm || rc_aprn || rc_u32eq || rc_aalp || rc_brep || rc_aaln || rc_atrm || rc_atrr || rc_u16mm || rc_i16mm || rc_i16am || rc_aupp || rc_alow || rc_i32mm || rc_i32am || rc_u16s || rc_u16eq || rc_aabb || rc_dist || rc_vel ||
         rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp ||
-        rc_obb || rc_sw || rc_slerp || rc_ms_obb || rc_i16s || rc_bfg || rc_bfl || rc_u32fe || rc_u32fne || rc_u16fe || rc_u16fne || rc_bcg || rc_bcl || rc_u32cg || rc_u32cl || rc_u16cg || rc_u16cl || rc_u32fg || rc_u32fl || rc_u16fg || rc_u16fl || rc_i16cg || rc_i16cl || rc_i16fg || rc_i16fl || rc_i32cg) {
+        rc_obb || rc_sw || rc_slerp || rc_ms_obb || rc_i16s || rc_bfg || rc_bfl || rc_u32fe || rc_u32fne || rc_u16fe || rc_u16fne || rc_bcg || rc_bcl || rc_u32cg || rc_u32cl || rc_u16cg || rc_u16cl || rc_u32fg || rc_u32fl || rc_u16fg || rc_u16fl || rc_i16cg || rc_i16cl || rc_i16fg || rc_i16fl || rc_i32cg || rc_i32cl || rc_i32fg) {
         return 1;
     }
 
