@@ -30,9 +30,15 @@
 #include <pcg_basic.h>
 #include <ctype.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 #define AI_PI 3.14159265358979323846
 #define AI_IDLE_SOUND_INTERVAL 5000.0f // idlSoundI (ms)
@@ -583,8 +589,11 @@ void game_ai_reset(Game *game) {
     list->map_bot_count = bot_count;
 }
 
+static void ai_los_cache_invalidate(const Map *map);
+
 void game_ai_free(Game *game) {
     if (!game || !game->ai) return;
+    ai_los_cache_invalidate(game->map);
     ai_free_records(game->ai);
     ai_parts_free(game->ai);
     free(game->ai);
@@ -864,12 +873,25 @@ static int ai_object_blocks(const Object *object) {
 static double js_min(const double a, const double b) { return a != a || b != b ? NAN : a < b ? a : b; }
 static double js_max(const double a, const double b) { return a != a || b != b ? NAN : a > b ? a : b; }
 
+static inline double ai_dmax0(const double x) { return x > 0.0 ? x : 0.0; }
+static inline float ai_fmin_fast(const float a, const float b) { return a < b ? a : b; }
+static inline float ai_fmax_fast(const float a, const float b) { return a > b ? a : b; }
+
+static inline int ai_ctz4(const int mask) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz((unsigned) mask);
+#else
+    static const uint8_t lut[16] = {0, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0};
+    return lut[mask & 15];
+#endif
+}
+
 static inline int ai_object_blocks_seg(const Object *object, const double ox, const double oy, const double oz,
                                        const double ix, const double iy, const double iz, const double pad) {
     if (!ai_object_blocks(object) || object->complex_coll) return 0;
     const vec3 size = object_box_size(object);
-    const double hx = fmax(0.0, size.x * 0.5 - pad), hz = fmax(0.0, size.z * 0.5 - pad);
-    const double cy = object->position.y + size.y * 0.5, hy = fmax(0.0, size.y * 0.5 - pad);
+    const double hx = ai_dmax0(size.x * 0.5 - pad), hz = ai_dmax0(size.z * 0.5 - pad);
+    const double cy = object->position.y + size.y * 0.5, hy = ai_dmax0(size.y * 0.5 - pad);
     const double a = (object->position.x - hx - ox) * ix, b = (object->position.x + hx - ox) * ix;
     const double c = (cy - hy - oy) * iy, d = (cy + hy - oy) * iy;
     const double e = (object->position.z - hz - oz) * iz, f = (object->position.z + hz - oz) * iz;
@@ -877,6 +899,451 @@ static inline int ai_object_blocks_seg(const Object *object, const double ox, co
     const double far = js_min(js_min(js_max(a, b), js_max(c, d)), js_max(e, f));
     return !(far < 0.0) && !(near > far) && near == near && near != 0.0 && near < 1.0;
 }
+
+typedef struct {
+    float min_x, min_y, min_z;
+    float max_x, max_y, max_z;
+    float cx, cy, cz;
+    float hx, hy, hz;
+    int32_t obj_index;
+} AiLosBox;
+
+typedef struct {
+    float min_x[4], max_x[4];
+    float min_y[4], max_y[4];
+    float min_z[4], max_z[4];
+    int32_t box_idx[4];
+    uint8_t valid_mask;
+} AiLosLeaf4;
+
+typedef struct {
+    float min_x[4], max_x[4];
+    float min_y[4], max_y[4];
+    float min_z[4], max_z[4];
+    int32_t child[4]; // >= 0: internal node; < 0: -(leaf_idx + 1)
+    uint8_t valid_mask;
+} AiLosBvh4Node;
+
+typedef struct {
+    float min_x, min_y, min_z;
+    float max_x, max_y, max_z;
+    int32_t left;   // >= 0: child node; < 0: -(leaf_idx + 1)
+    int32_t right;
+} AiLosBvh2Node;
+
+typedef struct {
+    const Map *map;
+    Object *const *objs;
+    size_t obj_count;
+    const MapSpatial *spatial;
+    const MapShootableBox *shootables;
+    size_t shootable_count;
+    AiLosBox *boxes;
+    size_t count, box_cap;
+    AiLosLeaf4 *leaves;
+    size_t leaf_count, leaf_cap;
+    AiLosBvh4Node *nodes;
+    size_t node_count, node_cap;
+    int32_t root_ref;
+    float wx0, wy0, wz0, wx1, wy1, wz1;
+    int has_nonfinite;
+    int valid;
+} AiLosCache;
+
+static _Thread_local AiLosCache s_ai_los_cache;
+
+static void ai_los_cache_invalidate(const Map *map) {
+    if (s_ai_los_cache.map == map) s_ai_los_cache.valid = 0;
+}
+
+static void ai_los_bvh2_build(AiLosCache *c, AiLosBvh2Node *bvh2, size_t *bvh2_count,
+                              const size_t start, const size_t end, int32_t *out) {
+    float x0 = INFINITY, y0 = INFINITY, z0 = INFINITY;
+    float x1 = -INFINITY, y1 = -INFINITY, z1 = -INFINITY;
+    float cx0 = INFINITY, cy0 = INFINITY, cz0 = INFINITY;
+    float cx1 = -INFINITY, cy1 = -INFINITY, cz1 = -INFINITY;
+    for (size_t q = start; q < end; q++) {
+        const AiLosBox *b = &c->boxes[q];
+        if (b->min_x < x0) x0 = b->min_x;
+        if (b->min_y < y0) y0 = b->min_y;
+        if (b->min_z < z0) z0 = b->min_z;
+        if (b->max_x > x1) x1 = b->max_x;
+        if (b->max_y > y1) y1 = b->max_y;
+        if (b->max_z > z1) z1 = b->max_z;
+        const float mx = 0.5f * (b->min_x + b->max_x);
+        const float my = 0.5f * (b->min_y + b->max_y);
+        const float mz = 0.5f * (b->min_z + b->max_z);
+        if (mx < cx0) cx0 = mx;
+        if (mx > cx1) cx1 = mx;
+        if (my < cy0) cy0 = my;
+        if (my > cy1) cy1 = my;
+        if (mz < cz0) cz0 = mz;
+        if (mz > cz1) cz1 = mz;
+    }
+    const int32_t idx = (int32_t) (*bvh2_count)++;
+    bvh2[idx].min_x = x0; bvh2[idx].min_y = y0; bvh2[idx].min_z = z0;
+    bvh2[idx].max_x = x1; bvh2[idx].max_y = y1; bvh2[idx].max_z = z1;
+    *out = idx;
+
+    const size_t cnt = end - start;
+    if (cnt <= 4) {
+        const size_t li = c->leaf_count++;
+        AiLosLeaf4 *lf = &c->leaves[li];
+        uint8_t vm = 0;
+        for (size_t k = 0; k < 4; k++) {
+            const size_t bi = (k < cnt) ? (start + k) : start;
+            const AiLosBox *b = &c->boxes[bi];
+            lf->min_x[k] = b->min_x; lf->max_x[k] = b->max_x;
+            lf->min_y[k] = b->min_y; lf->max_y[k] = b->max_y;
+            lf->min_z[k] = b->min_z; lf->max_z[k] = b->max_z;
+            lf->box_idx[k] = (int32_t) bi;
+            if (k < cnt) vm |= (uint8_t) (1u << k);
+        }
+        lf->valid_mask = vm;
+        bvh2[idx].left = -((int32_t) li + 1);
+        bvh2[idx].right = (int32_t) cnt;
+        return;
+    }
+
+    int best_axis = 0;
+    float best_cost = INFINITY, best_split = 0.0f;
+    enum { NBINS = 8 };
+    for (int axis = 0; axis < 3; axis++) {
+        const float c0 = axis == 0 ? cx0 : (axis == 1 ? cy0 : cz0);
+        const float c1 = axis == 0 ? cx1 : (axis == 1 ? cy1 : cz1);
+        const float span = c1 - c0;
+        if (!(span > 1e-4f) || !isfinite(span)) continue;
+        const float scale = (float) NBINS / span;
+        float bx0[NBINS], by0[NBINS], bz0[NBINS], bx1[NBINS], by1[NBINS], bz1[NBINS];
+        int bcnt[NBINS] = {0};
+        for (int k = 0; k < NBINS; k++) {
+            bx0[k] = by0[k] = bz0[k] = INFINITY;
+            bx1[k] = by1[k] = bz1[k] = -INFINITY;
+        }
+        for (size_t q = start; q < end; q++) {
+            const AiLosBox *b = &c->boxes[q];
+            const float m = axis == 0 ? 0.5f * (b->min_x + b->max_x)
+                          : (axis == 1 ? 0.5f * (b->min_y + b->max_y) : 0.5f * (b->min_z + b->max_z));
+            int bin = (int) ((m - c0) * scale);
+            if (bin < 0) bin = 0;
+            else if (bin >= NBINS) bin = NBINS - 1;
+            bcnt[bin]++;
+            if (b->min_x < bx0[bin]) bx0[bin] = b->min_x;
+            if (b->max_x > bx1[bin]) bx1[bin] = b->max_x;
+            if (b->min_y < by0[bin]) by0[bin] = b->min_y;
+            if (b->max_y > by1[bin]) by1[bin] = b->max_y;
+            if (b->min_z < bz0[bin]) bz0[bin] = b->min_z;
+            if (b->max_z > bz1[bin]) bz1[bin] = b->max_z;
+        }
+        float larea[NBINS], rarea[NBINS];
+        int lcnt[NBINS], rcnt[NBINS];
+        float ax0 = INFINITY, ay0 = INFINITY, az0 = INFINITY;
+        float ax1 = -INFINITY, ay1 = -INFINITY, az1 = -INFINITY;
+        int ac = 0;
+        for (int k = 0; k < NBINS - 1; k++) {
+            if (bcnt[k]) {
+                if (bx0[k] < ax0) ax0 = bx0[k];
+                if (bx1[k] > ax1) ax1 = bx1[k];
+                if (by0[k] < ay0) ay0 = by0[k];
+                if (by1[k] > ay1) ay1 = by1[k];
+                if (bz0[k] < az0) az0 = bz0[k];
+                if (bz1[k] > az1) az1 = bz1[k];
+                ac += bcnt[k];
+            }
+            lcnt[k] = ac;
+            if (ac) {
+                const float ex = ax1 - ax0, ey = ay1 - ay0, ez = az1 - az0;
+                larea[k] = ex * ey + ey * ez + ez * ex;
+            } else {
+                larea[k] = 0.0f;
+            }
+        }
+        ax0 = ay0 = az0 = INFINITY;
+        ax1 = ay1 = az1 = -INFINITY;
+        ac = 0;
+        for (int k = NBINS - 1; k > 0; k--) {
+            if (bcnt[k]) {
+                if (bx0[k] < ax0) ax0 = bx0[k];
+                if (bx1[k] > ax1) ax1 = bx1[k];
+                if (by0[k] < ay0) ay0 = by0[k];
+                if (by1[k] > ay1) ay1 = by1[k];
+                if (bz0[k] < az0) az0 = bz0[k];
+                if (bz1[k] > az1) az1 = bz1[k];
+                ac += bcnt[k];
+            }
+            rcnt[k - 1] = ac;
+            if (ac) {
+                const float ex = ax1 - ax0, ey = ay1 - ay0, ez = az1 - az0;
+                rarea[k - 1] = ex * ey + ey * ez + ez * ex;
+            } else {
+                rarea[k - 1] = 0.0f;
+            }
+        }
+        for (int k = 0; k < NBINS - 1; k++) {
+            if (!lcnt[k] || !rcnt[k]) continue;
+            const float cost = (float) lcnt[k] * larea[k] + (float) rcnt[k] * rarea[k];
+            if (cost < best_cost) {
+                best_cost = cost;
+                best_axis = axis;
+                best_split = c0 + span * ((float) (k + 1) / (float) NBINS);
+            }
+        }
+    }
+
+    const int axis = best_axis;
+    const float mid = best_cost < INFINITY ? best_split : 0.5f * (cx0 + cx1);
+    size_t i = start, j = end;
+    while (i < j) {
+        const AiLosBox *b = &c->boxes[i];
+        const float m = axis == 0 ? 0.5f * (b->min_x + b->max_x)
+                      : (axis == 1 ? 0.5f * (b->min_y + b->max_y) : 0.5f * (b->min_z + b->max_z));
+        if (m < mid) {
+            i++;
+        } else {
+            j--;
+            const AiLosBox tmp = c->boxes[i];
+            c->boxes[i] = c->boxes[j];
+            c->boxes[j] = tmp;
+        }
+    }
+    // Guarantee balanced progress even when all centroids coincide.
+    if (i == start || i == end) i = start + cnt / 2;
+
+    int32_t lch, rch;
+    ai_los_bvh2_build(c, bvh2, bvh2_count, start, i, &lch);
+    ai_los_bvh2_build(c, bvh2, bvh2_count, i, end, &rch);
+    bvh2[idx].left = lch;
+    bvh2[idx].right = rch;
+}
+
+static int32_t ai_los_bvh4_build(AiLosCache *c, const AiLosBvh2Node *bvh2, const int32_t b2_idx) {
+    if (bvh2[b2_idx].left < 0) return bvh2[b2_idx].left;
+    int32_t ch[4];
+    int nch = 2;
+    ch[0] = bvh2[b2_idx].left;
+    ch[1] = bvh2[b2_idx].right;
+    while (nch < 4) {
+        int split = -1;
+        for (int k = 0; k < nch; k++) {
+            if (bvh2[ch[k]].left >= 0) { split = k; break; }
+        }
+        if (split < 0) break;
+        const int32_t old = ch[split];
+        ch[split] = bvh2[old].left;
+        ch[nch++] = bvh2[old].right;
+    }
+    const int32_t idx = (int32_t) c->node_count++;
+    AiLosBvh4Node *n = &c->nodes[idx];
+    uint8_t vm = 0;
+    for (int k = 0; k < 4; k++) {
+        // Mirror child 0 bounds into unused slots so SIMD loads stay finite without inf-inf NaNs.
+        const int32_t ci = (k < nch) ? ch[k] : ch[0];
+        n->min_x[k] = bvh2[ci].min_x; n->max_x[k] = bvh2[ci].max_x;
+        n->min_y[k] = bvh2[ci].min_y; n->max_y[k] = bvh2[ci].max_y;
+        n->min_z[k] = bvh2[ci].min_z; n->max_z[k] = bvh2[ci].max_z;
+        n->child[k] = 0;
+        if (k < nch) vm |= (uint8_t) (1u << k);
+    }
+    n->valid_mask = vm;
+    for (int k = 0; k < nch; k++) {
+        c->nodes[idx].child[k] = ai_los_bvh4_build(c, bvh2, ch[k]);
+    }
+    return idx;
+}
+
+static int ai_los_cache_refresh(const Map *map, const MapSpatial *spatial) {
+    AiLosCache *c = &s_ai_los_cache;
+    c->map = map;
+    c->objs = map->objects;
+    c->obj_count = map->object_count;
+    c->spatial = spatial;
+    c->shootables = spatial->shootables;
+    c->shootable_count = spatial->shootable_count;
+    c->count = 0;
+    c->leaf_count = 0;
+    c->node_count = 0;
+    c->root_ref = -1;
+    c->wx0 = c->wy0 = c->wz0 = INFINITY;
+    c->wx1 = c->wy1 = c->wz1 = -INFINITY;
+    c->has_nonfinite = 0;
+    c->valid = 0;
+
+    const size_t sc = spatial->shootable_count;
+    if (sc == 0) {
+        c->valid = 1;
+        return 1;
+    }
+    if (sc > c->box_cap) {
+        AiLosBox *grown = realloc(c->boxes, sc * sizeof(AiLosBox));
+        if (!grown) return 0;
+        c->boxes = grown;
+        c->box_cap = sc;
+    }
+
+    const MapShootableBox *boxes = spatial->shootables;
+    for (size_t i = 0; i < sc; i++) {
+        const MapShootableBox *sb = &boxes[i];
+        if (!(sb->flags & MAP_SHOOT_AI_LOS)) continue;
+        AiLosBox *b = &c->boxes[c->count++];
+        b->min_x = sb->min_x; b->max_x = sb->max_x;
+        b->min_y = sb->min_y; b->max_y = sb->max_y;
+        b->min_z = sb->min_z; b->max_z = sb->max_z;
+        b->cx = sb->center_x;
+        b->cy = 0.5f * (sb->min_y + sb->max_y);
+        b->cz = sb->center_z;
+        b->hx = sb->half_x;
+        b->hy = 0.5f * (sb->max_y - sb->min_y);
+        b->hz = sb->half_z;
+        b->obj_index = sb->object_index;
+        if (!isfinite(b->min_x) || !isfinite(b->max_x) ||
+            !isfinite(b->min_y) || !isfinite(b->max_y) ||
+            !isfinite(b->min_z) || !isfinite(b->max_z)) {
+            c->has_nonfinite = 1;
+        }
+        if (b->min_x < c->wx0) c->wx0 = b->min_x;
+        if (b->max_x > c->wx1) c->wx1 = b->max_x;
+        if (b->min_y < c->wy0) c->wy0 = b->min_y;
+        if (b->max_y > c->wy1) c->wy1 = b->max_y;
+        if (b->min_z < c->wz0) c->wz0 = b->min_z;
+        if (b->max_z > c->wz1) c->wz1 = b->max_z;
+    }
+
+    if (c->count == 0 || c->has_nonfinite) {
+        c->valid = 1;
+        return 1;
+    }
+
+    const size_t need_leaves = c->count + 4;
+    const size_t need_nodes = c->count + 4;
+    if (need_leaves > c->leaf_cap) {
+        AiLosLeaf4 *grown = realloc(c->leaves, need_leaves * sizeof(AiLosLeaf4));
+        if (!grown) return 0;
+        c->leaves = grown;
+        c->leaf_cap = need_leaves;
+    }
+    if (need_nodes > c->node_cap) {
+        AiLosBvh4Node *grown = realloc(c->nodes, need_nodes * sizeof(AiLosBvh4Node));
+        if (!grown) return 0;
+        c->nodes = grown;
+        c->node_cap = need_nodes;
+    }
+
+    AiLosBvh2Node *bvh2 = malloc((2 * c->count + 4) * sizeof(AiLosBvh2Node));
+    if (!bvh2) return 0;
+    size_t bvh2_count = 0;
+    int32_t b2_root = 0;
+    ai_los_bvh2_build(c, bvh2, &bvh2_count, 0, c->count, &b2_root);
+    c->root_ref = (bvh2[b2_root].left < 0) ? bvh2[b2_root].left : ai_los_bvh4_build(c, bvh2, b2_root);
+    free(bvh2);
+    c->valid = 1;
+    return 1;
+}
+
+static inline int ai_los_test_box_exact(const Game *game, const AiLosBox *b,
+                                        const double ox, const double oy, const double oz,
+                                        const double ix, const double iy, const double iz,
+                                        const double pad) {
+    const double shx = ai_dmax0((double) b->hx - pad);
+    const double shz = ai_dmax0((double) b->hz - pad);
+    const double shy = ai_dmax0((double) b->hy - pad);
+    const double sa = ((double) b->cx - shx - ox) * ix, sbx = ((double) b->cx + shx - ox) * ix;
+    const double sc = ((double) b->cy - shy - oy) * iy, sd = ((double) b->cy + shy - oy) * iy;
+    const double se = ((double) b->cz - shz - oz) * iz, sf = ((double) b->cz + shz - oz) * iz;
+    const double snear = js_max(js_max(js_min(sa, sbx), js_min(sc, sd)), js_min(se, sf));
+    const double sfar = js_min(js_min(js_max(sa, sbx), js_max(sc, sd)), js_max(se, sf));
+    if (sfar < 0.0 || snear > sfar || !(snear == snear) || snear == 0.0 || !(snear < 1.0)) return 0;
+    const Object *object = game->map->objects[b->obj_index];
+    if (!object->active) return 0;
+    if (object->scale.x < 0.0f || object->scale.y < 0.0f || object->scale.z < 0.0f) {
+        return ai_object_blocks_seg(object, ox, oy, oz, ix, iy, iz, pad);
+    }
+    return 1;
+}
+
+#if defined(__SSE2__)
+static inline int ai_los_slab4_hitmask(const float minx[4], const float maxx[4],
+                                       const float miny[4], const float maxy[4],
+                                       const float minz[4], const float maxz[4],
+                                       const __m128 vfix, const __m128 vfiy, const __m128 vfiz,
+                                       const __m128 vnox_lo, const __m128 vnox_hi,
+                                       const __m128 vnoy_lo, const __m128 vnoy_hi,
+                                       const __m128 vnoz_lo, const __m128 vnoz_hi,
+                                       const __m128 vzero, const __m128 vone) {
+    const __m128 ax = _mm_mul_ps(_mm_loadu_ps(minx), vfix);
+    const __m128 bx = _mm_mul_ps(_mm_loadu_ps(maxx), vfix);
+    const __m128 t0x = _mm_add_ps(_mm_min_ps(ax, bx), vnox_lo);
+    const __m128 t1x = _mm_add_ps(_mm_max_ps(ax, bx), vnox_hi);
+
+    const __m128 ay = _mm_mul_ps(_mm_loadu_ps(miny), vfiy);
+    const __m128 by = _mm_mul_ps(_mm_loadu_ps(maxy), vfiy);
+    const __m128 t0y = _mm_add_ps(_mm_min_ps(ay, by), vnoy_lo);
+    const __m128 t1y = _mm_add_ps(_mm_max_ps(ay, by), vnoy_hi);
+
+    const __m128 az = _mm_mul_ps(_mm_loadu_ps(minz), vfiz);
+    const __m128 bz = _mm_mul_ps(_mm_loadu_ps(maxz), vfiz);
+    const __m128 t0z = _mm_add_ps(_mm_min_ps(az, bz), vnoz_lo);
+    const __m128 t1z = _mm_add_ps(_mm_max_ps(az, bz), vnoz_hi);
+
+    const __m128 tmin = _mm_max_ps(_mm_max_ps(t0x, t0y), t0z);
+    const __m128 tmax = _mm_min_ps(_mm_min_ps(t1x, t1y), t1z);
+    // Invert miss mask so any NaN lane stays set (checked in exact double precision).
+    const __m128 miss = _mm_or_ps(_mm_cmplt_ps(tmax, vzero),
+                        _mm_or_ps(_mm_cmpgt_ps(tmin, tmax), _mm_cmpge_ps(tmin, vone)));
+    return (~_mm_movemask_ps(miss)) & 0xF;
+}
+#elif defined(__wasm_simd128__)
+static inline int ai_los_slab4_hitmask(const float minx[4], const float maxx[4],
+                                       const float miny[4], const float maxy[4],
+                                       const float minz[4], const float maxz[4],
+                                       const v128_t vfix, const v128_t vfiy, const v128_t vfiz,
+                                       const v128_t vnox_lo, const v128_t vnox_hi,
+                                       const v128_t vnoy_lo, const v128_t vnoy_hi,
+                                       const v128_t vnoz_lo, const v128_t vnoz_hi,
+                                       const v128_t vzero, const v128_t vone) {
+    const v128_t ax = wasm_f32x4_mul(wasm_v128_load(minx), vfix);
+    const v128_t bx = wasm_f32x4_mul(wasm_v128_load(maxx), vfix);
+    const v128_t t0x = wasm_f32x4_add(wasm_f32x4_min(ax, bx), vnox_lo);
+    const v128_t t1x = wasm_f32x4_add(wasm_f32x4_max(ax, bx), vnox_hi);
+
+    const v128_t ay = wasm_f32x4_mul(wasm_v128_load(miny), vfiy);
+    const v128_t by = wasm_f32x4_mul(wasm_v128_load(maxy), vfiy);
+    const v128_t t0y = wasm_f32x4_add(wasm_f32x4_min(ay, by), vnoy_lo);
+    const v128_t t1y = wasm_f32x4_add(wasm_f32x4_max(ay, by), vnoy_hi);
+
+    const v128_t az = wasm_f32x4_mul(wasm_v128_load(minz), vfiz);
+    const v128_t bz = wasm_f32x4_mul(wasm_v128_load(maxz), vfiz);
+    const v128_t t0z = wasm_f32x4_add(wasm_f32x4_min(az, bz), vnoz_lo);
+    const v128_t t1z = wasm_f32x4_add(wasm_f32x4_max(az, bz), vnoz_hi);
+
+    const v128_t tmin = wasm_f32x4_max(wasm_f32x4_max(t0x, t0y), t0z);
+    const v128_t tmax = wasm_f32x4_min(wasm_f32x4_min(t1x, t1y), t1z);
+    const v128_t miss = wasm_v128_or(wasm_f32x4_lt(tmax, vzero),
+                        wasm_v128_or(wasm_f32x4_gt(tmin, tmax), wasm_f32x4_ge(tmin, vone)));
+    return (~(int) wasm_i32x4_bitmask(miss)) & 0xF;
+}
+#else
+static inline int ai_los_slab4_hitmask_scalar(const float minx[4], const float maxx[4],
+                                              const float miny[4], const float maxy[4],
+                                              const float minz[4], const float maxz[4],
+                                              const float fix, const float fiy, const float fiz,
+                                              const float nox_lo, const float nox_hi,
+                                              const float noy_lo, const float noy_hi,
+                                              const float noz_lo, const float noz_hi) {
+    int mask = 0;
+    for (int k = 0; k < 4; k++) {
+        const float ax = minx[k] * fix, bx = maxx[k] * fix;
+        const float t0x = ai_fmin_fast(ax, bx) + nox_lo, t1x = ai_fmax_fast(ax, bx) + nox_hi;
+        const float ay = miny[k] * fiy, by = maxy[k] * fiy;
+        const float t0y = ai_fmin_fast(ay, by) + noy_lo, t1y = ai_fmax_fast(ay, by) + noy_hi;
+        const float az = minz[k] * fiz, bz = maxz[k] * fiz;
+        const float t0z = ai_fmin_fast(az, bz) + noz_lo, t1z = ai_fmax_fast(az, bz) + noz_hi;
+        const float tmin = ai_fmax_fast(ai_fmax_fast(t0x, t0y), t0z);
+        const float tmax = ai_fmin_fast(ai_fmin_fast(t1x, t1y), t1z);
+        if (!(tmax < 0.0f || tmin > tmax || tmin >= 1.0f)) mask |= (1 << k);
+    }
+    return mask;
+}
+#endif
 
 // Game.canSee(from, x, y, z) == null: from the eye (from.y + height - cameraHeight) along feet ->
 // target; any object box entered before the end blocks (`ah && ah < 1`).
@@ -888,122 +1355,132 @@ static int ai_can_see_from_pad(const Game *game, const vec3 feet, const float he
     const double dx = (double) target.x - feet.x, dy = (double) target.y - feet.y, dz = (double) target.z - feet.z;
     const double ix = 1.0 / dx, iy = 1.0 / dy, iz = 1.0 / dz;
 
+    const int was_dirty = (game->map->spatial && game->map->spatial->dirty);
     const MapSpatial *spatial = map_spatial_get(game->map);
     if (spatial) {
-        const double neg_pad = pad < 0.0 ? -pad : 0.0;
-        const float eps_x = (float) (fmax(1e-3, fabs(dx) * 1e-5) + neg_pad);
-        const float eps_y = (float) (fmax(1e-3, fabs(dy) * 1e-5) + neg_pad);
-        const float eps_z = (float) (fmax(1e-3, fabs(dz) * 1e-5) + neg_pad);
-        const float rmin_x = (float) fmin(ox, ox + dx) - eps_x;
-        const float rmax_x = (float) fmax(ox, ox + dx) + eps_x;
-        const float rmin_y = (float) fmin(oy, oy + dy) - eps_y;
-        const float rmax_y = (float) fmax(oy, oy + dy) + eps_y;
-        const float rmin_z = (float) fmin(oz, oz + dz) - eps_z;
-        const float rmax_z = (float) fmax(oz, oz + dz) + eps_z;
+        AiLosCache *c = &s_ai_los_cache;
+        if (was_dirty || !c->valid || c->map != game->map || c->objs != game->map->objects ||
+            c->obj_count != game->map->object_count || c->spatial != spatial ||
+            c->shootables != spatial->shootables || c->shootable_count != spatial->shootable_count) {
+            (void) ai_los_cache_refresh(game->map, spatial);
+        }
 
-        // Walk the 3D spatial grid via Amanatides-Woo DDA when pad >= 0 (every box's cell span
-        // is already padded by player_scale + 0.1 in XZ and player_height + 0.1 in Y).
-        if (pad >= 0.0 && spatial->cell_cap > 0 &&
-            fabs(ox) < 1e6 && fabs(oy) < 1e6 && fabs(oz) < 1e6 &&
-            fabs(dx) < 1e6 && fabs(dy) < 1e6 && fabs(dz) < 1e6) {
-            const double q = (double) MAP_SPATIAL_QUAD_SIZE;
-            const double inv_q = 1.0 / q;
-            const double x1_d = ox + dx, y1_d = oy + dy, z1_d = oz + dz;
-            int32_t cx = (int32_t) floor(ox * inv_q), cy = (int32_t) floor(oy * inv_q), cz = (int32_t) floor(oz * inv_q);
-            const int32_t ex = (int32_t) floor(x1_d * inv_q), ey = (int32_t) floor(y1_d * inv_q), ez = (int32_t) floor(z1_d * inv_q);
-            const int64_t total_steps = (int64_t) abs(ex - cx) + abs(ey - cy) + abs(ez - cz) + 1;
-            if (total_steps <= 256) {
-                Object *const *objects = game->map->objects;
-                for (size_t i = 0; i < spatial->large_item_count; i++) {
-                    if (ai_object_blocks_seg(objects[spatial->large_items[i]], ox, oy, oz, ix, iy, iz, pad)) return 0;
-                }
-                const float fx = (float) ox, fy = (float) oy, fz = (float) oz;
-                const float fix = (float) ix, fiy = (float) iy, fiz = (float) iz;
-                const int fslab_ok = (fabsf(fix) < 1e4f && fabsf(fiy) < 1e4f && fabsf(fiz) < 1e4f);
-                const float f_pad_org = 1e-4f + 1e-6f * fmaxf(fabsf(fx), fmaxf(fabsf(fy), fabsf(fz)));
-                const float f_pad_dir = 1e-4f + 1e-6f * fmaxf(fabsf((float) dx), fmaxf(fabsf((float) dy), fabsf((float) dz)));
-                const float f_eps = f_pad_org + f_pad_dir;
-                const int32_t sx = ex > cx ? 1 : (ex < cx ? -1 : 0);
-                const int32_t sy = ey > cy ? 1 : (ey < cy ? -1 : 0);
-                const int32_t sz = ez > cz ? 1 : (ez < cz ? -1 : 0);
-                double tmax_x = sx > 0 ? ((double) (cx + 1) * q - ox) * ix : (sx < 0 ? ((double) cx * q - ox) * ix : INFINITY);
-                double tmax_y = sy > 0 ? ((double) (cy + 1) * q - oy) * iy : (sy < 0 ? ((double) cy * q - oy) * iy : INFINITY);
-                double tmax_z = sz > 0 ? ((double) (cz + 1) * q - oz) * iz : (sz < 0 ? ((double) cz * q - oz) * iz : INFINITY);
-                const double tdelta_x = sx != 0 ? fabs(q * ix) : INFINITY;
-                const double tdelta_y = sy != 0 ? fabs(q * iy) : INFINITY;
-                const double tdelta_z = sz != 0 ? fabs(q * iz) : INFINITY;
-                const size_t mask = spatial->cell_mask;
-                const MapSpatialCell *cells = spatial->cells;
-                const int32_t *cell_items = spatial->cell_items;
-                for (int64_t step = 0; step < total_steps; step++) {
-                    uint32_t h = (uint32_t) cx * 73856093u ^ (uint32_t) cy * 19349663u ^ (uint32_t) cz * 83492791u;
-                    h ^= h >> 16;
-                    h *= 0x85ebca6bu;
-                    h ^= h >> 13;
-                    size_t slot = h & mask;
-                    while (cells[slot].occupied) {
-                        if (cells[slot].cx == cx && cells[slot].cy == cy && cells[slot].cz == cz) {
-                            const uint32_t off = cells[slot].offset;
-                            const uint32_t cnt = cells[slot].count;
-                            for (uint32_t j = 0; j < cnt; j++) {
-                                const Object *object = objects[cell_items[off + j]];
-                                if (!object->active || object->no_shoot || object->complex_coll || object->collision_type == COLLISION_TYPE_NONE) continue;
-                                const vec3 size = object_box_size(object);
-                                const float hx_f = size.x * 0.5f, hz_f = size.z * 0.5f;
-                                if (size.x >= 0.0f && size.y >= 0.0f && size.z >= 0.0f) {
-                                    const float bx0 = object->position.x - hx_f, bx1 = object->position.x + hx_f;
-                                    const float bz0 = object->position.z - hz_f, bz1 = object->position.z + hz_f;
-                                    const float by0 = object->position.y, by1 = object->position.y + size.y;
-                                    if (bx1 < rmin_x || bx0 > rmax_x || bz1 < rmin_z || bz0 > rmax_z || by1 < rmin_y || by0 > rmax_y) continue;
-                                    if (fslab_ok) {
-                                        const float t0x = ((dx < 0.0 ? bx1 + f_eps : bx0 - f_eps) - fx) * fix;
-                                        const float t1x = ((dx < 0.0 ? bx0 - f_eps : bx1 + f_eps) - fx) * fix;
-                                        const float t0y = ((dy < 0.0 ? by1 + f_eps : by0 - f_eps) - fy) * fiy;
-                                        const float t1y = ((dy < 0.0 ? by0 - f_eps : by1 + f_eps) - fy) * fiy;
-                                        const float t0z = ((dz < 0.0 ? bz1 + f_eps : bz0 - f_eps) - fz) * fiz;
-                                        const float t1z = ((dz < 0.0 ? bz0 - f_eps : bz1 + f_eps) - fz) * fiz;
-                                        const float tmin = fmaxf(fmaxf(t0x, t0y), t0z) - 1e-4f;
-                                        const float tmax = fminf(fminf(t1x, t1y), t1z) + 1e-4f;
-                                        if (tmax < 0.0f || tmin > tmax || tmin >= 1.0f) continue;
-                                    }
-                                }
-                                if (!ai_object_blocks(object)) continue;
-                                const double hx = fmax(0.0, hx_f - pad), hz = fmax(0.0, hz_f - pad);
-                                const double cy_d = object->position.y + size.y * 0.5, hy = fmax(0.0, size.y * 0.5 - pad);
-                                const double a = (object->position.x - hx - ox) * ix, b = (object->position.x + hx - ox) * ix;
-                                const double c = (cy_d - hy - oy) * iy, d = (cy_d + hy - oy) * iy;
-                                const double e = (object->position.z - hz - oz) * iz, f = (object->position.z + hz - oz) * iz;
-                                const double near = js_max(js_max(js_min(a, b), js_min(c, d)), js_min(e, f));
-                                const double far = js_min(js_min(js_max(a, b), js_max(c, d)), js_max(e, f));
-                                if (!(far < 0.0) && !(near > far) && near == near && near != 0.0 && near < 1.0) return 0;
-                            }
-                            break;
-                        }
-                        slot = (slot + 1) & mask;
-                    }
-                    if (cx == ex && cy == ey && cz == ez) break;
-                    if (tmax_x <= tmax_y) {
-                        if (tmax_x <= tmax_z) {
-                            cx += sx;
-                            tmax_x = (cx == ex) ? INFINITY : (tmax_x + tdelta_x);
-                        } else {
-                            cz += sz;
-                            tmax_z = (cz == ez) ? INFINITY : (tmax_z + tdelta_z);
+        if (c->valid) {
+            if (c->count == 0) goto ai_los_done;
+            const double neg_pad = pad < 0.0 ? -pad : 0.0;
+            const float fx = (float) ox, fy = (float) oy, fz = (float) oz;
+            const float fix = (float) ix, fiy = (float) iy, fiz = (float) iz;
+            if (!c->has_nonfinite && isfinite(pad) && pad >= -1000.0 &&
+                fabs(ox) < 1e5 && fabs(oy) < 1e5 && fabs(oz) < 1e5 &&
+                fabs(dx) < 1e5 && fabs(dy) < 1e5 && fabs(dz) < 1e5 &&
+                fabsf(fix) < 1e4f && fabsf(fiy) < 1e4f && fabsf(fiz) < 1e4f) {
+                const float max_c = ai_fmax_fast(ai_fmax_fast(fabsf(fx), fabsf(fy)),
+                                    ai_fmax_fast(fabsf(fz), ai_fmax_fast(fabsf((float) dx),
+                                    ai_fmax_fast(fabsf((float) dy), fabsf((float) dz)))));
+                const float f_eps = 2e-4f + 2e-6f * max_c + (float) neg_pad;
+                const float ex = f_eps * fabsf(fix) + 1e-4f;
+                const float ey = f_eps * fabsf(fiy) + 1e-4f;
+                const float ez = f_eps * fabsf(fiz) + 1e-4f;
+                const float ax = (c->wx0 - fx) * fix, bx = (c->wx1 - fx) * fix;
+                const float ay = (c->wy0 - fy) * fiy, by = (c->wy1 - fy) * fiy;
+                const float az = (c->wz0 - fz) * fiz, bz = (c->wz1 - fz) * fiz;
+                const float t0 = ai_fmax_fast(ai_fmax_fast(ai_fmin_fast(ax, bx) - ex, ai_fmin_fast(ay, by) - ey), ai_fmin_fast(az, bz) - ez);
+                const float t1 = ai_fmin_fast(ai_fmin_fast(ai_fmax_fast(ax, bx) + ex, ai_fmax_fast(ay, by) + ey), ai_fmax_fast(az, bz) + ez);
+                if (t1 < 0.0f || t0 > t1 || t0 >= 1.0f) goto ai_los_done;
+
+                const float nox_lo = -fx * fix - ex, nox_hi = -fx * fix + ex;
+                const float noy_lo = -fy * fiy - ey, noy_hi = -fy * fiy + ey;
+                const float noz_lo = -fz * fiz - ez, noz_hi = -fz * fiz + ez;
+#if defined(__SSE2__)
+                const __m128 vfix = _mm_set1_ps(fix), vfiy = _mm_set1_ps(fiy), vfiz = _mm_set1_ps(fiz);
+                const __m128 vnox_lo = _mm_set1_ps(nox_lo), vnox_hi = _mm_set1_ps(nox_hi);
+                const __m128 vnoy_lo = _mm_set1_ps(noy_lo), vnoy_hi = _mm_set1_ps(noy_hi);
+                const __m128 vnoz_lo = _mm_set1_ps(noz_lo), vnoz_hi = _mm_set1_ps(noz_hi);
+                const __m128 vzero = _mm_setzero_ps(), vone = _mm_set1_ps(1.0f);
+#elif defined(__wasm_simd128__)
+                const v128_t vfix = wasm_f32x4_splat(fix), vfiy = wasm_f32x4_splat(fiy), vfiz = wasm_f32x4_splat(fiz);
+                const v128_t vnox_lo = wasm_f32x4_splat(nox_lo), vnox_hi = wasm_f32x4_splat(nox_hi);
+                const v128_t vnoy_lo = wasm_f32x4_splat(noy_lo), vnoy_hi = wasm_f32x4_splat(noy_hi);
+                const v128_t vnoz_lo = wasm_f32x4_splat(noz_lo), vnoz_hi = wasm_f32x4_splat(noz_hi);
+                const v128_t vzero = wasm_f32x4_splat(0.0f), vone = wasm_f32x4_splat(1.0f);
+#endif
+                const AiLosBvh4Node *nodes = c->nodes;
+                const AiLosLeaf4 *leaves = c->leaves;
+                const AiLosBox *boxes = c->boxes;
+                int32_t stack[64];
+                int sp = 0;
+                stack[sp++] = c->root_ref;
+                while (sp > 0) {
+                    const int32_t ref = stack[--sp];
+                    if (ref < 0) {
+                        const AiLosLeaf4 *lf = &leaves[-(ref + 1)];
+#if defined(__SSE2__) || defined(__wasm_simd128__)
+                        int mask = ai_los_slab4_hitmask(lf->min_x, lf->max_x, lf->min_y, lf->max_y, lf->min_z, lf->max_z,
+                                                        vfix, vfiy, vfiz, vnox_lo, vnox_hi, vnoy_lo, vnoy_hi,
+                                                        vnoz_lo, vnoz_hi, vzero, vone) & lf->valid_mask;
+#else
+                        int mask = ai_los_slab4_hitmask_scalar(lf->min_x, lf->max_x, lf->min_y, lf->max_y, lf->min_z, lf->max_z,
+                                                               fix, fiy, fiz, nox_lo, nox_hi, noy_lo, noy_hi,
+                                                               noz_lo, noz_hi) & lf->valid_mask;
+#endif
+                        while (mask) {
+                            const int k = ai_ctz4(mask);
+                            mask &= mask - 1;
+                            if (ai_los_test_box_exact(game, &boxes[lf->box_idx[k]], ox, oy, oz, ix, iy, iz, pad)) return 0;
                         }
                     } else {
-                        if (tmax_y <= tmax_z) {
-                            cy += sy;
-                            tmax_y = (cy == ey) ? INFINITY : (tmax_y + tdelta_y);
-                        } else {
-                            cz += sz;
-                            tmax_z = (cz == ez) ? INFINITY : (tmax_z + tdelta_z);
+                        const AiLosBvh4Node *n = &nodes[ref];
+#if defined(__SSE2__) || defined(__wasm_simd128__)
+                        int mask = ai_los_slab4_hitmask(n->min_x, n->max_x, n->min_y, n->max_y, n->min_z, n->max_z,
+                                                        vfix, vfiy, vfiz, vnox_lo, vnox_hi, vnoy_lo, vnoy_hi,
+                                                        vnoz_lo, vnoz_hi, vzero, vone) & n->valid_mask;
+#else
+                        int mask = ai_los_slab4_hitmask_scalar(n->min_x, n->max_x, n->min_y, n->max_y, n->min_z, n->max_z,
+                                                               fix, fiy, fiz, nox_lo, nox_hi, noy_lo, noy_hi,
+                                                               noz_lo, noz_hi) & n->valid_mask;
+#endif
+                        while (mask) {
+                            const int k = ai_ctz4(mask);
+                            mask &= mask - 1;
+                            if (sp < 64) stack[sp++] = n->child[k];
                         }
                     }
                 }
                 goto ai_los_done;
             }
+
+            // Axis-aligned / extreme-coord fallback over contiguous prefiltered boxes.
+            const float eps_x = (float) (ai_dmax0(fabs(dx) * 1e-5 - 1e-3) + 1e-3 + neg_pad);
+            const float eps_y = (float) (ai_dmax0(fabs(dy) * 1e-5 - 1e-3) + 1e-3 + neg_pad);
+            const float eps_z = (float) (ai_dmax0(fabs(dz) * 1e-5 - 1e-3) + 1e-3 + neg_pad);
+            const float rmin_x = (float) (dx < 0.0 ? ox + dx : ox) - eps_x;
+            const float rmax_x = (float) (dx < 0.0 ? ox : ox + dx) + eps_x;
+            const float rmin_y = (float) (dy < 0.0 ? oy + dy : oy) - eps_y;
+            const float rmax_y = (float) (dy < 0.0 ? oy : oy + dy) + eps_y;
+            const float rmin_z = (float) (dz < 0.0 ? oz + dz : oz) - eps_z;
+            const float rmax_z = (float) (dz < 0.0 ? oz : oz + dz) + eps_z;
+            const AiLosBox *boxes = c->boxes;
+            const size_t box_count = c->count;
+            for (size_t i = 0; i < box_count; i++) {
+                const AiLosBox *b = &boxes[i];
+                if (b->max_x < rmin_x || b->min_x > rmax_x ||
+                    b->max_z < rmin_z || b->min_z > rmax_z ||
+                    b->max_y < rmin_y || b->min_y > rmax_y) continue;
+                if (ai_los_test_box_exact(game, b, ox, oy, oz, ix, iy, iz, pad)) return 0;
+            }
+            goto ai_los_done;
         }
 
+        const double neg_pad = pad < 0.0 ? -pad : 0.0;
+        const float eps_x = (float) (ai_dmax0(fabs(dx) * 1e-5 - 1e-3) + 1e-3 + neg_pad);
+        const float eps_y = (float) (ai_dmax0(fabs(dy) * 1e-5 - 1e-3) + 1e-3 + neg_pad);
+        const float eps_z = (float) (ai_dmax0(fabs(dz) * 1e-5 - 1e-3) + 1e-3 + neg_pad);
+        const float rmin_x = (float) (dx < 0.0 ? ox + dx : ox) - eps_x;
+        const float rmax_x = (float) (dx < 0.0 ? ox : ox + dx) + eps_x;
+        const float rmin_y = (float) (dy < 0.0 ? oy + dy : oy) - eps_y;
+        const float rmax_y = (float) (dy < 0.0 ? oy : oy + dy) + eps_y;
+        const float rmin_z = (float) (dz < 0.0 ? oz + dz : oz) - eps_z;
+        const float rmax_z = (float) (dz < 0.0 ? oz : oz + dz) + eps_z;
         const MapShootableBox *boxes = spatial->shootables;
         const size_t box_count = spatial->shootable_count;
         for (size_t i = 0; i < box_count; i++) {
@@ -1012,11 +1489,10 @@ static int ai_can_see_from_pad(const Game *game, const vec3 feet, const float he
             if (sb->max_x < rmin_x || sb->min_x > rmax_x ||
                 sb->max_z < rmin_z || sb->min_z > rmax_z ||
                 sb->max_y < rmin_y || sb->min_y > rmax_y) continue;
-            // Test slab directly from the contiguous MapShootableBox before chasing game->map->objects[].
-            const double shx = fmax(0.0, (double) sb->half_x - pad);
-            const double shz = fmax(0.0, (double) sb->half_z - pad);
+            const double shx = ai_dmax0((double) sb->half_x - pad);
+            const double shz = ai_dmax0((double) sb->half_z - pad);
             const double scy = ((double) sb->min_y + (double) sb->max_y) * 0.5;
-            const double shy = fmax(0.0, ((double) sb->max_y - (double) sb->min_y) * 0.5 - pad);
+            const double shy = ai_dmax0(((double) sb->max_y - (double) sb->min_y) * 0.5 - pad);
             const double sa = ((double) sb->center_x - shx - ox) * ix, sbx = ((double) sb->center_x + shx - ox) * ix;
             const double sc = (scy - shy - oy) * iy, sd = (scy + shy - oy) * iy;
             const double se = ((double) sb->center_z - shz - oz) * iz, sf = ((double) sb->center_z + shz - oz) * iz;
