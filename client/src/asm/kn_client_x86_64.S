@@ -5721,6 +5721,178 @@ kn_vec2_norm_batch_avx2:
     ret
     .size kn_vec2_norm_batch_avx2, .-kn_vec2_norm_batch_avx2
 
+
+/*
+ * void kn_rgba_threshold_alpha_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     uint8_t thresh,          // %dl
+ *     size_t pixel_count)      // %rcx
+ *
+ * Applies an alpha-cutout threshold mask while keeping RGB unchanged:
+ *   dst[4*i + 3] = (src[4*i + 3] >= thresh) ? 255 : 0
+ * Compares shifted unsigned alpha against (int32_t)thresh - 1 in [-1, 254]
+ * via signed vpcmpgtd. Processes 8 px (32 B) per YMM iteration, 4 px (16 B)
+ * XMM tail, and 1 px (4 B) scalar tail. Zero stack usage; safe in-place
+ * dst == src; zero over-read; 0-LSB exact.
+ */
+    .globl kn_rgba_threshold_alpha_avx2
+    .type  kn_rgba_threshold_alpha_avx2, @function
+    .p2align 4
+kn_rgba_threshold_alpha_avx2:
+    testq           %rcx, %rcx
+    jz              .Lta_ret
+
+    movzbl          %dl, %eax
+    decl            %eax                    /* thresh - 1 in [-1, 254] */
+    vmovd           %eax, %xmm4
+    vpbroadcastd    %xmm4, %ymm4
+
+    movl            $0x00ffffff, %eax
+    vmovd           %eax, %xmm5
+    vpbroadcastd    %xmm5, %ymm5            /* RGB keep mask */
+
+    movl            $0xff000000, %eax
+    vmovd           %eax, %xmm6
+    vpbroadcastd    %xmm6, %ymm6            /* alpha 255 mask */
+
+    cmpq            $8, %rcx
+    jb              .Lta_tail4
+
+    .p2align 4
+.Lta_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vpsrld          $24, %ymm0, %ymm1       /* a in [0, 255] */
+    vpcmpgtd        %ymm4, %ymm1, %ymm1     /* 0xffffffff if a >= thresh else 0 */
+    vpand           %ymm6, %ymm1, %ymm1     /* 0xff000000 if a >= thresh else 0 */
+    vpand           %ymm5, %ymm0, %ymm0     /* keep RGB, clear old alpha */
+    vpor            %ymm1, %ymm0, %ymm0
+    vmovdqu         %ymm0, 0(%rdi)
+
+    addq            $32, %rsi
+    addq            $32, %rdi
+    subq            $8, %rcx
+    cmpq            $8, %rcx
+    jae             .Lta_loop8
+
+.Lta_tail4:
+    cmpq            $4, %rcx
+    jb              .Lta_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vpsrld          $24, %xmm0, %xmm1
+    vpcmpgtd        %xmm4, %xmm1, %xmm1
+    vpand           %xmm6, %xmm1, %xmm1
+    vpand           %xmm5, %xmm0, %xmm0
+    vpor            %xmm1, %xmm0, %xmm0
+    vmovdqu         %xmm0, 0(%rdi)
+
+    addq            $16, %rsi
+    addq            $16, %rdi
+    subq            $4, %rcx
+
+.Lta_tail1:
+    testq           %rcx, %rcx
+    jz              .Lta_done
+
+    .p2align 4
+.Lta_tloop:
+    vmovd           0(%rsi), %xmm0
+    vpsrld          $24, %xmm0, %xmm1
+    vpcmpgtd        %xmm4, %xmm1, %xmm1
+    vpand           %xmm6, %xmm1, %xmm1
+    vpand           %xmm5, %xmm0, %xmm0
+    vpor            %xmm1, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rsi
+    addq            $4, %rdi
+    decq            %rcx
+    jnz             .Lta_tloop
+
+.Lta_done:
+    vzeroupper
+.Lta_ret:
+    ret
+    .size kn_rgba_threshold_alpha_avx2, .-kn_rgba_threshold_alpha_avx2
+
+
+/*
+ * void kn_vec2_lerp_batch_avx2(
+ *     float *out,         // %rdi (count * 2 floats)
+ *     const float *a,     // %rsi (count * 2 floats)
+ *     const float *b,     // %rdx (count * 2 floats)
+ *     float t,            // %xmm0
+ *     size_t count)       // %rcx (number of 2D pairs)
+ *
+ * Computes out[i] = a[i] + (b[i] - a[i]) * t over 2 * count floats using exact
+ * non-FMA vsubps + vmulps + vaddps so scalar, AVX2, and WASM SIMD128 match
+ * bit-for-bit including NaN, Inf, subnormals, and -0.0/+0.0.
+ * Processes 4 pairs (8 floats / 32 B) per YMM iteration, 2 pairs (16 B) XMM
+ * tail, and 1 pair (8 B) vmovsd tail. Zero stack usage; safe for out == a,
+ * out == b, or out == a == b.
+ */
+    .globl kn_vec2_lerp_batch_avx2
+    .type  kn_vec2_lerp_batch_avx2, @function
+    .p2align 4
+kn_vec2_lerp_batch_avx2:
+    testq           %rcx, %rcx
+    jz              .Lv2l_ret
+
+    vbroadcastss    %xmm0, %ymm3            /* t x 8 */
+
+    cmpq            $4, %rcx
+    jb              .Lv2l_tail2
+
+    .p2align 4
+.Lv2l_loop4:
+    vmovups         0(%rsi), %ymm0          /* a */
+    vmovups         0(%rdx), %ymm1          /* b */
+    vsubps          %ymm0, %ymm1, %ymm2     /* b - a */
+    vmulps          %ymm3, %ymm2, %ymm2     /* (b - a) * t */
+    vaddps          %ymm2, %ymm0, %ymm0     /* a + (b - a) * t */
+    vmovups         %ymm0, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    addq            $32, %rdx
+    subq            $4, %rcx
+    cmpq            $4, %rcx
+    jae             .Lv2l_loop4
+
+.Lv2l_tail2:
+    cmpq            $2, %rcx
+    jb              .Lv2l_tail1
+
+    vmovups         0(%rsi), %xmm0
+    vmovups         0(%rdx), %xmm1
+    vsubps          %xmm0, %xmm1, %xmm2
+    vmulps          %xmm3, %xmm2, %xmm2
+    vaddps          %xmm2, %xmm0, %xmm0
+    vmovups         %xmm0, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    addq            $16, %rdx
+    subq            $2, %rcx
+
+.Lv2l_tail1:
+    testq           %rcx, %rcx
+    jz              .Lv2l_done
+
+    vmovsd          0(%rsi), %xmm0
+    vmovsd          0(%rdx), %xmm1
+    vsubps          %xmm0, %xmm1, %xmm2
+    vmulps          %xmm3, %xmm2, %xmm2
+    vaddps          %xmm2, %xmm0, %xmm0
+    vmovsd          %xmm0, 0(%rdi)
+
+.Lv2l_done:
+    vzeroupper
+.Lv2l_ret:
+    ret
+    .size kn_vec2_lerp_batch_avx2, .-kn_vec2_lerp_batch_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:

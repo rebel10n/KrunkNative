@@ -786,6 +786,39 @@ void kn_xor_key_stream_scalar(uint8_t *out, const uint8_t *a, const uint8_t *b, 
     }
 }
 
+int kn_byte_minmax_scalar(const void *s, size_t len, uint8_t *out_min, uint8_t *out_max) {
+    if (!s || len == 0) {
+        return 0;
+    }
+    const uint8_t *p = (const uint8_t *)s;
+    uint8_t mn = p[0];
+    uint8_t mx = p[0];
+    for (size_t i = 1; i < len; i++) {
+        uint8_t c = p[i];
+        if (c < mn) mn = c;
+        if (c > mx) mx = c;
+    }
+    if (out_min) *out_min = mn;
+    if (out_max) *out_max = mx;
+    return 1;
+}
+
+int kn_mem_is_zero_scalar(const void *s, size_t len) {
+    if (len == 0) {
+        return 1;
+    }
+    if (!s) {
+        return 0;
+    }
+    const uint8_t *p = (const uint8_t *)s;
+    for (size_t i = 0; i < len; i++) {
+        if (p[i] != 0u) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 uint32_t kn_aabb_overlap4_scalar(
     const float qmin[3],
     const float qmax[3],
@@ -1955,6 +1988,69 @@ void kn_xor_key_stream_wasm_simd128(uint8_t *out, const uint8_t *a, const uint8_
     }
 }
 
+int kn_byte_minmax_wasm_simd128(const void *s, size_t len, uint8_t *out_min, uint8_t *out_max) {
+    if (!s || len == 0) {
+        return 0;
+    }
+    const uint8_t *p = (const uint8_t *)s;
+    uint8_t mn = 255u;
+    uint8_t mx = 0u;
+    size_t i = 0;
+    if (len >= 16) {
+        v128_t vmin = wasm_v128_load(p);
+        v128_t vmax = vmin;
+        for (i = 16; i + 16 <= len; i += 16) {
+            const v128_t v = wasm_v128_load(p + i);
+            vmin = wasm_u8x16_min(vmin, v);
+            vmax = wasm_u8x16_max(vmax, v);
+        }
+        vmin = wasm_u8x16_min(vmin, wasm_i8x16_shuffle(vmin, vmin, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7));
+        vmax = wasm_u8x16_max(vmax, wasm_i8x16_shuffle(vmax, vmax, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7));
+        vmin = wasm_u8x16_min(vmin, wasm_i8x16_shuffle(vmin, vmin, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3));
+        vmax = wasm_u8x16_max(vmax, wasm_i8x16_shuffle(vmax, vmax, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3));
+        vmin = wasm_u8x16_min(vmin, wasm_i8x16_shuffle(vmin, vmin, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1));
+        vmax = wasm_u8x16_max(vmax, wasm_i8x16_shuffle(vmax, vmax, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1));
+        vmin = wasm_u8x16_min(vmin, wasm_i8x16_shuffle(vmin, vmin, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0));
+        vmax = wasm_u8x16_max(vmax, wasm_i8x16_shuffle(vmax, vmax, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0));
+        mn = wasm_u8x16_extract_lane(vmin, 0);
+        mx = wasm_u8x16_extract_lane(vmax, 0);
+    } else {
+        mn = mx = p[0];
+        i = 1;
+    }
+    for (; i < len; i++) {
+        uint8_t c = p[i];
+        if (c < mn) mn = c;
+        if (c > mx) mx = c;
+    }
+    if (out_min) *out_min = mn;
+    if (out_max) *out_max = mx;
+    return 1;
+}
+
+int kn_mem_is_zero_wasm_simd128(const void *s, size_t len) {
+    if (len == 0) {
+        return 1;
+    }
+    if (!s) {
+        return 0;
+    }
+    const uint8_t *p = (const uint8_t *)s;
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const v128_t v = wasm_v128_load(p + i);
+        if (wasm_v128_any_true(v)) {
+            return 0;
+        }
+    }
+    for (; i < len; i++) {
+        if (p[i] != 0u) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
     const float qmax[3],
@@ -2284,6 +2380,8 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_byte_count_avx2
 #pragma weak kn_memchr_not_avx2
 #pragma weak kn_xor_key_stream_avx2
+#pragma weak kn_byte_minmax_avx2
+#pragma weak kn_mem_is_zero_avx2
 #pragma weak kn_aabb_overlap4_avx2
 #pragma weak kn_vec3_dist_sq4_avx2
 #pragma weak kn_vel_integrate_batch_avx2
@@ -2611,6 +2709,28 @@ void kn_asm_xor_key_stream(uint8_t *out, const uint8_t *a, const uint8_t *b, siz
     return;
 #endif
     kn_xor_key_stream_scalar(out, a, b, len);
+}
+
+int kn_asm_byte_minmax(const void *s, size_t len, uint8_t *out_min, uint8_t *out_max) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_byte_minmax_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_byte_minmax_avx2(s, len, out_min, out_max);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_byte_minmax_wasm_simd128(s, len, out_min, out_max);
+#endif
+    return kn_byte_minmax_scalar(s, len, out_min, out_max);
+}
+
+int kn_asm_mem_is_zero(const void *s, size_t len) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_mem_is_zero_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_mem_is_zero_avx2(s, len);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_mem_is_zero_wasm_simd128(s, len);
+#endif
+    return kn_mem_is_zero_scalar(s, len);
 }
 
 uint32_t kn_asm_aabb_overlap4(

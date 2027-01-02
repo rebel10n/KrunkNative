@@ -2940,6 +2940,249 @@ kn_xor_key_stream_avx2:
     ret
 .size kn_xor_key_stream_avx2, .-kn_xor_key_stream_avx2
 
+/*
+ * int kn_byte_minmax_avx2(
+ *     const void *s,           %rdi
+ *     size_t len,              %rsi
+ *     uint8_t *out_min,        %rdx
+ *     uint8_t *out_max)        %rcx
+ *
+ * Computes min and max unsigned byte values across s[0..len-1] in one pass.
+ * 32B/iter AVX2 vpminub + vpmaxub loop, 16B XMM step, branchless byte tail.
+ * Returns 1 if len > 0 and s != NULL, 0 otherwise (leaving outputs untouched).
+ * Zero stack usage.
+ */
+.p2align 4
+.globl kn_byte_minmax_avx2
+.type kn_byte_minmax_avx2, @function
+kn_byte_minmax_avx2:
+    testq %rsi, %rsi
+    jz    .Lbmm_ret_zero
+    testq %rdi, %rdi
+    jz    .Lbmm_ret_zero
+
+    cmpq $32, %rsi
+    jb   .Lbmm_check16
+
+    cmpq $64, %rsi
+    jb   .Lbmm_init32
+
+    vmovdqu  0(%rdi), %ymm0
+    vmovdqu 32(%rdi), %ymm4
+    vmovdqa %ymm0, %ymm1
+    vmovdqa %ymm4, %ymm5
+    addq    $64, %rdi
+    subq    $64, %rsi
+    cmpq    $128, %rsi
+    jb      .Lbmm_loop64_check
+
+.p2align 4
+.Lbmm_loop128:
+    vmovdqu  0(%rdi), %ymm2
+    vmovdqu 32(%rdi), %ymm3
+    vmovdqu 64(%rdi), %ymm6
+    vmovdqu 96(%rdi), %ymm7
+    vpminub %ymm2, %ymm0, %ymm0
+    vpmaxub %ymm2, %ymm1, %ymm1
+    vpminub %ymm3, %ymm4, %ymm4
+    vpmaxub %ymm3, %ymm5, %ymm5
+    vpminub %ymm6, %ymm0, %ymm0
+    vpmaxub %ymm6, %ymm1, %ymm1
+    vpminub %ymm7, %ymm4, %ymm4
+    vpmaxub %ymm7, %ymm5, %ymm5
+    addq    $128, %rdi
+    subq    $128, %rsi
+    cmpq    $128, %rsi
+    jae     .Lbmm_loop128
+
+.Lbmm_loop64_check:
+    cmpq $64, %rsi
+    jb   .Lbmm_merge64
+    vmovdqu  0(%rdi), %ymm2
+    vmovdqu 32(%rdi), %ymm3
+    vpminub %ymm2, %ymm0, %ymm0
+    vpmaxub %ymm2, %ymm1, %ymm1
+    vpminub %ymm3, %ymm4, %ymm4
+    vpmaxub %ymm3, %ymm5, %ymm5
+    addq    $64, %rdi
+    subq    $64, %rsi
+
+.Lbmm_merge64:
+    vpminub %ymm4, %ymm0, %ymm0
+    vpmaxub %ymm5, %ymm1, %ymm1
+    cmpq    $32, %rsi
+    jb      .Lbmm_fold_ymm
+    jmp     .Lbmm_loop32
+
+.Lbmm_init32:
+    vmovdqu (%rdi), %ymm0
+    vmovdqa %ymm0, %ymm1
+    addq    $32, %rdi
+    subq    $32, %rsi
+    cmpq    $32, %rsi
+    jb      .Lbmm_fold_ymm
+
+.p2align 4
+.Lbmm_loop32:
+    vmovdqu (%rdi), %ymm2
+    vpminub %ymm2, %ymm0, %ymm0
+    vpmaxub %ymm2, %ymm1, %ymm1
+    addq    $32, %rdi
+    subq    $32, %rsi
+    cmpq    $32, %rsi
+    jae     .Lbmm_loop32
+
+.Lbmm_fold_ymm:
+    vextracti128 $1, %ymm0, %xmm2
+    vextracti128 $1, %ymm1, %xmm3
+    vpminub      %xmm2, %xmm0, %xmm0
+    vpmaxub      %xmm3, %xmm1, %xmm1
+    vzeroupper
+
+    cmpq $16, %rsi
+    jb   .Lbmm_reduce_xmm
+
+    vmovdqu (%rdi), %xmm2
+    vpminub %xmm2, %xmm0, %xmm0
+    vpmaxub %xmm2, %xmm1, %xmm1
+    addq    $16, %rdi
+    subq    $16, %rsi
+    jmp     .Lbmm_reduce_xmm
+
+.Lbmm_check16:
+    cmpq $16, %rsi
+    jb   .Lbmm_small
+
+    vmovdqu (%rdi), %xmm0
+    vmovdqa %xmm0, %xmm1
+    addq    $16, %rdi
+    subq    $16, %rsi
+
+.Lbmm_reduce_xmm:
+    vpsrldq $8, %xmm0, %xmm2
+    vpsrldq $8, %xmm1, %xmm3
+    vpminub %xmm2, %xmm0, %xmm0
+    vpmaxub %xmm3, %xmm1, %xmm1
+    vpsrldq $4, %xmm0, %xmm2
+    vpsrldq $4, %xmm1, %xmm3
+    vpminub %xmm2, %xmm0, %xmm0
+    vpmaxub %xmm3, %xmm1, %xmm1
+    vpsrldq $2, %xmm0, %xmm2
+    vpsrldq $2, %xmm1, %xmm3
+    vpminub %xmm2, %xmm0, %xmm0
+    vpmaxub %xmm3, %xmm1, %xmm1
+    vpsrldq $1, %xmm0, %xmm2
+    vpsrldq $1, %xmm1, %xmm3
+    vpminub %xmm2, %xmm0, %xmm0
+    vpmaxub %xmm3, %xmm1, %xmm1
+    vmovd   %xmm0, %r8d
+    vmovd   %xmm1, %r9d
+    movzbl  %r8b, %r8d
+    movzbl  %r9b, %r9d
+    testq   %rsi, %rsi
+    jz      .Lbmm_store
+    jmp     .Lbmm_tail
+
+.Lbmm_small:
+    movzbl (%rdi), %r8d
+    movl   %r8d, %r9d
+    incq   %rdi
+    decq   %rsi
+    jz     .Lbmm_store
+
+.p2align 4
+.Lbmm_tail:
+    movzbl (%rdi), %eax
+    cmpl   %r8d, %eax
+    cmovbl %eax, %r8d
+    cmpl   %r9d, %eax
+    cmoval %eax, %r9d
+    incq   %rdi
+    decq   %rsi
+    jnz    .Lbmm_tail
+
+.Lbmm_store:
+    testq %rdx, %rdx
+    jz    .Lbmm_store_max
+    movb  %r8b, (%rdx)
+.Lbmm_store_max:
+    testq %rcx, %rcx
+    jz    .Lbmm_ret_one
+    movb  %r9b, (%rcx)
+.Lbmm_ret_one:
+    movl  $1, %eax
+    ret
+
+.Lbmm_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_byte_minmax_avx2, .-kn_byte_minmax_avx2
+
+/*
+ * int kn_mem_is_zero_avx2(
+ *     const void *s,           %rdi
+ *     size_t len)              %rsi
+ *
+ * Checks whether every byte in s[0..len-1] is 0x00.
+ * 32B/iter AVX2 vptest loop with immediate early-exit on first non-zero 32B
+ * chunk, 16B XMM step, byte tail. Zero stack usage.
+ * Returns 1 when all bytes are 0 (or len == 0), 0 otherwise (or s == NULL with len > 0).
+ */
+.p2align 4
+.globl kn_mem_is_zero_avx2
+.type kn_mem_is_zero_avx2, @function
+kn_mem_is_zero_avx2:
+    testq %rsi, %rsi
+    jz    .Lmiz_ret_one
+    testq %rdi, %rdi
+    jz    .Lmiz_ret_zero
+
+    cmpq $32, %rsi
+    jb   .Lmiz_check16
+
+.p2align 4
+.Lmiz_loop32:
+    vmovdqu (%rdi), %ymm0
+    vptest  %ymm0, %ymm0
+    jnz     .Lmiz_ret_zero_vzero
+    addq    $32, %rdi
+    subq    $32, %rsi
+    cmpq    $32, %rsi
+    jae     .Lmiz_loop32
+
+    vzeroupper
+    testq %rsi, %rsi
+    jz    .Lmiz_ret_one
+
+.Lmiz_check16:
+    cmpq    $16, %rsi
+    jb      .Lmiz_tail
+    vmovdqu (%rdi), %xmm0
+    vptest  %xmm0, %xmm0
+    jnz     .Lmiz_ret_zero
+    addq    $16, %rdi
+    subq    $16, %rsi
+    jz      .Lmiz_ret_one
+
+.p2align 4
+.Lmiz_tail:
+    cmpb $0, (%rdi)
+    jne  .Lmiz_ret_zero
+    incq %rdi
+    decq %rsi
+    jnz  .Lmiz_tail
+
+.Lmiz_ret_one:
+    movl $1, %eax
+    ret
+
+.Lmiz_ret_zero_vzero:
+    vzeroupper
+.Lmiz_ret_zero:
+    xorl %eax, %eax
+    ret
+.size kn_mem_is_zero_avx2, .-kn_mem_is_zero_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits

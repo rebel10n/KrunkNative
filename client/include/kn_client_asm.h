@@ -330,6 +330,21 @@ extern "C" {
  * No-op when count == 0. Handles unaligned pointers, zero/tiny/huge/NaN/Inf/
  * -0.0, and aliasing (out == v). Exact parity across scalar, x86_64 AVX2, and
  * WASM SIMD128 with zero libm calls.
+ *
+ * kn_rgba_threshold_alpha* applies an alpha-cutout threshold mask while
+ * keeping RGB bytes unchanged:
+ *   dst[4*i + 0..2] = src[4*i + 0..2]
+ *   dst[4*i + 3]    = (src[4*i + 3] >= thresh) ? 255 : 0
+ * No-op when pixel_count == 0. Safe in-place (dst_rgba == src_rgba) and
+ * unaligned pointers. 0-LSB exact parity across scalar, x86_64 AVX2, and
+ * WASM SIMD128.
+ *
+ * kn_vec2_lerp_batch* linearly interpolates count 2D float vectors (2 * count
+ * floats) using exact non-FMA arithmetic:
+ *   out[i] = a[i] + (b[i] - a[i]) * t
+ * No-op when count == 0. Handles unaligned pointers, NaN/Inf/subnormals/
+ * -0.0/+0.0, and aliasing (out == a, out == b, or out == a == b). Bit-exact
+ * IEEE-754 parity across scalar, x86_64 AVX2, and WASM SIMD128.
  */
 
 enum {
@@ -588,6 +603,17 @@ void kn_vec2_norm_batch_scalar(float *out,
                                const float *v,
                                size_t count);
 
+void kn_rgba_threshold_alpha_scalar(uint8_t *dst_rgba,
+                                    const uint8_t *src_rgba,
+                                    uint8_t thresh,
+                                    size_t pixel_count);
+
+void kn_vec2_lerp_batch_scalar(float *out,
+                               const float *a,
+                               const float *b,
+                               float t,
+                               size_t count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -836,6 +862,17 @@ void kn_rgba_invert_rgb(uint8_t *dst_rgba,
 
 void kn_vec2_norm_batch(float *out,
                         const float *v,
+                        size_t count);
+
+void kn_rgba_threshold_alpha(uint8_t *dst_rgba,
+                             const uint8_t *src_rgba,
+                             uint8_t thresh,
+                             size_t pixel_count);
+
+void kn_vec2_lerp_batch(float *out,
+                        const float *a,
+                        const float *b,
+                        float t,
                         size_t count);
 
 int kn_client_asm_has_avx2_fma(void);
@@ -1091,6 +1128,17 @@ void kn_rgba_invert_rgb_avx2(uint8_t *dst_rgba,
 void kn_vec2_norm_batch_avx2(float *out,
                              const float *v,
                              size_t count);
+
+void kn_rgba_threshold_alpha_avx2(uint8_t *dst_rgba,
+                                  const uint8_t *src_rgba,
+                                  uint8_t thresh,
+                                  size_t pixel_count);
+
+void kn_vec2_lerp_batch_avx2(float *out,
+                             const float *a,
+                             const float *b,
+                             float t,
+                             size_t count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -1342,6 +1390,17 @@ void kn_rgba_invert_rgb_wasm_simd(uint8_t *dst_rgba,
 
 void kn_vec2_norm_batch_wasm_simd(float *out,
                                   const float *v,
+                                  size_t count);
+
+void kn_rgba_threshold_alpha_wasm_simd(uint8_t *dst_rgba,
+                                       const uint8_t *src_rgba,
+                                       uint8_t thresh,
+                                       size_t pixel_count);
+
+void kn_vec2_lerp_batch_wasm_simd(float *out,
+                                  const float *a,
+                                  const float *b,
+                                  float t,
                                   size_t count);
 #endif
 

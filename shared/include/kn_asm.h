@@ -479,6 +479,22 @@ size_t kn_asm_memchr_not(const void *s, size_t len, uint8_t needle);
 void kn_xor_key_stream_scalar(uint8_t *out, const uint8_t *a, const uint8_t *b, size_t len);
 void kn_asm_xor_key_stream(uint8_t *out, const uint8_t *a, const uint8_t *b, size_t len);
 
+/*
+ * Compute both the minimum and maximum unsigned byte values across s[0..len-1]
+ * in a single pass. If out_min is non-NULL, writes the minimum byte; if
+ * out_max is non-NULL, writes the maximum byte.
+ * Returns 1 if len > 0 and s != NULL, 0 otherwise (leaving outputs untouched).
+ */
+int kn_byte_minmax_scalar(const void *s, size_t len, uint8_t *out_min, uint8_t *out_max);
+int kn_asm_byte_minmax(const void *s, size_t len, uint8_t *out_min, uint8_t *out_max);
+
+/*
+ * Return 1 if every byte in s[0..len-1] is 0x00, or 0 if any byte is non-zero.
+ * Returns 1 when len == 0 (even if s == NULL), 0 when len > 0 and s == NULL.
+ */
+int kn_mem_is_zero_scalar(const void *s, size_t len);
+int kn_asm_mem_is_zero(const void *s, size_t len);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -539,6 +555,8 @@ int kn_memcmp_eq_avx2(const void *a, const void *b, size_t len);
 size_t kn_byte_count_avx2(const void *s, size_t len, uint8_t needle);
 size_t kn_memchr_not_avx2(const void *s, size_t len, uint8_t needle);
 void kn_xor_key_stream_avx2(uint8_t *out, const uint8_t *a, const uint8_t *b, size_t len);
+int kn_byte_minmax_avx2(const void *s, size_t len, uint8_t *out_min, uint8_t *out_max);
+int kn_mem_is_zero_avx2(const void *s, size_t len);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -648,6 +666,8 @@ int kn_memcmp_eq_wasm_simd128(const void *a, const void *b, size_t len);
 size_t kn_byte_count_wasm_simd128(const void *s, size_t len, uint8_t needle);
 size_t kn_memchr_not_wasm_simd128(const void *s, size_t len, uint8_t needle);
 void kn_xor_key_stream_wasm_simd128(uint8_t *out, const uint8_t *a, const uint8_t *b, size_t len);
+int kn_byte_minmax_wasm_simd128(const void *s, size_t len, uint8_t *out_min, uint8_t *out_max);
+int kn_mem_is_zero_wasm_simd128(const void *s, size_t len);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],

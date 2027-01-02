@@ -1022,6 +1022,31 @@ void kn_vec2_norm_batch_scalar(float *out,
     }
 }
 
+void kn_rgba_threshold_alpha_scalar(uint8_t *dst_rgba,
+                                    const uint8_t *src_rgba,
+                                    uint8_t thresh,
+                                    size_t pixel_count) {
+    for (size_t i = 0; i < pixel_count; i++) {
+        const size_t off = i * 4u;
+        dst_rgba[off + 0] = src_rgba[off + 0];
+        dst_rgba[off + 1] = src_rgba[off + 1];
+        dst_rgba[off + 2] = src_rgba[off + 2];
+        dst_rgba[off + 3] = (src_rgba[off + 3] >= thresh) ? 255u : 0u;
+    }
+}
+
+void kn_vec2_lerp_batch_scalar(float *out,
+                               const float *a,
+                               const float *b,
+                               float t,
+                               size_t count) {
+    const size_t n = count * 2u;
+    for (size_t i = 0; i < n; i++) {
+        const float ai = a[i];
+        out[i] = ai + (b[i] - ai) * t;
+    }
+}
+
 #if defined(__wasm_simd128__)
 
 uint32_t kn_frustum_cull_aabb4_wasm_simd(const float planes[24],
@@ -2957,6 +2982,47 @@ void kn_vec2_norm_batch_wasm_simd(float *out,
     }
 }
 
+void kn_rgba_threshold_alpha_wasm_simd(uint8_t *dst_rgba,
+                                       const uint8_t *src_rgba,
+                                       uint8_t thresh,
+                                       size_t pixel_count) {
+    const v128_t tm1 = wasm_i32x4_splat((int32_t)thresh - 1);
+    const v128_t a_mask = wasm_u32x4_splat(0xff000000u);
+    size_t i = 0;
+    for (; i + 4u <= pixel_count; i += 4u) {
+        const size_t off = i * 4u;
+        const v128_t v = wasm_v128_load(src_rgba + off);
+        const v128_t a = wasm_u32x4_shr(v, 24);
+        const v128_t gt = wasm_i32x4_gt(a, tm1);
+        const v128_t out = wasm_v128_bitselect(gt, v, a_mask);
+        wasm_v128_store(dst_rgba + off, out);
+    }
+    if (i < pixel_count) {
+        const size_t off = i * 4u;
+        kn_rgba_threshold_alpha_scalar(dst_rgba + off, src_rgba + off, thresh, pixel_count - i);
+    }
+}
+
+void kn_vec2_lerp_batch_wasm_simd(float *out,
+                                  const float *a,
+                                  const float *b,
+                                  float t,
+                                  size_t count) {
+    const size_t n = count * 2u;
+    const v128_t vt = wasm_f32x4_splat(t);
+    size_t i = 0;
+    for (; i + 4u <= n; i += 4u) {
+        const v128_t va = wasm_v128_load(a + i);
+        const v128_t vb = wasm_v128_load(b + i);
+        const v128_t d = wasm_f32x4_sub(vb, va);
+        const v128_t o = wasm_f32x4_add(va, wasm_f32x4_mul(d, vt));
+        wasm_v128_store(out + i, o);
+    }
+    if (i < n) {
+        kn_vec2_lerp_batch_scalar(out + i, a + i, b + i, t, (n - i) >> 1);
+    }
+}
+
 #endif /* __wasm_simd128__ */
 
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
@@ -3215,6 +3281,17 @@ extern void kn_vec2_norm_batch_avx2(float *out,
                                     const float *v,
                                     size_t count) __attribute__((weak));
 
+extern void kn_rgba_threshold_alpha_avx2(uint8_t *dst_rgba,
+                                         const uint8_t *src_rgba,
+                                         uint8_t thresh,
+                                         size_t pixel_count) __attribute__((weak));
+
+extern void kn_vec2_lerp_batch_avx2(float *out,
+                                    const float *a,
+                                    const float *b,
+                                    float t,
+                                    size_t count) __attribute__((weak));
+
 int kn_client_asm_has_avx2_fma(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -3396,6 +3473,14 @@ static int kn_client_asm_use_avx2_vec2_norm(void) {
     return kn_vec2_norm_batch_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
+static int kn_client_asm_use_avx2_rgba_threshold_alpha(void) {
+    return kn_rgba_threshold_alpha_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
+static int kn_client_asm_use_avx2_vec2_lerp(void) {
+    return kn_vec2_lerp_batch_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
 #else
 
 int kn_client_asm_has_avx2_fma(void) {
@@ -3433,7 +3518,9 @@ const char *kn_client_asm_backend_name(void) {
         kn_client_asm_use_avx2_rgba_alpha_scale() &&
         kn_client_asm_use_avx2_vec2_len_sq() &&
         kn_client_asm_use_avx2_rgba_invert_rgb() &&
-        kn_client_asm_use_avx2_vec2_norm()) {
+        kn_client_asm_use_avx2_vec2_norm() &&
+        kn_client_asm_use_avx2_rgba_threshold_alpha() &&
+        kn_client_asm_use_avx2_vec2_lerp()) {
         return "x86_64-avx2-fma";
     }
     return "scalar-c11";
@@ -4210,5 +4297,40 @@ void kn_vec2_norm_batch(float *out,
     kn_vec2_norm_batch_wasm_simd(out, v, count);
 #else
     kn_vec2_norm_batch_scalar(out, v, count);
+#endif
+}
+
+void kn_rgba_threshold_alpha(uint8_t *dst_rgba,
+                             const uint8_t *src_rgba,
+                             uint8_t thresh,
+                             size_t pixel_count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_threshold_alpha()) {
+        kn_rgba_threshold_alpha_avx2(dst_rgba, src_rgba, thresh, pixel_count);
+        return;
+    }
+    kn_rgba_threshold_alpha_scalar(dst_rgba, src_rgba, thresh, pixel_count);
+#elif defined(__wasm_simd128__)
+    kn_rgba_threshold_alpha_wasm_simd(dst_rgba, src_rgba, thresh, pixel_count);
+#else
+    kn_rgba_threshold_alpha_scalar(dst_rgba, src_rgba, thresh, pixel_count);
+#endif
+}
+
+void kn_vec2_lerp_batch(float *out,
+                        const float *a,
+                        const float *b,
+                        float t,
+                        size_t count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_vec2_lerp()) {
+        kn_vec2_lerp_batch_avx2(out, a, b, t, count);
+        return;
+    }
+    kn_vec2_lerp_batch_scalar(out, a, b, t, count);
+#elif defined(__wasm_simd128__)
+    kn_vec2_lerp_batch_wasm_simd(out, a, b, t, count);
+#else
+    kn_vec2_lerp_batch_scalar(out, a, b, t, count);
 #endif
 }

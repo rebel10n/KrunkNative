@@ -6970,6 +6970,389 @@ static void bench_w24(void) {
     }
 }
 
+static int test_rgba_threshold_alpha(int *out_errors, int *out_max_lsb) {
+    static const uint8_t sent[4] = {0xa5u, 0x5au, 0x3cu, 0xc3u};
+    static const uint8_t thresh_vals[] = {0u, 1u, 127u, 128u, 254u, 255u};
+    int errors = 0;
+    int max_lsb = 0;
+
+    /* Full 0x00..0xFF alpha sweep across thresh = 0/1/127/128/254/255. */
+    for (size_t ti = 0; ti < sizeof(thresh_vals) / sizeof(thresh_vals[0]); ti++) {
+        const uint8_t thresh = thresh_vals[ti];
+        uint8_t src[256u * 4u];
+        uint8_t dref[256u * 4u];
+        uint8_t dgot[256u * 4u];
+        uint8_t ali[256u * 4u];
+        for (size_t i = 0; i < 256u; i++) {
+            src[i * 4u + 0] = (uint8_t)((i * 73u + 19u) & 255u);
+            src[i * 4u + 1] = (uint8_t)(255u - i);
+            src[i * 4u + 2] = (uint8_t)((i * 131u + 7u) & 255u);
+            src[i * 4u + 3] = (uint8_t)i;
+        }
+        memset(dref, 0x44, sizeof(dref));
+        memset(dgot, 0xbb, sizeof(dgot));
+        memcpy(ali, src, sizeof(src));
+        kn_rgba_threshold_alpha_scalar(dref, src, thresh, 256u);
+        kn_rgba_threshold_alpha(dgot, src, thresh, 256u);
+        kn_rgba_threshold_alpha(ali, ali, thresh, 256u);
+        for (size_t i = 0; i < 256u; i++) {
+            const size_t off = i * 4u;
+            const uint8_t ea = (src[off + 3] >= thresh) ? 255u : 0u;
+            if (dref[off + 0] != src[off + 0] || dref[off + 1] != src[off + 1] ||
+                dref[off + 2] != src[off + 2] || dref[off + 3] != ea ||
+                dgot[off + 0] != src[off + 0] || dgot[off + 1] != src[off + 1] ||
+                dgot[off + 2] != src[off + 2] || dgot[off + 3] != ea ||
+                ali[off + 0]  != src[off + 0] || ali[off + 1]  != src[off + 1] ||
+                ali[off + 2]  != src[off + 2] || ali[off + 3]  != ea) {
+                if (errors < 8) {
+                    fprintf(stderr, "FAIL rgba_threshold_alpha sweep th=%u a=%zu ref=%u got=%u ali=%u\n",
+                            (unsigned)thresh, i, dref[off + 3], dgot[off + 3], ali[off + 3]);
+                }
+                errors++;
+            }
+            for (size_t c = 0; c < 4u; c++) {
+                const int d0 = abs((int)dgot[off + c] - (int)dref[off + c]);
+                const int d1 = abs((int)ali[off + c] - (int)dref[off + c]);
+                if (d0 > max_lsb) max_lsb = d0;
+                if (d1 > max_lsb) max_lsb = d1;
+            }
+        }
+    }
+
+    /* Counts 0..33 px, unaligned +1 byte offsets, 4-byte sentinels, aliasing dst==src. */
+    for (size_t n = 0u; n <= 33u; n++) {
+        for (int off = 0; off <= 1; off++) {
+            const uint8_t thresh = thresh_vals[(n + (size_t)off) % (sizeof(thresh_vals) / sizeof(thresh_vals[0]))];
+            const size_t bytes = n * 4u;
+            const size_t alloc = bytes + 12u;
+            uint8_t *raw_src  = (uint8_t *)malloc(alloc);
+            uint8_t *raw_dref = (uint8_t *)malloc(alloc);
+            uint8_t *raw_dgot = (uint8_t *)malloc(alloc);
+            uint8_t *raw_ali  = (uint8_t *)malloc(alloc);
+            if (!raw_src || !raw_dref || !raw_dgot || !raw_ali) {
+                free(raw_src); free(raw_dref); free(raw_dgot); free(raw_ali);
+                errors++;
+                continue;
+            }
+            const size_t base = (size_t)off;
+            uint8_t *src  = raw_src + base + 4u;
+            uint8_t *dref = raw_dref + base + 4u;
+            uint8_t *dgot = raw_dgot + base + 4u;
+            uint8_t *ali  = raw_ali + base + 4u;
+
+            memcpy(raw_dref + base, sent, 4u);
+            memcpy(raw_dref + base + 4u + bytes, sent, 4u);
+            memcpy(raw_dgot + base, sent, 4u);
+            memcpy(raw_dgot + base + 4u + bytes, sent, 4u);
+            memcpy(raw_ali + base, sent, 4u);
+            memcpy(raw_ali + base + 4u + bytes, sent, 4u);
+
+            for (size_t i = 0; i < bytes; i++) {
+                src[i] = (uint8_t)(rng_u32() & 255u);
+            }
+            if (bytes > 0u) {
+                memset(dref, 0x44, bytes);
+                memset(dgot, 0xbb, bytes);
+                memcpy(ali, src, bytes);
+            }
+
+            kn_rgba_threshold_alpha_scalar(dref, src, thresh, n);
+            kn_rgba_threshold_alpha(dgot, src, thresh, n);
+            kn_rgba_threshold_alpha(ali, ali, thresh, n);
+
+            for (size_t i = 0; i < bytes; i++) {
+                const int d0 = abs((int)dgot[i] - (int)dref[i]);
+                const int d1 = abs((int)ali[i] - (int)dref[i]);
+                if (d0 > max_lsb) max_lsb = d0;
+                if (d1 > max_lsb) max_lsb = d1;
+                if (d0 != 0 || d1 != 0) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL rgba_threshold_alpha n=%zu off=%d th=%u idx=%zu ref=%u got=%u ali=%u\n",
+                                n, off, (unsigned)thresh, i, dref[i], dgot[i], ali[i]);
+                    }
+                    errors++;
+                }
+            }
+            if (memcmp(raw_dref + base, sent, 4u) != 0 ||
+                memcmp(raw_dref + base + 4u + bytes, sent, 4u) != 0 ||
+                memcmp(raw_dgot + base, sent, 4u) != 0 ||
+                memcmp(raw_dgot + base + 4u + bytes, sent, 4u) != 0 ||
+                memcmp(raw_ali + base, sent, 4u) != 0 ||
+                memcmp(raw_ali + base + 4u + bytes, sent, 4u) != 0) {
+                if (errors < 8) fprintf(stderr, "FAIL rgba_threshold_alpha sentinel n=%zu off=%d\n", n, off);
+                errors++;
+            }
+            free(raw_src); free(raw_dref); free(raw_dgot); free(raw_ali);
+        }
+    }
+
+    printf("rgba_threshold_alpha: backend=%s max_lsb_err=%d parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_lsb, errors);
+    *out_errors += errors;
+    *out_max_lsb = max_lsb;
+    return errors == 0 ? 0 : 1;
+}
+
+static int test_vec2_lerp_batch(int *out_errors, float *out_max_rel) {
+    static const uint8_t sent[4] = {0xa5u, 0x5au, 0x3cu, 0xc3u};
+    static const float t_vals[] = {0.0f, 0.25f, 0.5f, 1.0f};
+    int errors = 0;
+    float max_rel = 0.0f;
+
+    /* Counts 0..33 pairs, unaligned +1 float offsets, 4-byte sentinels, aliasing out==a, out==b, out==a==b. */
+    for (size_t n = 0u; n <= 33u; n++) {
+        for (int off = 0; off <= 1; off++) {
+            const float t = t_vals[(n + (size_t)off) % (sizeof(t_vals) / sizeof(t_vals[0]))];
+            const size_t max_off = 4u;
+            const size_t bytes = n * 2u * sizeof(float);
+            const size_t alloc = bytes + max_off + 8u;
+            uint8_t *raw_a   = (uint8_t *)malloc(alloc);
+            uint8_t *raw_b   = (uint8_t *)malloc(alloc);
+            uint8_t *raw_ref = (uint8_t *)malloc(alloc);
+            uint8_t *raw_got = (uint8_t *)malloc(alloc);
+            uint8_t *raw_aa  = (uint8_t *)malloc(alloc);
+            uint8_t *raw_ab  = (uint8_t *)malloc(alloc);
+            uint8_t *raw_aab = (uint8_t *)malloc(alloc);
+            uint8_t *raw_rs  = (uint8_t *)malloc(alloc);
+            if (!raw_a || !raw_b || !raw_ref || !raw_got || !raw_aa || !raw_ab || !raw_aab || !raw_rs) {
+                free(raw_a); free(raw_b); free(raw_ref); free(raw_got);
+                free(raw_aa); free(raw_ab); free(raw_aab); free(raw_rs);
+                errors++;
+                continue;
+            }
+            const size_t base = (size_t)off * 4u;
+            float *a    = (float *)(raw_a + base + 4u);
+            float *b    = (float *)(raw_b + base + 4u);
+            float *dref = (float *)(raw_ref + base + 4u);
+            float *dgot = (float *)(raw_got + base + 4u);
+            float *aa   = (float *)(raw_aa + base + 4u);
+            float *ab   = (float *)(raw_ab + base + 4u);
+            float *aab  = (float *)(raw_aab + base + 4u);
+            float *rs   = (float *)(raw_rs + base + 4u);
+
+            uint8_t *sent_bufs[6] = {raw_ref, raw_got, raw_aa, raw_ab, raw_aab, raw_rs};
+            for (int k = 0; k < 6; k++) {
+                memcpy(sent_bufs[k] + base, sent, 4u);
+                memcpy(sent_bufs[k] + base + 4u + bytes, sent, 4u);
+            }
+
+            for (size_t i = 0; i < n * 2u; i++) {
+                a[i] = rng_f32(-50.0f, 50.0f);
+                b[i] = rng_f32(-50.0f, 50.0f);
+            }
+            if (bytes > 0u) {
+                memset(dref, 0x44, bytes);
+                memset(dgot, 0xbb, bytes);
+                memcpy(aa, a, bytes);
+                memcpy(ab, b, bytes);
+                memcpy(aab, a, bytes);
+                memset(rs, 0x77, bytes);
+            }
+
+            kn_vec2_lerp_batch_scalar(dref, a, b, t, n);
+            kn_vec2_lerp_batch(dgot, a, b, t, n);
+            kn_vec2_lerp_batch(aa, aa, b, t, n);
+            kn_vec2_lerp_batch(ab, a, ab, t, n);
+            kn_vec2_lerp_batch_scalar(rs, a, a, t, n);
+            kn_vec2_lerp_batch(aab, aab, aab, t, n);
+
+            for (size_t i = 0; i < n * 2u; i++) {
+                uint32_t br, bg, baa, bab, brs, baab;
+                memcpy(&br, &dref[i], 4u);
+                memcpy(&bg, &dgot[i], 4u);
+                memcpy(&baa, &aa[i], 4u);
+                memcpy(&bab, &ab[i], 4u);
+                memcpy(&brs, &rs[i], 4u);
+                memcpy(&baab, &aab[i], 4u);
+                const float denom = fmaxf(1.0f, fabsf(dref[i]));
+                const float rel0 = fabsf(dgot[i] - dref[i]) / denom;
+                const float rel1 = fabsf(aa[i] - dref[i]) / denom;
+                const float rel2 = fabsf(ab[i] - dref[i]) / denom;
+                if (rel0 > max_rel) max_rel = rel0;
+                if (rel1 > max_rel) max_rel = rel1;
+                if (rel2 > max_rel) max_rel = rel2;
+                if (br != bg || br != baa || br != bab || brs != baab) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL vec2_lerp_batch n=%zu off=%d t=%g i=%zu ref=0x%08x got=0x%08x aa=0x%08x ab=0x%08x rs=0x%08x aab=0x%08x\n",
+                                n, off, t, i, br, bg, baa, bab, brs, baab);
+                    }
+                    errors++;
+                }
+            }
+            for (int k = 0; k < 6; k++) {
+                if (memcmp(sent_bufs[k] + base, sent, 4u) != 0 ||
+                    memcmp(sent_bufs[k] + base + 4u + bytes, sent, 4u) != 0) {
+                    if (errors < 8) fprintf(stderr, "FAIL vec2_lerp_batch sentinel n=%zu off=%d k=%d\n", n, off, k);
+                    errors++;
+                }
+            }
+            free(raw_a); free(raw_b); free(raw_ref); free(raw_got);
+            free(raw_aa); free(raw_ab); free(raw_aab); free(raw_rs);
+        }
+    }
+
+    /* Special IEEE-754 cases: NaN, +Inf, -Inf, subnormals, -0.0/+0.0 across t=0/0.25/0.5/1.0. */
+    {
+        const float pz = 0.0f;
+        const float nz = -0.0f;
+        const float pinf = INFINITY;
+        const float ninf = -INFINITY;
+        const float qnan = NAN;
+        const float sub = FLT_TRUE_MIN;
+        const size_t n = 10u;
+        float a[10u * 2u] = {
+            pz,    nz,
+            nz,    pz,
+            qnan,  1.0f,
+            1.0f,  qnan,
+            pinf,  ninf,
+            pinf,  pinf,
+            sub,   -sub,
+            1e38f, -1e38f,
+            -3.5f, 7.25f,
+            0.0f,  -0.0f
+        };
+        float b[10u * 2u] = {
+            nz,    nz,
+            pz,    pz,
+            1.0f,  qnan,
+            qnan,  1.0f,
+            ninf,  pinf,
+            pinf,  ninf,
+            -sub,  sub,
+            -1e38f, 1e38f,
+            4.5f,  -2.75f,
+            sub,   -sub
+        };
+        for (size_t ti = 0; ti < sizeof(t_vals) / sizeof(t_vals[0]); ti++) {
+            const float t = t_vals[ti];
+            float dref[20], dgot[20], aa[20], ab[20];
+            memcpy(aa, a, sizeof(a));
+            memcpy(ab, b, sizeof(b));
+            kn_vec2_lerp_batch_scalar(dref, a, b, t, n);
+            kn_vec2_lerp_batch(dgot, a, b, t, n);
+            kn_vec2_lerp_batch(aa, aa, b, t, n);
+            kn_vec2_lerp_batch(ab, a, ab, t, n);
+            for (size_t i = 0; i < n * 2u; i++) {
+                uint32_t br, bg, baa, bab;
+                memcpy(&br, &dref[i], 4u);
+                memcpy(&bg, &dgot[i], 4u);
+                memcpy(&baa, &aa[i], 4u);
+                memcpy(&bab, &ab[i], 4u);
+                if (isnan(dref[i])) {
+                    if (!isnan(dgot[i]) || !isnan(aa[i]) || !isnan(ab[i])) {
+                        if (errors < 8) {
+                            fprintf(stderr, "FAIL vec2_lerp_batch special NaN t=%g i=%zu ref=%g got=%g aa=%g ab=%g\n",
+                                    t, i, dref[i], dgot[i], aa[i], ab[i]);
+                        }
+                        errors++;
+                    }
+                } else if (br != bg || br != baa || br != bab) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL vec2_lerp_batch special t=%g i=%zu ref=0x%08x got=0x%08x aa=0x%08x ab=0x%08x\n",
+                                t, i, br, bg, baa, bab);
+                    }
+                    errors++;
+                }
+            }
+        }
+    }
+
+    printf("vec2_lerp_batch:      backend=%s max_rel_err=%g parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_rel, errors);
+    *out_errors += errors;
+    *out_max_rel = max_rel;
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_w25(void) {
+    static const size_t px_sizes[] = {1024u, 16384u, 65536u};
+    static const int px_iters[] = {20000, 2000, 500};
+    const uint8_t thresh = 128u;
+
+    for (size_t s = 0; s < sizeof(px_sizes) / sizeof(px_sizes[0]); s++) {
+        const size_t npx = px_sizes[s];
+        const int it = px_iters[s];
+        const size_t kib = (npx * 4u) / 1024u;
+        uint8_t *src = (uint8_t *)malloc(npx * 4u);
+        uint8_t *dst = (uint8_t *)malloc(npx * 4u);
+        if (!src || !dst) {
+            free(src); free(dst);
+            continue;
+        }
+        for (size_t i = 0; i < npx * 4u; i++) {
+            src[i] = (uint8_t)(rng_u32() & 255u);
+        }
+
+        volatile uint32_t sink = 0;
+        for (int i = 0; i < 10; i++) {
+            kn_rgba_threshold_alpha_scalar(dst, src, thresh, npx);
+            kn_rgba_threshold_alpha(dst, src, thresh, npx);
+        }
+        double t0 = now_ns();
+        for (int i = 0; i < it; i++) {
+            kn_rgba_threshold_alpha_scalar(dst, src, thresh, npx);
+            sink += dst[i & 255];
+        }
+        double t1 = now_ns();
+        for (int i = 0; i < it; i++) {
+            kn_rgba_threshold_alpha(dst, src, thresh, npx);
+            sink += dst[i & 255];
+        }
+        double t2 = now_ns();
+        printf("bench rgba_threshold_alpha %5zu px (%3zu KiB): scalar=%.3f ns/px simd=%.3f ns/px speedup=%.2fx sink=%u\n",
+               npx, kib,
+               (t1 - t0) / ((double)it * (double)npx),
+               (t2 - t1) / ((double)it * (double)npx),
+               (t1 - t0) / (t2 - t1), (unsigned)sink);
+
+        free(src); free(dst);
+    }
+
+    static const size_t pair_sizes[] = {256u, 4096u, 16384u};
+    static const int pair_iters[] = {40000, 4000, 1000};
+    const float t = 0.37f;
+    for (size_t s = 0; s < sizeof(pair_sizes) / sizeof(pair_sizes[0]); s++) {
+        const size_t n = pair_sizes[s];
+        const int it = pair_iters[s];
+        float *a = (float *)malloc(n * 2u * sizeof(float));
+        float *b = (float *)malloc(n * 2u * sizeof(float));
+        float *out = (float *)malloc(n * 2u * sizeof(float));
+        if (!a || !b || !out) {
+            free(a); free(b); free(out);
+            continue;
+        }
+        for (size_t i = 0; i < n * 2u; i++) {
+            a[i] = rng_f32(-10.0f, 10.0f);
+            b[i] = rng_f32(-10.0f, 10.0f);
+        }
+
+        volatile float fsink = 0.0f;
+        for (int i = 0; i < 10; i++) {
+            kn_vec2_lerp_batch_scalar(out, a, b, t, n);
+            kn_vec2_lerp_batch(out, a, b, t, n);
+        }
+        double t0 = now_ns();
+        for (int i = 0; i < it; i++) {
+            kn_vec2_lerp_batch_scalar(out, a, b, t, n);
+            fsink += out[i & 255];
+        }
+        double t1 = now_ns();
+        for (int i = 0; i < it; i++) {
+            kn_vec2_lerp_batch(out, a, b, t, n);
+            fsink += out[i & 255];
+        }
+        double t2 = now_ns();
+        printf("bench vec2_lerp_batch      %5zu pairs:       scalar=%.3f ns/pr simd=%.3f ns/pr speedup=%.2fx sink=%g\n",
+               n,
+               (t1 - t0) / ((double)it * (double)n),
+               (t2 - t1) / ((double)it * (double)n),
+               (t1 - t0) / (t2 - t1), (double)fsink);
+
+        free(a); free(b); free(out);
+    }
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -7013,6 +7396,8 @@ int main(void) {
     float v2lsq_rel = 0.0f;
     int invrgb_lsb = 0;
     float v2norm_rel = 0.0f;
+    int talpha_lsb = 0;
+    float v2lerp_rel = 0.0f;
     test_frustum_cull(&errors);
     test_frustum_cull_sphere(&errors);
     test_xform_vec4(&errors, &max_err);
@@ -7056,6 +7441,8 @@ int main(void) {
     test_vec2_len_sq_batch(&errors, &v2lsq_rel);
     test_rgba_invert_rgb(&errors, &invrgb_lsb);
     test_vec2_norm_batch(&errors, &v2norm_rel);
+    test_rgba_threshold_alpha(&errors, &talpha_lsb);
+    test_vec2_lerp_batch(&errors, &v2lerp_rel);
     bench_kernels();
     bench_bvh_ray_slab4();
     bench_bvh_ray_tri4();
@@ -7081,14 +7468,15 @@ int main(void) {
     bench_w22();
     bench_w23();
     bench_w24();
+    bench_w25();
 
     if (errors != 0) {
         fprintf(stderr, "kn_client_asm_test FAILED with %d errors\n", errors);
         return 1;
     }
-    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g vec3_cross_err=%g mat4_t4_err=0 mat4_trs_err=%g aabb_merge_err=0 vec4_dot_rel=%g vec3_sa_rel=%g ray_sph4_rel=%g rgba_over_lsb=%d rgba_swz_lsb=%d rgba_fill_lsb=%d rgba_unpm_lsb=%d rgba_bil_lsb=%d rgba_over_pm_lsb=%d rgba_blur3_lsb=%d rgba_luma_lsb=%d rgba_gamma_lsb=%d rgba_blurv3_lsb=%d rgba_addsat_lsb=%d rgba_lerpu8_lsb=%d rgba_mtint_lsb=%d vec2_dot_rel=%g rgba_ascale_lsb=%d vec2_lsq_rel=%g rgba_invrgb_lsb=%d vec2_norm_rel=%g)\n",
+    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g tri4_max_abs_err=%g mat34_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g pcm_lsb_err=%d rgba_tm_lsb_err=%d rgba_ds_lsb_err=%d img_pm_lsb_err=%d aabb_bounds_err=%g vec3_norm_err=%g mat4_mul_err=%g vec3_cross_err=%g mat4_t4_err=0 mat4_trs_err=%g aabb_merge_err=0 vec4_dot_rel=%g vec3_sa_rel=%g ray_sph4_rel=%g rgba_over_lsb=%d rgba_swz_lsb=%d rgba_fill_lsb=%d rgba_unpm_lsb=%d rgba_bil_lsb=%d rgba_over_pm_lsb=%d rgba_blur3_lsb=%d rgba_luma_lsb=%d rgba_gamma_lsb=%d rgba_blurv3_lsb=%d rgba_addsat_lsb=%d rgba_lerpu8_lsb=%d rgba_mtint_lsb=%d vec2_dot_rel=%g rgba_ascale_lsb=%d vec2_lsq_rel=%g rgba_invrgb_lsb=%d vec2_norm_rel=%g rgba_talpha_lsb=%d vec2_lerp_rel=%g)\n",
            max_err, aabb_err, slab_err, tri4_err, mat34_err, skin_err, vfx_err, gltf_err,
-           pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err, vcross_err, trs_err, vdot_rel, vsa_rel, sph4_rel, over_lsb, swz_lsb, fill_lsb, unpm_lsb, bil_lsb, over_pm_lsb, blur3_lsb, luma_lsb, gamma_lsb, blurv3_lsb, addsat_lsb, lerpu8_lsb, mtint_lsb, v2dot_rel, ascale_lsb, v2lsq_rel, invrgb_lsb, v2norm_rel);
+           pcm_err, rgba_tm_err, rgba_ds_err, img_pm_err, aabb_b_err, vnorm_err, mmul_err, vcross_err, trs_err, vdot_rel, vsa_rel, sph4_rel, over_lsb, swz_lsb, fill_lsb, unpm_lsb, bil_lsb, over_pm_lsb, blur3_lsb, luma_lsb, gamma_lsb, blurv3_lsb, addsat_lsb, lerpu8_lsb, mtint_lsb, v2dot_rel, ascale_lsb, v2lsq_rel, invrgb_lsb, v2norm_rel, talpha_lsb, v2lerp_rel);
     return 0;
 }
 
