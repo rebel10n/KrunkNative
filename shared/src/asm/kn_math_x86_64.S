@@ -457,6 +457,268 @@ kn_vec3_dot_norm4_avx2:
     ret
 .size kn_vec3_dot_norm4_avx2, .-kn_vec3_dot_norm4_avx2
 
+/*
+ * int kn_mat4_invert_avx2(float out[16], const float m[16])
+ *   %rdi = out, %rsi = m
+ * 2x2 block Cramer/cofactor 4x4 matrix inverse using 128-bit VEX AVX2/FMA
+ * (no YMM transition penalty). Returns 1 if invertible, 0 if singular
+ * (|det| < 1e-12f or non-finite). Safe when out == m; leaves out untouched
+ * when singular.
+ */
+.section .rodata
+.p2align 4
+.Linv_eps:      .long 0x2b8cbccc /* 1e-12f */
+.Linv_abs_mask: .long 0x7fffffff
+.Linv_inf:      .long 0x7f800000
+.Linv_one:      .long 0x3f800000
+.p2align 4
+.Linv_sign_adj: .long 0x00000000, 0x80000000, 0x80000000, 0x00000000
+.text
+
+.p2align 4
+.globl kn_mat4_invert_avx2
+.type kn_mat4_invert_avx2, @function
+kn_mat4_invert_avx2:
+    vmovups   0(%rsi), %xmm12       /* r0 */
+    vmovups  16(%rsi), %xmm13       /* r1 */
+    vmovups  32(%rsi), %xmm14       /* r2 */
+    vmovups  48(%rsi), %xmm15       /* r3 */
+
+    /* Extract 2x2 blocks A, B, C, D */
+    vshufps  $0x44, %xmm13, %xmm12, %xmm0 /* A = [m00, m01, m10, m11] */
+    vshufps  $0xEE, %xmm13, %xmm12, %xmm1 /* B = [m02, m03, m12, m13] */
+    vshufps  $0x44, %xmm15, %xmm14, %xmm2 /* C = [m20, m21, m30, m31] */
+    vshufps  $0xEE, %xmm15, %xmm14, %xmm3 /* D = [m22, m23, m32, m33] */
+
+    /* det_sub = [|A|, |B|, |C|, |D|] */
+    vshufps  $0x88, %xmm14, %xmm12, %xmm4 /* [A0, B0, C0, D0] */
+    vshufps  $0xDD, %xmm15, %xmm13, %xmm5 /* [A3, B3, C3, D3] */
+    vshufps  $0xDD, %xmm14, %xmm12, %xmm6 /* [A1, B1, C1, D1] */
+    vshufps  $0x88, %xmm15, %xmm13, %xmm7 /* [A2, B2, C2, D2] */
+    vmulps   %xmm5, %xmm4, %xmm4
+    vfnmadd231ps %xmm7, %xmm6, %xmm4      /* xmm4 = det_sub */
+
+    /* AB = adj(A) * B */
+    vshufps  $0x0F, %xmm0, %xmm0, %xmm11  /* [A3, A3, A0, A0] */
+    vshufps  $0xA5, %xmm0, %xmm0, %xmm12  /* [A1, A1, A2, A2] */
+    vshufps  $0x4E, %xmm1, %xmm1, %xmm13  /* [B2, B3, B0, B1] */
+    vmulps   %xmm1, %xmm11, %xmm5
+    vfnmadd231ps %xmm13, %xmm12, %xmm5    /* xmm5 = AB */
+
+    /* DC = adj(D) * C */
+    vshufps  $0x0F, %xmm3, %xmm3, %xmm11  /* [D3, D3, D0, D0] */
+    vshufps  $0xA5, %xmm3, %xmm3, %xmm12  /* [D1, D1, D2, D2] */
+    vshufps  $0x4E, %xmm2, %xmm2, %xmm13  /* [C2, C3, C0, C1] */
+    vmulps   %xmm2, %xmm11, %xmm6
+    vfnmadd231ps %xmm13, %xmm12, %xmm6    /* xmm6 = DC */
+
+    /* X = |D| * A - B * DC */
+    vshufps  $0xFF, %xmm4, %xmm4, %xmm11  /* |D| */
+    vmulps   %xmm0, %xmm11, %xmm7
+    vmovsldup %xmm1, %xmm12               /* [B0, B0, B2, B2] */
+    vmovshdup %xmm1, %xmm13               /* [B1, B1, B3, B3] */
+    vshufps  $0x44, %xmm6, %xmm6, %xmm14  /* [DC0, DC1, DC0, DC1] */
+    vshufps  $0xEE, %xmm6, %xmm6, %xmm15  /* [DC2, DC3, DC2, DC3] */
+    vfnmadd231ps %xmm14, %xmm12, %xmm7
+    vfnmadd231ps %xmm15, %xmm13, %xmm7    /* xmm7 = X */
+
+    /* W = |A| * D - C * AB */
+    vshufps  $0x00, %xmm4, %xmm4, %xmm11  /* |A| */
+    vmulps   %xmm3, %xmm11, %xmm8
+    vmovsldup %xmm2, %xmm12               /* [C0, C0, C2, C2] */
+    vmovshdup %xmm2, %xmm13               /* [C1, C1, C3, C3] */
+    vshufps  $0x44, %xmm5, %xmm5, %xmm14  /* [AB0, AB1, AB0, AB1] */
+    vshufps  $0xEE, %xmm5, %xmm5, %xmm15  /* [AB2, AB3, AB2, AB3] */
+    vfnmadd231ps %xmm14, %xmm12, %xmm8
+    vfnmadd231ps %xmm15, %xmm13, %xmm8    /* xmm8 = W */
+
+    /* Y = |B| * C - D * adj(AB) */
+    vshufps  $0x55, %xmm4, %xmm4, %xmm11  /* |B| */
+    vmulps   %xmm2, %xmm11, %xmm9
+    vshufps  $0x33, %xmm5, %xmm5, %xmm12  /* [AB3, AB0, AB3, AB0] */
+    vshufps  $0x66, %xmm5, %xmm5, %xmm13  /* [AB2, AB1, AB2, AB1] */
+    vshufps  $0xB1, %xmm3, %xmm3, %xmm14  /* [D1, D0, D3, D2] */
+    vfnmadd231ps %xmm12, %xmm3, %xmm9     /* |B|*C - D * AB_3030 */
+    vfmadd231ps  %xmm13, %xmm14, %xmm9    /* + D_1032 * AB_2121 */
+
+    /* Z = |C| * B - A * adj(DC) */
+    vshufps  $0xAA, %xmm4, %xmm4, %xmm11  /* |C| */
+    vmulps   %xmm1, %xmm11, %xmm10
+    vshufps  $0x33, %xmm6, %xmm6, %xmm12  /* [DC3, DC0, DC3, DC0] */
+    vshufps  $0x66, %xmm6, %xmm6, %xmm13  /* [DC2, DC1, DC2, DC1] */
+    vshufps  $0xB1, %xmm0, %xmm0, %xmm14  /* [A1, A0, A3, A2] */
+    vfnmadd231ps %xmm12, %xmm0, %xmm10    /* |C|*B - A * DC_3030 */
+    vfmadd231ps  %xmm13, %xmm14, %xmm10   /* + A_1032 * DC_2121 */
+
+    /* det = |A|*|D| + |B|*|C| - tr(AB * DC) */
+    vshufps  $0xD8, %xmm6, %xmm6, %xmm11  /* [DC0, DC2, DC1, DC3] */
+    vmulps   %xmm11, %xmm5, %xmm11
+    vhaddps  %xmm11, %xmm11, %xmm11
+    vhaddps  %xmm11, %xmm11, %xmm11       /* tr(AB * DC) in lane 0 */
+
+    vshufps  $0x00, %xmm4, %xmm4, %xmm12  /* |A| */
+    vshufps  $0xFF, %xmm4, %xmm4, %xmm13  /* |D| */
+    vshufps  $0x55, %xmm4, %xmm4, %xmm14  /* |B| */
+    vshufps  $0xAA, %xmm4, %xmm4, %xmm15  /* |C| */
+    vmulss   %xmm13, %xmm12, %xmm12       /* |A|*|D| */
+    vfmadd231ss %xmm15, %xmm14, %xmm12    /* |A|*|D| + |B|*|C| */
+    vsubss   %xmm11, %xmm12, %xmm12       /* det */
+
+    /* Reject singular (|det| < 1e-12f) or non-finite (|det| >= +Inf or NaN). */
+    vbroadcastss .Linv_abs_mask(%rip), %xmm13
+    vandps   %xmm13, %xmm12, %xmm13
+    vucomiss .Linv_eps(%rip), %xmm13
+    jb       .Linv_singular
+    jp       .Linv_singular
+    vucomiss .Linv_inf(%rip), %xmm13
+    jae      .Linv_singular
+
+    vmovss   .Linv_one(%rip), %xmm14
+    vdivss   %xmm12, %xmm14, %xmm14       /* 1.0f / det */
+    vshufps  $0x00, %xmm14, %xmm14, %xmm14
+    vxorps   .Linv_sign_adj(%rip), %xmm14, %xmm14 /* [+inv, -inv, -inv, +inv] */
+
+    /* Apply adjugate permutation [3, 1, 2, 0] and scale by [+inv, -inv, -inv, +inv]. */
+    vshufps  $0x27, %xmm7,  %xmm7,  %xmm7
+    vshufps  $0x27, %xmm9,  %xmm9,  %xmm9
+    vshufps  $0x27, %xmm10, %xmm10, %xmm10
+    vshufps  $0x27, %xmm8,  %xmm8,  %xmm8
+
+    vmulps   %xmm14, %xmm7,  %xmm7        /* P */
+    vmulps   %xmm14, %xmm9,  %xmm9        /* Q */
+    vmulps   %xmm14, %xmm10, %xmm10       /* R */
+    vmulps   %xmm14, %xmm8,  %xmm8        /* S */
+
+    vshufps  $0x44, %xmm9,  %xmm7,  %xmm0 /* out row 0 */
+    vshufps  $0xEE, %xmm9,  %xmm7,  %xmm1 /* out row 1 */
+    vshufps  $0x44, %xmm8,  %xmm10, %xmm2 /* out row 2 */
+    vshufps  $0xEE, %xmm8,  %xmm10, %xmm3 /* out row 3 */
+
+    vmovups  %xmm0,  0(%rdi)
+    vmovups  %xmm1, 16(%rdi)
+    vmovups  %xmm2, 32(%rdi)
+    vmovups  %xmm3, 48(%rdi)
+    movl     $1, %eax
+    ret
+
+.Linv_singular:
+    xorl     %eax, %eax
+    ret
+.size kn_mat4_invert_avx2, .-kn_mat4_invert_avx2
+
+/*
+ * void kn_vec3_lerp_batch_avx2(
+ *     float *out_xyz,      %rdi
+ *     const float *a_xyz,  %rsi
+ *     const float *b_xyz,  %rdx
+ *     float t,             %xmm0
+ *     size_t count)        %rcx
+ *
+ * Computes out_xyz[i] = a_xyz[i] + (b_xyz[i] - a_xyz[i]) * t for 3*count floats.
+ * 8-wide YMM (2x unrolled 16-float + 8-float) + 4-wide XMM + scalar tail.
+ * Aliasing-safe when out_xyz == a_xyz or out_xyz == b_xyz.
+ */
+.p2align 4
+.globl kn_vec3_lerp_batch_avx2
+.type kn_vec3_lerp_batch_avx2, @function
+kn_vec3_lerp_batch_avx2:
+    testq %rdi, %rdi
+    jz    .Llerp_ret
+    testq %rsi, %rsi
+    jz    .Llerp_ret
+    testq %rdx, %rdx
+    jz    .Llerp_ret
+    testq %rcx, %rcx
+    jz    .Llerp_ret
+
+    leaq  (%rcx, %rcx, 2), %rcx     /* n = count * 3 floats */
+
+    cmpq  $8, %rcx
+    jb    .Llerp_xmm_setup
+
+    vbroadcastss %xmm0, %ymm0
+
+    cmpq  $16, %rcx
+    jb    .Llerp_loop8
+
+.p2align 4
+.Llerp_loop16:
+    vmovups       0(%rsi), %ymm1
+    vmovups       0(%rdx), %ymm2
+    vmovups      32(%rsi), %ymm3
+    vmovups      32(%rdx), %ymm4
+    vsubps       %ymm1, %ymm2, %ymm2
+    vsubps       %ymm3, %ymm4, %ymm4
+    vfmadd231ps  %ymm0, %ymm2, %ymm1
+    vfmadd231ps  %ymm0, %ymm4, %ymm3
+    vmovups      %ymm1,  0(%rdi)
+    vmovups      %ymm3, 32(%rdi)
+    addq         $64, %rsi
+    addq         $64, %rdx
+    addq         $64, %rdi
+    subq         $16, %rcx
+    cmpq         $16, %rcx
+    jae          .Llerp_loop16
+
+    cmpq  $8, %rcx
+    jb    .Llerp_vzero
+
+.p2align 4
+.Llerp_loop8:
+    vmovups      (%rsi), %ymm1
+    vmovups      (%rdx), %ymm2
+    vsubps       %ymm1, %ymm2, %ymm2
+    vfmadd231ps  %ymm0, %ymm2, %ymm1
+    vmovups      %ymm1, (%rdi)
+    addq         $32, %rsi
+    addq         $32, %rdx
+    addq         $32, %rdi
+    subq         $8, %rcx
+    cmpq         $8, %rcx
+    jae          .Llerp_loop8
+
+.Llerp_vzero:
+    vzeroupper
+    jmp   .Llerp_tail4
+
+.Llerp_xmm_setup:
+    vbroadcastss %xmm0, %xmm0
+
+.Llerp_tail4:
+    cmpq  $4, %rcx
+    jb    .Llerp_tail1
+
+    vmovups      (%rsi), %xmm1
+    vmovups      (%rdx), %xmm2
+    vsubps       %xmm1, %xmm2, %xmm2
+    vfmadd231ps  %xmm0, %xmm2, %xmm1
+    vmovups      %xmm1, (%rdi)
+    addq         $16, %rsi
+    addq         $16, %rdx
+    addq         $16, %rdi
+    subq         $4, %rcx
+
+.Llerp_tail1:
+    testq %rcx, %rcx
+    jz    .Llerp_ret
+
+.p2align 4
+.Llerp_loop1:
+    vmovss       (%rsi), %xmm1
+    vmovss       (%rdx), %xmm2
+    vsubss       %xmm1, %xmm2, %xmm2
+    vfmadd231ss  %xmm0, %xmm2, %xmm1
+    vmovss       %xmm1, (%rdi)
+    addq         $4, %rsi
+    addq         $4, %rdx
+    addq         $4, %rdi
+    decq         %rcx
+    jnz          .Llerp_loop1
+
+.Llerp_ret:
+    ret
+.size kn_vec3_lerp_batch_avx2, .-kn_vec3_lerp_batch_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits

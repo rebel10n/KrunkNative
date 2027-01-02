@@ -843,6 +843,250 @@ static int test_vec3_dot_norm4(float *out_dot_err, float *out_norm_err, uint32_t
     return (mismatches != 0 || dot_err > 1e-4f || norm_err > 1e-5f) ? 1 : 0;
 }
 
+static int test_mat4_invert(float *out_max_err, uint32_t *out_mismatches) {
+    float max_err = 0.0f;
+    uint32_t mismatches = 0;
+
+    /* 1. Identity */
+    {
+        float id[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        };
+        float ref[16], got[16];
+        int rc_ref = kn_mat4_invert_scalar(ref, id);
+        int rc_got = kn_asm_mat4_invert(got, id);
+        if (rc_ref != 1 || rc_got != 1) mismatches++;
+        for (int i = 0; i < 16; i++) {
+            float err = fabsf(got[i] - id[i]);
+            if (err > max_err) max_err = err;
+        }
+    }
+
+    /* 2. Singular cases (zero, duplicate rows, near-singular, NaN): must return 0 and keep out untouched. */
+    {
+        const float singular_cases[4][16] = {
+            {0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0},
+            {1,2,3,4, 1,2,3,4, 5,6,7,8, 9,10,11,12},
+            {1e-4f,0,0,0, 0,1e-4f,0,0, 0,0,1e-4f,0, 0,0,0,1e-4f},
+            {1,0,0,0, 0,NAN,0,0, 0,0,1,0, 0,0,0,1}
+        };
+        for (int c = 0; c < 4; c++) {
+            float ref[16], got[16];
+            for (int i = 0; i < 16; i++) {
+                ref[i] = 7.25f + (float)i;
+                got[i] = 7.25f + (float)i;
+            }
+            int rc_ref = kn_mat4_invert_scalar(ref, singular_cases[c]);
+            int rc_got = kn_asm_mat4_invert(got, singular_cases[c]);
+            if (rc_ref != 0 || rc_got != 0) mismatches++;
+            for (int i = 0; i < 16; i++) {
+                if (got[i] != 7.25f + (float)i) mismatches++;
+            }
+        }
+    }
+
+    /* 3. Anti-diagonal permutation (A == 0 and D == 0, det == 1), rigid rotation+translation, and perspective. */
+    {
+        float cases[3][16] = {
+            {
+                0, 0, 0, 1,
+                0, 0, 1, 0,
+                0, 1, 0, 0,
+                1, 0, 0, 0
+            },
+            {
+                0.8660254f, -0.5f, 0.0f, 12.5f,
+                0.5f,  0.8660254f, 0.0f, -4.25f,
+                0.0f,  0.0f,       1.0f, 33.0f,
+                0.0f,  0.0f,       0.0f,  1.0f
+            },
+            {
+                0.5625f, 0.0f,  0.0f,        0.0f,
+                0.0f,    1.0f,  0.0f,        0.0f,
+                0.0f,    0.0f, -1.0002f,    -0.20002f,
+                0.0f,    0.0f, -1.0f,        0.0f
+            }
+        };
+        for (int c = 0; c < 3; c++) {
+            float ref[16], got[16], prod[16], aliased[16];
+            int rc_ref = kn_mat4_invert_scalar(ref, cases[c]);
+            int rc_got = kn_asm_mat4_invert(got, cases[c]);
+            if (rc_ref != 1 || rc_got != 1) {
+                mismatches++;
+                continue;
+            }
+            for (int i = 0; i < 16; i++) {
+                float denom = fmaxf(1.0f, fabsf(ref[i]));
+                float err = fabsf(got[i] - ref[i]) / denom;
+                if (err > max_err) max_err = err;
+            }
+            kn_mat4_mul_scalar(prod, cases[c], got);
+            for (int r = 0; r < 4; r++) {
+                for (int k = 0; k < 4; k++) {
+                    float target = (r == k) ? 1.0f : 0.0f;
+                    float err = fabsf(prod[r * 4 + k] - target);
+                    if (err > 1e-4f) mismatches++;
+                }
+            }
+            /* Aliasing out == m */
+            memcpy(aliased, cases[c], sizeof(aliased));
+            int rc_al = kn_asm_mat4_invert(aliased, aliased);
+            if (rc_al != 1) mismatches++;
+            for (int i = 0; i < 16; i++) {
+                float denom = fmaxf(1.0f, fabsf(ref[i]));
+                float err = fabsf(aliased[i] - ref[i]) / denom;
+                if (err > max_err) max_err = err;
+            }
+        }
+    }
+
+    /* 4. Unaligned buffers (+1 float offset) with sentinel guards (N+2 floats). */
+    {
+        float raw_m[18], raw_ref[18], raw_got[18];
+        raw_m[0] = raw_m[17] = 12345.5f;
+        raw_ref[0] = raw_ref[17] = -9876.25f;
+        raw_got[0] = raw_got[17] = -9876.25f;
+        float *m = raw_m + 1;
+        float *ref = raw_ref + 1;
+        float *got = raw_got + 1;
+        for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 4; c++) {
+                m[r * 4 + c] = rng_f32(-0.5f, 0.5f) + ((r == c) ? 2.5f : 0.0f);
+            }
+        }
+        int rc_ref = kn_mat4_invert_scalar(ref, m);
+        int rc_got = kn_asm_mat4_invert(got, m);
+        if (rc_ref != 1 || rc_got != 1) mismatches++;
+        if (raw_got[0] != -9876.25f || raw_got[17] != -9876.25f) mismatches++;
+        for (int i = 0; i < 16; i++) {
+            float denom = fmaxf(1.0f, fabsf(ref[i]));
+            float err = fabsf(got[i] - ref[i]) / denom;
+            if (err > max_err) max_err = err;
+        }
+    }
+
+    /* 5. 10,000 random diagonally dominant invertible matrices + aliasing check. */
+    for (int iter = 0; iter < 10000; iter++) {
+        float m[16], ref[16], got[16], aliased[16];
+        for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 4; c++) {
+                m[r * 4 + c] = rng_f32(-1.0f, 1.0f) + ((r == c) ? 3.0f : 0.0f);
+            }
+        }
+        int rc_ref = kn_mat4_invert_scalar(ref, m);
+        int rc_got = kn_asm_mat4_invert(got, m);
+        if (rc_ref != rc_got || rc_got != 1) {
+            mismatches++;
+            continue;
+        }
+        for (int i = 0; i < 16; i++) {
+            float denom = fmaxf(1.0f, fabsf(ref[i]));
+            float err = fabsf(got[i] - ref[i]) / denom;
+            if (err > max_err) max_err = err;
+        }
+        if (iter < 200) {
+            memcpy(aliased, m, sizeof(aliased));
+            int rc_al = kn_asm_mat4_invert(aliased, aliased);
+            if (rc_al != 1) mismatches++;
+            for (int i = 0; i < 16; i++) {
+                float denom = fmaxf(1.0f, fabsf(ref[i]));
+                float err = fabsf(aliased[i] - ref[i]) / denom;
+                if (err > max_err) max_err = err;
+            }
+        }
+    }
+
+    *out_max_err = max_err;
+    *out_mismatches = mismatches;
+    return (mismatches != 0 || max_err > 1e-4f) ? 1 : 0;
+}
+
+static int test_vec3_lerp_batch(float *out_max_err, uint32_t *out_mismatches) {
+    float max_err = 0.0f;
+    uint32_t mismatches = 0;
+
+    /* 1. Edge cases: count == 0 and NULL pointers. */
+    float dummy[3] = {1.0f, 2.0f, 3.0f};
+    kn_asm_vec3_lerp_batch(dummy, dummy, dummy, 0.5f, 0);
+    kn_asm_vec3_lerp_batch(NULL, dummy, dummy, 0.5f, 4);
+    kn_asm_vec3_lerp_batch(dummy, NULL, dummy, 0.5f, 4);
+    kn_asm_vec3_lerp_batch(dummy, dummy, NULL, 0.5f, 4);
+
+    /* 2. Sweep counts 1..35 (covers scalar, XMM, YMM, 16-unroll, all tails) + t values + unaligned sentinels. */
+    const float ts[5] = {0.0f, 1.0f, 0.5f, -0.25f, 1.75f};
+    for (size_t count = 1; count <= 35; count++) {
+        const size_t n = count * 3;
+        float raw_a[35 * 3 + 2], raw_b[35 * 3 + 2], raw_ref[35 * 3 + 2], raw_got[35 * 3 + 2];
+        raw_a[0] = raw_a[n + 1] = 111.5f;
+        raw_b[0] = raw_b[n + 1] = 222.5f;
+        raw_ref[0] = raw_ref[n + 1] = -333.5f;
+        raw_got[0] = raw_got[n + 1] = -333.5f;
+        float *a = raw_a + 1;
+        float *b = raw_b + 1;
+        float *ref = raw_ref + 1;
+        float *got = raw_got + 1;
+        for (size_t i = 0; i < n; i++) {
+            a[i] = rng_f32(-100.0f, 100.0f);
+            b[i] = rng_f32(-100.0f, 100.0f);
+        }
+        for (int ti = 0; ti < 5; ti++) {
+            float t = ts[ti];
+            kn_vec3_lerp_batch_scalar(ref, a, b, t, count);
+            kn_asm_vec3_lerp_batch(got, a, b, t, count);
+            if (raw_got[0] != -333.5f || raw_got[n + 1] != -333.5f) mismatches++;
+            for (size_t i = 0; i < n; i++) {
+                float err = fabsf(got[i] - ref[i]);
+                if (err > max_err) max_err = err;
+            }
+        }
+        /* Aliasing: out == a and out == b */
+        float al_a[35 * 3], al_b[35 * 3];
+        memcpy(al_a, a, n * sizeof(float));
+        memcpy(al_b, b, n * sizeof(float));
+        kn_vec3_lerp_batch_scalar(ref, a, b, 0.37f, count);
+        kn_asm_vec3_lerp_batch(al_a, al_a, b, 0.37f, count);
+        kn_asm_vec3_lerp_batch(al_b, a, al_b, 0.37f, count);
+        for (size_t i = 0; i < n; i++) {
+            float ea = fabsf(al_a[i] - ref[i]);
+            float eb = fabsf(al_b[i] - ref[i]);
+            if (ea > max_err) max_err = ea;
+            if (eb > max_err) max_err = eb;
+        }
+    }
+
+    /* 3. Large batch parity (4099 vec3s = 12297 floats). */
+    {
+        const size_t count = 4099;
+        const size_t n = count * 3;
+        float *a = (float *)malloc(n * sizeof(float));
+        float *b = (float *)malloc(n * sizeof(float));
+        float *ref = (float *)malloc(n * sizeof(float));
+        float *got = (float *)malloc(n * sizeof(float));
+        if (a && b && ref && got) {
+            for (size_t i = 0; i < n; i++) {
+                a[i] = rng_f32(-50.0f, 50.0f);
+                b[i] = rng_f32(-50.0f, 50.0f);
+            }
+            kn_vec3_lerp_batch_scalar(ref, a, b, 0.6180339f, count);
+            kn_asm_vec3_lerp_batch(got, a, b, 0.6180339f, count);
+            for (size_t i = 0; i < n; i++) {
+                float err = fabsf(got[i] - ref[i]);
+                if (err > max_err) max_err = err;
+            }
+        } else {
+            mismatches++;
+        }
+        free(a); free(b); free(ref); free(got);
+    }
+
+    *out_max_err = max_err;
+    *out_mismatches = mismatches;
+    return (mismatches != 0 || max_err > 1e-4f) ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -1232,6 +1476,84 @@ static void bench_all(void) {
         printf("BENCH vec3_dot_norm4: scalar=%.2f ns/op  asm=%.2f ns/op  speedup=%.2fx\n",
                t_scalar, t_asm, t_scalar / t_asm);
     }
+
+    /* 13. mat4_invert */
+    {
+        float m[16] = {
+            0.8660254f, -0.5f, 0.0f, 12.5f,
+            0.5f,  0.8660254f, 0.0f, -4.25f,
+            0.0f,  0.0f,       1.0f, 33.0f,
+            0.0f,  0.0f,       0.0f,  1.0f
+        };
+        float out[16];
+        const int iters = 2000000;
+        int acc = 0;
+        for (int i = 0; i < 10000; i++) {
+            acc += kn_mat4_invert_scalar(out, m);
+            m[3] = 12.5f + out[0] * 1e-4f;
+        }
+        double t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            acc += kn_mat4_invert_scalar(out, m);
+            m[3] = 12.5f + out[0] * 1e-4f;
+        }
+        double t_scalar = (now_ns() - t0) / (double)iters;
+        g_sink_u32 ^= (uint32_t)acc;
+        g_sink_f32 += out[15];
+
+        m[3] = 12.5f;
+        acc = 0;
+        for (int i = 0; i < 10000; i++) {
+            acc += kn_asm_mat4_invert(out, m);
+            m[3] = 12.5f + out[0] * 1e-4f;
+        }
+        t0 = now_ns();
+        for (int i = 0; i < iters; i++) {
+            acc += kn_asm_mat4_invert(out, m);
+            m[3] = 12.5f + out[0] * 1e-4f;
+        }
+        double t_asm = (now_ns() - t0) / (double)iters;
+        g_sink_u32 ^= (uint32_t)acc;
+        g_sink_f32 += out[15];
+        printf("BENCH mat4_invert: scalar=%.2f ns/op  asm=%.2f ns/op  speedup=%.2fx\n",
+               t_scalar, t_asm, t_scalar / t_asm);
+    }
+
+    /* 14. vec3_lerp_batch (1024 and 4096 vec3s) */
+    {
+        const size_t lsizes[2] = {1024, 4096};
+        const int liters[2] = {100000, 20000};
+        const size_t max_n = 4096 * 3;
+        float *a = (float *)malloc(max_n * sizeof(float));
+        float *b = (float *)malloc(max_n * sizeof(float));
+        float *out = (float *)malloc(max_n * sizeof(float));
+        if (a && b && out) {
+            for (size_t i = 0; i < max_n; i++) {
+                a[i] = rng_f32(-10.0f, 10.0f);
+                b[i] = rng_f32(-10.0f, 10.0f);
+            }
+            for (int s = 0; s < 2; s++) {
+                size_t cnt = lsizes[s];
+                int iters = liters[s];
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_vec3_lerp_batch_scalar(out, a, b, 0.35f, cnt);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_f32 += out[0];
+
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    kn_asm_vec3_lerp_batch(out, a, b, 0.35f, cnt);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_f32 += out[0];
+                printf("BENCH vec3_lerp_%zu: scalar=%.2f ns/op  asm=%.2f ns/op  speedup=%.2fx\n",
+                       cnt, t_scalar, t_asm, t_scalar / t_asm);
+            }
+        }
+        free(a); free(b); free(out);
+    }
 }
 
 int main(void) {
@@ -1295,8 +1617,20 @@ int main(void) {
     printf("PARITY vec3_dot_norm4: dot_err=%.8g  norm_err=%.8g  mismatches=%u  status=%s\n",
            (double)dn_dot_err, (double)dn_norm_err, dn_mm, rc_dn == 0 ? "PASS" : "FAIL");
 
+    float inv_err = 0.0f;
+    uint32_t inv_mm = 0;
+    int rc_inv = test_mat4_invert(&inv_err, &inv_mm);
+    printf("PARITY mat4_invert: err=%.8g  mismatches=%u  status=%s\n",
+           (double)inv_err, inv_mm, rc_inv == 0 ? "PASS" : "FAIL");
+
+    float lerp_err = 0.0f;
+    uint32_t lerp_mm = 0;
+    int rc_lerp = test_vec3_lerp_batch(&lerp_err, &lerp_mm);
+    printf("PARITY vec3_lerp_batch: err=%.8g  mismatches=%u  status=%s\n",
+           (double)lerp_err, lerp_mm, rc_lerp == 0 ? "PASS" : "FAIL");
+
     if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_aabb || rc_dist || rc_vel ||
-        rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn) {
+        rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp) {
         return 1;
     }
 

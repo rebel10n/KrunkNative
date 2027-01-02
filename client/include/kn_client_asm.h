@@ -46,6 +46,30 @@ extern "C" {
  * float matrices (layout-agnostic, 16 contiguous floats each):
  *   out[i] = w[0]*m0[i] + w[1]*m1[i] + w[2]*m2[i] + w[3]*m3[i], i = 0..15.
  * Aliasing out with any input matrix or weights array is supported.
+ *
+ * kn_vfx_step_batch* integrates count SoA particles in place for one step dt:
+ *   px[i]   += vx[i] * dt
+ *   py[i]   += vy[i] * dt
+ *   pz[i]   += vz[i] * dt
+ *   vy[i]   -= grav[i] * dt
+ *   life[i] -= dt
+ * Layout: 8 separate contiguous float arrays of length count (px, py, pz, vx,
+ * vy, vz, grav, life). Unaligned pointers and arbitrary count are supported.
+ * client/src/vfx.c currently stores VfxSprite/VfxBox/VfxDebris in AoS structs
+ * with per-item active/area/wrap branches, so this SoA batch kernel is ready
+ * for SoA particle pools without altering vfx.c's AoS layout.
+ *
+ * kn_gltf_skin_verts* performs 4-bone weighted vertex position and optional
+ * normal skinning matching client/src/gltf.c dynamic_upload():
+ *   - joint_mats stores joint_count row-major 4x4 matrices (16 floats each).
+ *   - joints[i*4 + 0..3] and weights[i*4 + 0..3] give up to 4 bone influences;
+ *     influences with w == 0.0f or j >= joint_count are skipped.
+ *   - in_pos / out_pos are strided by in_pos_stride_bytes / out_pos_stride_bytes
+ *     (e.g., sizeof(vertex) = 20 bytes in gltf.c or 12 bytes tightly packed);
+ *     in-place aliasing (out_pos == in_pos, out_normals == in_normals) is safe.
+ *   - When in_normals and out_normals are both non-NULL, normals are skinned by
+ *     the upper 3x3 and normalized (fallback (0, 1, 0) if len <= 1e-6f; copied
+ *     from in_normals if total weight <= 0.0f).
  */
 
 uint32_t kn_frustum_cull_aabb4_scalar(const float planes[24],
@@ -92,6 +116,29 @@ void kn_skin_mat4_blend4_scalar(float out[16],
                                 const float m3[16],
                                 const float weights[4]);
 
+void kn_vfx_step_batch_scalar(float *px,
+                              float *py,
+                              float *pz,
+                              const float *vx,
+                              float *vy,
+                              const float *vz,
+                              const float *grav,
+                              float *life,
+                              float dt,
+                              size_t count);
+
+void kn_gltf_skin_verts_scalar(float *out_pos,
+                               size_t out_pos_stride_bytes,
+                               float *out_normals,
+                               const float *in_pos,
+                               size_t in_pos_stride_bytes,
+                               const float *in_normals,
+                               const uint16_t *joints,
+                               const float *weights,
+                               const float *joint_mats,
+                               size_t joint_count,
+                               size_t vertex_count);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -135,6 +182,29 @@ void kn_skin_mat4_blend4(float out[16],
                          const float m2[16],
                          const float m3[16],
                          const float weights[4]);
+
+void kn_vfx_step_batch(float *px,
+                       float *py,
+                       float *pz,
+                       const float *vx,
+                       float *vy,
+                       const float *vz,
+                       const float *grav,
+                       float *life,
+                       float dt,
+                       size_t count);
+
+void kn_gltf_skin_verts(float *out_pos,
+                        size_t out_pos_stride_bytes,
+                        float *out_normals,
+                        const float *in_pos,
+                        size_t in_pos_stride_bytes,
+                        const float *in_normals,
+                        const uint16_t *joints,
+                        const float *weights,
+                        const float *joint_mats,
+                        size_t joint_count,
+                        size_t vertex_count);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -183,6 +253,29 @@ void kn_skin_mat4_blend4_avx2(float out[16],
                               const float m2[16],
                               const float m3[16],
                               const float weights[4]);
+
+void kn_vfx_step_batch_avx2(float *px,
+                            float *py,
+                            float *pz,
+                            const float *vx,
+                            float *vy,
+                            const float *vz,
+                            const float *grav,
+                            float *life,
+                            float dt,
+                            size_t count);
+
+void kn_gltf_skin_verts_avx2(float *out_pos,
+                             size_t out_pos_stride_bytes,
+                             float *out_normals,
+                             const float *in_pos,
+                             size_t in_pos_stride_bytes,
+                             const float *in_normals,
+                             const uint16_t *joints,
+                             const float *weights,
+                             const float *joint_mats,
+                             size_t joint_count,
+                             size_t vertex_count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -229,6 +322,29 @@ void kn_skin_mat4_blend4_wasm_simd(float out[16],
                                    const float m2[16],
                                    const float m3[16],
                                    const float weights[4]);
+
+void kn_vfx_step_batch_wasm_simd(float *px,
+                                 float *py,
+                                 float *pz,
+                                 const float *vx,
+                                 float *vy,
+                                 const float *vz,
+                                 const float *grav,
+                                 float *life,
+                                 float dt,
+                                 size_t count);
+
+void kn_gltf_skin_verts_wasm_simd(float *out_pos,
+                                  size_t out_pos_stride_bytes,
+                                  float *out_normals,
+                                  const float *in_pos,
+                                  size_t in_pos_stride_bytes,
+                                  const float *in_normals,
+                                  const uint16_t *joints,
+                                  const float *weights,
+                                  const float *joint_mats,
+                                  size_t joint_count,
+                                  size_t vertex_count);
 #endif
 
 #ifdef __cplusplus

@@ -251,6 +251,67 @@ uint32_t kn_vec3_dot_norm4_scalar(
     return mask;
 }
 
+int kn_mat4_invert_scalar(float out[16], const float m[16]) {
+    const float s0 = m[0] * m[5] - m[1] * m[4];
+    const float s1 = m[0] * m[6] - m[2] * m[4];
+    const float s2 = m[0] * m[7] - m[3] * m[4];
+    const float s3 = m[1] * m[6] - m[2] * m[5];
+    const float s4 = m[1] * m[7] - m[3] * m[5];
+    const float s5 = m[2] * m[7] - m[3] * m[6];
+
+    const float c5 = m[10] * m[15] - m[11] * m[14];
+    const float c4 = m[9] * m[15] - m[11] * m[13];
+    const float c3 = m[9] * m[14] - m[10] * m[13];
+    const float c2 = m[8] * m[15] - m[11] * m[12];
+    const float c1 = m[8] * m[14] - m[10] * m[12];
+    const float c0 = m[8] * m[13] - m[9] * m[12];
+
+    const float det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
+    if (!(fabsf(det) >= 1e-12f) || !isfinite(det)) {
+        return 0;
+    }
+
+    const float inv_det = 1.0f / det;
+    float tmp[16];
+    tmp[0]  = ( m[5]  * c5 - m[6]  * c4 + m[7]  * c3) * inv_det;
+    tmp[1]  = (-m[1]  * c5 + m[2]  * c4 - m[3]  * c3) * inv_det;
+    tmp[2]  = ( m[13] * s5 - m[14] * s4 + m[15] * s3) * inv_det;
+    tmp[3]  = (-m[9]  * s5 + m[10] * s4 - m[11] * s3) * inv_det;
+
+    tmp[4]  = (-m[4]  * c5 + m[6]  * c2 - m[7]  * c1) * inv_det;
+    tmp[5]  = ( m[0]  * c5 - m[2]  * c2 + m[3]  * c1) * inv_det;
+    tmp[6]  = (-m[12] * s5 + m[14] * s2 - m[15] * s1) * inv_det;
+    tmp[7]  = ( m[8]  * s5 - m[10] * s2 + m[11] * s1) * inv_det;
+
+    tmp[8]  = ( m[4]  * c4 - m[5]  * c2 + m[7]  * c0) * inv_det;
+    tmp[9]  = (-m[0]  * c4 + m[1]  * c2 - m[3]  * c0) * inv_det;
+    tmp[10] = ( m[12] * s4 - m[13] * s2 + m[15] * s0) * inv_det;
+    tmp[11] = (-m[8]  * s4 + m[9]  * s2 - m[11] * s0) * inv_det;
+
+    tmp[12] = (-m[4]  * c3 + m[5]  * c1 - m[6]  * c0) * inv_det;
+    tmp[13] = ( m[0]  * c3 - m[1]  * c1 + m[2]  * c0) * inv_det;
+    tmp[14] = (-m[12] * s3 + m[13] * s1 - m[14] * s0) * inv_det;
+    tmp[15] = ( m[8]  * s3 - m[9]  * s1 + m[10] * s0) * inv_det;
+
+    memcpy(out, tmp, sizeof(tmp));
+    return 1;
+}
+
+void kn_vec3_lerp_batch_scalar(
+    float *out_xyz,
+    const float *a_xyz,
+    const float *b_xyz,
+    float t,
+    size_t count) {
+    if (!out_xyz || !a_xyz || !b_xyz || count == 0) {
+        return;
+    }
+    const size_t n = count * 3;
+    for (size_t i = 0; i < n; i++) {
+        out_xyz[i] = a_xyz[i] + (b_xyz[i] - a_xyz[i]) * t;
+    }
+}
+
 /* =========================================================================
  * WASM SIMD128 implementations
  * ========================================================================= */
@@ -492,6 +553,103 @@ uint32_t kn_vec3_dot_norm4_wasm_simd128(
     return mask;
 }
 
+static inline v128_t kn_w_mat2_mul(v128_t p, v128_t q) {
+    const v128_t p0022 = wasm_i32x4_shuffle(p, p, 0, 0, 2, 2);
+    const v128_t p1133 = wasm_i32x4_shuffle(p, p, 1, 1, 3, 3);
+    const v128_t q0101 = wasm_i32x4_shuffle(q, q, 0, 1, 0, 1);
+    const v128_t q2323 = wasm_i32x4_shuffle(q, q, 2, 3, 2, 3);
+    return wasm_f32x4_add(wasm_f32x4_mul(p0022, q0101), wasm_f32x4_mul(p1133, q2323));
+}
+
+static inline v128_t kn_w_mat2_adj_mul(v128_t p, v128_t q) {
+    const v128_t p3300 = wasm_i32x4_shuffle(p, p, 3, 3, 0, 0);
+    const v128_t p1122 = wasm_i32x4_shuffle(p, p, 1, 1, 2, 2);
+    const v128_t q2301 = wasm_i32x4_shuffle(q, q, 2, 3, 0, 1);
+    return wasm_f32x4_sub(wasm_f32x4_mul(p3300, q), wasm_f32x4_mul(p1122, q2301));
+}
+
+static inline v128_t kn_w_mat2_mul_adj(v128_t p, v128_t q) {
+    const v128_t q3030 = wasm_i32x4_shuffle(q, q, 3, 0, 3, 0);
+    const v128_t q2121 = wasm_i32x4_shuffle(q, q, 2, 1, 2, 1);
+    const v128_t p1032 = wasm_i32x4_shuffle(p, p, 1, 0, 3, 2);
+    return wasm_f32x4_sub(wasm_f32x4_mul(p, q3030), wasm_f32x4_mul(p1032, q2121));
+}
+
+int kn_mat4_invert_wasm_simd128(float out[16], const float m[16]) {
+    const v128_t r0 = wasm_v128_load(m + 0);
+    const v128_t r1 = wasm_v128_load(m + 4);
+    const v128_t r2 = wasm_v128_load(m + 8);
+    const v128_t r3 = wasm_v128_load(m + 12);
+
+    const v128_t A = wasm_i32x4_shuffle(r0, r1, 0, 1, 4, 5);
+    const v128_t B = wasm_i32x4_shuffle(r0, r1, 2, 3, 6, 7);
+    const v128_t C = wasm_i32x4_shuffle(r2, r3, 0, 1, 4, 5);
+    const v128_t D = wasm_i32x4_shuffle(r2, r3, 2, 3, 6, 7);
+
+    const v128_t d0 = wasm_i32x4_shuffle(r0, r2, 0, 2, 4, 6);
+    const v128_t d1 = wasm_i32x4_shuffle(r1, r3, 1, 3, 5, 7);
+    const v128_t d2 = wasm_i32x4_shuffle(r0, r2, 1, 3, 5, 7);
+    const v128_t d3 = wasm_i32x4_shuffle(r1, r3, 0, 2, 4, 6);
+    const v128_t det_sub = wasm_f32x4_sub(wasm_f32x4_mul(d0, d1), wasm_f32x4_mul(d2, d3));
+
+    const v128_t detA = wasm_i32x4_shuffle(det_sub, det_sub, 0, 0, 0, 0);
+    const v128_t detB = wasm_i32x4_shuffle(det_sub, det_sub, 1, 1, 1, 1);
+    const v128_t detC = wasm_i32x4_shuffle(det_sub, det_sub, 2, 2, 2, 2);
+    const v128_t detD = wasm_i32x4_shuffle(det_sub, det_sub, 3, 3, 3, 3);
+
+    const v128_t AB = kn_w_mat2_adj_mul(A, B);
+    const v128_t DC = kn_w_mat2_adj_mul(D, C);
+
+    const v128_t X = wasm_f32x4_sub(wasm_f32x4_mul(detD, A), kn_w_mat2_mul(B, DC));
+    const v128_t W = wasm_f32x4_sub(wasm_f32x4_mul(detA, D), kn_w_mat2_mul(C, AB));
+    const v128_t Y = wasm_f32x4_sub(wasm_f32x4_mul(detB, C), kn_w_mat2_mul_adj(D, AB));
+    const v128_t Z = wasm_f32x4_sub(wasm_f32x4_mul(detC, B), kn_w_mat2_mul_adj(A, DC));
+
+    const v128_t tr_v = wasm_f32x4_mul(AB, wasm_i32x4_shuffle(DC, DC, 0, 2, 1, 3));
+    const float tr = wasm_f32x4_extract_lane(tr_v, 0) + wasm_f32x4_extract_lane(tr_v, 1) +
+                     wasm_f32x4_extract_lane(tr_v, 2) + wasm_f32x4_extract_lane(tr_v, 3);
+    const float det = wasm_f32x4_extract_lane(det_sub, 0) * wasm_f32x4_extract_lane(det_sub, 3) +
+                      wasm_f32x4_extract_lane(det_sub, 1) * wasm_f32x4_extract_lane(det_sub, 2) - tr;
+    if (!(fabsf(det) >= 1e-12f) || !isfinite(det)) {
+        return 0;
+    }
+
+    const float inv = 1.0f / det;
+    const v128_t scale = wasm_f32x4_make(inv, -inv, -inv, inv);
+    const v128_t P = wasm_f32x4_mul(wasm_i32x4_shuffle(X, X, 3, 1, 2, 0), scale);
+    const v128_t Q = wasm_f32x4_mul(wasm_i32x4_shuffle(Y, Y, 3, 1, 2, 0), scale);
+    const v128_t R = wasm_f32x4_mul(wasm_i32x4_shuffle(Z, Z, 3, 1, 2, 0), scale);
+    const v128_t S = wasm_f32x4_mul(wasm_i32x4_shuffle(W, W, 3, 1, 2, 0), scale);
+
+    wasm_v128_store(out + 0,  wasm_i32x4_shuffle(P, Q, 0, 1, 4, 5));
+    wasm_v128_store(out + 4,  wasm_i32x4_shuffle(P, Q, 2, 3, 6, 7));
+    wasm_v128_store(out + 8,  wasm_i32x4_shuffle(R, S, 0, 1, 4, 5));
+    wasm_v128_store(out + 12, wasm_i32x4_shuffle(R, S, 2, 3, 6, 7));
+    return 1;
+}
+
+void kn_vec3_lerp_batch_wasm_simd128(
+    float *out_xyz,
+    const float *a_xyz,
+    const float *b_xyz,
+    float t,
+    size_t count) {
+    if (!out_xyz || !a_xyz || !b_xyz || count == 0) {
+        return;
+    }
+    const size_t n = count * 3;
+    const v128_t vt = wasm_f32x4_splat(t);
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const v128_t va = wasm_v128_load(a_xyz + i);
+        const v128_t vb = wasm_v128_load(b_xyz + i);
+        wasm_v128_store(out_xyz + i, wasm_f32x4_add(va, wasm_f32x4_mul(wasm_f32x4_sub(vb, va), vt)));
+    }
+    for (; i < n; i++) {
+        out_xyz[i] = a_xyz[i] + (b_xyz[i] - a_xyz[i]) * t;
+    }
+}
+
 #endif /* __wasm_simd128__ */
 
 /* =========================================================================
@@ -559,6 +717,8 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_vel_integrate_batch_avx2
 #pragma weak kn_quat_mul4_avx2
 #pragma weak kn_vec3_dot_norm4_avx2
+#pragma weak kn_mat4_invert_avx2
+#pragma weak kn_vec3_lerp_batch_avx2
 #endif
 
 void kn_asm_mat4_mul(float out[16], const float a[16], const float b[16]) {
@@ -711,4 +871,37 @@ uint32_t kn_asm_vec3_dot_norm4(
     return kn_vec3_dot_norm4_wasm_simd128(ax, ay, az, bx, by, bz, out_dot, nx, ny, nz);
 #endif
     return kn_vec3_dot_norm4_scalar(ax, ay, az, bx, by, bz, out_dot, nx, ny, nz);
+}
+
+int kn_asm_mat4_invert(float out[16], const float m[16]) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    const uint32_t caps = kn_asm_cpu_caps();
+    if (kn_mat4_invert_avx2 &&
+        (caps & (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) == (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) {
+        return kn_mat4_invert_avx2(out, m);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_mat4_invert_wasm_simd128(out, m);
+#endif
+    return kn_mat4_invert_scalar(out, m);
+}
+
+void kn_asm_vec3_lerp_batch(
+    float *out_xyz,
+    const float *a_xyz,
+    const float *b_xyz,
+    float t,
+    size_t count) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    const uint32_t caps = kn_asm_cpu_caps();
+    if (kn_vec3_lerp_batch_avx2 &&
+        (caps & (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) == (KN_ASM_CAP_AVX2 | KN_ASM_CAP_FMA)) {
+        kn_vec3_lerp_batch_avx2(out_xyz, a_xyz, b_xyz, t, count);
+        return;
+    }
+#elif defined(__wasm_simd128__)
+    kn_vec3_lerp_batch_wasm_simd128(out_xyz, a_xyz, b_xyz, t, count);
+    return;
+#endif
+    kn_vec3_lerp_batch_scalar(out_xyz, a_xyz, b_xyz, t, count);
 }

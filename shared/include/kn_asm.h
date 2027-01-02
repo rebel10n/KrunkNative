@@ -194,6 +194,33 @@ void kn_asm_delta_xor(uint8_t *dst, const uint8_t *cur, const uint8_t *prev, siz
 void kn_pcm_f32_to_s16_scalar(int16_t *dst, const float *src, size_t count);
 void kn_asm_pcm_f32_to_s16(int16_t *dst, const float *src, size_t count);
 
+/*
+ * 4x4 matrix inverse (Cramer/cofactor).
+ * Returns 1 if invertible, 0 if singular (|det| < 1e-12f or non-finite).
+ * Safe when out aliases m; leaves out untouched when singular.
+ */
+int kn_mat4_invert_scalar(float out[16], const float m[16]);
+int kn_asm_mat4_invert(float out[16], const float m[16]);
+
+/*
+ * Batched 3D vector linear interpolation on packed AoS xyz arrays:
+ *   out_xyz[i] = a_xyz[i] + (b_xyz[i] - a_xyz[i]) * t   for i in [0, 3*count).
+ * Safe when out_xyz aliases a_xyz and/or b_xyz.
+ */
+void kn_vec3_lerp_batch_scalar(
+    float *out_xyz,
+    const float *a_xyz,
+    const float *b_xyz,
+    float t,
+    size_t count);
+
+void kn_asm_vec3_lerp_batch(
+    float *out_xyz,
+    const float *a_xyz,
+    const float *b_xyz,
+    float t,
+    size_t count);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -252,6 +279,13 @@ uint32_t kn_vec3_dot_norm4_avx2(
 void kn_pcm_mix_clamp_avx2(float *dst, const float *src, size_t count, float gain);
 void kn_delta_xor_avx2(uint8_t *dst, const uint8_t *cur, const uint8_t *prev, size_t len);
 void kn_pcm_f32_to_s16_avx2(int16_t *dst, const float *src, size_t count);
+int kn_mat4_invert_avx2(float out[16], const float m[16]);
+void kn_vec3_lerp_batch_avx2(
+    float *out_xyz,
+    const float *a_xyz,
+    const float *b_xyz,
+    float t,
+    size_t count);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -311,6 +345,13 @@ uint32_t kn_vec3_dot_norm4_wasm_simd128(
 void kn_pcm_mix_clamp_wasm_simd128(float *dst, const float *src, size_t count, float gain);
 void kn_delta_xor_wasm_simd128(uint8_t *dst, const uint8_t *cur, const uint8_t *prev, size_t len);
 void kn_pcm_f32_to_s16_wasm_simd128(int16_t *dst, const float *src, size_t count);
+int kn_mat4_invert_wasm_simd128(float out[16], const float m[16]);
+void kn_vec3_lerp_batch_wasm_simd128(
+    float *out_xyz,
+    const float *a_xyz,
+    const float *b_xyz,
+    float t,
+    size_t count);
 #endif
 
 #ifdef __cplusplus

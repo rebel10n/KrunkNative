@@ -165,6 +165,102 @@ void kn_skin_mat4_blend4_scalar(float out[16],
     }
 }
 
+void kn_vfx_step_batch_scalar(float *px,
+                              float *py,
+                              float *pz,
+                              const float *vx,
+                              float *vy,
+                              const float *vz,
+                              const float *grav,
+                              float *life,
+                              float dt,
+                              size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        px[i] += vx[i] * dt;
+        py[i] += vy[i] * dt;
+        pz[i] += vz[i] * dt;
+        vy[i] -= grav[i] * dt;
+        life[i] -= dt;
+    }
+}
+
+void kn_gltf_skin_verts_scalar(float *out_pos,
+                               size_t out_pos_stride_bytes,
+                               float *out_normals,
+                               const float *in_pos,
+                               size_t in_pos_stride_bytes,
+                               const float *in_normals,
+                               const uint16_t *joints,
+                               const float *weights,
+                               const float *joint_mats,
+                               size_t joint_count,
+                               size_t vertex_count) {
+    const int has_normals = (out_normals != NULL && in_normals != NULL);
+    const unsigned char *in_p = (const unsigned char *)in_pos;
+    unsigned char *out_p = (unsigned char *)out_pos;
+
+    for (size_t i = 0; i < vertex_count; i++) {
+        const float *ip = (const float *)(in_p + i * in_pos_stride_bytes);
+        float *op = (float *)(out_p + i * out_pos_stride_bytes);
+        const float ipx = ip[0], ipy = ip[1], ipz = ip[2];
+        float px = 0.0f, py = 0.0f, pz = 0.0f;
+        float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+        float total = 0.0f;
+        const float *in_n = has_normals ? (in_normals + i * 3) : NULL;
+
+        for (int k = 0; k < 4; k++) {
+            const float w = weights[i * 4 + (size_t)k];
+            const uint16_t j = joints[i * 4 + (size_t)k];
+            if (w == 0.0f || (size_t)j >= joint_count) continue;
+            const float *m = joint_mats + (size_t)j * 16;
+            px += w * (m[0] * ipx + m[1] * ipy + m[2] * ipz + m[3]);
+            py += w * (m[4] * ipx + m[5] * ipy + m[6] * ipz + m[7]);
+            pz += w * (m[8] * ipx + m[9] * ipy + m[10] * ipz + m[11]);
+            if (has_normals) {
+                nx += w * (m[0] * in_n[0] + m[1] * in_n[1] + m[2] * in_n[2]);
+                ny += w * (m[4] * in_n[0] + m[5] * in_n[1] + m[6] * in_n[2]);
+                nz += w * (m[8] * in_n[0] + m[9] * in_n[1] + m[10] * in_n[2]);
+            }
+            total += w;
+        }
+
+        if (total > 0.0f) {
+            const float inv_total = 1.0f / total;
+            op[0] = px * inv_total;
+            op[1] = py * inv_total;
+            op[2] = pz * inv_total;
+            if (has_normals) {
+                float *on = out_normals + i * 3;
+                const float len = sqrtf(nx * nx + ny * ny + nz * nz);
+                if (len > 1e-6f) {
+                    const float inv_len = 1.0f / len;
+                    on[0] = nx * inv_len;
+                    on[1] = ny * inv_len;
+                    on[2] = nz * inv_len;
+                } else {
+                    on[0] = 0.0f;
+                    on[1] = 1.0f;
+                    on[2] = 0.0f;
+                }
+            }
+        } else {
+            if (op != ip) {
+                op[0] = ipx;
+                op[1] = ipy;
+                op[2] = ipz;
+            }
+            if (has_normals) {
+                float *on = out_normals + i * 3;
+                if (on != in_n) {
+                    on[0] = in_n[0];
+                    on[1] = in_n[1];
+                    on[2] = in_n[2];
+                }
+            }
+        }
+    }
+}
+
 #if defined(__wasm_simd128__)
 
 uint32_t kn_frustum_cull_aabb4_wasm_simd(const float planes[24],
@@ -386,6 +482,136 @@ void kn_skin_mat4_blend4_wasm_simd(float out[16],
     wasm_v128_store(out + 12, r3);
 }
 
+void kn_vfx_step_batch_wasm_simd(float *px,
+                                 float *py,
+                                 float *pz,
+                                 const float *vx,
+                                 float *vy,
+                                 const float *vz,
+                                 const float *grav,
+                                 float *life,
+                                 float dt,
+                                 size_t count) {
+    const v128_t vdt = wasm_f32x4_splat(dt);
+    size_t i = 0;
+    for (; i + 4 <= count; i += 4) {
+        const v128_t vvx = wasm_v128_load(vx + i);
+        const v128_t vvy = wasm_v128_load(vy + i);
+        const v128_t vvz = wasm_v128_load(vz + i);
+        const v128_t vg  = wasm_v128_load(grav + i);
+
+        wasm_v128_store(px + i, wasm_f32x4_add(wasm_v128_load(px + i), wasm_f32x4_mul(vvx, vdt)));
+        wasm_v128_store(py + i, wasm_f32x4_add(wasm_v128_load(py + i), wasm_f32x4_mul(vvy, vdt)));
+        wasm_v128_store(pz + i, wasm_f32x4_add(wasm_v128_load(pz + i), wasm_f32x4_mul(vvz, vdt)));
+        wasm_v128_store(vy + i, wasm_f32x4_sub(vvy, wasm_f32x4_mul(vg, vdt)));
+        wasm_v128_store(life + i, wasm_f32x4_sub(wasm_v128_load(life + i), vdt));
+    }
+    for (; i < count; i++) {
+        px[i] += vx[i] * dt;
+        py[i] += vy[i] * dt;
+        pz[i] += vz[i] * dt;
+        vy[i] -= grav[i] * dt;
+        life[i] -= dt;
+    }
+}
+
+void kn_gltf_skin_verts_wasm_simd(float *out_pos,
+                                  size_t out_pos_stride_bytes,
+                                  float *out_normals,
+                                  const float *in_pos,
+                                  size_t in_pos_stride_bytes,
+                                  const float *in_normals,
+                                  const uint16_t *joints,
+                                  const float *weights,
+                                  const float *joint_mats,
+                                  size_t joint_count,
+                                  size_t vertex_count) {
+    const int has_normals = (out_normals != NULL && in_normals != NULL);
+    const unsigned char *in_p = (const unsigned char *)in_pos;
+    unsigned char *out_p = (unsigned char *)out_pos;
+    const v128_t vzero = wasm_f32x4_splat(0.0f);
+
+    for (size_t i = 0; i < vertex_count; i++) {
+        v128_t r0 = vzero;
+        v128_t r1 = vzero;
+        v128_t r2 = vzero;
+        float total = 0.0f;
+
+        for (int k = 0; k < 4; k++) {
+            const float w = weights[i * 4 + (size_t)k];
+            const uint16_t j = joints[i * 4 + (size_t)k];
+            if (w == 0.0f || (size_t)j >= joint_count) continue;
+            const float *m = joint_mats + (size_t)j * 16;
+            const v128_t vw = wasm_f32x4_splat(w);
+            r0 = wasm_f32x4_add(r0, wasm_f32x4_mul(vw, wasm_v128_load(m + 0)));
+            r1 = wasm_f32x4_add(r1, wasm_f32x4_mul(vw, wasm_v128_load(m + 4)));
+            r2 = wasm_f32x4_add(r2, wasm_f32x4_mul(vw, wasm_v128_load(m + 8)));
+            total += w;
+        }
+
+        const float *ip = (const float *)(in_p + i * in_pos_stride_bytes);
+        float *op = (float *)(out_p + i * out_pos_stride_bytes);
+
+        if (total > 0.0f) {
+            const v128_t vp = wasm_f32x4_make(ip[0], ip[1], ip[2], 1.0f);
+            const v128_t p0 = wasm_f32x4_mul(r0, vp);
+            const v128_t p1 = wasm_f32x4_mul(r1, vp);
+            const v128_t p2 = wasm_f32x4_mul(r2, vp);
+            const float inv_total = 1.0f / total;
+            const float px = (wasm_f32x4_extract_lane(p0, 0) + wasm_f32x4_extract_lane(p0, 1)) +
+                             (wasm_f32x4_extract_lane(p0, 2) + wasm_f32x4_extract_lane(p0, 3));
+            const float py = (wasm_f32x4_extract_lane(p1, 0) + wasm_f32x4_extract_lane(p1, 1)) +
+                             (wasm_f32x4_extract_lane(p1, 2) + wasm_f32x4_extract_lane(p1, 3));
+            const float pz = (wasm_f32x4_extract_lane(p2, 0) + wasm_f32x4_extract_lane(p2, 1)) +
+                             (wasm_f32x4_extract_lane(p2, 2) + wasm_f32x4_extract_lane(p2, 3));
+            op[0] = px * inv_total;
+            op[1] = py * inv_total;
+            op[2] = pz * inv_total;
+
+            if (has_normals) {
+                const float *in_n = in_normals + i * 3;
+                float *on = out_normals + i * 3;
+                const v128_t vn = wasm_f32x4_make(in_n[0], in_n[1], in_n[2], 0.0f);
+                const v128_t n0 = wasm_f32x4_mul(r0, vn);
+                const v128_t n1 = wasm_f32x4_mul(r1, vn);
+                const v128_t n2 = wasm_f32x4_mul(r2, vn);
+                const float nx = (wasm_f32x4_extract_lane(n0, 0) + wasm_f32x4_extract_lane(n0, 1)) +
+                                 wasm_f32x4_extract_lane(n0, 2);
+                const float ny = (wasm_f32x4_extract_lane(n1, 0) + wasm_f32x4_extract_lane(n1, 1)) +
+                                 wasm_f32x4_extract_lane(n1, 2);
+                const float nz = (wasm_f32x4_extract_lane(n2, 0) + wasm_f32x4_extract_lane(n2, 1)) +
+                                 wasm_f32x4_extract_lane(n2, 2);
+                const float len = sqrtf(nx * nx + ny * ny + nz * nz);
+                if (len > 1e-6f) {
+                    const float inv_len = 1.0f / len;
+                    on[0] = nx * inv_len;
+                    on[1] = ny * inv_len;
+                    on[2] = nz * inv_len;
+                } else {
+                    on[0] = 0.0f;
+                    on[1] = 1.0f;
+                    on[2] = 0.0f;
+                }
+            }
+        } else {
+            if (op != ip) {
+                op[0] = ip[0];
+                op[1] = ip[1];
+                op[2] = ip[2];
+            }
+            if (has_normals) {
+                const float *in_n = in_normals + i * 3;
+                float *on = out_normals + i * 3;
+                if (on != in_n) {
+                    on[0] = in_n[0];
+                    on[1] = in_n[1];
+                    on[2] = in_n[2];
+                }
+            }
+        }
+    }
+}
+
 #endif /* __wasm_simd128__ */
 
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
@@ -438,6 +664,29 @@ extern void kn_skin_mat4_blend4_avx2(float out[16],
                                      const float m3[16],
                                      const float weights[4]) __attribute__((weak));
 
+extern void kn_vfx_step_batch_avx2(float *px,
+                                   float *py,
+                                   float *pz,
+                                   const float *vx,
+                                   float *vy,
+                                   const float *vz,
+                                   const float *grav,
+                                   float *life,
+                                   float dt,
+                                   size_t count) __attribute__((weak));
+
+extern void kn_gltf_skin_verts_avx2(float *out_pos,
+                                    size_t out_pos_stride_bytes,
+                                    float *out_normals,
+                                    const float *in_pos,
+                                    size_t in_pos_stride_bytes,
+                                    const float *in_normals,
+                                    const uint16_t *joints,
+                                    const float *weights,
+                                    const float *joint_mats,
+                                    size_t joint_count,
+                                    size_t vertex_count) __attribute__((weak));
+
 int kn_client_asm_has_avx2_fma(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -475,6 +724,14 @@ static int kn_client_asm_use_avx2_skin_blend(void) {
     return kn_skin_mat4_blend4_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
+static int kn_client_asm_use_avx2_vfx_step(void) {
+    return kn_vfx_step_batch_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
+static int kn_client_asm_use_avx2_gltf_skin(void) {
+    return kn_gltf_skin_verts_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
 #else
 
 int kn_client_asm_has_avx2_fma(void) {
@@ -487,7 +744,8 @@ const char *kn_client_asm_backend_name(void) {
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
     if (kn_client_asm_use_avx2_cull() && kn_client_asm_use_avx2_sphere() &&
         kn_client_asm_use_avx2_xform() && kn_client_asm_use_avx2_aabb_xform() &&
-        kn_client_asm_use_avx2_slab() && kn_client_asm_use_avx2_skin_blend()) {
+        kn_client_asm_use_avx2_slab() && kn_client_asm_use_avx2_skin_blend() &&
+        kn_client_asm_use_avx2_vfx_step() && kn_client_asm_use_avx2_gltf_skin()) {
         return "x86_64-avx2-fma";
     }
     return "scalar-c11";
@@ -608,5 +866,60 @@ void kn_skin_mat4_blend4(float out[16],
     kn_skin_mat4_blend4_wasm_simd(out, m0, m1, m2, m3, weights);
 #else
     kn_skin_mat4_blend4_scalar(out, m0, m1, m2, m3, weights);
+#endif
+}
+
+void kn_vfx_step_batch(float *px,
+                       float *py,
+                       float *pz,
+                       const float *vx,
+                       float *vy,
+                       const float *vz,
+                       const float *grav,
+                       float *life,
+                       float dt,
+                       size_t count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_vfx_step()) {
+        kn_vfx_step_batch_avx2(px, py, pz, vx, vy, vz, grav, life, dt, count);
+        return;
+    }
+    kn_vfx_step_batch_scalar(px, py, pz, vx, vy, vz, grav, life, dt, count);
+#elif defined(__wasm_simd128__)
+    kn_vfx_step_batch_wasm_simd(px, py, pz, vx, vy, vz, grav, life, dt, count);
+#else
+    kn_vfx_step_batch_scalar(px, py, pz, vx, vy, vz, grav, life, dt, count);
+#endif
+}
+
+void kn_gltf_skin_verts(float *out_pos,
+                        size_t out_pos_stride_bytes,
+                        float *out_normals,
+                        const float *in_pos,
+                        size_t in_pos_stride_bytes,
+                        const float *in_normals,
+                        const uint16_t *joints,
+                        const float *weights,
+                        const float *joint_mats,
+                        size_t joint_count,
+                        size_t vertex_count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_gltf_skin()) {
+        kn_gltf_skin_verts_avx2(out_pos, out_pos_stride_bytes, out_normals,
+                                in_pos, in_pos_stride_bytes, in_normals,
+                                joints, weights, joint_mats, joint_count, vertex_count);
+        return;
+    }
+    kn_gltf_skin_verts_scalar(out_pos, out_pos_stride_bytes, out_normals,
+                              in_pos, in_pos_stride_bytes, in_normals,
+                              joints, weights, joint_mats, joint_count, vertex_count);
+#elif defined(__wasm_simd128__)
+    kn_gltf_skin_verts_wasm_simd(out_pos, out_pos_stride_bytes, out_normals,
+                                 in_pos, in_pos_stride_bytes, in_normals,
+                                 joints, weights, joint_mats, joint_count, vertex_count);
+#else
+    kn_gltf_skin_verts_scalar(out_pos, out_pos_stride_bytes, out_normals,
+                              in_pos, in_pos_stride_bytes, in_normals,
+                              joints, weights, joint_mats, joint_count, vertex_count);
 #endif
 }

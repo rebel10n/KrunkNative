@@ -4,6 +4,7 @@
 #include <rt.h> // rt_materials_hint_*: Box Office material classes
 #include <gltf.h>
 #include <gltf_meshopt.h>
+#include <kn_client_asm.h>
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -18,6 +19,21 @@
 #include "../lib/cgltf/cgltf.h"
 
 int fbx_to_glb(const char *path, unsigned char **out, size_t *out_size); // client/src/fbx_gltf.c
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+// Weak link keeps standalone gltf_test linking cleanly when kn_client_simd.c is not compiled in.
+extern void kn_gltf_skin_verts(float *out_pos,
+                               size_t out_pos_stride_bytes,
+                               float *out_normals,
+                               const float *in_pos,
+                               size_t in_pos_stride_bytes,
+                               const float *in_normals,
+                               const uint16_t *joints,
+                               const float *weights,
+                               const float *joint_mats,
+                               size_t joint_count,
+                               size_t vertex_count) __attribute__((weak));
+#endif
 
 #define GLTF_MAX_JOINT_INFLUENCES 4
 
@@ -1197,6 +1213,38 @@ static void dynamic_upload(GltfInstance *instance, GltfDynamicPrimitive *d, cons
             for (size_t j = 0; j < skin->joints_count; j++)
                 m4_mul(node_root_matrix(instance, (int) cgltf_node_index(instance->model->data, skin->joints[j])), &inverse_bind[j * 16], &joint[j * 16]);
             const int skin_normals = prim->base_normals && d->normal_scratch && d->normal_vbo;
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+            if (kn_gltf_skin_verts != NULL) {
+                if (count > 0) {
+                    kn_gltf_skin_verts(&d->scratch[0].position.x, sizeof(vertex),
+                                       skin_normals ? d->normal_scratch : NULL,
+                                       &d->scratch[0].position.x, sizeof(vertex),
+                                       skin_normals ? prim->base_normals : NULL,
+                                       prim->joints, prim->weights,
+                                       joint, skin->joints_count, count);
+                }
+                if (skin_normals) {
+                    glBindBuffer(GL_ARRAY_BUFFER, d->normal_vbo);
+                    glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr) (count * 3 * sizeof(float)), d->normal_scratch);
+                }
+            } else
+#elif defined(__EMSCRIPTEN__)
+            {
+                if (count > 0) {
+                    kn_gltf_skin_verts(&d->scratch[0].position.x, sizeof(vertex),
+                                       skin_normals ? d->normal_scratch : NULL,
+                                       &d->scratch[0].position.x, sizeof(vertex),
+                                       skin_normals ? prim->base_normals : NULL,
+                                       prim->joints, prim->weights,
+                                       joint, skin->joints_count, count);
+                }
+                if (skin_normals) {
+                    glBindBuffer(GL_ARRAY_BUFFER, d->normal_vbo);
+                    glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr) (count * 3 * sizeof(float)), d->normal_scratch);
+                }
+            }
+            if (0)
+#endif
             if (skin_normals) {
                 for (size_t i = 0; i < count; i++) {
                     const vec3 p = d->scratch[i].position;

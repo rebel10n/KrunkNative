@@ -645,6 +645,350 @@ kn_skin_mat4_blend4_avx2:
     ret
     .size kn_skin_mat4_blend4_avx2, .-kn_skin_mat4_blend4_avx2
 
+
+/*
+ * void kn_vfx_step_batch_avx2(
+ *     float *px,         // %rdi
+ *     float *py,         // %rsi
+ *     float *pz,         // %rdx
+ *     const float *vx,   // %rcx
+ *     float *vy,         // %r8
+ *     const float *vz,   // %r9
+ *     const float *grav, // 8(%rsp)
+ *     float *life,       // 16(%rsp)
+ *     float dt,          // %xmm0
+ *     size_t count)      // 24(%rsp)
+ *
+ * Batched SoA particle integration (8-wide YMM + 4-wide XMM + scalar tail):
+ *   px += vx*dt, py += vy*dt, pz += vz*dt, vy -= grav*dt, life -= dt.
+ */
+    .globl kn_vfx_step_batch_avx2
+    .type  kn_vfx_step_batch_avx2, @function
+    .p2align 4
+kn_vfx_step_batch_avx2:
+    movq    24(%rsp), %rax      /* count */
+    testq   %rax, %rax
+    jz      .Lvfx_ret
+
+    pushq   %rbx
+    movq    16(%rsp), %r10      /* grav (+8 after push) */
+    movq    24(%rsp), %r11      /* life (+8 after push) */
+    xorq    %rbx, %rbx          /* byte offset */
+
+    vbroadcastss %xmm0, %ymm0   /* dt x 8 */
+
+    cmpq    $8, %rax
+    jb      .Lvfx_tail4
+
+    .p2align 4
+.Lvfx_loop8:
+    vmovups      (%rcx,%rbx), %ymm1     /* vx */
+    vmovups      (%rdi,%rbx), %ymm2     /* px */
+    vfmadd231ps  %ymm0, %ymm1, %ymm2    /* px + vx * dt */
+    vmovups      %ymm2, (%rdi,%rbx)
+
+    vmovups      (%r8,%rbx),  %ymm3     /* vy */
+    vmovups      (%rsi,%rbx), %ymm4     /* py */
+    vfmadd231ps  %ymm0, %ymm3, %ymm4    /* py + vy * dt */
+    vmovups      %ymm4, (%rsi,%rbx)
+
+    vmovups      (%r10,%rbx), %ymm5     /* grav */
+    vfnmadd231ps %ymm0, %ymm5, %ymm3    /* vy - grav * dt */
+    vmovups      %ymm3, (%r8,%rbx)
+
+    vmovups      (%r9,%rbx),  %ymm6     /* vz */
+    vmovups      (%rdx,%rbx), %ymm7     /* pz */
+    vfmadd231ps  %ymm0, %ymm6, %ymm7    /* pz + vz * dt */
+    vmovups      %ymm7, (%rdx,%rbx)
+
+    vmovups      (%r11,%rbx), %ymm8     /* life */
+    vsubps       %ymm0, %ymm8, %ymm8    /* life - dt */
+    vmovups      %ymm8, (%r11,%rbx)
+
+    addq         $32, %rbx
+    subq         $8, %rax
+    cmpq         $8, %rax
+    jae          .Lvfx_loop8
+
+.Lvfx_tail4:
+    cmpq    $4, %rax
+    jb      .Lvfx_tail1
+
+    vmovups      (%rcx,%rbx), %xmm1
+    vmovups      (%rdi,%rbx), %xmm2
+    vfmadd231ps  %xmm0, %xmm1, %xmm2
+    vmovups      %xmm2, (%rdi,%rbx)
+
+    vmovups      (%r8,%rbx),  %xmm3
+    vmovups      (%rsi,%rbx), %xmm4
+    vfmadd231ps  %xmm0, %xmm3, %xmm4
+    vmovups      %xmm4, (%rsi,%rbx)
+
+    vmovups      (%r10,%rbx), %xmm5
+    vfnmadd231ps %xmm0, %xmm5, %xmm3
+    vmovups      %xmm3, (%r8,%rbx)
+
+    vmovups      (%r9,%rbx),  %xmm6
+    vmovups      (%rdx,%rbx), %xmm7
+    vfmadd231ps  %xmm0, %xmm6, %xmm7
+    vmovups      %xmm7, (%rdx,%rbx)
+
+    vmovups      (%r11,%rbx), %xmm8
+    vsubps       %xmm0, %xmm8, %xmm8
+    vmovups      %xmm8, (%r11,%rbx)
+
+    addq         $16, %rbx
+    subq         $4, %rax
+
+.Lvfx_tail1:
+    testq   %rax, %rax
+    jz      .Lvfx_done
+
+    .p2align 4
+.Lvfx_loop1:
+    vmovss       (%rcx,%rbx), %xmm1
+    vmovss       (%rdi,%rbx), %xmm2
+    vfmadd231ss  %xmm0, %xmm1, %xmm2
+    vmovss       %xmm2, (%rdi,%rbx)
+
+    vmovss       (%r8,%rbx),  %xmm3
+    vmovss       (%rsi,%rbx), %xmm4
+    vfmadd231ss  %xmm0, %xmm3, %xmm4
+    vmovss       %xmm4, (%rsi,%rbx)
+
+    vmovss       (%r10,%rbx), %xmm5
+    vfnmadd231ss %xmm0, %xmm5, %xmm3
+    vmovss       %xmm3, (%r8,%rbx)
+
+    vmovss       (%r9,%rbx),  %xmm6
+    vmovss       (%rdx,%rbx), %xmm7
+    vfmadd231ss  %xmm0, %xmm6, %xmm7
+    vmovss       %xmm7, (%rdx,%rbx)
+
+    vmovss       (%r11,%rbx), %xmm8
+    vsubss       %xmm0, %xmm8, %xmm8
+    vmovss       %xmm8, (%r11,%rbx)
+
+    addq         $4, %rbx
+    decq         %rax
+    jnz          .Lvfx_loop1
+
+.Lvfx_done:
+    vzeroupper
+    popq    %rbx
+.Lvfx_ret:
+    ret
+    .size kn_vfx_step_batch_avx2, .-kn_vfx_step_batch_avx2
+
+
+/*
+ * void kn_gltf_skin_verts_avx2(
+ *     float *out_pos,              // %rdi
+ *     size_t out_pos_stride_bytes, // %rsi
+ *     float *out_normals,          // %rdx
+ *     const float *in_pos,         // %rcx
+ *     size_t in_pos_stride_bytes,  // %r8
+ *     const float *in_normals,     // %r9
+ *     const uint16_t *joints,      // 8(%rsp)
+ *     const float *weights,        // 16(%rsp)
+ *     const float *joint_mats,     // 24(%rsp)
+ *     size_t joint_count,          // 32(%rsp)
+ *     size_t vertex_count)         // 40(%rsp)
+ *
+ * 4-bone weighted vertex position and optional normal transform matching
+ * client/src/gltf.c dynamic_upload(). Blends the active 3x4 row-major bone
+ * matrices in YMM/XMM registers once per vertex, then transforms position
+ * (and normal if both normal pointers are non-NULL). Uses exact 3-float
+ * loads/stores so strided vertex structs (e.g. tex_coord) are never touched.
+ */
+    .globl kn_gltf_skin_verts_avx2
+    .type  kn_gltf_skin_verts_avx2, @function
+    .p2align 4
+kn_gltf_skin_verts_avx2:
+    movq    40(%rsp), %rax      /* vertex_count */
+    testq   %rax, %rax
+    jz      .Lskin_ret
+
+    pushq   %rbx
+    pushq   %rbp
+    pushq   %r12
+    pushq   %r13
+
+    /* +32 bytes pushed -> stack args at 40, 48, 56, 64, 72(%rsp) */
+    movq    40(%rsp), %r10      /* joints */
+    movq    48(%rsp), %r11      /* weights */
+    movq    56(%rsp), %rbx      /* joint_mats */
+    movq    64(%rsp), %rbp      /* joint_count */
+    movq    %rax,     %r12      /* vertex_count */
+
+    /* has_normals = (out_normals != NULL && in_normals != NULL) */
+    xorq    %r13, %r13
+    testq   %rdx, %rdx
+    jz      .Lskin_norm_flag_done
+    testq   %r9, %r9
+    setnz   %r13b
+.Lskin_norm_flag_done:
+
+    vxorps      %xmm15, %xmm15, %xmm15          /* 0.0f */
+    movl        $0x3f800000, %eax               /* 1.0f */
+    vmovd       %eax, %xmm14
+    movl        $0x358637bd, %eax               /* 1e-6f */
+    vmovd       %eax, %xmm13
+    vinsertps   $0x10, %xmm14, %xmm15, %xmm12   /* fallback normal (0, 1, 0, 0) */
+
+    .p2align 4
+.Lskin_loop:
+    vxorps  %ymm0, %ymm0, %ymm0     /* blended rows 0..1 */
+    vxorps  %xmm1, %xmm1, %xmm1     /* blended row 2 */
+    vxorps  %xmm2, %xmm2, %xmm2     /* total weight */
+
+    /* Influence 0 */
+    vmovss      0(%r11), %xmm3
+    vucomiss    %xmm15, %xmm3
+    je          .Lskin_k1
+    movzwq      0(%r10), %rax
+    cmpq        %rbp, %rax
+    jae         .Lskin_k1
+    shlq        $6, %rax
+    addq        %rbx, %rax
+    vbroadcastss %xmm3, %ymm4
+    vfmadd231ps 0(%rax),  %ymm4, %ymm0
+    vfmadd231ps 32(%rax), %xmm4, %xmm1
+    vaddss      %xmm3, %xmm2, %xmm2
+
+.Lskin_k1:
+    vmovss      4(%r11), %xmm3
+    vucomiss    %xmm15, %xmm3
+    je          .Lskin_k2
+    movzwq      2(%r10), %rax
+    cmpq        %rbp, %rax
+    jae         .Lskin_k2
+    shlq        $6, %rax
+    addq        %rbx, %rax
+    vbroadcastss %xmm3, %ymm4
+    vfmadd231ps 0(%rax),  %ymm4, %ymm0
+    vfmadd231ps 32(%rax), %xmm4, %xmm1
+    vaddss      %xmm3, %xmm2, %xmm2
+
+.Lskin_k2:
+    vmovss      8(%r11), %xmm3
+    vucomiss    %xmm15, %xmm3
+    je          .Lskin_k3
+    movzwq      4(%r10), %rax
+    cmpq        %rbp, %rax
+    jae         .Lskin_k3
+    shlq        $6, %rax
+    addq        %rbx, %rax
+    vbroadcastss %xmm3, %ymm4
+    vfmadd231ps 0(%rax),  %ymm4, %ymm0
+    vfmadd231ps 32(%rax), %xmm4, %xmm1
+    vaddss      %xmm3, %xmm2, %xmm2
+
+.Lskin_k3:
+    vmovss      12(%r11), %xmm3
+    vucomiss    %xmm15, %xmm3
+    je          .Lskin_apply
+    movzwq      6(%r10), %rax
+    cmpq        %rbp, %rax
+    jae         .Lskin_apply
+    shlq        $6, %rax
+    addq        %rbx, %rax
+    vbroadcastss %xmm3, %ymm4
+    vfmadd231ps 0(%rax),  %ymm4, %ymm0
+    vfmadd231ps 32(%rax), %xmm4, %xmm1
+    vaddss      %xmm3, %xmm2, %xmm2
+
+.Lskin_apply:
+    vucomiss    %xmm15, %xmm2
+    jbe         .Lskin_zero_total
+
+    /* Load p = [px, py, pz, 1.0f] into both 128-bit lanes of ymm5. */
+    vmovsd      0(%rcx), %xmm5
+    vinsertps   $0x20, 8(%rcx), %xmm5, %xmm5
+    vinsertps   $0x30, %xmm14, %xmm5, %xmm5
+    vinsertf128 $1, %xmm5, %ymm5, %ymm5
+
+    vmulps      %ymm0, %ymm5, %ymm6     /* [r0*p | r1*p] */
+    vmulps      %xmm1, %xmm5, %xmm7     /* [r2*p] */
+    vextractf128 $1, %ymm6, %xmm8
+    vhaddps     %xmm8, %xmm6, %xmm6
+    vhaddps     %xmm7, %xmm7, %xmm7
+    vhaddps     %xmm7, %xmm6, %xmm6     /* [px_o, py_o, pz_o, pz_o] */
+
+    vdivss      %xmm2, %xmm14, %xmm3    /* inv_total = 1.0f / total */
+    vbroadcastss %xmm3, %xmm3
+    vmulps      %xmm3, %xmm6, %xmm6
+    vmovsd      %xmm6, 0(%rdi)
+    vextractps  $2, %xmm6, 8(%rdi)
+
+    testq       %r13, %r13
+    jz          .Lskin_next
+
+    /* Load n = [nx, ny, nz, 0.0f] into both 128-bit lanes of ymm5. */
+    vmovsd      0(%r9), %xmm5
+    vinsertps   $0x20, 8(%r9), %xmm5, %xmm5
+    vinsertf128 $1, %xmm5, %ymm5, %ymm5
+
+    vmulps      %ymm0, %ymm5, %ymm6
+    vmulps      %xmm1, %xmm5, %xmm7
+    vextractf128 $1, %ymm6, %xmm8
+    vhaddps     %xmm8, %xmm6, %xmm6
+    vhaddps     %xmm7, %xmm7, %xmm7
+    vhaddps     %xmm7, %xmm6, %xmm6     /* [nx_o, ny_o, nz_o, nz_o] */
+
+    vdpps       $0x71, %xmm6, %xmm6, %xmm8
+    vsqrtss     %xmm8, %xmm8, %xmm8     /* len */
+    vucomiss    %xmm13, %xmm8
+    jbe         .Lskin_norm_fallback
+
+    vdivss      %xmm8, %xmm14, %xmm8    /* inv_len = 1.0f / len */
+    vbroadcastss %xmm8, %xmm8
+    vmulps      %xmm8, %xmm6, %xmm6
+    vmovsd      %xmm6, 0(%rdx)
+    vextractps  $2, %xmm6, 8(%rdx)
+    jmp         .Lskin_next
+
+.Lskin_norm_fallback:
+    vmovsd      %xmm12, 0(%rdx)
+    vextractps  $2, %xmm12, 8(%rdx)
+    jmp         .Lskin_next
+
+.Lskin_zero_total:
+    cmpq        %rcx, %rdi
+    je          .Lskin_zero_norm
+    vmovsd      0(%rcx), %xmm5
+    vmovss      8(%rcx), %xmm6
+    vmovsd      %xmm5, 0(%rdi)
+    vmovss      %xmm6, 8(%rdi)
+.Lskin_zero_norm:
+    testq       %r13, %r13
+    jz          .Lskin_next
+    cmpq        %r9, %rdx
+    je          .Lskin_next
+    vmovsd      0(%r9), %xmm5
+    vmovss      8(%r9), %xmm6
+    vmovsd      %xmm5, 0(%rdx)
+    vmovss      %xmm6, 8(%rdx)
+
+.Lskin_next:
+    addq        %rsi, %rdi
+    addq        %r8,  %rcx
+    addq        $12,  %rdx
+    addq        $12,  %r9
+    addq        $8,   %r10
+    addq        $16,  %r11
+    decq        %r12
+    jnz         .Lskin_loop
+
+    vzeroupper
+    popq    %r13
+    popq    %r12
+    popq    %rbp
+    popq    %rbx
+.Lskin_ret:
+    ret
+    .size kn_gltf_skin_verts_avx2, .-kn_gltf_skin_verts_avx2
+
 #endif
 
 .section .note.GNU-stack,"",@progbits

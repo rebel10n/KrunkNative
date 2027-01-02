@@ -925,6 +925,397 @@ static void bench_skin_mat4_blend4(void) {
            scalar_ns, simd_ns, scalar_ns / simd_ns, (double)sink);
 }
 
+static int test_vfx_step_batch(int *out_errors, float *out_max_err) {
+    static const size_t counts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 255, 1024};
+    const size_t max_count = 1024;
+    const size_t alloc_n = max_count + 2;
+
+    float *px_r = (float *)malloc(alloc_n * sizeof(float));
+    float *py_r = (float *)malloc(alloc_n * sizeof(float));
+    float *pz_r = (float *)malloc(alloc_n * sizeof(float));
+    float *vx_r = (float *)malloc(alloc_n * sizeof(float));
+    float *vy_r = (float *)malloc(alloc_n * sizeof(float));
+    float *vz_r = (float *)malloc(alloc_n * sizeof(float));
+    float *gr_r = (float *)malloc(alloc_n * sizeof(float));
+    float *lf_r = (float *)malloc(alloc_n * sizeof(float));
+
+    float *px_g = (float *)malloc(alloc_n * sizeof(float));
+    float *py_g = (float *)malloc(alloc_n * sizeof(float));
+    float *pz_g = (float *)malloc(alloc_n * sizeof(float));
+    float *vy_g = (float *)malloc(alloc_n * sizeof(float));
+    float *lf_g = (float *)malloc(alloc_n * sizeof(float));
+
+    float *px_init = (float *)malloc(max_count * sizeof(float));
+    float *py_init = (float *)malloc(max_count * sizeof(float));
+    float *pz_init = (float *)malloc(max_count * sizeof(float));
+    float *vy_init = (float *)malloc(max_count * sizeof(float));
+    float *lf_init = (float *)malloc(max_count * sizeof(float));
+
+    if (!px_r || !py_r || !pz_r || !vx_r || !vy_r || !vz_r || !gr_r || !lf_r ||
+        !px_g || !py_g || !pz_g || !vy_g || !lf_g ||
+        !px_init || !py_init || !pz_init || !vy_init || !lf_init) {
+        fprintf(stderr, "FAIL OOM in test_vfx_step_batch\n");
+        *out_errors += 1;
+        return 1;
+    }
+
+    float *vx = vx_r + 1, *vz = vz_r + 1, *gr = gr_r + 1;
+    for (size_t i = 0; i < max_count; i++) {
+        px_init[i] = rng_f32(-200.0f, 200.0f);
+        py_init[i] = rng_f32(-200.0f, 200.0f);
+        pz_init[i] = rng_f32(-200.0f, 200.0f);
+        vx[i]      = rng_f32(-2.0f, 2.0f);
+        vy_init[i] = rng_f32(-2.0f, 2.0f);
+        vz[i]      = rng_f32(-2.0f, 2.0f);
+        gr[i]      = rng_f32(-0.001f, 0.002f);
+        lf_init[i] = rng_f32(10.0f, 5000.0f);
+    }
+
+    int errors = 0;
+    float max_abs_err = 0.0f;
+    float max_rel_err = 0.0f;
+    const float dt = 16.666666f;
+    const float sent = 7654.25f;
+
+    for (size_t ci = 0; ci < sizeof(counts) / sizeof(counts[0]); ci++) {
+        const size_t n = counts[ci];
+        float *pxr = px_r + 1, *pyr = py_r + 1, *pzr = pz_r + 1, *vyr = vy_r + 1, *lfr = lf_r + 1;
+        float *pxg = px_g + 1, *pyg = py_g + 1, *pzg = pz_g + 1, *vyg = vy_g + 1, *lfg = lf_g + 1;
+
+        if (n > 0) {
+            memcpy(pxr, px_init, n * sizeof(float));
+            memcpy(pyr, py_init, n * sizeof(float));
+            memcpy(pzr, pz_init, n * sizeof(float));
+            memcpy(vyr, vy_init, n * sizeof(float));
+            memcpy(lfr, lf_init, n * sizeof(float));
+            memcpy(pxg, px_init, n * sizeof(float));
+            memcpy(pyg, py_init, n * sizeof(float));
+            memcpy(pzg, pz_init, n * sizeof(float));
+            memcpy(vyg, vy_init, n * sizeof(float));
+            memcpy(lfg, lf_init, n * sizeof(float));
+        }
+
+        px_r[0] = py_r[0] = pz_r[0] = vy_r[0] = lf_r[0] = sent;
+        px_g[0] = py_g[0] = pz_g[0] = vy_g[0] = lf_g[0] = sent;
+        pxr[n] = pyr[n] = pzr[n] = vyr[n] = lfr[n] = sent;
+        pxg[n] = pyg[n] = pzg[n] = vyg[n] = lfg[n] = sent;
+
+        kn_vfx_step_batch_scalar(pxr, pyr, pzr, vx, vyr, vz, gr, lfr, dt, n);
+        kn_vfx_step_batch(pxg, pyg, pzg, vx, vyg, vz, gr, lfg, dt, n);
+
+        if (px_r[0] != sent || py_r[0] != sent || pz_r[0] != sent || vy_r[0] != sent || lf_r[0] != sent ||
+            px_g[0] != sent || py_g[0] != sent || pz_g[0] != sent || vy_g[0] != sent || lf_g[0] != sent ||
+            pxr[n] != sent || pyr[n] != sent || pzr[n] != sent || vyr[n] != sent || lfr[n] != sent ||
+            pxg[n] != sent || pyg[n] != sent || pzg[n] != sent || vyg[n] != sent || lfg[n] != sent) {
+            if (errors < 8) {
+                fprintf(stderr, "FAIL vfx_step_batch sentinel overwrite for count=%zu\n", n);
+            }
+            errors++;
+        }
+
+        for (size_t i = 0; i < n; i++) {
+            const float refs[5] = {pxr[i], pyr[i], pzr[i], vyr[i], lfr[i]};
+            const float gots[5] = {pxg[i], pyg[i], pzg[i], vyg[i], lfg[i]};
+            for (int f = 0; f < 5; f++) {
+                float e = fabsf(gots[f] - refs[f]);
+                float rel = e / fmaxf(1.0f, fabsf(refs[f]));
+                if (e > max_abs_err) max_abs_err = e;
+                if (rel > max_rel_err) max_rel_err = rel;
+                if (rel > 1e-6f) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL vfx_step_batch n=%zu i=%zu field=%d ref=%g got=%g rel=%g\n",
+                                n, i, f, refs[f], gots[f], rel);
+                    }
+                    errors++;
+                }
+            }
+        }
+    }
+
+    printf("vfx_step_batch: backend=%s max_abs_err=%g max_rel_err=%g parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_abs_err, max_rel_err, errors);
+    *out_errors += errors;
+    *out_max_err = max_abs_err;
+
+    free(px_r); free(py_r); free(pz_r); free(vx_r); free(vy_r); free(vz_r); free(gr_r); free(lf_r);
+    free(px_g); free(py_g); free(pz_g); free(vy_g); free(lf_g);
+    free(px_init); free(py_init); free(pz_init); free(vy_init); free(lf_init);
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_vfx_step_batch(void) {
+    const size_t n = 1024;
+    const int iters = 20000;
+    float *px = (float *)malloc(n * sizeof(float));
+    float *py = (float *)malloc(n * sizeof(float));
+    float *pz = (float *)malloc(n * sizeof(float));
+    float *vx = (float *)malloc(n * sizeof(float));
+    float *vy = (float *)malloc(n * sizeof(float));
+    float *vz = (float *)malloc(n * sizeof(float));
+    float *gr = (float *)malloc(n * sizeof(float));
+    float *lf = (float *)malloc(n * sizeof(float));
+    for (size_t i = 0; i < n; i++) {
+        px[i] = rng_f32(-50.0f, 50.0f);
+        py[i] = rng_f32(-50.0f, 50.0f);
+        pz[i] = rng_f32(-50.0f, 50.0f);
+        vx[i] = rng_f32(-0.5f, 0.5f);
+        vy[i] = rng_f32(-0.5f, 0.5f);
+        vz[i] = rng_f32(-0.5f, 0.5f);
+        gr[i] = 0.0003f;
+        lf[i] = 1000.0f;
+    }
+    const float dt = 16.666666f;
+    volatile float sink = 0.0f;
+
+    for (int i = 0; i < 500; i++) {
+        kn_vfx_step_batch_scalar(px, py, pz, vx, vy, vz, gr, lf, dt, n);
+        kn_vfx_step_batch(px, py, pz, vx, vy, vz, gr, lf, dt, n);
+    }
+    double t0 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        kn_vfx_step_batch_scalar(px, py, pz, vx, vy, vz, gr, lf, dt, n);
+        sink += px[i & 15];
+    }
+    double t1 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        kn_vfx_step_batch(px, py, pz, vx, vy, vz, gr, lf, dt, n);
+        sink += px[i & 15];
+    }
+    double t2 = now_ns();
+    double scalar_ns = (t1 - t0) / ((double)iters * (double)n);
+    double simd_ns = (t2 - t1) / ((double)iters * (double)n);
+    printf("bench vfx_step_batch:     scalar=%.3f ns/part simd=%.3f ns/part speedup=%.2fx sink=%g\n",
+           scalar_ns, simd_ns, scalar_ns / simd_ns, (double)sink);
+
+    free(px); free(py); free(pz); free(vx); free(vy); free(vz); free(gr); free(lf);
+}
+
+static int test_gltf_skin_verts(int *out_errors, float *out_max_err) {
+    static const size_t counts[] = {0, 1, 2, 3, 7, 16, 255, 1024};
+    const size_t max_count = 1024;
+    const size_t joint_count = 32;
+    const size_t stride_floats = 5; /* matches sizeof(vertex) == 20 bytes */
+    const size_t stride_bytes = stride_floats * sizeof(float);
+
+    float *jmats = (float *)malloc((joint_count * 16 + 2) * sizeof(float));
+    uint16_t *joints = (uint16_t *)malloc((max_count * 4 + 2) * sizeof(uint16_t));
+    float *weights = (float *)malloc((max_count * 4 + 2) * sizeof(float));
+    float *in_v = (float *)malloc((max_count * stride_floats + 2) * sizeof(float));
+    float *ref_v = (float *)malloc((max_count * stride_floats + 2) * sizeof(float));
+    float *got_v = (float *)malloc((max_count * stride_floats + 2) * sizeof(float));
+    float *ali_v = (float *)malloc((max_count * stride_floats + 2) * sizeof(float));
+    float *in_n = (float *)malloc((max_count * 3 + 2) * sizeof(float));
+    float *ref_n = (float *)malloc((max_count * 3 + 2) * sizeof(float));
+    float *got_n = (float *)malloc((max_count * 3 + 2) * sizeof(float));
+    float *ali_n = (float *)malloc((max_count * 3 + 2) * sizeof(float));
+
+    if (!jmats || !joints || !weights || !in_v || !ref_v || !got_v || !ali_v ||
+        !in_n || !ref_n || !got_n || !ali_n) {
+        fprintf(stderr, "FAIL OOM in test_gltf_skin_verts\n");
+        *out_errors += 1;
+        return 1;
+    }
+
+    float *jm = jmats + 1;
+    uint16_t *jptr = joints + 1;
+    float *wptr = weights + 1;
+    float *iv = in_v + 1, *rv = ref_v + 1, *gv = got_v + 1, *av = ali_v + 1;
+    float *in = in_n + 1, *rn = ref_n + 1, *gn = got_n + 1, *an = ali_n + 1;
+
+    /* Build realistic row-major affine joint matrices (rotation/scale + translation). */
+    for (size_t j = 0; j < joint_count; j++) {
+        float *m = jm + j * 16;
+        for (int k = 0; k < 12; k++) m[k] = rng_f32(-2.0f, 2.0f);
+        m[3] = rng_f32(-50.0f, 50.0f);
+        m[7] = rng_f32(-50.0f, 50.0f);
+        m[11] = rng_f32(-50.0f, 50.0f);
+        m[12] = 0.0f; m[13] = 0.0f; m[14] = 0.0f; m[15] = 1.0f;
+    }
+    /* Joint 0 is zero matrix to exercise degenerate normal fallback (0, 1, 0). */
+    memset(jm, 0, 16 * sizeof(float));
+    jm[15] = 1.0f;
+
+    for (size_t i = 0; i < max_count; i++) {
+        iv[i * stride_floats + 0] = rng_f32(-10.0f, 10.0f);
+        iv[i * stride_floats + 1] = rng_f32(-10.0f, 10.0f);
+        iv[i * stride_floats + 2] = rng_f32(-10.0f, 10.0f);
+        iv[i * stride_floats + 3] = rng_f32(0.0f, 1.0f); /* tex_coord.u */
+        iv[i * stride_floats + 4] = rng_f32(0.0f, 1.0f); /* tex_coord.v */
+
+        float nx = rng_f32(-1.0f, 1.0f);
+        float ny = rng_f32(-1.0f, 1.0f);
+        float nz = rng_f32(-1.0f, 1.0f);
+        float nlen = sqrtf(nx * nx + ny * ny + nz * nz);
+        if (nlen < 1e-4f) { nx = 0.0f; ny = 1.0f; nz = 0.0f; nlen = 1.0f; }
+        in[i * 3 + 0] = nx / nlen;
+        in[i * 3 + 1] = ny / nlen;
+        in[i * 3 + 2] = nz / nlen;
+
+        if ((i & 31) == 0) {
+            /* Zero total weight case. */
+            for (int k = 0; k < 4; k++) { jptr[i * 4 + k] = 1; wptr[i * 4 + k] = 0.0f; }
+        } else if ((i & 31) == 1) {
+            /* Out-of-bounds joint indices mixed with valid joint. */
+            jptr[i * 4 + 0] = (uint16_t)(joint_count + 5); wptr[i * 4 + 0] = 0.5f;
+            jptr[i * 4 + 1] = 3;                           wptr[i * 4 + 1] = 0.5f;
+            jptr[i * 4 + 2] = 65535;                       wptr[i * 4 + 2] = 0.25f;
+            jptr[i * 4 + 3] = 0;                           wptr[i * 4 + 3] = 0.0f;
+        } else if ((i & 31) == 2) {
+            /* Degenerate zero-length transformed normal -> fallback (0, 1, 0). */
+            jptr[i * 4 + 0] = 0; wptr[i * 4 + 0] = 1.0f;
+            for (int k = 1; k < 4; k++) { jptr[i * 4 + k] = 0; wptr[i * 4 + k] = 0.0f; }
+        } else {
+            for (int k = 0; k < 4; k++) {
+                jptr[i * 4 + k] = (uint16_t)(1u + (rng_u32() % (uint32_t)(joint_count - 1)));
+                wptr[i * 4 + k] = ((rng_u32() & 7u) == 0u) ? 0.0f : rng_f32(0.05f, 1.0f);
+            }
+        }
+    }
+
+    int errors = 0;
+    float max_pos_err = 0.0f;
+    float max_norm_err = 0.0f;
+    const float sent = 4321.5f;
+
+    for (size_t ci = 0; ci < sizeof(counts) / sizeof(counts[0]); ci++) {
+        const size_t n = counts[ci];
+        for (int with_normals = 0; with_normals <= 1; with_normals++) {
+            if (n > 0) {
+                memcpy(rv, iv, n * stride_bytes);
+                memcpy(gv, iv, n * stride_bytes);
+                memcpy(av, iv, n * stride_bytes);
+                memcpy(an, in, n * 3 * sizeof(float));
+            }
+            ref_v[0] = got_v[0] = ali_v[0] = sent;
+            rv[n * stride_floats] = gv[n * stride_floats] = av[n * stride_floats] = sent;
+            ref_n[0] = got_n[0] = ali_n[0] = sent;
+            rn[n * 3] = gn[n * 3] = an[n * 3] = sent;
+
+            kn_gltf_skin_verts_scalar(rv, stride_bytes, with_normals ? rn : NULL,
+                                      iv, stride_bytes, with_normals ? in : NULL,
+                                      jptr, wptr, jm, joint_count, n);
+            kn_gltf_skin_verts(gv, stride_bytes, with_normals ? gn : NULL,
+                               iv, stride_bytes, with_normals ? in : NULL,
+                               jptr, wptr, jm, joint_count, n);
+            kn_gltf_skin_verts(av, stride_bytes, with_normals ? an : NULL,
+                               av, stride_bytes, with_normals ? an : NULL,
+                               jptr, wptr, jm, joint_count, n);
+
+            if (ref_v[0] != sent || got_v[0] != sent || ali_v[0] != sent ||
+                rv[n * stride_floats] != sent || gv[n * stride_floats] != sent || av[n * stride_floats] != sent ||
+                ref_n[0] != sent || got_n[0] != sent || ali_n[0] != sent ||
+                rn[n * 3] != sent || gn[n * 3] != sent || an[n * 3] != sent) {
+                if (errors < 8) {
+                    fprintf(stderr, "FAIL gltf_skin_verts sentinel overwrite n=%zu norm=%d\n", n, with_normals);
+                }
+                errors++;
+            }
+
+            for (size_t i = 0; i < n; i++) {
+                /* Verify tex_coord floats [3..4] were never overwritten. */
+                if (gv[i * stride_floats + 3] != iv[i * stride_floats + 3] ||
+                    gv[i * stride_floats + 4] != iv[i * stride_floats + 4] ||
+                    av[i * stride_floats + 3] != iv[i * stride_floats + 3] ||
+                    av[i * stride_floats + 4] != iv[i * stride_floats + 4]) {
+                    if (errors < 8) {
+                        fprintf(stderr, "FAIL gltf_skin_verts clobbered tex_coord n=%zu i=%zu\n", n, i);
+                    }
+                    errors++;
+                }
+                for (int c = 0; c < 3; c++) {
+                    const size_t idx = i * stride_floats + (size_t)c;
+                    float ep = fabsf(gv[idx] - rv[idx]);
+                    float denom = fmaxf(1.0f, fabsf(rv[idx]));
+                    if (ep > max_pos_err) max_pos_err = ep;
+                    if (ep / denom > 1e-5f || gv[idx] != av[idx]) {
+                        if (errors < 8) {
+                            fprintf(stderr, "FAIL gltf_skin_verts pos n=%zu i=%zu c=%d ref=%g got=%g ali=%g\n",
+                                    n, i, c, rv[idx], gv[idx], av[idx]);
+                        }
+                        errors++;
+                    }
+                }
+                if (with_normals) {
+                    for (int c = 0; c < 3; c++) {
+                        const size_t idx = i * 3 + (size_t)c;
+                        float en = fabsf(gn[idx] - rn[idx]);
+                        if (en > max_norm_err) max_norm_err = en;
+                        if (en > 1e-5f || gn[idx] != an[idx]) {
+                            if (errors < 8) {
+                                fprintf(stderr, "FAIL gltf_skin_verts norm n=%zu i=%zu c=%d ref=%g got=%g ali=%g\n",
+                                        n, i, c, rn[idx], gn[idx], an[idx]);
+                            }
+                            errors++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    printf("gltf_skin_verts: backend=%s max_pos_err=%g max_norm_err=%g parity_errors=%d\n",
+           kn_client_asm_backend_name(), max_pos_err, max_norm_err, errors);
+    *out_errors += errors;
+    *out_max_err = fmaxf(max_pos_err, max_norm_err);
+
+    free(jmats); free(joints); free(weights);
+    free(in_v); free(ref_v); free(got_v); free(ali_v);
+    free(in_n); free(ref_n); free(got_n); free(ali_n);
+    return errors == 0 ? 0 : 1;
+}
+
+static void bench_gltf_skin_verts(void) {
+    const size_t n = 1024;
+    const size_t joint_count = 32;
+    const size_t stride_floats = 5;
+    const size_t stride_bytes = stride_floats * sizeof(float);
+    const int iters = 3000;
+
+    float *jm = (float *)malloc(joint_count * 16 * sizeof(float));
+    uint16_t *jptr = (uint16_t *)malloc(n * 4 * sizeof(uint16_t));
+    float *wptr = (float *)malloc(n * 4 * sizeof(float));
+    float *in_v = (float *)malloc(n * stride_floats * sizeof(float));
+    float *out_v = (float *)malloc(n * stride_floats * sizeof(float));
+    float *in_n = (float *)malloc(n * 3 * sizeof(float));
+    float *out_n = (float *)malloc(n * 3 * sizeof(float));
+
+    for (size_t j = 0; j < joint_count; j++) {
+        for (int k = 0; k < 12; k++) jm[j * 16 + k] = rng_f32(-1.5f, 1.5f);
+        jm[j * 16 + 12] = 0.0f; jm[j * 16 + 13] = 0.0f; jm[j * 16 + 14] = 0.0f; jm[j * 16 + 15] = 1.0f;
+    }
+    for (size_t i = 0; i < n; i++) {
+        for (int c = 0; c < 5; c++) in_v[i * stride_floats + c] = rng_f32(-5.0f, 5.0f);
+        in_n[i * 3 + 0] = 0.0f; in_n[i * 3 + 1] = 1.0f; in_n[i * 3 + 2] = 0.0f;
+        for (int k = 0; k < 4; k++) {
+            jptr[i * 4 + k] = (uint16_t)(rng_u32() % (uint32_t)joint_count);
+            wptr[i * 4 + k] = 0.25f;
+        }
+    }
+
+    volatile float sink = 0.0f;
+    for (int i = 0; i < 100; i++) {
+        kn_gltf_skin_verts_scalar(out_v, stride_bytes, out_n, in_v, stride_bytes, in_n, jptr, wptr, jm, joint_count, n);
+        kn_gltf_skin_verts(out_v, stride_bytes, out_n, in_v, stride_bytes, in_n, jptr, wptr, jm, joint_count, n);
+    }
+    double t0 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        kn_gltf_skin_verts_scalar(out_v, stride_bytes, out_n, in_v, stride_bytes, in_n, jptr, wptr, jm, joint_count, n);
+        sink += out_v[i & 15] + out_n[i & 15];
+    }
+    double t1 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        kn_gltf_skin_verts(out_v, stride_bytes, out_n, in_v, stride_bytes, in_n, jptr, wptr, jm, joint_count, n);
+        sink += out_v[i & 15] + out_n[i & 15];
+    }
+    double t2 = now_ns();
+    double scalar_ns = (t1 - t0) / ((double)iters * (double)n);
+    double simd_ns = (t2 - t1) / ((double)iters * (double)n);
+    printf("bench gltf_skin_verts:    scalar=%.2f ns/vert simd=%.2f ns/vert speedup=%.2fx sink=%g\n",
+           scalar_ns, simd_ns, scalar_ns / simd_ns, (double)sink);
+
+    free(jm); free(jptr); free(wptr); free(in_v); free(out_v); free(in_n); free(out_n);
+}
+
 int main(void) {
     printf("kn_client_asm_test: backend=%s avx2_fma=%d\n",
            kn_client_asm_backend_name(), kn_client_asm_has_avx2_fma());
@@ -934,22 +1325,28 @@ int main(void) {
     float aabb_err = 0.0f;
     float slab_err = 0.0f;
     float skin_err = 0.0f;
+    float vfx_err = 0.0f;
+    float gltf_err = 0.0f;
     test_frustum_cull(&errors);
     test_frustum_cull_sphere(&errors);
     test_xform_vec4(&errors, &max_err);
     test_aabb_transform(&errors, &aabb_err);
     test_bvh_ray_slab4(&errors, &slab_err);
     test_skin_mat4_blend4(&errors, &skin_err);
+    test_vfx_step_batch(&errors, &vfx_err);
+    test_gltf_skin_verts(&errors, &gltf_err);
     bench_kernels();
     bench_bvh_ray_slab4();
     bench_skin_mat4_blend4();
+    bench_vfx_step_batch();
+    bench_gltf_skin_verts();
 
     if (errors != 0) {
         fprintf(stderr, "kn_client_asm_test FAILED with %d errors\n", errors);
         return 1;
     }
-    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g skin_max_abs_err=%g)\n",
-           max_err, aabb_err, slab_err, skin_err);
+    printf("kn_client_asm_test PASSED (parity_errors=0 xform_max_abs_err=%g aabb_max_abs_err=%g slab_max_abs_err=%g skin_max_abs_err=%g vfx_max_abs_err=%g gltf_skin_max_err=%g)\n",
+           max_err, aabb_err, slab_err, skin_err, vfx_err, gltf_err);
     return 0;
 }
 
