@@ -877,6 +877,37 @@ void kn_rgba_gray_luma_scalar(uint8_t *dst_rgba,
     }
 }
 
+void kn_rgba_gamma_lut_scalar(uint8_t *dst_rgba,
+                              const uint8_t *src_rgba,
+                              size_t pixel_count,
+                              const uint8_t lut[256]) {
+    for (size_t i = 0; i < pixel_count; i++) {
+        const uint8_t *s = src_rgba + i * 4u;
+        uint8_t *d = dst_rgba + i * 4u;
+        const uint8_t r = lut[s[0]];
+        const uint8_t g = lut[s[1]];
+        const uint8_t b = lut[s[2]];
+        const uint8_t a = s[3];
+        d[0] = r;
+        d[1] = g;
+        d[2] = b;
+        d[3] = a;
+    }
+}
+
+void kn_rgba_blur_v3_scalar(uint8_t *dst_rgba,
+                            const uint8_t *row_prev,
+                            const uint8_t *row_curr,
+                            const uint8_t *row_next,
+                            size_t width) {
+    const size_t nbytes = width * 4u;
+    for (size_t i = 0; i < nbytes; i++) {
+        dst_rgba[i] = (uint8_t)(((unsigned)row_prev[i] +
+                                 (unsigned)row_curr[i] * 2u +
+                                 (unsigned)row_next[i] + 2u) >> 2);
+    }
+}
+
 #if defined(__wasm_simd128__)
 
 uint32_t kn_frustum_cull_aabb4_wasm_simd(const float planes[24],
@@ -2540,6 +2571,83 @@ void kn_rgba_gray_luma_wasm_simd(uint8_t *dst_rgba,
     }
 }
 
+void kn_rgba_gamma_lut_wasm_simd(uint8_t *dst_rgba,
+                                 const uint8_t *src_rgba,
+                                 size_t pixel_count,
+                                 const uint8_t lut[256]) {
+    /*
+     * Unrolled 4-pixel packed-u32 path avoids V8's per-swizzle bounds-check
+     * overhead on 16-slice i8x16.swizzle tables while keeping alpha verbatim
+     * and safe in-place dst == src semantics.
+     */
+    size_t i = 0;
+    for (; i + 4u <= pixel_count; i += 4u) {
+        const uint8_t *s = src_rgba + i * 4u;
+        uint8_t *d = dst_rgba + i * 4u;
+        uint32_t v0, v1, v2, v3;
+        memcpy(&v0, s, 4u);
+        memcpy(&v1, s + 4u, 4u);
+        memcpy(&v2, s + 8u, 4u);
+        memcpy(&v3, s + 12u, 4u);
+        v0 = (uint32_t)lut[v0 & 255u] |
+             ((uint32_t)lut[(v0 >> 8) & 255u] << 8) |
+             ((uint32_t)lut[(v0 >> 16) & 255u] << 16) |
+             (v0 & 0xff000000u);
+        v1 = (uint32_t)lut[v1 & 255u] |
+             ((uint32_t)lut[(v1 >> 8) & 255u] << 8) |
+             ((uint32_t)lut[(v1 >> 16) & 255u] << 16) |
+             (v1 & 0xff000000u);
+        v2 = (uint32_t)lut[v2 & 255u] |
+             ((uint32_t)lut[(v2 >> 8) & 255u] << 8) |
+             ((uint32_t)lut[(v2 >> 16) & 255u] << 16) |
+             (v2 & 0xff000000u);
+        v3 = (uint32_t)lut[v3 & 255u] |
+             ((uint32_t)lut[(v3 >> 8) & 255u] << 8) |
+             ((uint32_t)lut[(v3 >> 16) & 255u] << 16) |
+             (v3 & 0xff000000u);
+        memcpy(d, &v0, 4u);
+        memcpy(d + 4u, &v1, 4u);
+        memcpy(d + 8u, &v2, 4u);
+        memcpy(d + 12u, &v3, 4u);
+    }
+    if (i < pixel_count) {
+        kn_rgba_gamma_lut_scalar(dst_rgba + i * 4u, src_rgba + i * 4u, pixel_count - i, lut);
+    }
+}
+
+void kn_rgba_blur_v3_wasm_simd(uint8_t *dst_rgba,
+                               const uint8_t *row_prev,
+                               const uint8_t *row_curr,
+                               const uint8_t *row_next,
+                               size_t width) {
+    const v128_t vtwo = wasm_i16x8_splat(2);
+    size_t x = 0;
+    for (; x + 4u <= width; x += 4u) {
+        const size_t off = x * 4u;
+        const v128_t vp = wasm_v128_load(row_prev + off);
+        const v128_t vc = wasm_v128_load(row_curr + off);
+        const v128_t vn = wasm_v128_load(row_next + off);
+
+        const v128_t lo = wasm_u16x8_shr(
+            wasm_i16x8_add(
+                wasm_i16x8_add(wasm_u16x8_extend_low_u8x16(vp),
+                               wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(vc), 1)),
+                wasm_i16x8_add(wasm_u16x8_extend_low_u8x16(vn), vtwo)),
+            2);
+        const v128_t hi = wasm_u16x8_shr(
+            wasm_i16x8_add(
+                wasm_i16x8_add(wasm_u16x8_extend_high_u8x16(vp),
+                               wasm_i16x8_shl(wasm_u16x8_extend_high_u8x16(vc), 1)),
+                wasm_i16x8_add(wasm_u16x8_extend_high_u8x16(vn), vtwo)),
+            2);
+        wasm_v128_store(dst_rgba + off, wasm_u8x16_narrow_i16x8(lo, hi));
+    }
+    if (x < width) {
+        const size_t off = x * 4u;
+        kn_rgba_blur_v3_scalar(dst_rgba + off, row_prev + off, row_curr + off, row_next + off, width - x);
+    }
+}
+
 #endif /* __wasm_simd128__ */
 
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
@@ -2749,6 +2857,17 @@ extern void kn_rgba_gray_luma_avx2(uint8_t *dst_rgba,
                                    const uint8_t *src_rgba,
                                    size_t pixel_count) __attribute__((weak));
 
+extern void kn_rgba_gamma_lut_avx2(uint8_t *dst_rgba,
+                                   const uint8_t *src_rgba,
+                                   size_t pixel_count,
+                                   const uint8_t lut[256]) __attribute__((weak));
+
+extern void kn_rgba_blur_v3_avx2(uint8_t *dst_rgba,
+                                 const uint8_t *row_prev,
+                                 const uint8_t *row_curr,
+                                 const uint8_t *row_next,
+                                 size_t width) __attribute__((weak));
+
 int kn_client_asm_has_avx2_fma(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -2890,6 +3009,14 @@ static int kn_client_asm_use_avx2_rgba_gray_luma(void) {
     return kn_rgba_gray_luma_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
+static int kn_client_asm_use_avx2_rgba_gamma_lut(void) {
+    return kn_rgba_gamma_lut_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
+static int kn_client_asm_use_avx2_rgba_blur_v3(void) {
+    return kn_rgba_blur_v3_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
 #else
 
 int kn_client_asm_has_avx2_fma(void) {
@@ -2917,7 +3044,9 @@ const char *kn_client_asm_backend_name(void) {
         kn_client_asm_use_avx2_rgba_fill_u32() && kn_client_asm_use_avx2_rgba_unpremul() &&
         kn_client_asm_use_avx2_rgba_bilinear_row() &&
         kn_client_asm_use_avx2_rgba_blur_h3() &&
-        kn_client_asm_use_avx2_rgba_gray_luma()) {
+        kn_client_asm_use_avx2_rgba_gray_luma() &&
+        kn_client_asm_use_avx2_rgba_gamma_lut() &&
+        kn_client_asm_use_avx2_rgba_blur_v3()) {
         return "x86_64-avx2-fma";
     }
     return "scalar-c11";
@@ -3525,5 +3654,40 @@ void kn_rgba_gray_luma(uint8_t *dst_rgba,
     kn_rgba_gray_luma_wasm_simd(dst_rgba, src_rgba, pixel_count);
 #else
     kn_rgba_gray_luma_scalar(dst_rgba, src_rgba, pixel_count);
+#endif
+}
+
+void kn_rgba_gamma_lut(uint8_t *dst_rgba,
+                       const uint8_t *src_rgba,
+                       size_t pixel_count,
+                       const uint8_t lut[256]) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_gamma_lut()) {
+        kn_rgba_gamma_lut_avx2(dst_rgba, src_rgba, pixel_count, lut);
+        return;
+    }
+    kn_rgba_gamma_lut_scalar(dst_rgba, src_rgba, pixel_count, lut);
+#elif defined(__wasm_simd128__)
+    kn_rgba_gamma_lut_wasm_simd(dst_rgba, src_rgba, pixel_count, lut);
+#else
+    kn_rgba_gamma_lut_scalar(dst_rgba, src_rgba, pixel_count, lut);
+#endif
+}
+
+void kn_rgba_blur_v3(uint8_t *dst_rgba,
+                     const uint8_t *row_prev,
+                     const uint8_t *row_curr,
+                     const uint8_t *row_next,
+                     size_t width) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_blur_v3()) {
+        kn_rgba_blur_v3_avx2(dst_rgba, row_prev, row_curr, row_next, width);
+        return;
+    }
+    kn_rgba_blur_v3_scalar(dst_rgba, row_prev, row_curr, row_next, width);
+#elif defined(__wasm_simd128__)
+    kn_rgba_blur_v3_wasm_simd(dst_rgba, row_prev, row_curr, row_next, width);
+#else
+    kn_rgba_blur_v3_scalar(dst_rgba, row_prev, row_curr, row_next, width);
 #endif
 }

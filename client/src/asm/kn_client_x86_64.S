@@ -4522,6 +4522,384 @@ kn_rgba_gray_luma_avx2:
     ret
     .size kn_rgba_gray_luma_avx2, .-kn_rgba_gray_luma_avx2
 
+
+/*
+ * void kn_rgba_gamma_lut_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *src_rgba, // %rsi
+ *     size_t pixel_count,      // %rdx
+ *     const uint8_t lut[256])  // %rcx
+ *
+ * Remaps R, G, B bytes of each RGBA8 pixel through a 256-entry LUT while
+ * preserving alpha verbatim. Uses a 16-slice vpshufb + 4-level vpblendvb
+ * binary mux tree over 8 px/iter (YMM) and 4 px (XMM), falling back to a
+ * zero-stack 1 px GPR tail for pixel_count < 16 or remainder pixels.
+ * Zero over-read past lut[255] or src end; safe in-place dst == src and
+ * unaligned pointers; 0-LSB exact parity with kn_rgba_gamma_lut_scalar.
+ */
+    .globl kn_rgba_gamma_lut_avx2
+    .type  kn_rgba_gamma_lut_avx2, @function
+    .p2align 4
+kn_rgba_gamma_lut_avx2:
+    testq           %rdx, %rdx
+    jz              .Lgam_ret
+    cmpq            $16, %rdx
+    jb              .Lgam_small
+
+    pushq           %rbp
+    movq            %rsp, %rbp
+    andq            $-32, %rsp
+    subq            $512, %rsp
+
+    /* Broadcast each 16-byte LUT slice to both 128-bit lanes (32B aligned). */
+    vbroadcasti128    0(%rcx), %ymm7
+    vmovdqa         %ymm7,   0(%rsp)
+    vbroadcasti128   16(%rcx), %ymm8
+    vmovdqa         %ymm8,  32(%rsp)
+    vbroadcasti128   32(%rcx), %ymm9
+    vmovdqa         %ymm9,  64(%rsp)
+    vbroadcasti128   48(%rcx), %ymm10
+    vmovdqa         %ymm10,  96(%rsp)
+    vbroadcasti128   64(%rcx), %ymm7
+    vmovdqa         %ymm7, 128(%rsp)
+    vbroadcasti128   80(%rcx), %ymm8
+    vmovdqa         %ymm8, 160(%rsp)
+    vbroadcasti128   96(%rcx), %ymm9
+    vmovdqa         %ymm9, 192(%rsp)
+    vbroadcasti128  112(%rcx), %ymm10
+    vmovdqa         %ymm10, 224(%rsp)
+    vbroadcasti128  128(%rcx), %ymm7
+    vmovdqa         %ymm7, 256(%rsp)
+    vbroadcasti128  144(%rcx), %ymm8
+    vmovdqa         %ymm8, 288(%rsp)
+    vbroadcasti128  160(%rcx), %ymm9
+    vmovdqa         %ymm9, 320(%rsp)
+    vbroadcasti128  176(%rcx), %ymm10
+    vmovdqa         %ymm10, 352(%rsp)
+    vbroadcasti128  192(%rcx), %ymm7
+    vmovdqa         %ymm7, 384(%rsp)
+    vbroadcasti128  208(%rcx), %ymm8
+    vmovdqa         %ymm8, 416(%rsp)
+    vbroadcasti128  224(%rcx), %ymm9
+    vmovdqa         %ymm9, 448(%rsp)
+    vbroadcasti128  240(%rcx), %ymm10
+    vmovdqa         %ymm10, 480(%rsp)
+
+    movl            $0x0f0f0f0f, %eax
+    vmovd           %eax, %xmm5
+    vpbroadcastd    %xmm5, %ymm5            /* low-nibble mask 0x0f */
+
+    movl            $0x80000000, %eax
+    vmovd           %eax, %xmm6
+    vpbroadcastd    %xmm6, %ymm6            /* alpha-byte MSB select mask */
+
+    .p2align 4
+.Lgam_loop8:
+    vmovdqu         0(%rsi), %ymm0          /* v (also bit-7 blend mask) */
+    vpand           %ymm5, %ymm0, %ymm1     /* lo = v & 0x0f */
+    vpsllw          $3, %ymm0, %ymm2        /* m4: bit 4 at MSB of each byte */
+    vpsllw          $2, %ymm0, %ymm3        /* m5: bit 5 at MSB of each byte */
+    vpsllw          $1, %ymm0, %ymm4        /* m6: bit 6 at MSB of each byte */
+
+    /* Slices 0..3 -> q0 in ymm7 */
+    vmovdqa           0(%rsp), %ymm7
+    vmovdqa          32(%rsp), %ymm8
+    vmovdqa          64(%rsp), %ymm9
+    vmovdqa          96(%rsp), %ymm10
+    vpshufb         %ymm1, %ymm7, %ymm7
+    vpshufb         %ymm1, %ymm8, %ymm8
+    vpshufb         %ymm1, %ymm9, %ymm9
+    vpshufb         %ymm1, %ymm10, %ymm10
+    vpblendvb       %ymm2, %ymm8, %ymm7, %ymm7
+    vpblendvb       %ymm2, %ymm10, %ymm9, %ymm9
+    vpblendvb       %ymm3, %ymm9, %ymm7, %ymm7
+
+    /* Slices 4..7 -> q1 in ymm11, half0 in ymm7 */
+    vmovdqa         128(%rsp), %ymm11
+    vmovdqa         160(%rsp), %ymm12
+    vmovdqa         192(%rsp), %ymm13
+    vmovdqa         224(%rsp), %ymm14
+    vpshufb         %ymm1, %ymm11, %ymm11
+    vpshufb         %ymm1, %ymm12, %ymm12
+    vpshufb         %ymm1, %ymm13, %ymm13
+    vpshufb         %ymm1, %ymm14, %ymm14
+    vpblendvb       %ymm2, %ymm12, %ymm11, %ymm11
+    vpblendvb       %ymm2, %ymm14, %ymm13, %ymm13
+    vpblendvb       %ymm3, %ymm13, %ymm11, %ymm11
+    vpblendvb       %ymm4, %ymm11, %ymm7, %ymm7
+
+    /* Slices 8..11 -> q2 in ymm8 */
+    vmovdqa         256(%rsp), %ymm8
+    vmovdqa         288(%rsp), %ymm9
+    vmovdqa         320(%rsp), %ymm10
+    vmovdqa         352(%rsp), %ymm11
+    vpshufb         %ymm1, %ymm8, %ymm8
+    vpshufb         %ymm1, %ymm9, %ymm9
+    vpshufb         %ymm1, %ymm10, %ymm10
+    vpshufb         %ymm1, %ymm11, %ymm11
+    vpblendvb       %ymm2, %ymm9, %ymm8, %ymm8
+    vpblendvb       %ymm2, %ymm11, %ymm10, %ymm10
+    vpblendvb       %ymm3, %ymm10, %ymm8, %ymm8
+
+    /* Slices 12..15 -> q3 in ymm12, half1 in ymm8 */
+    vmovdqa         384(%rsp), %ymm12
+    vmovdqa         416(%rsp), %ymm13
+    vmovdqa         448(%rsp), %ymm14
+    vmovdqa         480(%rsp), %ymm15
+    vpshufb         %ymm1, %ymm12, %ymm12
+    vpshufb         %ymm1, %ymm13, %ymm13
+    vpshufb         %ymm1, %ymm14, %ymm14
+    vpshufb         %ymm1, %ymm15, %ymm15
+    vpblendvb       %ymm2, %ymm13, %ymm12, %ymm12
+    vpblendvb       %ymm2, %ymm15, %ymm14, %ymm14
+    vpblendvb       %ymm3, %ymm14, %ymm12, %ymm12
+    vpblendvb       %ymm4, %ymm12, %ymm8, %ymm8
+
+    vpblendvb       %ymm0, %ymm8, %ymm7, %ymm7
+    vpblendvb       %ymm6, %ymm0, %ymm7, %ymm7
+    vmovdqu         %ymm7, 0(%rdi)
+
+    addq            $32, %rsi
+    addq            $32, %rdi
+    subq            $8, %rdx
+    cmpq            $8, %rdx
+    jae             .Lgam_loop8
+
+    cmpq            $4, %rdx
+    jb              .Lgam_done_vec
+
+    vmovdqu         0(%rsi), %xmm0
+    vpand           %xmm5, %xmm0, %xmm1
+    vpsllw          $3, %xmm0, %xmm2
+    vpsllw          $2, %xmm0, %xmm3
+    vpsllw          $1, %xmm0, %xmm4
+
+    vmovdqa           0(%rsp), %xmm7
+    vmovdqa          32(%rsp), %xmm8
+    vmovdqa          64(%rsp), %xmm9
+    vmovdqa          96(%rsp), %xmm10
+    vpshufb         %xmm1, %xmm7, %xmm7
+    vpshufb         %xmm1, %xmm8, %xmm8
+    vpshufb         %xmm1, %xmm9, %xmm9
+    vpshufb         %xmm1, %xmm10, %xmm10
+    vpblendvb       %xmm2, %xmm8, %xmm7, %xmm7
+    vpblendvb       %xmm2, %xmm10, %xmm9, %xmm9
+    vpblendvb       %xmm3, %xmm9, %xmm7, %xmm7
+
+    vmovdqa         128(%rsp), %xmm11
+    vmovdqa         160(%rsp), %xmm12
+    vmovdqa         192(%rsp), %xmm13
+    vmovdqa         224(%rsp), %xmm14
+    vpshufb         %xmm1, %xmm11, %xmm11
+    vpshufb         %xmm1, %xmm12, %xmm12
+    vpshufb         %xmm1, %xmm13, %xmm13
+    vpshufb         %xmm1, %xmm14, %xmm14
+    vpblendvb       %xmm2, %xmm12, %xmm11, %xmm11
+    vpblendvb       %xmm2, %xmm14, %xmm13, %xmm13
+    vpblendvb       %xmm3, %xmm13, %xmm11, %xmm11
+    vpblendvb       %xmm4, %xmm11, %xmm7, %xmm7
+
+    vmovdqa         256(%rsp), %xmm8
+    vmovdqa         288(%rsp), %xmm9
+    vmovdqa         320(%rsp), %xmm10
+    vmovdqa         352(%rsp), %xmm11
+    vpshufb         %xmm1, %xmm8, %xmm8
+    vpshufb         %xmm1, %xmm9, %xmm9
+    vpshufb         %xmm1, %xmm10, %xmm10
+    vpshufb         %xmm1, %xmm11, %xmm11
+    vpblendvb       %xmm2, %xmm9, %xmm8, %xmm8
+    vpblendvb       %xmm2, %xmm11, %xmm10, %xmm10
+    vpblendvb       %xmm3, %xmm10, %xmm8, %xmm8
+
+    vmovdqa         384(%rsp), %xmm12
+    vmovdqa         416(%rsp), %xmm13
+    vmovdqa         448(%rsp), %xmm14
+    vmovdqa         480(%rsp), %xmm15
+    vpshufb         %xmm1, %xmm12, %xmm12
+    vpshufb         %xmm1, %xmm13, %xmm13
+    vpshufb         %xmm1, %xmm14, %xmm14
+    vpshufb         %xmm1, %xmm15, %xmm15
+    vpblendvb       %xmm2, %xmm13, %xmm12, %xmm12
+    vpblendvb       %xmm2, %xmm15, %xmm14, %xmm14
+    vpblendvb       %xmm3, %xmm14, %xmm12, %xmm12
+    vpblendvb       %xmm4, %xmm12, %xmm8, %xmm8
+
+    vpblendvb       %xmm0, %xmm8, %xmm7, %xmm7
+    vpblendvb       %xmm6, %xmm0, %xmm7, %xmm7
+    vmovdqu         %xmm7, 0(%rdi)
+
+    addq            $16, %rsi
+    addq            $16, %rdi
+    subq            $4, %rdx
+
+.Lgam_done_vec:
+    vzeroupper
+    movq            %rbp, %rsp
+    popq            %rbp
+
+    testq           %rdx, %rdx
+    jz              .Lgam_ret
+
+.Lgam_small:
+    .p2align 4
+.Lgam_tloop:
+    movzbl          0(%rsi), %r8d
+    movzbl          1(%rsi), %r9d
+    movzbl          2(%rsi), %r10d
+    movzbl          3(%rsi), %r11d
+    movzbl          (%rcx,%r8), %r8d
+    movzbl          (%rcx,%r9), %r9d
+    movzbl          (%rcx,%r10), %r10d
+    movb            %r8b, 0(%rdi)
+    movb            %r9b, 1(%rdi)
+    movb            %r10b, 2(%rdi)
+    movb            %r11b, 3(%rdi)
+    addq            $4, %rsi
+    addq            $4, %rdi
+    decq            %rdx
+    jnz             .Lgam_tloop
+
+.Lgam_ret:
+    ret
+    .size kn_rgba_gamma_lut_avx2, .-kn_rgba_gamma_lut_avx2
+
+
+/*
+ * void kn_rgba_blur_v3_avx2(
+ *     uint8_t *dst_rgba,       // %rdi
+ *     const uint8_t *row_prev, // %rsi
+ *     const uint8_t *row_curr, // %rdx
+ *     const uint8_t *row_next, // %rcx
+ *     size_t width)            // %r8
+ *
+ * 3-tap vertical RGBA8 row blur [1, 2, 1] / 4 with exact (+2) >> 2 rounding:
+ *   dst[c] = (row_prev[c] + 2*row_curr[c] + row_next[c] + 2) >> 2
+ * Processes 8 px/iter (YMM, in-lane u16 unpack/pack with zero cross-lane
+ * shuffles), 4 px (XMM), then 1 px tail. Max sum = 255*4 + 2 = 1022 <= 65535.
+ * Zero stack usage; zero over-read; safe for row_prev == row_curr,
+ * row_next == row_curr, and dst_rgba == row_curr. 0-LSB exact parity.
+ */
+    .globl kn_rgba_blur_v3_avx2
+    .type  kn_rgba_blur_v3_avx2, @function
+    .p2align 4
+kn_rgba_blur_v3_avx2:
+    testq           %r8, %r8
+    jz              .Lbv3_ret
+
+    movl            $0x00020002, %eax
+    vmovd           %eax, %xmm7
+    vpbroadcastd    %xmm7, %ymm7            /* 2 (u16x16) */
+    vpxor           %ymm6, %ymm6, %ymm6     /* zero for unpack */
+
+    cmpq            $8, %r8
+    jb              .Lbv3_tail4
+
+    .p2align 4
+.Lbv3_loop8:
+    vmovdqu         0(%rsi), %ymm0
+    vmovdqu         0(%rdx), %ymm1
+    vmovdqu         0(%rcx), %ymm2
+
+    /* Low bytes of each 128-bit lane (bytes 0..7 and 16..23) */
+    vpunpcklbw      %ymm6, %ymm0, %ymm3
+    vpunpcklbw      %ymm6, %ymm1, %ymm4
+    vpunpcklbw      %ymm6, %ymm2, %ymm5
+    vpsllw          $1, %ymm4, %ymm4
+    vpaddw          %ymm4, %ymm3, %ymm3
+    vpaddw          %ymm5, %ymm3, %ymm3
+    vpaddw          %ymm7, %ymm3, %ymm3
+    vpsrlw          $2, %ymm3, %ymm3
+
+    /* High bytes of each 128-bit lane (bytes 8..15 and 24..31) */
+    vpunpckhbw      %ymm6, %ymm0, %ymm0
+    vpunpckhbw      %ymm6, %ymm1, %ymm1
+    vpunpckhbw      %ymm6, %ymm2, %ymm2
+    vpsllw          $1, %ymm1, %ymm1
+    vpaddw          %ymm1, %ymm0, %ymm0
+    vpaddw          %ymm2, %ymm0, %ymm0
+    vpaddw          %ymm7, %ymm0, %ymm0
+    vpsrlw          $2, %ymm0, %ymm0
+
+    /* In-lane pack restores exact byte order [0..7, 8..15, 16..23, 24..31]. */
+    vpackuswb       %ymm0, %ymm3, %ymm3
+    vmovdqu         %ymm3, 0(%rdi)
+
+    addq            $32, %rdi
+    addq            $32, %rsi
+    addq            $32, %rdx
+    addq            $32, %rcx
+    subq            $8, %r8
+    cmpq            $8, %r8
+    jae             .Lbv3_loop8
+
+.Lbv3_tail4:
+    cmpq            $4, %r8
+    jb              .Lbv3_tail1
+
+    vmovdqu         0(%rsi), %xmm0
+    vmovdqu         0(%rdx), %xmm1
+    vmovdqu         0(%rcx), %xmm2
+
+    vpunpcklbw      %xmm6, %xmm0, %xmm3
+    vpunpcklbw      %xmm6, %xmm1, %xmm4
+    vpunpcklbw      %xmm6, %xmm2, %xmm5
+    vpsllw          $1, %xmm4, %xmm4
+    vpaddw          %xmm4, %xmm3, %xmm3
+    vpaddw          %xmm5, %xmm3, %xmm3
+    vpaddw          %xmm7, %xmm3, %xmm3
+    vpsrlw          $2, %xmm3, %xmm3
+
+    vpunpckhbw      %xmm6, %xmm0, %xmm0
+    vpunpckhbw      %xmm6, %xmm1, %xmm1
+    vpunpckhbw      %xmm6, %xmm2, %xmm2
+    vpsllw          $1, %xmm1, %xmm1
+    vpaddw          %xmm1, %xmm0, %xmm0
+    vpaddw          %xmm2, %xmm0, %xmm0
+    vpaddw          %xmm7, %xmm0, %xmm0
+    vpsrlw          $2, %xmm0, %xmm0
+
+    vpackuswb       %xmm0, %xmm3, %xmm3
+    vmovdqu         %xmm3, 0(%rdi)
+
+    addq            $16, %rdi
+    addq            $16, %rsi
+    addq            $16, %rdx
+    addq            $16, %rcx
+    subq            $4, %r8
+
+.Lbv3_tail1:
+    testq           %r8, %r8
+    jz              .Lbv3_done
+
+    .p2align 4
+.Lbv3_tloop:
+    vmovd           0(%rsi), %xmm0
+    vmovd           0(%rdx), %xmm1
+    vmovd           0(%rcx), %xmm2
+    vpmovzxbw       %xmm0, %xmm0
+    vpmovzxbw       %xmm1, %xmm1
+    vpmovzxbw       %xmm2, %xmm2
+    vpsllw          $1, %xmm1, %xmm1
+    vpaddw          %xmm1, %xmm0, %xmm0
+    vpaddw          %xmm2, %xmm0, %xmm0
+    vpaddw          %xmm7, %xmm0, %xmm0
+    vpsrlw          $2, %xmm0, %xmm0
+    vpackuswb       %xmm0, %xmm0, %xmm0
+    vmovd           %xmm0, 0(%rdi)
+
+    addq            $4, %rdi
+    addq            $4, %rsi
+    addq            $4, %rdx
+    addq            $4, %rcx
+    decq            %r8
+    jnz             .Lbv3_tloop
+
+.Lbv3_done:
+    vzeroupper
+.Lbv3_ret:
+    ret
+    .size kn_rgba_blur_v3_avx2, .-kn_rgba_blur_v3_avx2
+
 .section .rodata
     .p2align 5
 .Lvdot_perm:

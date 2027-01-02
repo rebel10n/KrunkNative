@@ -256,6 +256,22 @@ extern "C" {
  * Handles arbitrary pixel_count, unaligned pointers, and exact in-place
  * aliasing (dst_rgba == src_rgba or distinct buffers). 0-LSB exact parity
  * across scalar, x86_64 AVX2, and WASM SIMD128.
+ *
+ * kn_rgba_gamma_lut* remaps R, G, B channels of pixel_count RGBA8 pixels
+ * through a 256-entry lookup table while preserving alpha verbatim:
+ *   dst = (lut[R], lut[G], lut[B], A)
+ * Handles arbitrary pixel_count, unaligned pointers, and exact in-place
+ * aliasing (dst_rgba == src_rgba or distinct buffers). 0-LSB exact parity
+ * across scalar, x86_64 AVX2, and WASM SIMD128.
+ *
+ * kn_rgba_blur_v3* applies a 3-tap vertical RGBA8 row blur [1, 2, 1] / 4
+ * across width pixels from (row_prev, row_curr, row_next) with exact
+ * (+2) >> 2 rounding:
+ *   dst[c] = (row_prev[c] + 2*row_curr[c] + row_next[c] + 2) >> 2
+ * No-op when width == 0. Safe for edge-clamp row aliasing (row_prev == row_curr,
+ * row_next == row_curr) and dst_rgba == row_curr. Pairs with kn_rgba_blur_h3*
+ * for separable Gaussian/Bloom/UI blur. 0-LSB exact parity across scalar,
+ * x86_64 AVX2, and WASM SIMD128.
  */
 
 enum {
@@ -465,6 +481,17 @@ void kn_rgba_gray_luma_scalar(uint8_t *dst_rgba,
                               const uint8_t *src_rgba,
                               size_t pixel_count);
 
+void kn_rgba_gamma_lut_scalar(uint8_t *dst_rgba,
+                              const uint8_t *src_rgba,
+                              size_t pixel_count,
+                              const uint8_t lut[256]);
+
+void kn_rgba_blur_v3_scalar(uint8_t *dst_rgba,
+                            const uint8_t *row_prev,
+                            const uint8_t *row_curr,
+                            const uint8_t *row_next,
+                            size_t width);
+
 uint32_t kn_frustum_cull_aabb4(const float planes[24],
                                const float minx[4],
                                const float miny[4],
@@ -665,6 +692,17 @@ void kn_rgba_blur_h3(uint8_t *dst_rgba,
 void kn_rgba_gray_luma(uint8_t *dst_rgba,
                        const uint8_t *src_rgba,
                        size_t pixel_count);
+
+void kn_rgba_gamma_lut(uint8_t *dst_rgba,
+                       const uint8_t *src_rgba,
+                       size_t pixel_count,
+                       const uint8_t lut[256]);
+
+void kn_rgba_blur_v3(uint8_t *dst_rgba,
+                     const uint8_t *row_prev,
+                     const uint8_t *row_curr,
+                     const uint8_t *row_next,
+                     size_t width);
 
 int kn_client_asm_has_avx2_fma(void);
 const char *kn_client_asm_backend_name(void);
@@ -870,6 +908,17 @@ void kn_rgba_blur_h3_avx2(uint8_t *dst_rgba,
 void kn_rgba_gray_luma_avx2(uint8_t *dst_rgba,
                             const uint8_t *src_rgba,
                             size_t pixel_count);
+
+void kn_rgba_gamma_lut_avx2(uint8_t *dst_rgba,
+                            const uint8_t *src_rgba,
+                            size_t pixel_count,
+                            const uint8_t lut[256]);
+
+void kn_rgba_blur_v3_avx2(uint8_t *dst_rgba,
+                          const uint8_t *row_prev,
+                          const uint8_t *row_curr,
+                          const uint8_t *row_next,
+                          size_t width);
 #endif
 
 #if defined(__wasm_simd128__)
@@ -1073,6 +1122,17 @@ void kn_rgba_blur_h3_wasm_simd(uint8_t *dst_rgba,
 void kn_rgba_gray_luma_wasm_simd(uint8_t *dst_rgba,
                                  const uint8_t *src_rgba,
                                  size_t pixel_count);
+
+void kn_rgba_gamma_lut_wasm_simd(uint8_t *dst_rgba,
+                                 const uint8_t *src_rgba,
+                                 size_t pixel_count,
+                                 const uint8_t lut[256]);
+
+void kn_rgba_blur_v3_wasm_simd(uint8_t *dst_rgba,
+                               const uint8_t *row_prev,
+                               const uint8_t *row_curr,
+                               const uint8_t *row_next,
+                               size_t width);
 #endif
 
 #ifdef __cplusplus
