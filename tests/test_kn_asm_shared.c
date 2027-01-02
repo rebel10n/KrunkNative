@@ -3179,6 +3179,139 @@ static int test_ascii_eq_ci(uint32_t *out_mismatches) {
     return mismatches != 0 ? 1 : 0;
 }
 
+static int test_memcmp_eq(uint32_t *out_mismatches) {
+    uint32_t mismatches = 0;
+    uint8_t *a = (uint8_t *)malloc(65536 + 64);
+    uint8_t *b = (uint8_t *)malloc(65536 + 64);
+    if (!a || !b) {
+        free(a);
+        free(b);
+        return 1;
+    }
+
+    /* NULL / len == 0 edge cases. */
+    if (kn_memcmp_eq_scalar(NULL, NULL, 0) != 1 || kn_asm_memcmp_eq(NULL, NULL, 0) != 1) {
+        mismatches++;
+    }
+    if (kn_memcmp_eq_scalar(NULL, b, 0) != 1 || kn_asm_memcmp_eq(NULL, b, 0) != 1) {
+        mismatches++;
+    }
+    if (kn_memcmp_eq_scalar(a, NULL, 0) != 1 || kn_asm_memcmp_eq(a, NULL, 0) != 1) {
+        mismatches++;
+    }
+    if (kn_memcmp_eq_scalar(NULL, b, 1) != 0 || kn_asm_memcmp_eq(NULL, b, 1) != 0) {
+        mismatches++;
+    }
+    if (kn_memcmp_eq_scalar(a, NULL, 1) != 0 || kn_asm_memcmp_eq(a, NULL, 1) != 0) {
+        mismatches++;
+    }
+    if (kn_memcmp_eq_scalar(NULL, NULL, 32) != 0 || kn_asm_memcmp_eq(NULL, NULL, 32) != 0) {
+        mismatches++;
+    }
+
+    /* Equal buffers across lengths 0..131, unaligned +1 offsets, differing sentinels. */
+    for (size_t off = 0; off < 4; off++) {
+        for (size_t len = 0; len <= 131; len++) {
+            for (size_t i = 0; i < len; i++) {
+                uint8_t c = (i % 17u == 0u) ? 0x00u : (uint8_t)((i * 37u + off * 13u + 5u) & 0xFFu);
+                a[off + 1 + i] = c;
+                b[off + 1 + i] = c;
+            }
+            /* Outside sentinels must be ignored even when unequal. */
+            a[off] = 0xAA; b[off] = 0x55;
+            a[off + 1 + len] = 0xCC; b[off + 1 + len] = 0x33;
+
+            int r_eq = kn_memcmp_eq_scalar(a + off + 1, b + off + 1, len);
+            int g_eq = kn_asm_memcmp_eq(a + off + 1, b + off + 1, len);
+            if (r_eq != 1 || g_eq != 1) {
+                mismatches++;
+            }
+
+            /* Same-pointer alias. */
+            if (kn_asm_memcmp_eq(a + off + 1, a + off + 1, len) != 1) {
+                mismatches++;
+            }
+
+            /* Mismatch at every single position 0..len-1 (covers 0..130). */
+            for (size_t pos = 0; pos < len; pos++) {
+                uint8_t orig = b[off + 1 + pos];
+                b[off + 1 + pos] = (uint8_t)(orig ^ 0x01u);
+                int r_ne = kn_memcmp_eq_scalar(a + off + 1, b + off + 1, len);
+                int g_ne = kn_asm_memcmp_eq(a + off + 1, b + off + 1, len);
+                if (r_ne != 0 || g_ne != 0) {
+                    mismatches++;
+                }
+                b[off + 1 + pos] = orig;
+            }
+        }
+    }
+
+    /* High-bit mismatch check (0x7F vs 0xFF, 0x00 vs 0x80) at len 1/15/16/17/31/32/33/131. */
+    {
+        const size_t hlens[] = {1, 15, 16, 17, 31, 32, 33, 131};
+        for (size_t li = 0; li < sizeof(hlens) / sizeof(hlens[0]); li++) {
+            size_t len = hlens[li];
+            memset(a + 1, 0x7F, len);
+            memset(b + 1, 0x7F, len);
+            b[1 + len - 1] = 0xFF;
+            if (kn_memcmp_eq_scalar(a + 1, b + 1, len) != 0 ||
+                kn_asm_memcmp_eq(a + 1, b + 1, len) != 0) {
+                mismatches++;
+            }
+            memset(a + 1, 0x00, len);
+            memset(b + 1, 0x00, len);
+            b[1] = 0x80;
+            if (kn_memcmp_eq_scalar(a + 1, b + 1, len) != 0 ||
+                kn_asm_memcmp_eq(a + 1, b + 1, len) != 0) {
+                mismatches++;
+            }
+        }
+    }
+
+    /* Cross-alignment mismatch: a at +1, b at +2 for len 0..131. */
+    for (size_t len = 0; len <= 131; len++) {
+        for (size_t i = 0; i < len; i++) {
+            uint8_t c = (uint8_t)((i * 53u + 11u) & 0xFFu);
+            a[1 + i] = c;
+            b[2 + i] = c;
+        }
+        a[0] = 0x12; b[1] = 0x34;
+        a[1 + len] = 0x56; b[2 + len] = 0x78;
+        if (kn_asm_memcmp_eq(a + 1, b + 2, len) != 1) {
+            mismatches++;
+        }
+        if (len > 0) {
+            b[2 + len / 2] ^= 0x40u;
+            if (kn_asm_memcmp_eq(a + 1, b + 2, len) != 0) {
+                mismatches++;
+            }
+        }
+    }
+
+    /* 64 KiB equal and late mismatch (unaligned +1). */
+    for (size_t i = 0; i < 65536; i++) {
+        uint8_t c = (uint8_t)((i * 29u + 7u) & 0xFFu);
+        a[1 + i] = c;
+        b[1 + i] = c;
+    }
+    a[0] = 0x11; b[0] = 0x22;
+    a[65537] = 0x33; b[65537] = 0x44;
+    if (kn_memcmp_eq_scalar(a + 1, b + 1, 65536) != 1 ||
+        kn_asm_memcmp_eq(a + 1, b + 1, 65536) != 1) {
+        mismatches++;
+    }
+    b[1 + 65535] ^= 0x01u;
+    if (kn_memcmp_eq_scalar(a + 1, b + 1, 65536) != 0 ||
+        kn_asm_memcmp_eq(a + 1, b + 1, 65536) != 0) {
+        mismatches++;
+    }
+
+    free(a);
+    free(b);
+    *out_mismatches = mismatches;
+    return mismatches != 0 ? 1 : 0;
+}
+
 static void bench_all(void) {
     /* 1. mat4_mul */
     {
@@ -4239,6 +4372,44 @@ static void bench_all(void) {
         free(ea);
         free(eb);
     }
+
+    /* 30. memcmp_eq (4 KiB and 64 KiB equal compare) */
+    {
+        const size_t msizes[2] = {4096, 65536};
+        const int miters[2] = {100000, 10000};
+        uint8_t *ma = (uint8_t *)malloc(65536);
+        uint8_t *mb = (uint8_t *)malloc(65536);
+        if (ma && mb) {
+            for (size_t i = 0; i < 65536; i++) {
+                uint8_t c = (uint8_t)((i * 29u + 7u) & 0xFFu);
+                ma[i] = c;
+                mb[i] = c;
+            }
+            for (int s = 0; s < 2; s++) {
+                size_t sz = msizes[s];
+                int iters = miters[s];
+                int acc = 0;
+                double t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_memcmp_eq_scalar(ma, mb, sz);
+                }
+                double t_scalar = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc;
+
+                acc = 0;
+                t0 = now_ns();
+                for (int i = 0; i < iters; i++) {
+                    acc += kn_asm_memcmp_eq(ma, mb, sz);
+                }
+                double t_asm = (now_ns() - t0) / (double)iters;
+                g_sink_u32 ^= (uint32_t)acc;
+                printf("BENCH memcmp_eq_%zu: scalar=%.2f ns/op (%.2f GB/s)  asm=%.2f ns/op (%.2f GB/s)  speedup=%.2fx\n",
+                       sz, t_scalar, (double)sz / t_scalar, t_asm, (double)sz / t_asm, t_scalar / t_asm);
+            }
+        }
+        free(ma);
+        free(mb);
+    }
 }
 
 int main(void) {
@@ -4313,6 +4484,10 @@ int main(void) {
     uint32_t aec_mm = 0;
     int rc_aec = test_ascii_eq_ci(&aec_mm);
     printf("PARITY ascii_eq_ci: mismatches=%u  status=%s\n", aec_mm, rc_aec == 0 ? "PASS" : "FAIL");
+
+    uint32_t meq_mm = 0;
+    int rc_meq = test_memcmp_eq(&meq_mm);
+    printf("PARITY memcmp_eq:  mismatches=%u  status=%s\n", meq_mm, rc_meq == 0 ? "PASS" : "FAIL");
 
     uint32_t aabb_mm = 0;
     int rc_aabb = test_aabb_overlap4(&aabb_mm);
@@ -4433,7 +4608,7 @@ int main(void) {
     printf("PARITY map_spatial_ray_obb4: mismatches=%u  status=%s\n",
            ms_obb_mm, rc_ms_obb == 0 ? "PASS" : "FAIL");
 
-    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_hdec || rc_b64 || rc_b64d || rc_b64ud || rc_jes || rc_tl || rc_tu || rc_mc2 || rc_mc1 || rc_aec || rc_aabb || rc_dist || rc_vel ||
+    if (rc_mat4 || rc_ray || rc_crc || rc_ws || rc_wsmc || rc_utf8 || rc_hex || rc_hdec || rc_b64 || rc_b64d || rc_b64ud || rc_jes || rc_tl || rc_tu || rc_mc2 || rc_mc1 || rc_aec || rc_meq || rc_aabb || rc_dist || rc_vel ||
         rc_quat || rc_mix || rc_dxor || rc_f2s || rc_dn || rc_inv || rc_lerp ||
         rc_obb || rc_sw || rc_slerp || rc_ms_obb) {
         return 1;

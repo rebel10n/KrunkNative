@@ -9,36 +9,75 @@
 #include "knsvc/http.h"
 
 #include <ctype.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+/* Targets that link kn_shared (for example server_bin) override these weak refs;
+ * standalone knsvc consumers fall back to memchr/strncasecmp below. */
+extern size_t kn_asm_memchr1(const void *s, size_t len, uint8_t a);
+extern int kn_asm_ascii_eq_ci(const char *a, const char *b, size_t len);
+#pragma weak kn_asm_memchr1
+#pragma weak kn_asm_ascii_eq_ci
+#endif
+
+static inline const char *find_byte(const char *s, size_t n, char c) {
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+    if (kn_asm_memchr1) {
+        size_t off = kn_asm_memchr1(s, n, (uint8_t)c);
+        return off < n ? s + off : NULL;
+    }
+#endif
+    return memchr(s, (unsigned char)c, n);
+}
+
+static inline int ascii_eq_ci_n(const char *a, const char *b, size_t n) {
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+    if (kn_asm_ascii_eq_ci) {
+        return kn_asm_ascii_eq_ci(a, b, n);
+    }
+#endif
+    return strncasecmp(a, b, n) == 0;
+}
+
+static inline int str_eq_ci_len(const char *a, const char *b, size_t blen) {
+    return strlen(a) == blen && ascii_eq_ci_n(a, b, blen);
+}
 
 #define DEF_MAX_HEADER 16384
 #define DEF_MAX_BODY (1024 * 1024)
 #define DEF_MAX_HEADERS 64
 
 static int is_tchar(unsigned char c) {
-    return isalnum(c) || strchr("!#$%&'*+-.^_`|~", c) != NULL;
+    /* strchr() matches the terminating '\0' of its needle, so guard c != 0. */
+    return c != 0 && (isalnum(c) || strchr("!#$%&'*+-.^_`|~", c) != NULL);
 }
 
 /* Find the end of the header block; returns offset just past it, 0 if absent. */
 static size_t find_head_end(const char *d, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        if (d[i] != '\n') continue;
+    size_t i = 0;
+    while (i < len) {
+        const char *nl = find_byte(d + i, len - i, '\n');
+        if (!nl) break;
+        i = (size_t)(nl - d);
         if (i + 1 < len && d[i + 1] == '\n') return i + 2;
         if (i + 2 < len && d[i + 1] == '\r' && d[i + 2] == '\n') return i + 3;
+        i++;
     }
     return 0;
 }
 
 /* Next line in [p, end): returns line length without CR/LF and sets *next. */
 static size_t next_line(char *p, char *end, char **next) {
-    char *nl = memchr(p, '\n', (size_t)(end - p));
+    size_t avail = (size_t)(end - p);
+    const char *nl = find_byte(p, avail, '\n');
     if (!nl) {
         *next = end;
-        return (size_t)(end - p);
+        return avail;
     }
-    *next = nl + 1;
+    *next = (char *)nl + 1;
     size_t n = (size_t)(nl - p);
     if (n && p[n - 1] == '\r') n--;
     return n;
@@ -52,16 +91,19 @@ static kn_http_parse_status fail(kn_http_parsed *out, int status) {
 
 static int parse_request_line(char *line, size_t n, kn_http_parsed *out) {
     line[n] = 0;
-    char *sp1 = strchr(line, ' ');
+    char *sp1 = (char *)find_byte(line, n, ' ');
     if (!sp1 || sp1 == line) return 400;
     *sp1 = 0;
-    for (char *c = line; *c; c++)
+    /* Bound by sp1 instead of '\0' so embedded NUL in method is rejected like strchr. */
+    for (char *c = line; c < sp1; c++)
         if (!is_tchar((unsigned char)*c)) return 400;
     char *target = sp1 + 1;
-    char *sp2 = strchr(target, ' ');
+    size_t rem = n - (size_t)(target - line);
+    char *sp2 = (char *)find_byte(target, rem, ' ');
     if (!sp2 || sp2 == target) return 400;
     *sp2 = 0;
-    for (unsigned char *c = (unsigned char *)target; *c; c++)
+    /* Bound by sp2 instead of '\0' so embedded NUL in target is rejected like strchr. */
+    for (unsigned char *c = (unsigned char *)target; c < (unsigned char *)sp2; c++)
         if (*c <= 0x20 || *c == 0x7f) return 400;
     const char *ver = sp2 + 1;
     if (strncmp(ver, "HTTP/", 5) != 0 || !isdigit((unsigned char)ver[5]) || ver[6] != '.' ||
@@ -77,10 +119,10 @@ static int parse_request_line(char *line, size_t n, kn_http_parsed *out) {
 static int parse_header_line(char *line, size_t n, kn_http_header *h) {
     line[n] = 0;
     if (line[0] == ' ' || line[0] == '\t') return 400; /* obs-fold */
-    char *colon = strchr(line, ':');
+    char *colon = (char *)find_byte(line, n, ':');
     if (!colon || colon == line) return 400;
     for (char *c = line; c < colon; c++)
-        if (!is_tchar((unsigned char)*c)) return 400; /* includes whitespace before ':' */
+        if (!is_tchar((unsigned char)*c)) return 400; /* includes whitespace and NUL before ':' */
     *colon = 0;
     char *v = colon + 1;
     while (*v == ' ' || *v == '\t') v++;
@@ -94,8 +136,9 @@ static int parse_header_line(char *line, size_t n, kn_http_header *h) {
 }
 
 static const char *find_header(const kn_http_parsed *p, const char *name) {
+    size_t nlen = strlen(name);
     for (size_t i = 0; i < p->header_count; i++)
-        if (strcasecmp(p->headers[i].name, name) == 0) return p->headers[i].value;
+        if (str_eq_ci_len(p->headers[i].name, name, nlen)) return p->headers[i].value;
     return NULL;
 }
 
@@ -107,7 +150,7 @@ static int list_has(const char *list, const char *token) {
         const char *e = p + strcspn(p, ",");
         const char *t = e;
         while (t > p && (t[-1] == ' ' || t[-1] == '\t')) t--;
-        if ((size_t)(t - p) == tl && strncasecmp(p, token, tl) == 0) return 1;
+        if ((size_t)(t - p) == tl && ascii_eq_ci_n(p, token, tl)) return 1;
         p = e;
     }
     return 0;
@@ -119,7 +162,7 @@ static int check_te(const char *te) {
     while (*p == ' ' || *p == '\t') p++;
     size_t n = strlen(p);
     while (n && (p[n - 1] == ' ' || p[n - 1] == '\t')) n--;
-    if (n == 7 && strncasecmp(p, "chunked", 7) == 0) return 0;
+    if (n == 7 && ascii_eq_ci_n(p, "chunked", 7)) return 0;
     return 501;
 }
 
@@ -127,7 +170,7 @@ static int check_te(const char *te) {
 static long long parse_content_length(const kn_http_parsed *p) {
     long long cl = -2;
     for (size_t i = 0; i < p->header_count; i++) {
-        if (strcasecmp(p->headers[i].name, "Content-Length") != 0) continue;
+        if (!str_eq_ci_len(p->headers[i].name, "Content-Length", 14)) continue;
         const char *v = p->headers[i].value;
         if (!*v || strlen(v) > 15) return -1;
         for (const char *c = v; *c; c++)
@@ -144,7 +187,7 @@ static int decode_chunked(const char *d, size_t len, size_t max_body, char **bod
     size_t pos = 0, total = 0, cap = 0;
     char *out = NULL;
     for (;;) {
-        const char *nl = memchr(d + pos, '\n', len - pos);
+        const char *nl = find_byte(d + pos, len - pos, '\n');
         if (!nl) {
             free(out);
             return len - pos > 1024 ? -400 : 0;
@@ -209,7 +252,7 @@ static int decode_chunked(const char *d, size_t len, size_t max_body, char **bod
     }
     /* trailers until an empty line */
     for (;;) {
-        const char *nl = memchr(d + pos, '\n', len - pos);
+        const char *nl = find_byte(d + pos, len - pos, '\n');
         if (!nl) {
             free(out);
             return len - pos > 8192 ? -431 : 0;
@@ -231,7 +274,7 @@ static int split_target(kn_http_parsed *out, char *arena_end_space) {
     char *t = out->target;
     const char *path_start = t;
     if (strcmp(t, "*") == 0) {
-        if (strcasecmp(out->method, "OPTIONS") != 0) return 400;
+        if (!str_eq_ci_len(out->method, "OPTIONS", 7)) return 400;
     } else if (t[0] != '/') {
         /* absolute-form: scheme://authority/path */
         const char *s = strstr(t, "://");

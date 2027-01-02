@@ -730,6 +730,26 @@ int kn_ascii_eq_ci_scalar(const char *a, const char *b, size_t len) {
     return 1;
 }
 
+int kn_memcmp_eq_scalar(const void *a, const void *b, size_t len) {
+    if (len == 0) {
+        return 1;
+    }
+    if (!a || !b) {
+        return 0;
+    }
+    if (a == b) {
+        return 1;
+    }
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    for (size_t i = 0; i < len; i++) {
+        if (pa[i] != pb[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 uint32_t kn_aabb_overlap4_scalar(
     const float qmin[3],
     const float qmax[3],
@@ -1813,6 +1833,34 @@ int kn_ascii_eq_ci_wasm_simd128(const char *a, const char *b, size_t len) {
     return 1;
 }
 
+int kn_memcmp_eq_wasm_simd128(const void *a, const void *b, size_t len) {
+    if (len == 0) {
+        return 1;
+    }
+    if (!a || !b) {
+        return 0;
+    }
+    if (a == b) {
+        return 1;
+    }
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const v128_t va = wasm_v128_load(pa + i);
+        const v128_t vb = wasm_v128_load(pb + i);
+        if (wasm_v128_any_true(wasm_v128_xor(va, vb))) {
+            return 0;
+        }
+    }
+    for (; i < len; i++) {
+        if (pa[i] != pb[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],
     const float qmax[3],
@@ -2138,6 +2186,7 @@ const char *kn_asm_backend_name(void) {
 #pragma weak kn_memchr2_avx2
 #pragma weak kn_memchr1_avx2
 #pragma weak kn_ascii_eq_ci_avx2
+#pragma weak kn_memcmp_eq_avx2
 #pragma weak kn_aabb_overlap4_avx2
 #pragma weak kn_vec3_dist_sq4_avx2
 #pragma weak kn_vel_integrate_batch_avx2
@@ -2417,6 +2466,17 @@ int kn_asm_ascii_eq_ci(const char *a, const char *b, size_t len) {
     return kn_ascii_eq_ci_wasm_simd128(a, b, len);
 #endif
     return kn_ascii_eq_ci_scalar(a, b, len);
+}
+
+int kn_asm_memcmp_eq(const void *a, const void *b, size_t len) {
+#if defined(__x86_64__) && !defined(__EMSCRIPTEN__)
+    if (kn_memcmp_eq_avx2 && (kn_asm_cpu_caps() & KN_ASM_CAP_AVX2)) {
+        return kn_memcmp_eq_avx2(a, b, len);
+    }
+#elif defined(__wasm_simd128__)
+    return kn_memcmp_eq_wasm_simd128(a, b, len);
+#endif
+    return kn_memcmp_eq_scalar(a, b, len);
 }
 
 uint32_t kn_asm_aabb_overlap4(

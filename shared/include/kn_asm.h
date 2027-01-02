@@ -447,6 +447,14 @@ size_t kn_asm_memchr1(const void *s, size_t len, uint8_t a);
 int kn_ascii_eq_ci_scalar(const char *a, const char *b, size_t len);
 int kn_asm_ascii_eq_ci(const char *a, const char *b, size_t len);
 
+/*
+ * Exact byte-equality check over len bytes (does not stop at NUL).
+ * Returns 1 if equal, 0 otherwise. Returns 1 when len == 0 (even if a or b is
+ * NULL), 0 when len > 0 and a or b is NULL.
+ */
+int kn_memcmp_eq_scalar(const void *a, const void *b, size_t len);
+int kn_asm_memcmp_eq(const void *a, const void *b, size_t len);
+
 #if defined(__x86_64__) || defined(_M_X64)
 void kn_mat4_mul_avx2(float out[16], const float a[16], const float b[16]);
 
@@ -503,6 +511,7 @@ void kn_ascii_toupper_avx2(char *dst, const char *src, size_t len);
 size_t kn_memchr2_avx2(const void *s, size_t len, uint8_t a, uint8_t b);
 size_t kn_memchr1_avx2(const void *s, size_t len, uint8_t a);
 int kn_ascii_eq_ci_avx2(const char *a, const char *b, size_t len);
+int kn_memcmp_eq_avx2(const void *a, const void *b, size_t len);
 
 uint32_t kn_aabb_overlap4_avx2(
     const float qmin[3],
@@ -608,6 +617,7 @@ void kn_ascii_toupper_wasm_simd128(char *dst, const char *src, size_t len);
 size_t kn_memchr2_wasm_simd128(const void *s, size_t len, uint8_t a, uint8_t b);
 size_t kn_memchr1_wasm_simd128(const void *s, size_t len, uint8_t a);
 int kn_ascii_eq_ci_wasm_simd128(const char *a, const char *b, size_t len);
+int kn_memcmp_eq_wasm_simd128(const void *a, const void *b, size_t len);
 
 uint32_t kn_aabb_overlap4_wasm_simd128(
     const float qmin[3],

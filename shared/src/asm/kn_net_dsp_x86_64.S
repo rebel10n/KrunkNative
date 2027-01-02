@@ -2546,6 +2546,122 @@ kn_ascii_eq_ci_avx2:
     ret
 .size kn_ascii_eq_ci_avx2, .-kn_ascii_eq_ci_avx2
 
+/*
+ * int kn_memcmp_eq_avx2(
+ *     const void *a,           %rdi
+ *     const void *b,           %rsi
+ *     size_t len)              %rdx
+ *
+ * Exact byte-equality check over len bytes (does not stop at NUL).
+ * 32B/iter AVX2 vpcmpeqb + vpmovmskb loop with overlapping final 32B check for
+ * len >= 32, and non-overreading 16/8/4/2/1 checks for len < 32.
+ * Returns 1 if equal, 0 otherwise (1 if len == 0; 0 if len > 0 and NULL ptr).
+ */
+.p2align 4
+.globl kn_memcmp_eq_avx2
+.type kn_memcmp_eq_avx2, @function
+kn_memcmp_eq_avx2:
+    testq %rdx, %rdx
+    jz    .Lmeq_ret_true
+    testq %rdi, %rdi
+    jz    .Lmeq_ret_false
+    testq %rsi, %rsi
+    jz    .Lmeq_ret_false
+    cmpq  %rsi, %rdi
+    je    .Lmeq_ret_true
+
+    cmpq $32, %rdx
+    jb   .Lmeq_check16
+
+.p2align 4
+.Lmeq_loop32:
+    vmovdqu   (%rdi), %ymm0
+    vpcmpeqb  (%rsi), %ymm0, %ymm0
+    vpmovmskb %ymm0, %eax
+    cmpl      $-1, %eax
+    jne       .Lmeq_ret_false_vzero
+    addq      $32, %rdi
+    addq      $32, %rsi
+    subq      $32, %rdx
+    cmpq      $32, %rdx
+    jae       .Lmeq_loop32
+
+    testq     %rdx, %rdx
+    jz        .Lmeq_ret_true_vzero
+
+    /* Safe overlapping tail load: original length >= 32. */
+    vmovdqu   -32(%rdi, %rdx), %ymm0
+    vpcmpeqb  -32(%rsi, %rdx), %ymm0, %ymm0
+    vpmovmskb %ymm0, %eax
+    cmpl      $-1, %eax
+    jne       .Lmeq_ret_false_vzero
+
+.Lmeq_ret_true_vzero:
+    vzeroupper
+.Lmeq_ret_true:
+    movl $1, %eax
+    ret
+
+.Lmeq_check16:
+    cmpq $16, %rdx
+    jb   .Lmeq_check8
+    vmovdqu   (%rdi), %xmm0
+    vpcmpeqb  (%rsi), %xmm0, %xmm0
+    vpmovmskb %xmm0, %eax
+    cmpl      $0xFFFF, %eax
+    jne       .Lmeq_ret_false
+    addq      $16, %rdi
+    addq      $16, %rsi
+    subq      $16, %rdx
+    jz        .Lmeq_ret_true
+
+.Lmeq_check8:
+    cmpq $8, %rdx
+    jb   .Lmeq_check4
+    movq (%rdi), %rax
+    cmpq (%rsi), %rax
+    jne  .Lmeq_ret_false
+    addq $8, %rdi
+    addq $8, %rsi
+    subq $8, %rdx
+    jz   .Lmeq_ret_true
+
+.Lmeq_check4:
+    cmpq $4, %rdx
+    jb   .Lmeq_check2
+    movl (%rdi), %eax
+    cmpl (%rsi), %eax
+    jne  .Lmeq_ret_false
+    addq $4, %rdi
+    addq $4, %rsi
+    subq $4, %rdx
+    jz   .Lmeq_ret_true
+
+.Lmeq_check2:
+    cmpq  $2, %rdx
+    jb    .Lmeq_check1
+    movzwl (%rdi), %eax
+    cmpw  (%rsi), %ax
+    jne   .Lmeq_ret_false
+    addq  $2, %rdi
+    addq  $2, %rsi
+    subq  $2, %rdx
+    jz    .Lmeq_ret_true
+
+.Lmeq_check1:
+    movzbl (%rdi), %eax
+    cmpb   (%rsi), %al
+    jne    .Lmeq_ret_false
+    movl   $1, %eax
+    ret
+
+.Lmeq_ret_false_vzero:
+    vzeroupper
+.Lmeq_ret_false:
+    xorl %eax, %eax
+    ret
+.size kn_memcmp_eq_avx2, .-kn_memcmp_eq_avx2
+
 #endif /* __x86_64__ */
 
 .section .note.GNU-stack,"",@progbits

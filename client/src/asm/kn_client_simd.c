@@ -829,6 +829,54 @@ void kn_rgba_bilinear_row_scalar(uint8_t *dst_rgba,
     }
 }
 
+void kn_rgba_blur_h3_scalar(uint8_t *dst_rgba,
+                            const uint8_t *src_rgba,
+                            size_t width,
+                            size_t height) {
+    if (width == 0u || height == 0u) return;
+    const size_t row_bytes = width * 4u;
+    if (width == 1u) {
+        for (size_t y = 0; y < height; y++) {
+            memcpy(dst_rgba + y * 4u, src_rgba + y * 4u, 4u);
+        }
+        return;
+    }
+    for (size_t y = 0; y < height; y++) {
+        const uint8_t *s = src_rgba + y * row_bytes;
+        uint8_t *d = dst_rgba + y * row_bytes;
+        for (size_t c = 0; c < 4u; c++) {
+            d[c] = (uint8_t)(((unsigned)s[c] * 3u + (unsigned)s[4u + c] + 2u) >> 2);
+        }
+        for (size_t x = 1u; x + 1u < width; x++) {
+            const size_t off = x * 4u;
+            for (size_t c = 0; c < 4u; c++) {
+                d[off + c] = (uint8_t)(((unsigned)s[off - 4u + c] +
+                                        (unsigned)s[off + c] * 2u +
+                                        (unsigned)s[off + 4u + c] + 2u) >> 2);
+            }
+        }
+        const size_t last = (width - 1u) * 4u;
+        for (size_t c = 0; c < 4u; c++) {
+            d[last + c] = (uint8_t)(((unsigned)s[last - 4u + c] + (unsigned)s[last + c] * 3u + 2u) >> 2);
+        }
+    }
+}
+
+void kn_rgba_gray_luma_scalar(uint8_t *dst_rgba,
+                              const uint8_t *src_rgba,
+                              size_t pixel_count) {
+    for (size_t i = 0; i < pixel_count; i++) {
+        const uint8_t *s = src_rgba + i * 4u;
+        uint8_t *d = dst_rgba + i * 4u;
+        const uint8_t y = (uint8_t)((77u * (unsigned)s[0] + 150u * (unsigned)s[1] + 29u * (unsigned)s[2] + 128u) >> 8);
+        const uint8_t a = s[3];
+        d[0] = y;
+        d[1] = y;
+        d[2] = y;
+        d[3] = a;
+    }
+}
+
 #if defined(__wasm_simd128__)
 
 uint32_t kn_frustum_cull_aabb4_wasm_simd(const float planes[24],
@@ -2401,6 +2449,97 @@ void kn_rgba_bilinear_row_wasm_simd(uint8_t *dst_rgba,
     }
 }
 
+void kn_rgba_blur_h3_wasm_simd(uint8_t *dst_rgba,
+                               const uint8_t *src_rgba,
+                               size_t width,
+                               size_t height) {
+    if (width == 0u || height == 0u) return;
+    if (width == 1u) {
+        for (size_t y = 0; y < height; y++) {
+            memcpy(dst_rgba + y * 4u, src_rgba + y * 4u, 4u);
+        }
+        return;
+    }
+    const size_t row_bytes = width * 4u;
+    const v128_t vtwo = wasm_i16x8_splat(2);
+    for (size_t y = 0; y < height; y++) {
+        const uint8_t *s = src_rgba + y * row_bytes;
+        uint8_t *d = dst_rgba + y * row_bytes;
+        for (size_t c = 0; c < 4u; c++) {
+            d[c] = (uint8_t)(((unsigned)s[c] * 3u + (unsigned)s[4u + c] + 2u) >> 2);
+        }
+        size_t x = 1u;
+        for (; x + 4u <= width - 1u; x += 4u) {
+            const size_t off = x * 4u;
+            const v128_t vl = wasm_v128_load(s + off - 4u);
+            const v128_t vc = wasm_v128_load(s + off);
+            const v128_t vr = wasm_v128_load(s + off + 4u);
+
+            const v128_t lo = wasm_u16x8_shr(
+                wasm_i16x8_add(
+                    wasm_i16x8_add(wasm_u16x8_extend_low_u8x16(vl),
+                                   wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(vc), 1)),
+                    wasm_i16x8_add(wasm_u16x8_extend_low_u8x16(vr), vtwo)),
+                2);
+            const v128_t hi = wasm_u16x8_shr(
+                wasm_i16x8_add(
+                    wasm_i16x8_add(wasm_u16x8_extend_high_u8x16(vl),
+                                   wasm_i16x8_shl(wasm_u16x8_extend_high_u8x16(vc), 1)),
+                    wasm_i16x8_add(wasm_u16x8_extend_high_u8x16(vr), vtwo)),
+                2);
+            wasm_v128_store(d + off, wasm_u8x16_narrow_i16x8(lo, hi));
+        }
+        for (; x + 1u < width; x++) {
+            const size_t off = x * 4u;
+            for (size_t c = 0; c < 4u; c++) {
+                d[off + c] = (uint8_t)(((unsigned)s[off - 4u + c] +
+                                        (unsigned)s[off + c] * 2u +
+                                        (unsigned)s[off + 4u + c] + 2u) >> 2);
+            }
+        }
+        const size_t last = (width - 1u) * 4u;
+        for (size_t c = 0; c < 4u; c++) {
+            d[last + c] = (uint8_t)(((unsigned)s[last - 4u + c] + (unsigned)s[last + c] * 3u + 2u) >> 2);
+        }
+    }
+}
+
+void kn_rgba_gray_luma_wasm_simd(uint8_t *dst_rgba,
+                                 const uint8_t *src_rgba,
+                                 size_t pixel_count) {
+    const v128_t vw = wasm_i16x8_make(77, 150, 29, 0, 77, 150, 29, 0);
+    const v128_t v128 = wasm_i32x4_splat(128);
+    const v128_t vzero = wasm_i32x4_splat(0);
+    const v128_t vamask = wasm_i32x4_splat((int32_t)0xff000000u);
+    size_t i = 0;
+
+    for (; i + 4u <= pixel_count; i += 4u) {
+        const v128_t src = wasm_v128_load(src_rgba + i * 4u);
+        const v128_t d0 = wasm_i32x4_dot_i16x8(wasm_u16x8_extend_low_u8x16(src), vw);
+        const v128_t d1 = wasm_i32x4_dot_i16x8(wasm_u16x8_extend_high_u8x16(src), vw);
+
+        const v128_t s0 = wasm_u32x4_shr(
+            wasm_i32x4_add(
+                wasm_i32x4_add(d0, wasm_i8x16_shuffle(d0, vzero, 4, 5, 6, 7, 16, 17, 18, 19, 12, 13, 14, 15, 16, 17, 18, 19)),
+                v128),
+            8);
+        const v128_t s1 = wasm_u32x4_shr(
+            wasm_i32x4_add(
+                wasm_i32x4_add(d1, wasm_i8x16_shuffle(d1, vzero, 4, 5, 6, 7, 16, 17, 18, 19, 12, 13, 14, 15, 16, 17, 18, 19)),
+                v128),
+            8);
+
+        const v128_t gray = wasm_i8x16_shuffle(
+            s0, s1,
+            0, 0, 0, 0, 8, 8, 8, 8,
+            16, 16, 16, 16, 24, 24, 24, 24);
+        wasm_v128_store(dst_rgba + i * 4u, wasm_v128_bitselect(src, gray, vamask));
+    }
+    if (i < pixel_count) {
+        kn_rgba_gray_luma_scalar(dst_rgba + i * 4u, src_rgba + i * 4u, pixel_count - i);
+    }
+}
+
 #endif /* __wasm_simd128__ */
 
 #if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
@@ -2601,6 +2740,15 @@ extern void kn_rgba_bilinear_row_avx2(uint8_t *dst_rgba,
                                       uint32_t u_start_q16,
                                       uint32_t u_step_q16) __attribute__((weak));
 
+extern void kn_rgba_blur_h3_avx2(uint8_t *dst_rgba,
+                                 const uint8_t *src_rgba,
+                                 size_t width,
+                                 size_t height) __attribute__((weak));
+
+extern void kn_rgba_gray_luma_avx2(uint8_t *dst_rgba,
+                                   const uint8_t *src_rgba,
+                                   size_t pixel_count) __attribute__((weak));
+
 int kn_client_asm_has_avx2_fma(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -2734,6 +2882,14 @@ static int kn_client_asm_use_avx2_rgba_bilinear_row(void) {
     return kn_rgba_bilinear_row_avx2 != NULL && kn_client_asm_has_avx2_fma();
 }
 
+static int kn_client_asm_use_avx2_rgba_blur_h3(void) {
+    return kn_rgba_blur_h3_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
+static int kn_client_asm_use_avx2_rgba_gray_luma(void) {
+    return kn_rgba_gray_luma_avx2 != NULL && kn_client_asm_has_avx2_fma();
+}
+
 #else
 
 int kn_client_asm_has_avx2_fma(void) {
@@ -2759,7 +2915,9 @@ const char *kn_client_asm_backend_name(void) {
         kn_client_asm_use_avx2_rgba_blend_over() && kn_client_asm_use_avx2_rgba_blend_over_premul() &&
         kn_client_asm_use_avx2_rgba_swizzle_bgra() &&
         kn_client_asm_use_avx2_rgba_fill_u32() && kn_client_asm_use_avx2_rgba_unpremul() &&
-        kn_client_asm_use_avx2_rgba_bilinear_row()) {
+        kn_client_asm_use_avx2_rgba_bilinear_row() &&
+        kn_client_asm_use_avx2_rgba_blur_h3() &&
+        kn_client_asm_use_avx2_rgba_gray_luma()) {
         return "x86_64-avx2-fma";
     }
     return "scalar-c11";
@@ -3334,5 +3492,38 @@ void kn_rgba_bilinear_row(uint8_t *dst_rgba,
     kn_rgba_bilinear_row_wasm_simd(dst_rgba, src_rgba, dst_width, src_width, u_start_q16, u_step_q16);
 #else
     kn_rgba_bilinear_row_scalar(dst_rgba, src_rgba, dst_width, src_width, u_start_q16, u_step_q16);
+#endif
+}
+
+void kn_rgba_blur_h3(uint8_t *dst_rgba,
+                     const uint8_t *src_rgba,
+                     size_t width,
+                     size_t height) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_blur_h3()) {
+        kn_rgba_blur_h3_avx2(dst_rgba, src_rgba, width, height);
+        return;
+    }
+    kn_rgba_blur_h3_scalar(dst_rgba, src_rgba, width, height);
+#elif defined(__wasm_simd128__)
+    kn_rgba_blur_h3_wasm_simd(dst_rgba, src_rgba, width, height);
+#else
+    kn_rgba_blur_h3_scalar(dst_rgba, src_rgba, width, height);
+#endif
+}
+
+void kn_rgba_gray_luma(uint8_t *dst_rgba,
+                       const uint8_t *src_rgba,
+                       size_t pixel_count) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !defined(__EMSCRIPTEN__)
+    if (kn_client_asm_use_avx2_rgba_gray_luma()) {
+        kn_rgba_gray_luma_avx2(dst_rgba, src_rgba, pixel_count);
+        return;
+    }
+    kn_rgba_gray_luma_scalar(dst_rgba, src_rgba, pixel_count);
+#elif defined(__wasm_simd128__)
+    kn_rgba_gray_luma_wasm_simd(dst_rgba, src_rgba, pixel_count);
+#else
+    kn_rgba_gray_luma_scalar(dst_rgba, src_rgba, pixel_count);
 #endif
 }
